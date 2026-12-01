@@ -255,9 +255,10 @@ struct QuicConnectionConfig
     u32 held_packets = 8U;
     bool grease_quic_bit = true; // send grease_quic_bit and accept a cleared QUIC bit (RFC 9287)
     // Per packet number space: the packets the connection holds in flight at most. The storage grows with the flight
-    // and shrinks once idle, so the ceiling costs only what a flight uses; by default the congestion window and the
-    // peer's credit bound the flight on any path up to 10 Gbit/s over 75 ms (65536 full datagrams, about 93 MB).
-    // 128, the earlier default, held a 20 ms path to about 9 MiB/s whatever its rate (2026-12-02).
+    // and shrinks once idle, so the ceiling costs only what a flight uses. By default it is 65536 packets (about 93 MB
+    // of full datagrams), so the congestion window and the peer's credit bound the flight (measured to about 11,700
+    // packets, one stream's 16 MiB buffer). 128, the earlier default, held a 20 ms path to about 9 MiB/s whatever its
+    // rate (2026-12-02).
     u32 sent_packets = kQuicMaxSentPackets;
     // The frames of those packets settled on acknowledgement or loss (CRYPTO, stream and credit frames, ...): eight
     // per packet, so a packet carrying several streams' frames still fits; a full ledger holds frames back.

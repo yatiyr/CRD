@@ -639,8 +639,9 @@ sans-I/O (`receive`, `send` until 0, `next_timer_ns`, `on_timeout`), so NET-SIM 
   `QuicRecovery` answers exactly as the full storage would (`swap_storage` moves the entries, oldest first). A refused
   growth keeps the smaller storage, which only holds packets back sooner. `sent_packets` defaults to its maximum,
   65,536 (`kQuicMaxSentPackets`), and `sent_frames` to eight records a packet (2026-12-02): a table costs only what
-  the flight uses, so the congestion window and the peer's credit bound a flight, up to 10 Gbit/s over 75 ms. The
-  earlier 128 held any 20 ms path to about 9 MiB/s, on real kernel sockets as in the simulator
+  the flight uses, so the congestion window and the peer's credit bound a flight (measured to about 11,700 packets,
+  one stream's 16 MiB buffer). The earlier 128 held any 20 ms path to about 9 MiB/s, on real kernel sockets as in the
+  simulator
   ([session](../sessions/2026-12-02-net-path-paced-host.md)). Every slot's first storage is taken at
   construction, so no packet of the peer's makes a connection allocate; Initial's and Handshake's go back at discard
   and a closed slot's returns to the first size. The frame ledger starts at 64 records and doubles up to
