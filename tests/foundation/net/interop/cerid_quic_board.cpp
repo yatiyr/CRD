@@ -4,6 +4,7 @@
 //
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
+//                       [--sent-packets N]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -23,20 +24,24 @@
 //   bursts, gap  a client's one connection does its work `bursts` times, each on a new stream opened `gap`
 //                milliseconds after the last one's answer came (the idle trim's workload; a server answers each
 //                stream as it comes and needs no switch)
+//   sent-packets each connection's sent-packet storage (QuicConnectionConfig::sent_packets, its frame ledger eight
+//                records a packet): 0, the default, keeps the engine's
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
 // read, a server's streams answered), the `allocations` the closed connections took once their second exchange had
 // ended (QuicConnection::buffer_allocations: a buffer or table retaken after an idle trim counts; the first exchange's
 // turn may still write the server's session ticket, which takes its CRYPTO buffer once), the exchanges a client began
-// `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), what every established
-// connection negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the most connections
-// live at once (a client's started, a server's accepted, and not yet closed), a server's Initials it `refused`, and
-// what the socket handed the host and took from it: `datagrams_sent` and `send_messages`, `datagrams_received` and
-// `receive_messages`, a message being one datagram or one segmented or coalesced train (one buffer the host's stack
-// carries whole on Linux), and the loop's `waits` for its next event, the `wait_timeouts` among them that no datagram
-// ended, and the time they asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while the other works. Why a
-// connection ended unestablished goes to standard error. The CPU time and memory are the driver's to measure.
+// `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), the congestion
+// controller's `host_turn_ns` and `train_cap` as the connections closed (the largest; 0 where it measures none), what
+// every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the
+// most connections live at once (a client's started, a server's accepted, and not yet closed), a server's Initials it
+// `refused`, and what the socket handed the host and took from it: `datagrams_sent` and `send_messages`,
+// `datagrams_received` and `receive_messages`, a message being one datagram or one segmented or coalesced train (one
+// buffer the host's stack carries whole on Linux), and the loop's `waits` for its next event, the `wait_timeouts` among
+// them that no datagram ended, and the time they asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while
+// the other works. Why a connection ended unestablished goes to standard error. The CPU time and memory are the
+// driver's to measure.
 
 #include <crd/containers/span.hpp>
 #include <crd/containers/string_view.hpp>
@@ -95,6 +100,7 @@ struct Options
     bool hold = false;
     u64 bursts = 1U;
     u64 gap_ns = 0U;
+    u64 sent_packets = 0U; // 0: QuicConnectionConfig's
 };
 
 // One live connection's place in the work, by its slot.
@@ -164,6 +170,10 @@ public:
     void on_closed(QuicHandle handle, const QuicConnection& connection) noexcept override
     {
         count(connection);
+        // The controller as the connection left it: the host turn it measured and the train cap it learned.
+        const CongestionState congestion = connection.congestion().state();
+        m_host_turn_ns = congestion.host_turn_ns > m_host_turn_ns ? congestion.host_turn_ns : m_host_turn_ns;
+        m_train_cap = congestion.train_cap > m_train_cap ? congestion.train_cap : m_train_cap;
         Work& work = m_work[handle.slot];
         m_allocations += work.exchanges >= 2U ? connection.buffer_allocations() - work.allocations : 0U;
         finish(work);
@@ -227,6 +237,8 @@ public:
                     static_cast<unsigned long long>(m_peak_live));
         std::printf("exchanges=%llu\nallocations=%llu\ntrimmed=%llu\n", static_cast<unsigned long long>(m_exchanges),
                     static_cast<unsigned long long>(m_allocations), static_cast<unsigned long long>(m_trimmed));
+        std::printf("host_turn_ns=%llu\ntrain_cap=%llu\n", static_cast<unsigned long long>(m_host_turn_ns),
+                    static_cast<unsigned long long>(m_train_cap));
         std::fflush(stdout);
     }
 
@@ -352,6 +364,8 @@ private:
     u64 m_exchanges = 0U;
     u64 m_allocations = 0U;
     u64 m_trimmed = 0U;
+    u64 m_host_turn_ns = 0U; // the largest among the closed connections'
+    u64 m_train_cap = 0U;
     u64 m_due_ns = kNeverNs;
     QuicHandle m_due;
     AlgorithmId m_group{};
@@ -376,6 +390,11 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     config.streams.stream_window = static_cast<u32>(options.window);
     config.streams.connection_window = options.window * 16U;
     config.streams.connection_max_window = options.window * 16U;
+    if (options.sent_packets != 0U)
+    {
+        config.sent_packets = static_cast<u32>(options.sent_packets);
+        config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
+    }
     return config;
 }
 
@@ -560,7 +579,8 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
 int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
-               "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]\n",
+               "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
+               "[--sent-packets N]\n",
                stderr);
     return 2;
 }
@@ -610,6 +630,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.window = number;
         }
+        else if (std::strcmp(name, "--sent-packets") == 0)
+        {
+            options.sent_packets = number;
+        }
         else if (std::strcmp(name, "--offload") == 0)
         {
             options.offload = number != 0U;
@@ -634,7 +658,8 @@ bool parse(int argc, char** argv, Options& options)
     return argc % 2 == 1 && role && seed && options.port <= 65535U && options.connections != 0U &&
            options.parallel != 0U && options.parallel <= kSlots && (!options.hold || options.connections <= kSlots) &&
            options.window >= 4096U && options.window <= (u64{1} << 26U) && (!options.client || options.port != 0U) &&
-           options.bursts != 0U && (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs;
+           options.bursts != 0U && (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
+           options.sent_packets <= kQuicMaxSentPackets;
 }
 } // namespace
 

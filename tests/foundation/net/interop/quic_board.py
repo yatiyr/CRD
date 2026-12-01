@@ -36,10 +36,13 @@ segmented or coalesced train, which the host's stack carries as one buffer): the
 the same slope, so the kernel's share of a byte's cost reads as datagrams per message and datagrams per acknowledgement
 (the server sends almost nothing but ACKs). crd-net's ends also report their loop's waits for the next event (how
 many, those their timeout ended, the time asked and taken), per MiB in a third table: an end idle while the other works
-is wall time the CPU columns do not show. `--baseline` adds another build's crd-quic-board as its own offload arm, for
-a before and after on one host; `--workload` runs one workload alone. The arms run interleaved, `rounds` times, and
-the board keeps each arm's best round and its median. Every run must
-report every connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
+is wall time the CPU columns do not show, with the sending client's congestion controller as it closed at the larger
+size: the host turn it measured and the train cap it learned. `--netem` shapes the loopback with a tc netem qdisc
+(rate, delay, loss) in a network namespace of the board's own, a real kernel path of that rate and round trip, and
+`--sent-packets` sets crd-net's sent-packet storage on its arms. `--baseline` adds another build's crd-quic-board as
+its own offload arm, for a before and after on one host; `--workload` runs one workload alone. The arms run
+interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must report every
+connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
 also reports its group (msquic's handshake information leaves the group out; its OpenSSL list puts secp256r1 first).
 """
 WORKLOADS = ('handshakes', 'bytes', 'memory', 'bursts')
@@ -59,15 +62,18 @@ MIB = 1 << 20
 COUNTS = ('datagrams_sent', 'send_messages', 'datagrams_received', 'receive_messages')
 WAITS = ('waits', 'wait_timeouts', 'wait_asked_ns', 'wait_ns')  # crd-net's loop only
 OWN = WAITS + ('exchanges', 'allocations', 'trimmed')  # crd-net's program only
+LEVELS = ('host_turn_ns', 'train_cap')  # crd-net's controller as it closed: read at the larger size, not a slope
+NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
 
 class Arm:
-    def __init__(self, name, program, offload=None, group=True, trims=False):
+    def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
         self.group = group      # the program takes --group and reports it
         self.trims = trims      # built from this tree: its idle connection gives back what it grew
+        self.sent_packets = sent_packets  # crd-net's sent-packet storage, 0 for the engine's
 
     def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0):
         command = [self.program, '--role', role, '--port', str(port), '--seed', SEED, '--connections',
@@ -79,6 +85,8 @@ class Arm:
             command += ['--group', GROUP]
         if self.offload is not None:
             command += ['--offload', '1' if self.offload else '0']
+        if self.sent_packets:
+            command += ['--sent-packets', str(self.sent_packets)]
         return command
 
 
@@ -124,7 +132,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0):
         reports = (report_of(client_out), report_of(server_out))
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
-                  for key in COUNTS + OWN}
+                  for key in COUNTS + OWN + LEVELS}
         counts[('client', 'peak_kib')] = client_usage.ru_maxrss  # KiB on Linux
         counts[('server', 'peak_kib')] = server_usage.ru_maxrss
         return cpu_of(client_usage), cpu_of(server_usage), wall, counts
@@ -141,7 +149,7 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
         for key, want in (('cipher', 'aes128'), ('version', '1'), ('group', GROUP if arm.group else 'unreported')):
             if report.get(key) != want:
                 raise AssertionError(f'{arm.name}: the {name} negotiated {key}={report.get(key)}, not {want}')
-        for key in COUNTS + (OWN if arm.offload is not None else ()):
+        for key in COUNTS + (OWN + LEVELS if arm.offload is not None else ()):
             if not report.get(key, '').isdigit():
                 raise AssertionError(f'{arm.name}: the {name} reported {key}={report.get(key)}')
         if arm.offload is not None and report.get('exchanges') != str(connections * bursts):
@@ -159,7 +167,8 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
 
 def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0):
     """Per unit of work between the two sizes: (CPU both ends, server CPU, client CPU, wall) in seconds, the counts
-    per unit, then each end's peak resident set at the larger size in KiB (server, client)."""
+    per unit, then each end's peak resident set at the larger size in KiB (server, client), then the LEVELS the
+    larger size's ends reported by (role, name)."""
     points = []
     for amount in (small, large):
         if workload == 'bytes':
@@ -171,8 +180,10 @@ def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0):
     (client0, server0, wall0, counts0), (client1, server1, wall1, counts1) = points
     units = large - small
     return ((client1 + server1 - client0 - server0) / units, (server1 - server0) / units, (client1 - client0) / units,
-            (wall1 - wall0) / units, {key: (counts1[key] - counts0[key]) / units for key in counts1},
-            (counts1[('server', 'peak_kib')], counts1[('client', 'peak_kib')]))
+            (wall1 - wall0) / units,
+            {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS},
+            (counts1[('server', 'peak_kib')], counts1[('client', 'peak_kib')]),
+            {key: counts1[key] for key in counts1 if key[1] in LEVELS})
 
 
 def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps):
@@ -267,16 +278,19 @@ def table(arms, results, sizes):
                          f'{per(counts[("server", "datagrams_received")], counts[("server", "receive_messages")])} | '
                          f'{per(counts[("client", "datagrams_received")], counts[("client", "receive_messages")])} |')
         lines += ['', '| arm (best round), per MiB | client waits | timed out | asked us | took us | server waits | '
-                  'timed out | asked us | took us |', '|---|---|---|---|---|---|---|---|---|']
+                  'timed out | asked us | took us | sender host turn us | sender train cap |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|']
         for arm in arms:
             if arm.offload is None:
                 continue
-            counts = min(results[(arm.name, 'bytes')], key=lambda r: r[0])[4]
+            best = min(results[(arm.name, 'bytes')], key=lambda r: r[0])
+            counts, levels = best[4], best[6]
             cells = []
             for role in ('client', 'server'):
                 cells += [f'{counts[(role, "waits")] * MIB:,.0f}', f'{counts[(role, "wait_timeouts")] * MIB:,.0f}',
                           f'{counts[(role, "wait_asked_ns")] * MIB / 1000:,.0f}',
                           f'{counts[(role, "wait_ns")] * MIB / 1000:,.0f}']
+            cells += [f'{levels[("client", "host_turn_ns")] / 1000:,.1f}', f'{levels[("client", "train_cap")]:,}']
             lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
         lines.append('')
     if 'memory' in sizes:
@@ -363,16 +377,29 @@ def main():
                         help='ms between bursts: below three PTOs (kept), then past them (trimmed)')
     parser.add_argument('--parallel', type=int, default=16, help='connections under way at once')
     parser.add_argument('--window', type=int, default=MIB, help="a stream's receive window")
+    parser.add_argument('--sent-packets', type=int, default=0,
+                        help="crd-net's sent-packet storage on its arms (0: the engine's)")
+    parser.add_argument('--netem', help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay 10ms': the "
+                        'board runs in a network namespace of its own (unshare -Urn, Linux)')
     parser.add_argument('--check', action='store_true',
                         help='one short round: every arm completes with equal parameters (the CTest)')
     arguments = parser.parse_args()
+    if arguments.netem and os.environ.get(NETNS) != '1':
+        # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
+        environment = dict(os.environ, **{NETNS: '1'})
+        return subprocess.run(['unshare', '-Urn', sys.executable] + sys.argv, env=environment).returncode
+    if arguments.netem:
+        subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+        subprocess.run(['tc', 'qdisc', 'replace', 'dev', 'lo', 'root', 'netem'] + arguments.netem.split(), check=True)
+        print(f'loopback: netem {arguments.netem}')
     if arguments.check:
         arguments.rounds, arguments.handshakes, arguments.bytes, arguments.memory = 1, (8, 24), (MIB, 4 * MIB), (8, 24)
         arguments.bursts = (2, 4)
-    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True),
-            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True)]
+    sent = arguments.sent_packets
+    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True, sent_packets=sent),
+            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent)]
     if arguments.baseline:
-        arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True))
+        arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent))
     if arguments.msquic:
         arms.append(Arm('msquic', arguments.msquic, group=False))
     sizes = {workload: getattr(arguments, workload) for workload in WORKLOADS
