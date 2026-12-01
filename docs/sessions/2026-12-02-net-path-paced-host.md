@@ -39,6 +39,10 @@ so a host that wakes finely sends trains of one or two datagrams: a regression o
 
 ## Next
 
+0. Not yet pushed: with the storage no longer capping its flight (about 182 KB before), Cerid's BBR fails 3 of 180
+   `crd-net-quic-interop-ngtcp2` rows over 2.5 MB/s, 30 ms and a 150 KB buffer, in both of two runs: 1.0 to 2.1% tail
+   drops in Startup against the 1% allowed, and a 31.3 to 33.8 ms mean queue against 30. Its bandwidth sample reads up
+   to 3.02 MB/s through the Python relay. Fix BBR's overshoot (no threshold change), then push.
 1. The pacer's release held to a send quantum: back to 134 and 351 MiB per CPU-second at equal rates.
 2. The ACK walk over new ranges only: the default at or above 1,024's CPU a MiB on the 150 ms lossy row.
 3. Storage-held window growth (RFC 9002 section 7.8), the stream window tuned to the path, single-datagram loss.
