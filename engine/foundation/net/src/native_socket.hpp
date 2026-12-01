@@ -21,6 +21,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -251,6 +252,17 @@ inline constexpr short kPollWritable = POLLOUT;
     return static_cast<int>(whole_ms < static_cast<u64>(INT_MAX) ? whole_ms : INT_MAX);
 }
 
+#if CRD_OS_LINUX
+// `timeout_ns` as the timespec ppoll() takes, to the nanosecond.
+[[nodiscard]] inline timespec wait_timespec(u64 timeout_ns) noexcept
+{
+    timespec wait{};
+    wait.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000U);
+    wait.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000U);
+    return wait;
+}
+#endif
+
 #if CRD_OS_WINDOWS
 using NativePoll = WSAPOLLFD;
 #else
@@ -260,7 +272,9 @@ using NativePoll = pollfd;
 // Waits until one of the `count` entries has its `events` (or an error the next call reports) or `timeout_ns` passes;
 // how many are ready, their `revents` set, 0 when the time passed. A failed wait reports every entry ready with its
 // events, so the next calls report what went wrong. A signal that interrupts the wait, or a host timer that fires
-// early (Windows ends a timed wait up to one timer tick before its time), waits again for what is left.
+// early (Windows ends a timed wait up to one timer tick before its time), waits again for what is left. Linux waits
+// to the nanosecond (ppoll, within the thread's timer slack, 50 us by default); WSAPoll and macOS's poll() wait whole
+// milliseconds, rounded up.
 [[nodiscard]] inline usize wait_native(NativePoll* entries, usize count, u64 timeout_ns) noexcept
 {
     const i64 start = time::TickClock::now_ns();
@@ -268,6 +282,9 @@ using NativePoll = pollfd;
     {
 #if CRD_OS_WINDOWS
         const int ready = ::WSAPoll(entries, static_cast<ULONG>(count), wait_milliseconds(left));
+#elif CRD_OS_LINUX
+        const timespec wait = wait_timespec(left);
+        const int ready = ::ppoll(entries, static_cast<nfds_t>(count), &wait, nullptr);
 #else
         const int ready = ::poll(entries, static_cast<nfds_t>(count), wait_milliseconds(left));
 #endif
@@ -301,17 +318,55 @@ using NativePoll = pollfd;
     return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle));
 }
 
-// Waits until one of the `count` events is set or `timeout_ns` passes; false when the time passed. A failed wait
-// reports one set, so the next calls report what went wrong; a host timer that fires early waits again for what is
+// CreateWaitableTimerExW's CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 version 1803 and later), which SDKs
+// before 10.0.17134 do not name.
+constexpr DWORD kHighResolutionTimer = 0x00000002U;
+
+// The calling thread's high-resolution waitable timer, which ends a wait at its time rather than on the timer tick
+// after it (15.6 ms unless a process raised the host's timer resolution); null where the host has none, and a wait
+// then ends on a tick.
+[[nodiscard]] inline HANDLE wait_timer() noexcept
+{
+    struct Timer
+    {
+        Timer() noexcept
+            : handle(::CreateWaitableTimerExW(nullptr, nullptr, kHighResolutionTimer, TIMER_MODIFY_STATE | SYNCHRONIZE))
+        {
+        }
+        ~Timer()
+        {
+            if (handle != nullptr)
+            {
+                ::CloseHandle(handle);
+            }
+        }
+        HANDLE handle;
+    };
+    thread_local const Timer timer;
+    return timer.handle;
+}
+
+// Waits until one of the `count` events (kMaxSetSockets at most) is set or `timeout_ns` passes; false when the time
+// passed. The thread's high-resolution timer joins the wait, so it ends within the timer's precision of its time; a
+// failed wait reports one set, so the next calls report what went wrong; a wait that ends early waits again for what is
 // left, as wait_native() does.
 [[nodiscard]] inline bool wait_events(const HANDLE* events, usize count, u64 timeout_ns) noexcept
 {
+    static_assert(kMaxSetSockets < MAXIMUM_WAIT_OBJECTS, "the timer joins a full set's wait");
+    HANDLE handles[kMaxSetSockets + 1U] = {};
+    std::memcpy(handles, events, count * sizeof(HANDLE));
+    const HANDLE timer = wait_timer();
     const i64 start = time::TickClock::now_ns();
     for (u64 left = timeout_ns;;)
     {
-        const DWORD ready = ::WaitForMultipleObjects(static_cast<DWORD>(count), events, FALSE,
+        LARGE_INTEGER due{}; // relative, in 100 ns units
+        due.QuadPart = -static_cast<LONGLONG>(left / 100U + (((left % 100U) != 0U) ? 1U : 0U));
+        const bool timed =
+            left != 0U && timer != nullptr && ::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != FALSE;
+        handles[count] = timer;
+        const DWORD ready = ::WaitForMultipleObjects(static_cast<DWORD>(count + (timed ? 1U : 0U)), handles, FALSE,
                                                      static_cast<DWORD>(wait_milliseconds(left)));
-        if (ready != WAIT_TIMEOUT)
+        if (ready != WAIT_TIMEOUT && ready != static_cast<DWORD>(WAIT_OBJECT_0 + count))
         {
             return true;
         }

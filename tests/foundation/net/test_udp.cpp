@@ -518,6 +518,36 @@ TEST_CASE("a UDP socket waits until a datagram arrives or its time passes", "[ne
     CHECK(receiver.wait_readable(0U)); // still waiting: nothing has read it
 }
 
+TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer time", "[net][udp]")
+{
+    // Linux waits in ppoll() and Windows on the thread's high-resolution timer; a wait rounded up to whole
+    // milliseconds, or one ended on Windows' timer tick, takes a millisecond at least. The shortest of 16 waits each
+    // holds on a busy host.
+    constexpr u64 kFineNs = 300'000U;
+    UdpSocket a = open_on(IpAddress::v4_loopback());
+    UdpSocket b = open_on(IpAddress::v4_loopback());
+    crd::net::DatagramSocket* both[] = {&a, &b};
+    const crd::net::SocketSet set(ConstSpan<crd::net::DatagramSocket*>(both, 2U));
+    auto one = std::chrono::steady_clock::duration::max();
+    auto two = one;
+    for (usize round = 0U; round < 16U; ++round)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        CHECK_FALSE(a.wait_readable(kFineNs));
+        const auto middle = std::chrono::steady_clock::now();
+        CHECK_FALSE(set.wait_readable(kFineNs));
+        const auto end = std::chrono::steady_clock::now();
+        one = (middle - start < one) ? middle - start : one;
+        two = (end - middle < two) ? end - middle : two;
+    }
+    CHECK(one >= std::chrono::nanoseconds(kFineNs));
+    CHECK(two >= std::chrono::nanoseconds(kFineNs));
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+    CHECK(one < std::chrono::milliseconds(1));
+    CHECK(two < std::chrono::milliseconds(1));
+#endif
+}
+
 TEST_CASE("a closed or moved-from UDP socket refuses every call", "[net][udp]")
 {
     UdpSocket socket = open_on(IpAddress::v4_loopback());

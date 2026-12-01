@@ -79,9 +79,15 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
 
 usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
 {
+    // epoll_wait() waits whole milliseconds: the wait is ppoll()'s on the set's own descriptor, which is readable while
+    // an event waits (wait_native), and the events are then taken without waiting.
+    if (timeout_ns != 0U && wait_native(m_native->epoll, kPollReadable, timeout_ns) == 0)
+    {
+        return 0U;
+    }
     epoll_event events[kEpollBatch];
     const int room = (out.size() < static_cast<usize>(kEpollBatch)) ? static_cast<int>(out.size()) : kEpollBatch;
-    const int count = ::epoll_wait(m_native->epoll, events, room, wait_milliseconds(timeout_ns));
+    const int count = ::epoll_wait(m_native->epoll, events, room, 0);
     usize filled = 0U;
     for (int at = 0; at < count; ++at)
     {

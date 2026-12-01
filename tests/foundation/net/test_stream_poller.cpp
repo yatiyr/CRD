@@ -8,6 +8,8 @@
 #include <crd/net/stream_poller.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
 #include <cstring>
 #include <random>
 
@@ -91,6 +93,29 @@ TEST_CASE("TcpPoller: a wait with nothing ready returns nothing, in time", "[net
     StreamReady reports[kReports];
     CHECK(poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
 }
+
+#if CRD_OS_LINUX
+TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux", "[net][tcp][poller]")
+{
+    // epoll_wait() waits whole milliseconds; the set's own descriptor waits in ppoll(). The shortest of 16 waits holds
+    // on a busy host.
+    constexpr u64 kFineNs = 300'000U;
+    Listening net;
+    TcpPoller poller(net.allocator, kSlots, &net.listener);
+    REQUIRE(poller.ready());
+    auto shortest = std::chrono::steady_clock::duration::max();
+    for (usize round = 0U; round < 16U; ++round)
+    {
+        StreamReady reports[kReports];
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(poller.wait(Span<StreamReady>(reports, kReports), kFineNs) == 0U);
+        const auto spent = std::chrono::steady_clock::now() - start;
+        shortest = (spent < shortest) ? spent : shortest;
+    }
+    CHECK(shortest >= std::chrono::nanoseconds(kFineNs));
+    CHECK(shortest < std::chrono::milliseconds(1));
+}
+#endif
 
 TEST_CASE("TcpPoller: a host that only connects waits with an empty set", "[net][tcp][poller]")
 {
