@@ -15,6 +15,7 @@ import json
 import os
 import random
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1640,6 +1641,27 @@ class Service(Base):
             'X-Cerid-Request': '1', 'Origin': 'https://evil.example'}))[0], 403)
         self.assertEqual(self.call('POST', path, b'{}', dict(self.access(), **{'X-Cerid-Request': '1'}))[0], 200)
         self.assertTrue(self.c.build(build['number'])['cancel_requested'])
+
+    def test_a_refused_call_drains_its_body_on_the_kept_alive_connection(self):
+        build, _ = self.c.create_build('cerid', {'event': 'push', 'branch': 'main', 'commit': COMMIT}, 'manual')
+        token = self.access()['Cf-Access-Jwt-Assertion']
+        head = 'POST /api/builds/%d/cancel HTTP/1.1\r\nHost: x\r\nCf-Access-Jwt-Assertion: %s\r\n' % (
+            build['number'], token)
+        bodies = ('Content-Length: 2\r\n\r\n{}', 'Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n')
+        for body in bodies:
+            with socket.create_connection(('127.0.0.1', self.server.server_address[1]), timeout=10) as peer:
+                peer.sendall((head + body + 'GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n').encode())
+                answers = peer.makefile('rb')
+                statuses = []
+                for _ in range(2):
+                    statuses.append(answers.readline().split()[1:2])
+                    length = 0
+                    while (line := answers.readline()) not in (b'\r\n', b''):
+                        if line.lower().startswith(b'content-length:'):
+                            length = int(line.split(b':')[1])
+                    answers.read(length)
+                self.assertEqual(statuses, [[b'403'], [b'200']], body)
+        self.assertFalse(self.c.build(build['number']).get('cancel_requested'))
 
     def test_webhooks_are_verified_deduplicated_and_build(self):
         body = github_push()

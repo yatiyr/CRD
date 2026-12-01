@@ -175,6 +175,7 @@ def make_handler(service, surfaces=SURFACES, ui=None):
 
         # Plumbing ------------------------------------------------------------------------------------------
         def body(self, limit=JSON_LIMIT):
+            self.body_read = True
             if 'chunked' in (self.headers.get('Transfer-Encoding') or '').lower():
                 data = bytearray()
                 while True:
@@ -185,9 +186,11 @@ def make_handler(service, surfaces=SURFACES, ui=None):
                     data += self.rfile.read(size)
                     self.rfile.readline()
                     if len(data) > limit:
+                        self.close_connection = True
                         raise HttpError(413, 'request body too large')
             length = int(self.headers.get('Content-Length') or 0)
             if length > limit:
+                self.close_connection = True
                 raise HttpError(413, 'request body too large')
             return self.rfile.read(length) if length else b''
 
@@ -215,6 +218,14 @@ def make_handler(service, surfaces=SURFACES, ui=None):
                 self.wfile.write(payload)
 
         def fail(self, error):
+            if not self.body_read:
+                # A call refused before its body was read still owns that body on the kept-alive connection: left
+                # unread, it would parse as the next request, and the close would reset the caller's socket before it
+                # read the answer (Windows aborts it with WSAECONNABORTED). It is drained within the limit.
+                try:
+                    self.body()
+                except Exception:  # a body that cannot be drained ends the connection instead
+                    self.close_connection = True
             status = status_of(error)
             if status == 500:
                 c.log('request_failed', level='error', path=self.path.split('?')[0], error=repr(error)[:300],
@@ -272,6 +283,7 @@ def make_handler(service, surfaces=SURFACES, ui=None):
                 self.fail(error)
 
         def dispatch(self, method):
+            self.body_read = False
             path, query, raw_query = self.route()
             match = re.match(r'^/webhooks/([A-Za-z0-9_.-]+)$', path)
             agent_path = path.startswith('/api/agent/') or path.startswith('/git/') or path == '/agent/cerid-agent.py'

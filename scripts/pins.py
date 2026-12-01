@@ -93,7 +93,9 @@ def transient(error, url=None):
         throttled = error.code == 403 and (
             headers.get(THROTTLE_HEADERS[0]) is not None or headers.get(THROTTLE_HEADERS[1]) == '0'
             or github_release(url) or github_release(getattr(error, 'url', None)))
-        return error.code >= 500 or error.code in (408, 429) or throttled
+        # A 3xx reaches here only as urllib's redirect loop or redirect limit: a host's state of the moment (Launchpad
+        # answered one between 503s on 2026-11-30), not a refusal, so it is retried like a 5xx.
+        return error.code >= 500 or 300 <= error.code < 400 or error.code in (408, 429) or throttled
     return isinstance(error, (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError))
 
 
