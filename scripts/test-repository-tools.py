@@ -1718,6 +1718,21 @@ class PinnedInputs(unittest.TestCase):
             target.unlink()
             self.assertEqual(waits, list(pins_registry.RETRY_WAITS[:1]))
             waits.clear()
+            # A body the peer cut short of its Content-Length is a network failure retried, not a checksum mismatch;
+            # a body that delivers its announced length is kept.
+            def sized(body, announced):
+                response = io.BytesIO(body)
+                response.headers = {'Content-Length': str(announced)}
+                return response
+            with patch.object(pins_registry.urllib.request, 'urlopen',
+                              side_effect=[sized(good[:5], len(good)), sized(good, len(good))]), \
+                    contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(pins_registry.download(url, target, digest, 'a', sleep=waits.append), target)
+            self.assertEqual(target.read_bytes(), good)
+            self.assertIn('IncompleteRead(0 bytes read, 7 more expected)', log.getvalue())
+            target.unlink()
+            self.assertEqual(waits, list(pins_registry.RETRY_WAITS[:1]))
+            waits.clear()
             page = 'https://github.com/ninja-build/ninja/archive/refs/tags/v1.11.1.zip'
             refused = urllib.error.HTTPError(page, 403, 'Forbidden', {}, None)
             with patch.object(pins_registry.urllib.request, 'urlopen', side_effect=[refused]), \

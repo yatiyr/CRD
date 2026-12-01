@@ -302,6 +302,7 @@ jobs:
           python scripts/install-warp.py --destination "${{ runner.temp }}/warp-cold"
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python scripts/install-sccache.py --destination "${{ runner.temp }}/sccache"
 
@@ -380,7 +381,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/sccache/sccache.exe" --show-stats --stats-format json | Out-File -FilePath "$env:RUNNER_TEMP/sccache.json" -Encoding utf8
@@ -666,6 +668,7 @@ jobs:
           "C:\VulkanSDK\1.4.341.1\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python scripts/install-sccache.py --destination "${{ runner.temp }}/sccache"
 
@@ -724,7 +727,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/sccache/sccache.exe" --show-stats --stats-format json | Out-File -FilePath "$env:RUNNER_TEMP/sccache.json" -Encoding utf8
@@ -872,6 +876,7 @@ jobs:
         run: python3 scripts/check-cold-acquisition.py --before "${{ env.CPM_SOURCE_CACHE }}"
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python3 scripts/install-sccache.py --destination "$RUNNER_TEMP/sccache"
 
@@ -1014,7 +1019,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         run: |
           "$RUNNER_TEMP/sccache/sccache" --show-stats --stats-format json > "$RUNNER_TEMP/sccache.json"
           "$RUNNER_TEMP/sccache/sccache" --show-stats
@@ -1189,6 +1195,7 @@ jobs:
           "C:\VulkanSDK\1.4.341.1\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python scripts/install-sccache.py --destination "${{ runner.temp }}/sccache"
 
@@ -1249,7 +1256,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/sccache/sccache.exe" --show-stats --stats-format json | Out-File -FilePath "$env:RUNNER_TEMP/sccache.json" -Encoding utf8
@@ -1383,6 +1391,7 @@ jobs:
           "C:\VulkanSDK\1.4.341.1\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python scripts/install-sccache.py --destination "${{ runner.temp }}/sccache"
 
@@ -1441,7 +1450,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/sccache/sccache.exe" --show-stats --stats-format json | Out-File -FilePath "$env:RUNNER_TEMP/sccache.json" -Encoding utf8
@@ -1573,6 +1583,7 @@ jobs:
             cpm-${{ runner.os }}-
 
       - name: Install pinned sccache
+        id: sccache
         if: contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
         run: python3 scripts/install-sccache.py --destination "$RUNNER_TEMP/sccache"
 
@@ -1631,7 +1642,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -- -k 0
 
       - name: Compiler cache statistics
-        if: always() && contains(env.CRD_CACHED_PRESETS, format(' {0} ', matrix.preset))
+        # Only an installed sccache has statistics; a step that failed before it leaves none to read.
+        if: always() && steps.sccache.outcome == 'success'
         run: |
           "$RUNNER_TEMP/sccache/sccache" --show-stats --stats-format json > "$RUNNER_TEMP/sccache.json"
           "$RUNNER_TEMP/sccache/sccache" --show-stats

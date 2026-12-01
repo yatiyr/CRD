@@ -61,7 +61,8 @@ def sha256(path):
 def verify(path, expected, label):
     actual = sha256(path)
     if actual != expected:
-        raise PinError(f'{label} checksum mismatch: expected {expected}, got {actual} ({path})')
+        raise PinError(f'{label} checksum mismatch: expected {expected}, got {actual} '
+                       f'({path}, {Path(path).stat().st_size} bytes)')
     return Path(path)
 
 
@@ -109,9 +110,18 @@ def download(url, destination, expected, label, sleep=time.sleep):
         try:
             with urllib.request.urlopen(request, timeout=120) as response, partial.open('wb') as output:
                 shutil.copyfileobj(response, output)
+                announced = (getattr(response, 'headers', None) or {}).get('Content-Length')
+                received = output.tell()
+            # http.client ends a sized body the peer closed early as a short read, not IncompleteRead, so a cut
+            # transfer would reach the checksum and never be retried (a 288 MB Vulkan SDK archive on 2026-12-01).
+            if announced is not None and announced.isdigit() and received < int(announced):
+                raise http.client.IncompleteRead(b'', int(announced) - received)
             break
         except (OSError, http.client.HTTPException) as error:
             partial.unlink(missing_ok=True)
+            if isinstance(error, urllib.error.HTTPError):
+                # An HTTP error is also the refused response, holding its body and connection until it is closed.
+                error.close()
             if attempt == len(RETRY_WAITS) or not transient(error, url):
                 headers = getattr(error, 'headers', None) or {}
                 throttle = ', '.join(f'{name}: {headers.get(name)}' for name in THROTTLE_HEADERS)
