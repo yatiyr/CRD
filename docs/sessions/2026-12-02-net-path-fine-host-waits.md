@@ -17,18 +17,18 @@ one failure is still the cut Vulkan SDK download that e58dbfbd retries; 46742957
   on the 15.6 ms timer tick. A host without such a timer waits whole milliseconds, as before.
 - On Linux, `TcpPoller::wait` waits in `ppoll()` on its epoll descriptor and then takes the ready events without
   waiting. `epoll_wait()` waits whole milliseconds.
-- WSAPoll (the stream host on Windows) and macOS's `poll()` still wait whole milliseconds. They stay in Remaining.
+- WSAPoll (the stream host on Windows) and every macOS wait (`poll()`) still wait whole milliseconds. They stay in
+  Remaining.
 
 ## Evidence
 
 - New tests take the shortest of 16 waits of 300 us. A UDP socket and a two-socket `SocketSet` (Linux and Windows)
-  each end at 300 us or later and under 1 ms; so does a Linux `TcpPoller`. Teeth: with the old waits, all three
-  "under 1 ms" checks fail on Linux.
+  each end under 1 ms; so does a Linux `TcpPoller`. The lower check is 250 us, because the wait times itself on
+  TickClock and the test on steady_clock. Teeth: with the old waits, all three "under 1 ms" checks fail on Linux.
 - crd-net-tests passes in full: linux-gcc-debug (1,209 cases) and win-debug (1,207 cases).
-- Release board against HEAD, five interleaved rounds per window size:
-  - 1 MiB windows: 1,035 against 1,034 MiB per wall second, 619 against 618 per CPU-second.
-  - 64 KiB windows: 685 against 654 per wall second, 418 against 412 per CPU-second.
-  - No wait timed out in either run.
+- Release board against HEAD, five interleaved rounds per window size: 1 MiB windows 1,035 against 1,034 MiB per wall
+  second; 64 KiB windows 685 against 654. No wait timed out in either run, so every wait ended on data and the board
+  does not exercise this change: the difference is scatter. A paced host's turns are not measured yet.
 
 ## Drain reader, Next 1 (measured, not landed)
 
@@ -41,5 +41,7 @@ pays. Both variants (v8 and v9, the carry) are kept outside the tree.
 
 1. CI first: read the first finished run containing this commit on win-asan, clang-cl, ARM64 and macOS. Check that
    the new wait tests' "under 1 ms" holds on the hosted machines.
-2. NET-PATH: the drain reader within 80 bytes (the total bytes over the counted span, not a mean of instants); then
+2. A paced host on real kernel sockets (netem rate under `unshare -Urn`), before and after the finer waits: its
+   measured turn, trains a turn and rate. Real hosts now run in the sub-millisecond-turn regime.
+3. NET-PATH: the drain reader within 80 bytes (the total bytes over the counted span, not a mean of instants); then
    the carry, and the storage held under a third of GCC's slot.
