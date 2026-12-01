@@ -1338,7 +1338,7 @@ TEST_CASE("QUIC connection: configurations and starts out of range are refused",
     const QuicConnectionConfig good = config_for(QuicSide::Client, identity, QuicVersion::V1);
     constexpr u32 other_versions[] = {static_cast<u32>(QuicVersion::V2)};
     constexpr u8 short_seed[4] = {};
-    for (usize which = 0U; which < 13U; ++which)
+    for (usize which = 0U; which < 16U; ++which)
     {
         QuicConnectionConfig config = good;
         switch (which)
@@ -1381,6 +1381,15 @@ TEST_CASE("QUIC connection: configurations and starts out of range are refused",
                 // RFC 10069: a limit is at most the path slots beyond path ID 0's (design S78).
                 config.parameters.has_initial_max_path_id = true;
                 config.parameters.initial_max_path_id = kQuicMaxPaths;
+                break;
+            case 12U:
+                config.sent_packets = kQuicMaxSentPackets + 1U;
+                break;
+            case 13U:
+                config.sent_frames = kQuicMaxSentFrames + 1U;
+                break;
+            case 14U:
+                config.sent_frames = 0U;
                 break;
             default:
                 config.version = static_cast<QuicVersion>(0x0A0A0A0AU);
@@ -6708,6 +6717,7 @@ struct MultipathPair
         const usize seed = (side == QuicSide::Server) ? 1U : 0U;
         QuicConnectionConfig config = hosted(config_for(side, identity, QuicVersion::V1, seed), host, 4U);
         config.streams = streams;
+        config.sent_packets = 128U; // slow start on these paths, which no rate bounds, stays inside the Net's wire
         config.sent_frames = sent_frames;
         if (datagrams)
         {
@@ -10126,10 +10136,14 @@ QuicStreamLimits bulk_limits()
 }
 
 // One client stream of kBulkBytes.
+// A ceiling of 128 packets, which the growth case's lossless flight reaches (the default is the window's to bound).
+constexpr u32 kBulkSentPackets = 128U;
+
 QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed)
 {
     QuicConnectionConfig config = config_for(side, identity, QuicVersion::V1, seed);
     config.streams = bulk_limits();
+    config.sent_packets = kBulkSentPackets;
     return config;
 }
 
@@ -10163,7 +10177,7 @@ TEST_CASE("QUIC connection: sent-packet storage and the frame ledger grow with t
             const usize ledger = ledger_bytes(client);
             CHECK(client.recovery().storage_size(QuicSpace::Initial) == first);
             CHECK(client.recovery().storage_size(QuicSpace::Handshake) == first);
-            CHECK(first < 128U + 8U); // below sent_packets and the reserve
+            CHECK(first < kBulkSentPackets + 8U); // below sent_packets and the reserve
             connect(client);
             auto net = std::make_unique<Net>(client, server);
             net->rng.state = 5U;
@@ -10203,7 +10217,7 @@ TEST_CASE("QUIC connection: sent-packet storage and the frame ledger grow with t
             CHECK(read == kBulkBytes);
             CHECK(client.streams().connection_sent() == kBulkBytes);
             CHECK(grown > first);
-            CHECK(grown <= 128U + 8U);
+            CHECK(grown <= kBulkSentPackets + 8U);
             CHECK((loss != 0U || grown_ledger > ledger)); // one record a packet: a lossless flight outgrows the ledger
             // Three PTOs after the flight, the client holds nothing: both tables are back at their first sizes, and
             // no timer is left for them.

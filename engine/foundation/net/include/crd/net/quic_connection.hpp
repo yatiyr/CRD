@@ -163,6 +163,8 @@ namespace crd::net
 {
 inline constexpr usize kQuicMaxReasonBytes = 64U; // of a CONNECTION_CLOSE reason phrase kept or sent
 inline constexpr u32 kQuicMaxHeldPackets = 64U; // QuicConnectionConfig::held_packets at most
+inline constexpr u32 kQuicMaxSentPackets = 1U << 16U; // QuicConnectionConfig::sent_packets at most, and its default
+inline constexpr u32 kQuicMaxSentFrames = 8U * kQuicMaxSentPackets; // sent_frames at most, and its default
 // A token a connection carries: a client's from Retry or NEW_TOKEN, this build's or another server's (RFC 9000 sets
 // no bound; the Initial still holds 1200 bytes with the longest connection IDs and its CRYPTO data).
 inline constexpr usize kQuicMaxCarriedTokenBytes = 256U;
@@ -252,10 +254,14 @@ struct QuicConnectionConfig
     // max_datagram_bytes; at most kQuicMaxHeldPackets, 0 for none.
     u32 held_packets = 8U;
     bool grease_quic_bit = true; // send grease_quic_bit and accept a cleared QUIC bit (RFC 9287)
-    u32 sent_packets = 128U;     // per packet number space: what the connection holds in flight
+    // Per packet number space: the packets the connection holds in flight at most. The storage grows with the flight
+    // and shrinks once idle, so the ceiling costs only what a flight uses; by default the congestion window and the
+    // peer's credit bound the flight on any path up to 10 Gbit/s over 75 ms (65536 full datagrams, about 93 MB).
+    // 128, the earlier default, held a 20 ms path to about 9 MiB/s whatever its rate (2026-12-02).
+    u32 sent_packets = kQuicMaxSentPackets;
     // The frames of those packets settled on acknowledgement or loss (CRYPTO, stream and credit frames, ...): eight
     // per packet, so a packet carrying several streams' frames still fits; a full ledger holds frames back.
-    u32 sent_frames = 1024U;
+    u32 sent_frames = kQuicMaxSentFrames;
     // The CRYPTO data each level holds at most in each direction: a multiple of kQuicStreamChunk, at least 4096 (RFC
     // 9000 section 7.5). Its buffers take storage as the data needs it and give it back once they hold nothing, and a
     // discarded level's at once.

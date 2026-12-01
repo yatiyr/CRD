@@ -57,7 +57,14 @@ constexpr u8 kClientCid[8] = {0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7};
 constexpr u8 kInitialDcid[8] = {0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7};
 constexpr u64 kStream = 0U; // the client's first bidirectional stream
 
-QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed)
+// The sent-packet storage and frame ledger each end holds in flight (the suite's unless a case names its own).
+struct Storage
+{
+    u32 packets = 1024U;
+    u32 frames = 4096U;
+};
+
+QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed, Storage storage = {})
 {
     QuicConnectionConfig config = config_for(side, identity, QuicVersion::V1, seed);
     QuicStreamLimits& limits = config.streams;
@@ -68,8 +75,8 @@ QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize 
     limits.stream_window = 1U << 20U;
     limits.connection_window = 1U << 22U;
     limits.connection_max_window = 1U << 22U;
-    config.sent_packets = 1024U;
-    config.sent_frames = 4096U;
+    config.sent_packets = storage.packets;
+    config.sent_frames = storage.frames;
     return config;
 }
 
@@ -143,9 +150,10 @@ struct Pair
 
     // `client_times` and `server_times`: the receive timestamps each end asks for (0: none).
     explicit Pair(const CongestionPolicy& policy, usize seed = 0U, bool ecn = true, u64 client_times = 0U,
-                  u64 server_times = 0U)
-        : client(allocator, with(bulk_config(QuicSide::Client, identity, seed), policy, ecn, client_times)),
-          server(allocator, with(bulk_config(QuicSide::Server, identity, seed + 1U), policy, ecn, server_times))
+                  u64 server_times = 0U, Storage storage = {})
+        : client(allocator, with(bulk_config(QuicSide::Client, identity, seed, storage), policy, ecn, client_times)),
+          server(allocator,
+                 with(bulk_config(QuicSide::Server, identity, seed + 1U, storage), policy, ecn, server_times))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -642,6 +650,49 @@ TEST_CASE("QUIC BBR: a transfer over a bottleneck finds its rate and round trip,
     CHECK(pair.net->overflowed[0] * 50U <= pair.net->sent[0]);       // under 2% of datagrams overflowed the queue
     CHECK(pair.client.congestion().state().bandwidth >= kRate * 85U / 100U);
     CHECK(pair.client.state() == QuicConnectionState::Established);
+}
+
+TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill a long path, and a small one holds "
+          "the flight to its packets",
+          "[net][net-path][quic-connection]")
+{
+    // 50 Mbit/s over the Pair's 50 ms round trip: 312 KB in flight fill the link, about 215 full datagrams, where 128
+    // packets of at most 1500 bytes carry under 192 KB a round trip (crd-net's earlier default, 2026-12-02). A queue of
+    // half that keeps the wire under the Net's datagrams in flight.
+    static constexpr u64 kRate = 6250000U;
+    static constexpr u64 kBdp = kRate / 1000U * 50U;
+    static constexpr u64 kOldFlight = 128U * 1500U;
+    const QuicConnectionConfig defaults;
+    CHECK(defaults.sent_packets == kQuicMaxSentPackets);
+    CHECK(defaults.sent_frames == kQuicMaxSentFrames);
+    for (const bool small : {false, true})
+    {
+        const Storage storage = small ? Storage{128U, 1024U} : Storage{defaults.sent_packets, defaults.sent_frames};
+        INFO("sent_packets " << storage.packets);
+        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, storage);
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = kBdp / 2U;
+        WindowWatch watch(pair.client);
+        pair.net->filter = &watch;
+        pair.confirm();
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || bulk.step(); }));
+        const u64 half_ns = pair.net->now;
+        const u64 half_bytes = bulk.read;
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        const u64 rate = (bulk.read - half_bytes) * 1000U * kMs / (pair.net->now - half_ns); // the second half's
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        if (small)
+        {
+            CHECK(watch.peak <= (128U + 8U) * 1500U); // the storage, its reserve for ACK-only packets and probes
+            CHECK(rate * 100U <= kRate * 65U); // 192 KB a round trip: 61% of the link
+        }
+        else
+        {
+            CHECK(watch.peak * 2U >= 3U * kOldFlight);
+            CHECK(rate * 100U >= kRate * 90U);
+        }
+    }
 }
 
 TEST_CASE("QUIC congestion: a policy out of range is refused at construction", "[net][net-path][quic-connection]")

@@ -31,7 +31,6 @@ constexpr u64 kNsPerMs = 1000000U;
 constexpr u64 kCryptoFrameType = 0x06U;
 constexpr usize kMinCryptoBytes = 4096U; // RFC 9000 section 7.5
 constexpr usize kMaxCryptoBytes = 1U << 20U;
-constexpr u32 kMaxSentPackets = 1U << 16U;
 // Past sent_packets, per space: what ACK-only packets and probes have when data has filled the rest.
 constexpr u32 kSentPacketReserve = 8U;
 // The room a space's storage keeps past what it holds (grow_sent): the reserve, two probes and the next packet.
@@ -213,8 +212,8 @@ constexpr u64 kNoSequence = kQuicNoSequence; // a path with no peer connection I
            QuicStreamSet::limits_valid(config.streams) && QuicDatagrams::limits_valid(config.datagrams) &&
            p.active_connection_id_limit >= kQuicDefaultActiveIdLimit &&
            p.active_connection_id_limit <= kQuicMaxPeerConnectionIds && config.sent_packets != 0U &&
-           config.sent_packets <= kMaxSentPackets && config.sent_frames != 0U &&
-           config.sent_frames <= kMaxSentPackets && config.crypto_bytes % kQuicStreamChunk == 0U &&
+           config.sent_packets <= kQuicMaxSentPackets && config.sent_frames != 0U &&
+           config.sent_frames <= kQuicMaxSentFrames && config.crypto_bytes % kQuicStreamChunk == 0U &&
            config.crypto_bytes >= kMinCryptoBytes && config.crypto_bytes <= kMaxCryptoBytes &&
            config.max_datagram_bytes >= kQuicMinInitialDatagram &&
            config.max_datagram_bytes <= kQuicDefaultMaxUdpPayload && config.base_datagram_bytes >= kQuicPmtuFloor &&
