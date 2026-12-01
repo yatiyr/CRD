@@ -2051,7 +2051,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "c27bfec2aedbef497e3e4ead87fa1f916ac7fd4d2594be0c345edc534779b06a"
+      "sha256": "7a262a246f595263f765cbd9515da61782e65d9817698abc5f75c3ee7f10e827"
     },
     {
       "path": "assets/comply/br.rules.toml",
@@ -2062,7 +2062,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "bb246f54baa904a8c4cc42d2a88a4177f1f4b7a923d47408befe1ff4596dc8d4"
+      "sha256": "873c0e1c52e935d9e7ffa4597f5a123e92959339f16ee3fc0b63aa12e707b67e"
     },
     {
       "path": "assets/comply/ca.rules.toml",
@@ -2073,7 +2073,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "425623c09ba0917afbba2a92ae58714ac8c2fb2e606655ab42025055fe4e798d"
+      "sha256": "84b0a41953cea4469fb4dc7a46a866385887edba0c8fbf0fb4dca3c793c8dccb"
     },
     {
       "path": "assets/comply/eu.rules.toml",
@@ -2084,7 +2084,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "971159f7c7615f307825920c3b6fefdce91105535db596ac06e6ebb5cf0acac8"
+      "sha256": "56f2cfcc74784046b2a4923f227d4015634c289a7a58e14c179ba8f252011641"
     },
     {
       "path": "assets/comply/gb.rules.toml",
@@ -2095,7 +2095,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "5e37dcb85f057d6ee6ce1514b646a03585f02d40ea2256262b10e06ce0dd26bb"
+      "sha256": "d51d92cdaf5d5439941a0e1f288fb32ca6c546e7f512adf54fccfd32cd72c82f"
     },
     {
       "path": "assets/comply/int.rules.toml",
@@ -2106,7 +2106,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "05e0d83220de1ff65d8515d205b8471d62a9485d5d97d0f1f24b22063df6f60b"
+      "sha256": "127df0b28ef7b9246fa677fb89e8dac6e8061b442a9fcfeb82bb74b08a897ee0"
     },
     {
       "path": "assets/comply/jp.rules.toml",
@@ -2117,7 +2117,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "e7e38d7105a5417b8651032a6905005c6053b9d3556c1dde6a0976dd1b365c06"
+      "sha256": "ae6fa5f57e6a1fbc5c06171c18d1c44d60d5be2a64f3ea640e02bb60bbe8e5b7"
     },
     {
       "path": "assets/comply/platform.rules.toml",
@@ -2128,7 +2128,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "ea94c28021b59ef7c71dc3fda4242ff72389de9d60f0f28b6e56a9922bba9313"
+      "sha256": "f84c522dd5f87e3feba6546909301e524174a8bc58a1a8ec900443f2348e7a5c"
     },
     {
       "path": "assets/comply/tr.rules.toml",
@@ -2139,7 +2139,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "56596c9421414c1b40f92b34d622b93f03eb092e6010aa11ea2613b86b299fde"
+      "sha256": "a89fb3a7923305f7b9a33175709391280f213e4da0e719b6d703292a3f4ecd58"
     },
     {
       "path": "assets/comply/us-ca.rules.toml",
@@ -2150,7 +2150,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "8866d33a16e6aa2b3829f541ba5fcae13016582f87302d48f7dcba8092af95e2"
+      "sha256": "e73d6f60198c2fac155ea7162fa93d9a50a86862201cf514eb133fed282b16d8"
     },
     {
       "path": "assets/comply/us.rules.toml",
@@ -2161,7 +2161,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "58651a6bb28feeb2022c454aaf80427253e08fa12b79dcc63a56f7bce13e238f"
+      "sha256": "5aa195e452cacfa01252a09faed2cf4c00709954df1dabc65d743308d09266b0"
     },
     {
       "path": "assets/comply/crypto-inventory.json",

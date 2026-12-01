@@ -2,8 +2,8 @@
 # A change is reviewed with: python scripts/gen-comply-rules.py --review US
 format = "cerid-rules/1"
 jurisdiction = "US"
-generation = 6
-register = "2026-11-01"
+generation = 7
+register = "2026-12-01"
 
 [[scope]]
 id = "channel.distribution"
@@ -262,7 +262,7 @@ state = "planned"
 title = "DMCA notice and takedown"
 instrument = "Digital Millennium Copyright Act"
 article = "17 U.S.C. 512"
-primary = "https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title17-section512"
+primary = "https://www.govinfo.gov/link/uscode/17/512?type=usc&year=mostrecent&link-type=html"
 read = false
 obligation = "Hosted user content keeps a designated agent, acts on notices and counter-notices and terminates repeat infringers."
 applies_to = ["channel.mods-and-ugc", "flow.user-content"]

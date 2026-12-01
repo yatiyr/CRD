@@ -3,12 +3,12 @@
   "domain": "legal",
   "about": "COMPLY.0 legal register: every legal and platform obligation that applies to Cerid or to products built with it, one entry per instrument and article, with its jurisdiction, official primary source and the consolidated version read, the obligation in plain words, the products, data flows and channels it applies to, the check that proves it, its effective and sunset dates, a counsel-review flag, the owning rows and the next review. scripts/check-registers.py (the crd-check-registers CTest and repository step) fails a binding obligation without an active check, a lapsed review, an entry read from no primary source when its rows close and a topic without a Turkish entry. docs/design/registers.md is the contract; it shares the standards register's format, guard and review machinery.",
   "snapshot": {
-    "date": "2026-11-01",
-    "method": "Refreshed on 2026-11-01 by scripts/register-review.py from the approved source plan (362 records; report docs/sessions/2026-11-01-legal-register-un-dprk-and-iran.md)."
+    "date": "2026-12-01",
+    "method": "Refreshed on 2026-12-01 by scripts/register-review.py from the approved source plan (359 records; report docs/sessions/2026-12-01-legal-register-full-review.md)."
   },
   "review": {
     "cadence": "A light scan quarterly, after each yearly platform event (the April SDK rule, Google I/O, WWDC, the August target API rule) and after each dated effective day the register holds, and a full re-research every year or when a scan finds a pinned instrument amended; Official Gazette of Turkey, EUR-Lex and Steamworks announcements are recorded as runs with their triggering entries. Reviews propose ROADMAP amendments for the user and never edit rows.",
-    "next": "2026-11-26",
+    "next": "2026-12-27",
     "lag_days": 25,
     "full_every_days": 365,
     "calendar": [
@@ -22,13 +22,13 @@
         "event": "AI Act Article 50 marking for systems already on the market",
         "day": "2026-12-02",
         "scan": "light",
-        "verified": false
+        "verified": true
       },
       {
         "event": "EU Product Liability Directive applies",
         "day": "2026-12-09",
         "scan": "light",
-        "verified": false
+        "verified": true
       },
       {
         "event": "UN Darfur measures end unless the Security Council renews them (resolution 2830 (2026))",
@@ -44,10 +44,7 @@
         "reads": [
           "tr.dual-use-export",
           "tr.5651.content",
-          "tr.5651.game-platforms",
-          "tr.5651.game-platform-ratings",
           "tr.5651.icta-rules",
-          "tr.5651.under-15",
           "tr.btk.personal-data",
           "tr.kvkk.ai-recommendations",
           "tr.ai-bill",
@@ -237,6 +234,12 @@
         "scan": "light",
         "ref": "docs/sessions/2026-11-01-legal-register-un-dprk-and-iran.md",
         "triggers": []
+      },
+      {
+        "day": "2026-12-01",
+        "scan": "full",
+        "ref": "docs/research/2026-12-01-law-5651-game-platforms-re-research.md#delta",
+        "triggers": []
       }
     ]
   },
@@ -313,7 +316,8 @@
         "cisa.gov",
         "fcc.gov",
         "treasury.gov",
-        "treas.gov"
+        "treas.gov",
+        "govinfo.gov"
       ]
     },
     "US-CA": {
@@ -1619,7 +1623,11 @@
         "type": "law",
         "jurisdiction": "TR",
         "primary": "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5",
-        "consolidated": null
+        "consolidated": {
+          "version": "2026-07-24 (7590)",
+          "read": "2026-12-01",
+          "sha256": "c478a1b048282c367496ce289e6913b0575dddc19962e13153fa84554747ff1e"
+        }
       },
       "obligation": "A game platform (infrastructure that exhibits, sells, distributes or runs digital games, manages licences or connects users) offers no game without its due age rating (an unrated game only at the highest age criterion) and removes unrated content, gives parents clear tools that control account settings and approve paid transactions, and gives the Authority the explanations it requests at once and within the period it sets of at most 15 days; a foreign-based platform above 100,000 daily accesses from Turkey also appoints and publishes a representative in Turkey.",
       "applies_to": [
@@ -1639,11 +1647,11 @@
         "reviewed": null
       },
       "source": {
-        "ref": "docs/research/2026-10-27-publishing-packaging-and-app-management-2026-comparison.md#s41",
-        "read": "2026-10-27",
-        "verified": false
+        "ref": "docs/research/2026-12-01-law-5651-game-platforms-re-research.md#reading",
+        "read": "2026-12-01",
+        "verified": true
       },
-      "review": "2026-11-26",
+      "review": "2027-03-01",
       "evidence": [],
       "deprecation": null
     },
@@ -1664,7 +1672,11 @@
         "type": "law",
         "jurisdiction": "TR",
         "primary": "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5",
-        "consolidated": null
+        "consolidated": {
+          "version": "2026-07-24 (7590)",
+          "read": "2026-12-01",
+          "sha256": "c478a1b048282c367496ce289e6913b0575dddc19962e13153fa84554747ff1e"
+        }
       },
       "obligation": "Offer no game without its due age rating (an unrated game only at the highest age criterion) and produce the Turkish rating under the by-law the Authority issues on the rating criteria.",
       "applies_to": [
@@ -1683,11 +1695,11 @@
         "reviewed": null
       },
       "source": {
-        "ref": "docs/research/2026-10-27-publishing-packaging-and-app-management-2026-comparison.md#s41",
-        "read": "2026-10-27",
-        "verified": false
+        "ref": "docs/research/2026-12-01-law-5651-game-platforms-re-research.md#reading",
+        "read": "2026-12-01",
+        "verified": true
       },
-      "review": "2026-11-26",
+      "review": "2027-03-01",
       "evidence": [],
       "deprecation": null
     },
@@ -1727,11 +1739,11 @@
         "reviewed": null
       },
       "source": {
-        "ref": "docs/research/2026-10-27-publishing-packaging-and-app-management-2026-comparison.md#s41",
-        "read": "2026-10-27",
+        "ref": "docs/research/2026-12-01-law-5651-game-platforms-re-research.md#delta",
+        "read": "2026-12-01",
         "verified": false
       },
-      "review": "2026-11-26",
+      "review": "2026-12-31",
       "evidence": [],
       "deprecation": null
     },
@@ -1753,9 +1765,13 @@
         "type": "law",
         "jurisdiction": "TR",
         "primary": "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5",
-        "consolidated": null
+        "consolidated": {
+          "version": "2026-07-24 (7590)",
+          "read": "2026-12-01",
+          "sha256": "c478a1b048282c367496ce289e6913b0575dddc19962e13153fa84554747ff1e"
+        }
       },
-      "obligation": "Where a product meets the social network provider definition, serve no child under 15 (with age verification), serve children of 15 and over a separate service, publish the measures taken, give parents clear tools over account settings, paid transactions and usage time, and block deceptive advertising.",
+      "obligation": "Where a product meets the social network provider definition, serve no child under 15 (with age verification), serve children of 15 and over a separate service, publish the measures taken, give parents clear tools over account settings, paid transactions and usage time, and block deceptive advertising; above ten million daily accesses from Turkey, also apply Article 8/A emergency orders within one hour and keep content removed or blocked under the law off its own site.",
       "applies_to": [
         "product.communications",
         "channel.mods-and-ugc",
@@ -1773,11 +1789,11 @@
         "reviewed": null
       },
       "source": {
-        "ref": "docs/research/2026-10-27-publishing-packaging-and-app-management-2026-comparison.md#s41",
-        "read": "2026-10-27",
-        "verified": false
+        "ref": "docs/research/2026-12-01-law-5651-game-platforms-re-research.md#reading",
+        "read": "2026-12-01",
+        "verified": true
       },
-      "review": "2026-11-26",
+      "review": "2027-03-01",
       "evidence": [],
       "deprecation": null
     },
@@ -8103,7 +8119,7 @@
         "article": "17 U.S.C. 512",
         "type": "law",
         "jurisdiction": "US",
-        "primary": "https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title17-section512",
+        "primary": "https://www.govinfo.gov/link/uscode/17/512?type=usc&year=mostrecent&link-type=html",
         "consolidated": null
       },
       "obligation": "Hosted user content keeps a designated agent, acts on notices and counter-notices and terminates repeat infringers.",
@@ -11524,59 +11540,59 @@
   ],
   "rule_generations": {
     "AU": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "c27bfec2aedbef497e3e4ead87fa1f916ac7fd4d2594be0c345edc534779b06a"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "7a262a246f595263f765cbd9515da61782e65d9817698abc5f75c3ee7f10e827"
     },
     "BR": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "bb246f54baa904a8c4cc42d2a88a4177f1f4b7a923d47408befe1ff4596dc8d4"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "873c0e1c52e935d9e7ffa4597f5a123e92959339f16ee3fc0b63aa12e707b67e"
     },
     "CA": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "425623c09ba0917afbba2a92ae58714ac8c2fb2e606655ab42025055fe4e798d"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "84b0a41953cea4469fb4dc7a46a866385887edba0c8fbf0fb4dca3c793c8dccb"
     },
     "EU": {
-      "generation": 11,
-      "reviewed": "2026-11-07",
-      "sha256": "971159f7c7615f307825920c3b6fefdce91105535db596ac06e6ebb5cf0acac8"
+      "generation": 12,
+      "reviewed": "2026-12-01",
+      "sha256": "56f2cfcc74784046b2a4923f227d4015634c289a7a58e14c179ba8f252011641"
     },
     "GB": {
-      "generation": 8,
-      "reviewed": "2026-11-01",
-      "sha256": "5e37dcb85f057d6ee6ce1514b646a03585f02d40ea2256262b10e06ce0dd26bb"
+      "generation": 9,
+      "reviewed": "2026-12-01",
+      "sha256": "d51d92cdaf5d5439941a0e1f288fb32ca6c546e7f512adf54fccfd32cd72c82f"
     },
     "INT": {
-      "generation": 7,
-      "reviewed": "2026-11-01",
-      "sha256": "05e0d83220de1ff65d8515d205b8471d62a9485d5d97d0f1f24b22063df6f60b"
+      "generation": 8,
+      "reviewed": "2026-12-01",
+      "sha256": "127df0b28ef7b9246fa677fb89e8dac6e8061b442a9fcfeb82bb74b08a897ee0"
     },
     "JP": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "e7e38d7105a5417b8651032a6905005c6053b9d3556c1dde6a0976dd1b365c06"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "ae6fa5f57e6a1fbc5c06171c18d1c44d60d5be2a64f3ea640e02bb60bbe8e5b7"
     },
     "PLATFORM": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "ea94c28021b59ef7c71dc3fda4242ff72389de9d60f0f28b6e56a9922bba9313"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "f84c522dd5f87e3feba6546909301e524174a8bc58a1a8ec900443f2348e7a5c"
     },
     "TR": {
-      "generation": 8,
-      "reviewed": "2026-11-01",
-      "sha256": "56596c9421414c1b40f92b34d622b93f03eb092e6010aa11ea2613b86b299fde"
+      "generation": 9,
+      "reviewed": "2026-12-01",
+      "sha256": "a89fb3a7923305f7b9a33175709391280f213e4da0e719b6d703292a3f4ecd58"
     },
     "US": {
-      "generation": 6,
-      "reviewed": "2026-11-01",
-      "sha256": "58651a6bb28feeb2022c454aaf80427253e08fa12b79dcc63a56f7bce13e238f"
+      "generation": 7,
+      "reviewed": "2026-12-01",
+      "sha256": "5aa195e452cacfa01252a09faed2cf4c00709954df1dabc65d743308d09266b0"
     },
     "US-CA": {
-      "generation": 2,
-      "reviewed": "2026-11-01",
-      "sha256": "8866d33a16e6aa2b3829f541ba5fcae13016582f87302d48f7dcba8092af95e2"
+      "generation": 3,
+      "reviewed": "2026-12-01",
+      "sha256": "e73d6f60198c2fac155ea7162fa93d9a50a86862201cf514eb133fed282b16d8"
     }
   },
   "crypto_classifications": {

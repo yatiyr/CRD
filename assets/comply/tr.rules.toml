@@ -2,8 +2,8 @@
 # A change is reviewed with: python scripts/gen-comply-rules.py --review TR
 format = "cerid-rules/1"
 jurisdiction = "TR"
-generation = 8
-register = "2026-11-01"
+generation = 9
+register = "2026-12-01"
 
 [[scope]]
 id = "channel.distribution"
@@ -477,7 +477,7 @@ title = "Law No. 5651: game-platform duties"
 instrument = "Law No. 5651 on the Regulation of Publications on the Internet, as amended in 2026"
 article = "Additional Article 5 (Law No. 7578, Article 23)"
 primary = "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5"
-read = false
+read = true
 obligation = "A game platform (infrastructure that exhibits, sells, distributes or runs digital games, manages licences or connects users) offers no game without its due age rating (an unrated game only at the highest age criterion) and removes unrated content, gives parents clear tools that control account settings and approve paid transactions, and gives the Authority the explanations it requests at once and within the period it sets of at most 15 days; a foreign-based platform above 100,000 daily accesses from Turkey also appoints and publishes a representative in Turkey."
 applies_to = ["channel.cerid-store", "channel.mods-and-ugc", "product.purchases"]
 check = "planned"
@@ -498,7 +498,7 @@ title = "Law No. 5651: age ratings on game platforms"
 instrument = "Law No. 5651 on the Regulation of Publications on the Internet, as amended in 2026"
 article = "Additional Article 5(1) and (5) (Law No. 7578, Article 23)"
 primary = "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5"
-read = false
+read = true
 obligation = "Offer no game without its due age rating (an unrated game only at the highest age criterion) and produce the Turkish rating under the by-law the Authority issues on the rating criteria."
 applies_to = ["channel.cerid-store", "channel.mods-and-ugc"]
 check = "planned"
@@ -519,8 +519,8 @@ title = "Law No. 5651: the under-15 restriction on social networks"
 instrument = "Law No. 5651 on the Regulation of Publications on the Internet, as amended in 2026"
 article = "Additional Article 4(7) and (20)-(23) (Law No. 7578, Article 22)"
 primary = "https://www.mevzuat.gov.tr/mevzuat?MevzuatNo=5651&MevzuatTur=1&MevzuatTertip=5"
-read = false
-obligation = "Where a product meets the social network provider definition, serve no child under 15 (with age verification), serve children of 15 and over a separate service, publish the measures taken, give parents clear tools over account settings, paid transactions and usage time, and block deceptive advertising."
+read = true
+obligation = "Where a product meets the social network provider definition, serve no child under 15 (with age verification), serve children of 15 and over a separate service, publish the measures taken, give parents clear tools over account settings, paid transactions and usage time, and block deceptive advertising; above ten million daily accesses from Turkey, also apply Article 8/A emergency orders within one hour and keep content removed or blocked under the law off its own site."
 applies_to = ["product.communications", "channel.mods-and-ugc", "flow.account-data"]
 check = "planned"
 check_name = "age-signal and parental-control interface tests"
