@@ -479,7 +479,7 @@ TEST_CASE("quic recovery: acknowledging a number never sent is a protocol violat
     CHECK(f.events.count == 0U);
 
     const QuicAckRange split[2] = {{3U, 3U}, {0U, 1U}};
-    const AckFrame     around(ConstSpan<QuicAckRange>(split, 2U));
+    const AckFrame around(ConstSpan<QuicAckRange>(split, 2U));
     const QuicAckOutcome fine = f.recovery.on_ack(QuicSpace::Application, around.ack(), kMs, f.events);
     CHECK(fine.error == QuicRecoveryError::None);
     CHECK(fine.acked_packets == 3U);
@@ -1213,6 +1213,32 @@ TEST_CASE("quic recovery: a range joining two acknowledged stretches across a sk
     CHECK(f.ack(QuicSpace::Application, 6U, 9U, 27U * kMs).error == QuicRecoveryError::None);
 }
 
+TEST_CASE("quic recovery: a held loss between two acknowledged stretches is still found by a late acknowledgement",
+          "[net][quic][recovery]")
+{
+    // The walks jump acknowledged stretches only: a jump never runs past a lost entry, whose jump field holds its
+    // loss time.
+    Fixture f(QuicSide::Server);
+    for (u64 n = 0U; n < 40U; ++n)
+    {
+        f.send(QuicSpace::Application, n, 0U);
+    }
+    REQUIRE(f.ack(QuicSpace::Application, 1U, 3U, 10U * kMs).lost.packets == 1U); // 0
+    const QuicAckRange first[2] = {{21U, 24U}, {1U, 19U}};
+    const AckFrame around(ConstSpan<QuicAckRange>(first, 2U));
+    REQUIRE(f.recovery.on_ack(QuicSpace::Application, around.ack(), 11U * kMs, f.events).lost.packets == 1U); // 20
+    const QuicAckRange both[2] = {{21U, 39U}, {1U, 19U}};
+    const AckFrame rest_frame(ConstSpan<QuicAckRange>(both, 2U));
+    const QuicAckOutcome rest = f.recovery.on_ack(QuicSpace::Application, rest_frame.ack(), 12U * kMs, f.events);
+    REQUIRE(rest.acked_packets == 15U);
+    REQUIRE(rest.lost.packets == 0U);
+    const QuicAckOutcome late = f.ack(QuicSpace::Application, 0U, 39U, 13U * kMs);
+    CHECK(late.spurious_packets == 2U);
+    CHECK(late.acked_packets == 0U);
+    CHECK(f.recovery.bytes_in_flight() == 0U);
+    CHECK(f.recovery.stored(QuicSpace::Application) == 0U);
+}
+
 TEST_CASE("quic recovery: an ACK frame costs what it settles, never the acknowledged entries stored behind a held "
           "loss",
           "[net][quic][recovery]")
@@ -1221,14 +1247,14 @@ TEST_CASE("quic recovery: an ACK frame costs what it settles, never the acknowle
     // packet acknowledged after it stays stored while each frame names them again (its first range reaches back to
     // the loss). The walks jump that stretch: per frame they look at the entries it settles, the held loss and a
     // few jumps, however many are stored.
-    constexpr usize kStored = 8192U;
-    static QuicSentEntry application[kStored];
+    constexpr usize capacity = 8192U;
+    static QuicSentEntry application[capacity];
     QuicSentEntry initial[1];
     QuicSentEntry handshake[1];
     QuicRecovery recovery(QuicRecoveryConfig{QuicSide::Server}, Span<QuicSentEntry>(initial, 1U),
-                          Span<QuicSentEntry>(handshake, 1U), Span<QuicSentEntry>(application, kStored));
+                          Span<QuicSentEntry>(handshake, 1U), Span<QuicSentEntry>(application, capacity));
     Events events;
-    for (u64 n = 0U; n < kStored; ++n)
+    for (u64 n = 0U; n < capacity; ++n)
     {
         REQUIRE(recovery.on_sent(QuicSpace::Application, packet(n, n * 1000U), events) == QuicRecoveryError::None);
     }
@@ -1237,7 +1263,7 @@ TEST_CASE("quic recovery: an ACK frame costs what it settles, never the acknowle
     const u64 before = recovery.visited();
     usize frames = 0U;
     u64 acked = 0U;
-    for (u64 largest = 5U; largest < kStored; largest += 2U)
+    for (u64 largest = 5U; largest < capacity; largest += 2U)
     {
         const QuicAckOutcome out =
             recovery.on_ack(QuicSpace::Application, ack_of(1U, largest).ack(), now + largest, events);
@@ -1246,13 +1272,13 @@ TEST_CASE("quic recovery: an ACK frame costs what it settles, never the acknowle
         acked += out.acked_packets;
         ++frames;
     }
-    CHECK(acked == kStored - 4U);
-    CHECK(recovery.stored(QuicSpace::Application) == kStored); // the held loss keeps every one
+    CHECK(acked == capacity - 4U);
+    CHECK(recovery.stored(QuicSpace::Application) == capacity); // the held loss keeps every one
     CHECK(recovery.visited() - before <= 16U * frames);
 
     // The late acknowledgement finds the loss below the whole stretch, and the head then gives every entry back.
     const QuicAckOutcome late =
-        recovery.on_ack(QuicSpace::Application, ack_of(0U, kStored - 1U).ack(), now + kMs, events);
+        recovery.on_ack(QuicSpace::Application, ack_of(0U, capacity - 1U).ack(), now + kMs, events);
     CHECK(late.spurious_packets == 1U);
     CHECK(late.acked_packets == 0U);
     CHECK(recovery.bytes_in_flight() == 0U);
