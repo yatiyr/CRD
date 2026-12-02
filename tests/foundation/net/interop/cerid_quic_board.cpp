@@ -4,7 +4,7 @@
 //
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
-//                       [--sent-packets N]
+//                       [--sent-packets N] [--tune 0|1]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -18,6 +18,7 @@
 //                wait for (it drops the client's unsent Finished, RFC 9000 section 10.2)
 //   window       each stream's first receive window and send buffer; the connection's window is 16 of them, and
 //                both stream sizes tune up to it (at most kQuicMaxStreamBuffer), as msquic's stream window does
+//   tune         1 (the default): the stream sizes tune as above; 0: both stay at `window` (a fixed window's row)
 //   offload      1 (the default): the sockets hand the host segmented trains and take coalesced ones (GSO and GRO
 //                where the host has them); 0: one datagram a call each way, as on a NIC without either
 //   hold         1: a client keeps each connection open, idle, once its work is done, and closes them all once every
@@ -102,6 +103,7 @@ struct Options
     u64 bursts = 1U;
     u64 gap_ns = 0U;
     u64 sent_packets = 0U; // 0: QuicConnectionConfig's
+    bool tune = true;
 };
 
 // One live connection's place in the work, by its slot.
@@ -387,11 +389,14 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     config.streams.peer_bidi = 1U;
     config.streams.local_bidi = 1U;
     // The stream window doubles as the reader keeps up, the send buffer when it held the stream.
-    const u32 tuned = static_cast<u32>((options.window * 16U < kQuicMaxStreamBuffer) ? options.window * 16U
-                                                                                     : kQuicMaxStreamBuffer);
-    config.streams.receive_bytes = tuned;
+    u64 most = options.window;
+    if (options.tune)
+    {
+        most = (options.window * 16U < kQuicMaxStreamBuffer) ? options.window * 16U : kQuicMaxStreamBuffer;
+    }
+    config.streams.receive_bytes = static_cast<u32>(most);
     config.streams.send_bytes = static_cast<u32>(options.window);
-    config.streams.send_max_bytes = tuned;
+    config.streams.send_max_bytes = options.tune ? static_cast<u32>(most) : 0U;
     config.streams.stream_window = static_cast<u32>(options.window);
     config.streams.connection_window = options.window * 16U;
     config.streams.connection_max_window = options.window * 16U;
@@ -642,6 +647,10 @@ bool parse(int argc, char** argv, Options& options)
         else if (std::strcmp(name, "--offload") == 0)
         {
             options.offload = number != 0U;
+        }
+        else if (std::strcmp(name, "--tune") == 0)
+        {
+            options.tune = number != 0U;
         }
         else if (std::strcmp(name, "--hold") == 0)
         {

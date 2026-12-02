@@ -39,8 +39,9 @@ the same slope, so the kernel's share of a byte's cost reads as datagrams per me
 many, those their timeout ended, the time asked and taken), per MiB in a third table: an end idle while the other works
 is wall time the CPU columns do not show, with the sending client's congestion controller as it closed at the larger
 size: the host turn it measured and the train cap it learned. `--netem` shapes the loopback with a tc netem qdisc
-(rate, delay, loss) in a network namespace of the board's own, a real kernel path of that rate and round trip, and
-`--sent-packets` sets crd-net's sent-packet storage on its arms. `--baseline` adds another build's crd-quic-board as
+(rate, delay, loss) in a network namespace of the board's own, a real kernel path of that rate and round trip.
+`--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
+send buffers at `--window` (they tune by default). `--baseline` adds another build's crd-quic-board as
 its own offload arm, for a before and after on one host; `--workload` runs one workload alone. The arms run
 interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must report every
 connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
@@ -68,13 +69,14 @@ NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the 
 
 
 class Arm:
-    def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0):
+    def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
         self.group = group      # the program takes --group and reports it
         self.trims = trims      # built from this tree: its idle connection gives back what it grew
         self.sent_packets = sent_packets  # crd-net's sent-packet storage, 0 for the engine's
+        self.fixed = fixed      # crd-net's stream window and send buffer stay at --window
 
     def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0):
         command = [self.program, '--role', role, '--port', str(port), '--seed', SEED, '--connections',
@@ -88,6 +90,8 @@ class Arm:
             command += ['--offload', '1' if self.offload else '0']
         if self.sent_packets:
             command += ['--sent-packets', str(self.sent_packets)]
+        if self.fixed:
+            command += ['--tune', '0']
         return command
 
 
@@ -381,6 +385,8 @@ def main():
                         help="a stream's first receive window (and crd-net's send buffer)")
     parser.add_argument('--sent-packets', type=int, default=0,
                         help="crd-net's sent-packet storage on its arms (0: the engine's)")
+    parser.add_argument('--fixed-windows', action='store_true',
+                        help="crd-net's stream windows and send buffers stay at --window instead of tuning")
     parser.add_argument('--netem', help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay 10ms': the "
                         'board runs in a network namespace of its own (unshare -Urn, Linux)')
     parser.add_argument('--check', action='store_true',
@@ -397,11 +403,11 @@ def main():
     if arguments.check:
         arguments.rounds, arguments.handshakes, arguments.bytes, arguments.memory = 1, (8, 24), (MIB, 4 * MIB), (8, 24)
         arguments.bursts = (2, 4)
-    sent = arguments.sent_packets
-    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True, sent_packets=sent),
-            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent)]
+    sent, fixed = arguments.sent_packets, arguments.fixed_windows
+    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed),
+            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent, fixed=fixed)]
     if arguments.baseline:
-        arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent))
+        arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent, fixed=fixed))
     if arguments.msquic:
         arms.append(Arm('msquic', arguments.msquic, group=False))
     sizes = {workload: getattr(arguments, workload) for workload in WORKLOADS
