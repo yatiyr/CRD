@@ -64,14 +64,15 @@ struct Storage
     u32 frames = 4096U;
 };
 
-// A stream's receive window: the first one granted and its tuned maximum, the receive buffer's limit; and its send
-// buffer's limit with that limit's tuned maximum (0: fixed).
+// A stream's receive window: the first one granted and its tuned maximum, the receive buffer's limit; its send
+// buffer's limit with that limit's tuned maximum (0: fixed); and the connection's window, fixed.
 struct Windows
 {
     u32 first = 1U << 20U;
     u32 most = 1U << 20U;
     u32 send = 1U << 20U;
     u32 send_most = 0U;
+    u32 connection = 1U << 22U;
 };
 
 QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed, Storage storage = {},
@@ -85,14 +86,15 @@ QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize 
     limits.send_bytes = windows.send;
     limits.send_max_bytes = windows.send_most;
     limits.stream_window = windows.first;
-    limits.connection_window = 1U << 22U;
-    limits.connection_max_window = 1U << 22U;
+    limits.connection_window = windows.connection;
+    limits.connection_max_window = windows.connection;
     config.sent_packets = storage.packets;
     config.sent_frames = storage.frames;
     return config;
 }
 
-// The client writes `total` bytes of the pattern on one stream without ending it; the server reads them.
+// The client writes `total` bytes of the pattern on one stream without ending it; the server reads them. A writer
+// `within_credit` never writes past the server's grants, so no data waits on credit and it owes no blocked frame.
 struct Bulk
 {
     QuicConnection& client;
@@ -100,12 +102,22 @@ struct Bulk
     u64 total = 0U;
     u64 written = 0U;
     u64 read = 0U;
+    bool within_credit = false;
 
     bool step()
     {
-        if (written < total)
+        u64 until = total;
+        if (within_credit)
         {
-            static_cast<void>(write_pattern(client.streams(), kStream, written, total, kStream, false));
+            const QuicStreamSet& set = client.streams();
+            const u64 stream = set.send_credit(kStream);
+            const u64 connection = set.connection_credit().limit();
+            until = (stream < until) ? stream : until;
+            until = (connection < until) ? connection : until;
+        }
+        if (written < until)
+        {
+            static_cast<void>(write_pattern(client.streams(), kStream, written, until, kStream, false));
         }
         QuicStreamEvent event;
         while (server.streams().poll(event))
@@ -786,6 +798,58 @@ TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first w
             CHECK(peak > kBdp);
             CHECK(peak <= 8U * kBdp);
             CHECK(rate * 100U >= kRate * 90U);
+        }
+    }
+}
+
+TEST_CASE("QUIC congestion: a peer that never says it is blocked keeps a fixed stream or connection window fed, seven "
+          "eighths of it a round trip",
+          "[net][net-path][quic-connection]")
+{
+    // The case above with a writer that stays within the server's grants (send_credit, connection_credit): no data
+    // waits on credit, so the client sends no STREAM_DATA_BLOCKED or DATA_BLOCKED, as a peer that never sends them,
+    // and only the server's updates feed it. Each window at its maximum read at the pace that would double it is told
+    // each eighth read (QuicReceiveWindow::step), so seven eighths stay in flight: over the Pair's 50 ms, plus the
+    // 1.4 ms an eighth's datagrams take through the 50 Mbit/s link, at least 85.3% of the window a 50 ms round trip
+    // (90.5% read). Told each half window it moved 50.6%. The windows bind one at a time and together, each beside a
+    // writer that does send blocked frames (97.3% alone, 92.9% together; 71.9% together when told each half).
+    static constexpr u64 kRate = 6250000U;
+    static constexpr u32 kWindow = 64U << 10U;
+    static constexpr u32 kWide = 4U << 20U;
+    const Windows shapes[] = {{kWindow, kWindow, 1U << 20U, 0U, kWide},
+                              {kWide, kWide, 1U << 20U, 0U, kWindow},
+                              {kWindow, kWindow, 1U << 20U, 0U, kWindow}};
+    for (const Windows& windows : shapes)
+    {
+        for (const bool within_credit : {true, false})
+        {
+            INFO("stream window " << windows.first << ", connection window " << windows.connection
+                                  << (within_credit ? ", never blocked" : ", blocked frames"));
+            Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, windows);
+            pair.net->path[0].rate = kRate;
+            pair.confirm();
+            Bulk bulk{pair.client, pair.server, 4U << 20U};
+            bulk.within_credit = within_credit;
+            bool past_credit = false;
+            const auto step = [&]
+            {
+                const QuicStreamSet& set = pair.client.streams();
+                past_credit = past_credit || bulk.written > set.send_credit(kStream) ||
+                              bulk.written > set.connection_credit().limit();
+                return bulk.step();
+            };
+            REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || step(); }));
+            const u64 half_ns = pair.net->now;
+            const u64 half_bytes = bulk.read;
+            REQUIRE(pair.net->run_until(step));
+            const u64 rate = (bulk.read - half_bytes) * 1000U * kMs / (pair.net->now - half_ns); // the second half's
+            INFO("rate " << rate << " of " << u64{kWindow} * 20U);
+            CHECK(pair.client.state() == QuicConnectionState::Established);
+            CHECK(past_credit != within_credit);
+            CHECK(pair.server.streams().receive_window(kStream) == windows.first);
+            CHECK(pair.server.streams().connection_window().window() == windows.connection);
+            CHECK(rate * 100U <= kRate * 25U);              // credit, not the link, holds the client
+            CHECK(rate * 100U >= u64{kWindow} * 20U * 85U); // 20 round trips a second
         }
     }
 }

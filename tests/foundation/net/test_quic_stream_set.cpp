@@ -504,6 +504,8 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     u64 b = 0U;
     REQUIRE(c.open(true, a) == QuicStreamError::None);
     REQUIRE(c.open(true, b) == QuicStreamError::None);
+    CHECK(c.send_credit(a) == 1024U);   // the server's stream_window
+    CHECK(c.send_credit(b + 4U) == 0U); // not open
     u64 written_a = 0U;
     u64 written_b = 0U;
     CHECK(write_pattern(c, a, written_a, 3000U, a));
@@ -545,6 +547,8 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     CHECK(read_a + read_b == 1536U);
     REQUIRE(s.has_frame());
     pair.settle();
+    CHECK(c.send_credit(a) >= read_a + 1024U); // MAX_STREAM_DATA raised both
+    CHECK(c.send_credit(b) >= read_b + 1024U);
     // Settled with every update sent and every byte through: write the rest and carry it all.
     for (usize round = 0U; round < 200U && (read_a < 3000U || read_b < 3000U); ++round)
     {

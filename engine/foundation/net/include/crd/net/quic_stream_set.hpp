@@ -313,6 +313,9 @@ public:
     [[nodiscard]] u64 send_owed(u64 id) const noexcept;
     // A stream's send limit as tuned so far (see "send buffer" above), 0 for a stream not sending.
     [[nodiscard]] u32 send_limit(u64 id) const noexcept;
+    // The peer's grant on a stream so far (its MAX_STREAM_DATA), 0 for a stream not sending. A writer that never
+    // writes past it and connection_credit() never waits on credit, so it owes no blocked frame (section 4.1).
+    [[nodiscard]] u64 send_credit(u64 id) const noexcept;
     // Whether a stream existed and has gone: unlike a stream not yet opened, it never comes back.
     [[nodiscard]] bool stream_closed(u64 id) const noexcept;
     // Streams open, of every type.

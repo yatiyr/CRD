@@ -1680,6 +1680,12 @@ u32 QuicStreamSet::send_limit(u64 id) const noexcept
     return (slot != nullptr && slot->send != QuicSendState::None) ? out_limit(*slot) : 0U;
 }
 
+u64 QuicStreamSet::send_credit(u64 id) const noexcept
+{
+    const Slot* const slot = find(id);
+    return (slot != nullptr && slot->send != QuicSendState::None) ? slot->credit.limit() : 0U;
+}
+
 bool QuicStreamSet::stream_closed(u64 id) const noexcept
 {
     return (id >> 2U) < type_of(id).next && locate(id) == kNone;
