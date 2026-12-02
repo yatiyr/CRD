@@ -29,10 +29,12 @@
 // may wait for one (section 9.5), or four after a leading 0xF3. In any script 0xF6 sets both ends' handover schedule
 // (S76) from the next byte: an event every second from now, its guards from the byte, a refused schedule changing
 // nothing; 0xF5 has both learn the phase instead (a period and guards from the next byte), the learned schedule held
-// to the learning. With bit 6 (RFC 10069, design S78) 0xF0 has one end abandon a path ID (abandon_path()) from the
-// next byte: bit 0 the end, bits 1 to 3 the path ID, bits 4 and 5 the error code (NO_ERROR, 0x3E, the largest
-// varint, one past it); and over paths 0xF2 has the client open a further path ID (add_path()) on its socket in the
-// next byte's bits 0 and 1 (3 is socket 0), to the server's address or, with bit 2, its preferred one.
+// to the learning; 0xF1 replaces one end's congestion policy live from the next byte (set_congestion()), and a
+// script opening with it runs both ends on their controllers' defaulted sent-packet limits. With bit 6 (RFC 10069,
+// design S78) 0xF0 has one end abandon a path ID (abandon_path()) from the next byte: bit 0 the end, bits 1 to 3
+// the path ID, bits 4 and 5 the error code (NO_ERROR, 0x3E, the largest varint, one past it); and over paths 0xF2 has
+// the client open a further path ID (add_path()) on its socket in the next byte's bits 0 and 1 (3 is socket 0), to
+// the server's address or, with bit 2, its preferred one.
 //
 // Oracles. Always: a server sends at most three times what it received before the address is proven, and on paths
 // at most three times what arrived from each address it has not validated since it last knew it; every client
@@ -110,6 +112,11 @@ constexpr u8 kKeyedSecret[kQuicKeyedSecretBytes] = {0x4D, 0x11, 0x7E};
 constexpr usize kKeyedIdBytes = 8U;
 constexpr u64 kMaxPathId = 2U; // RFC 10069: both ends' initial_max_path_id when byte 0 offers the extensions
 constexpr u64 kNoPathId = ~u64{0};
+// The controllers a script's 0xF1 swaps to; kRefusedSwap's runs under an interface version this build refuses.
+constexpr CongestionAlgorithm kSwaps[8] = {
+    CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Bbr,   CongestionAlgorithm::Prague,
+    CongestionAlgorithm::Scream,  CongestionAlgorithm::Gcc,   CongestionAlgorithm::Cubic, CongestionAlgorithm::Bbr};
+constexpr usize kRefusedSwap = 6U;
 
 bool valid_close(u64 code)
 {
@@ -337,6 +344,14 @@ u64& server_ids()
     return ids;
 }
 
+// Whether both ends take their controller's sent-packet limits (QuicConnectionConfig::sent_packets 0), which a live
+// swap (0xF1) moves: for a script opening with 0xF1. Every other input keeps a 64-packet storage.
+bool& defaulted_limits()
+{
+    static bool defaulted = false;
+    return defaulted;
+}
+
 // Each end's active_connection_id_limit: the IDs of its peer's it holds.
 u64 id_limit(QuicSide side)
 {
@@ -376,8 +391,8 @@ QuicConnectionConfig config_for(QuicSide side, QuicVersion version, QuicConnecti
         config.early_context = (side == QuicSide::Server) ? ConstSpan<u8>(kAppContext) : ConstSpan<u8>();
     }
     config.parameters.max_idle_timeout = 30000U;
-    config.sent_packets = 64U;
-    config.sent_frames = 128U;
+    config.sent_packets = defaulted_limits() ? 0U : 64U;
+    config.sent_frames = defaulted_limits() ? 0U : 128U;
     config.crypto_bytes = 8192U;
     config.streams.peer_bidi = 2U;
     config.streams.peer_uni = 1U;
@@ -1522,6 +1537,26 @@ void run_script(QuicVersion version, bool switching, bool early, bool keyed, Con
             }
             continue;
         }
+        if (op == 0xF1U && at + 1U < script.size())
+        {
+            // One end's congestion policy replaced live (set_congestion()) from the next byte: bit 0 the end, bits 1
+            // to 3 the algorithm (kSwaps), bit 4 pacing off. In a script opening with 0xF1 both ends run on their
+            // controller's defaulted sent-packet limits (defaulted_limits()), so a swap to or from BBR moves the
+            // storage's ceiling under the flight; the clean path still has to carry the stream whole. A policy
+            // refused changes nothing; the fuzz budget refuses no storage.
+            const u8 shape = script[++at];
+            QuicConnection& end = ((shape & 1U) == 0U) ? pair.client : pair.server;
+            const usize swap = (shape >> 1U) & 7U;
+            CongestionPolicy policy;
+            policy.algorithm = kSwaps[swap];
+            policy.version += (swap == kRefusedSwap) ? 1U : 0U;
+            policy.pacing = (shape & 16U) == 0U;
+            const bool valid = congestion_policy_valid(policy);
+            const CongestionAlgorithm before = end.congestion().algorithm();
+            CRD_FUZZ_REQUIRE(end.set_congestion(policy) == valid);
+            CRD_FUZZ_REQUIRE(end.congestion().algorithm() == (valid ? policy.algorithm : before));
+            continue;
+        }
         if (op == 0xF4U && at + 1U < script.size())
         {
             // One end's path choice and its status for a path ID from the next byte (RFC 10069 sections 3.3 and
@@ -2162,6 +2197,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     over_paths() = (data[0] & 128U) != 0U;
     const bool four = over_paths() && (data[0] & 3U) == 0U && size > 1U && data[1] == 0xF3U;
     server_ids() = four ? 4U : 2U;
+    defaulted_limits() = (data[0] & 3U) == 0U && size > 1U && data[1] == 0xF1U;
     const usize skip = four ? 2U : 1U;
     const ConstSpan<u8> rest(data + skip, size - skip);
     switch (data[0] & 3U)
@@ -2210,6 +2246,15 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     const u8 handover[] = {0x00U, 0xF6U, 0x35U, 0x00U, 0x00U, 0x00U, 0x07U, 0x02U, 0x00U, 0x03U, 0x07U, 0xF6U,
                            0xFFU, 0x00U, 0x02U, 0x07U, 0x00U, 0xF6U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U};
     sink.add("script-handover", handover, sizeof(handover));
+    // Live policy swaps on a lossy, reordering script: the client to BBR before its first flight, the server to BBR,
+    // a refused version, then the client back to CUBIC unpaced.
+    const u8 swaps[] = {0x00U, 0xF1U, 0x04U, 0x00U, 0x00U, 0x00U, 0x07U, 0x02U, 0x00U, 0x03U, 0x07U, 0xF1U, 0x05U,
+                        0x00U, 0x02U, 0x07U, 0x00U, 0xF1U, 0x0CU, 0xF1U, 0x12U, 0x00U, 0x07U, 0x00U, 0x00U};
+    sink.add("script-swaps", swaps, sizeof(swaps));
+    // Swaps on a 64-packet storage: the client to CUBIC once confirmed, the server to GCC.
+    const u8 kept[] = {0x00U, 0x00U, 0x00U, 0x00U, 0x07U, 0xF1U, 0x02U,
+                       0x00U, 0x07U, 0xF1U, 0x0BU, 0x00U, 0x07U, 0x00U};
+    sink.add("script-swaps-kept", kept, sizeof(kept));
     // Learning a 1 s period with guards of 40 and 20 ms on a lossy script, a 2 s one past the share refused, an
     // authored schedule ending it, then learning again.
     const u8 learned[] = {0x00U, 0xF5U, 0x28U, 0x00U, 0x00U, 0x00U, 0x07U, 0x02U, 0x00U, 0x03U, 0x07U, 0xF5U, 0xFDU,
