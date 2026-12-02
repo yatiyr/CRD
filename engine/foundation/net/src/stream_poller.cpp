@@ -248,7 +248,10 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
         return;
     }
     const u64 handle = (token == kStreamListener) ? m_listener->m_handle : m_sockets[token].m_handle;
-    static_cast<void>(watch(token, handle, interests));
+    if (!watch(token, handle, interests))
+    {
+        current = 0U; // out of the set, as the record now says: a later interest() tries again
+    }
 }
 
 usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
