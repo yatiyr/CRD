@@ -5,7 +5,8 @@
 // ProbeRTT every ten seconds at half the BDP for at least 200 ms, a rate that halves and doubles followed, random loss
 // under the threshold kept at full rate where CUBIC falls, a shallow buffer's losses bounding the inflight, an
 // application-limited sender that lowers nothing, ECN marks treated as congestion, a spurious loss episode undone,
-// persistent congestion, live swaps both ways, the policy rules and a deterministic run.
+// persistent congestion, live swaps both ways, the policy rules, a deterministic run, a loaded return path read with
+// the peer's receive times, and two-way traffic whose ACKs queue behind an echo server's data.
 
 #include "bottleneck_fixture.hpp"
 
@@ -449,4 +450,102 @@ TEST_CASE("BBR: with the peer's receive times, a return path whose delay falls 3
     // Without receive times these shapes still read 3.08 to 3.41 MB/s: a return queue that drains by as much as the
     // forward one fills gives the sender the send times, ACK times and round trips of a faster link behind a steady
     // return queue (NET-PATH's Remaining keeps that case).
+}
+
+TEST_CASE("BBR: two-way traffic: ACKs ride behind the reverse flow's data, every second packet or after the ACK "
+          "delay, a dropped one covered by the next, and an echo server keeps its model at the link",
+          "[net][net-path][bbr]")
+{
+    using crd::net::testing::Link;
+    using crd::net::testing::run_flows;
+    constexpr u64 relay_rate = 2500000U;
+    constexpr u64 relay_one_way = 15U * kMs;
+    constexpr u64 relay_buffer = 150000U;
+    constexpr u64 ack_bytes = 50U;
+
+    // Every second packet's ACK, the last one's after the 25 ms ACK delay: three packets in two frames.
+    {
+        Link forward{relay_rate, relay_buffer};
+        Link back{relay_rate, relay_buffer};
+        Flow sender(CongestionPolicy{}, forward, relay_one_way);
+        Flow quiet(CongestionPolicy{}, back, relay_one_way);
+        quiet.set_data(0U);
+        sender.set_data(3U * kMss);
+        sender.set_return_link(back, ack_bytes, nullptr, 2U);
+        u64 frames = 0U;
+        u64 first_rtt = 0U;
+        run_flows({&sender, &quiet}, kSecond,
+                  [&]
+                  {
+                      ++frames;
+                      first_rtt = (first_rtt == 0U) ? sender.rtt.latest_ns : first_rtt;
+                  });
+        CHECK(frames == 2U);
+        CHECK(sender.acked_bytes == 3U * kMss);
+        CHECK(first_rtt < 2U * relay_one_way + 2U * kMs);
+        CHECK(sender.rtt.latest_ns >= 2U * relay_one_way + 25U * kMs);
+        CHECK(sender.rtt.latest_ns < 2U * relay_one_way + 28U * kMs);
+    }
+
+    // A thin return link (50 KB/s, a 1000-byte buffer) that the ACKs of a 2.5 MB/s flow overrun drops ACKs; the next
+    // covers their packets, so every packet is acknowledged or lost as the forward link decided, none for an ACK's
+    // sake.
+    {
+        Link forward{relay_rate, relay_buffer};
+        Link back{50000U, 1000U};
+        Flow sender(CongestionPolicy{}, forward, relay_one_way);
+        Flow quiet(CongestionPolicy{}, back, relay_one_way);
+        quiet.set_data(0U);
+        sender.set_data(1U << 20U);
+        sender.set_return_link(back, ack_bytes);
+        u64 widest = 0U; // the most packets one ACK frame acknowledged
+        u64 before = 0U;
+        run_flows({&sender, &quiet}, 20U * kSecond,
+                  [&]
+                  {
+                      const u64 packets = (sender.acked_bytes - before) / kMss;
+                      widest = (packets > widest) ? packets : widest;
+                      before = sender.acked_bytes;
+                  });
+        CAPTURE(sender.acks_dropped, sender.dropped, widest);
+        CHECK(sender.acks_dropped > 0U);
+        CHECK(widest >= 2U);
+        CHECK(sender.lost_bytes == sender.dropped * kMss);
+        CHECK(sender.acked_bytes + sender.lost_bytes == sender.sent_bytes);
+        CHECK(sender.in_flight == 0U);
+    }
+
+    // The 2.5 MB/s, 30 ms, 150 KB relay row of crd-net-quic-interop-ngtcp2 with BBR as the echo server: a CUBIC
+    // client writes 4 MiB, the server writes back what reaches it, and each end's ACKs (every second packet) queue
+    // behind the other's data. With and without the client's receive times, the server's model stays at the link, its
+    // flight within what the path holds and its drops under 1%.
+    for (const bool timestamps : {false, true})
+    {
+        Link up{relay_rate, relay_buffer};
+        Link down{relay_rate, relay_buffer};
+        Flow client(CongestionPolicy{}, up, relay_one_way);
+        Flow server(bbr_policy(), down, relay_one_way);
+        server.set_data(0U);
+        server.set_timestamps(timestamps);
+        client.set_timestamps(timestamps);
+        client.set_data(4U << 20U);
+        client.set_return_link(down, ack_bytes, &server, 2U);
+        server.set_return_link(up, ack_bytes, nullptr, 2U);
+        u64 peak_bw = 0U;
+        u64 peak_flight = 0U;
+        run_flows({&client, &server}, 20U * kSecond,
+                  [&]
+                  {
+                      const u64 bw = server.ctl->state().bandwidth;
+                      peak_bw = (bw > peak_bw) ? bw : peak_bw;
+                      peak_flight = (server.in_flight > peak_flight) ? server.in_flight : peak_flight;
+                  });
+        CAPTURE(timestamps, peak_bw, peak_flight, server.dropped, client.dropped);
+        CHECK(server.backlog() == 0U);
+        CHECK(server.sent_bytes == client.acked_bytes);
+        CHECK(server.acked_bytes + server.lost_bytes == server.sent_bytes);
+        CHECK(peak_bw <= relay_rate * 101U / 100U);
+        CHECK(peak_flight <= relay_rate * 2U * relay_one_way / kSecond + relay_buffer);
+        CHECK(server.dropped * 100U <= server.sent_bytes / kMss);
+    }
 }

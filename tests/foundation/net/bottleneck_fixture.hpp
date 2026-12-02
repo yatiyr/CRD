@@ -7,7 +7,8 @@
 // packets' receive times reported as QUIC receive timestamps would report them (#gcc) unless turned off, and padding
 // when the controller's bandwidth probe wants bytes the source has not written (CongestionController::probe_bytes),
 // its sender woken at exact times or, as an event loop on a coarse timer, once a host turn, and its ACKs queued on a
-// loaded return path that then drains (compressed ACKs).
+// loaded return path that then drains (compressed ACKs) or, as two-way traffic, behind the reverse flow's data in that
+// flow's bottleneck, which may echo what this one delivers.
 
 #include <crd/net/congestion.hpp>
 
@@ -90,10 +91,32 @@ public:
     void set_return_queue(u64 first_ns, u64 period_ns, u64 rise_ns, u64 peak_ns)
     {
         REQUIRE((period_ns == 0U || rise_ns + peak_ns <= period_ns));
+        REQUIRE(m_return == nullptr);
         m_return_first_ns = first_ns;
         m_return_period_ns = period_ns;
         m_return_rise_ns = rise_ns;
         m_return_peak_ns = peak_ns;
+    }
+    // Two-way traffic: the far end acknowledges every `ack_every`th packet that reaches it, or the first one waiting
+    // once `ack_delay_ns` has passed (RFC 9000 section 13.2.1; 25 ms, max_ack_delay's default), with one `ack_bytes`
+    // datagram through `link`, the reverse flow's bottleneck (which outlives this flow), queued behind that flow's data
+    // and dropped by its full buffer. An ACK acknowledges in one frame every packet that reached the far end and that
+    // no ACK delivered has covered (QUIC's ACK ranges), so a dropped ACK's packets wait for the next, or for the ACK a
+    // probe timeout elicits when none comes. With `echo` set, each packet also writes its bytes to that flow, an echo
+    // server whose data starts at none. Run both flows with run_flows, where the far end's events take their places
+    // among the reverse flow's sends.
+    void set_return_link(Link& link, u64 ack_bytes, Flow* echo = nullptr, u64 ack_every = 1U,
+                         u64 ack_delay_ns = kNanosPerSecond / 40U)
+    {
+        REQUIRE(m_return_peak_ns == 0U);
+        REQUIRE(ack_bytes != 0U);
+        REQUIRE(ack_every != 0U);
+        REQUIRE((echo == nullptr || echo->m_data == 0U));
+        m_return = &link;
+        m_ack_bytes = ack_bytes;
+        m_echo = echo;
+        m_ack_every = ack_every;
+        m_ack_delay_ns = ack_delay_ns;
     }
     // The link's step-marking threshold (Link::ce_queue); 0 marks nothing and turns ECN off.
     void set_ce_queue(u64 bytes) { m_link->ce_queue = bytes; }
@@ -147,6 +170,7 @@ public:
     u64 acked_bytes = 0U;
     u64 lost_bytes = 0U;
     u64 dropped = 0U;
+    u64 acks_dropped = 0U; // ACK datagrams the return link's buffer dropped (set_return_link)
     u64 marked = 0U;
     u64 max_queue = 0U;
     u64 max_backlog = 0U; // the media queue's largest, as each frame is written
@@ -155,61 +179,175 @@ public:
     // The bottleneck's queue in bytes now.
     [[nodiscard]] u64 queue_bytes() const { return m_link->queue_bytes(now); }
 
-    // When this flow's next event comes, an ACK frame or a send; kNeverNs for none. It reads the controller now.
+    // When this flow's next event comes, an ACK frame, a send, a media frame or a packet reaching the far end;
+    // kNeverNs for none. It reads the controller now.
     [[nodiscard]] u64 next_event_ns()
     {
-        m_ack_ns = turn((m_head != m_tail) ? event_ns(m_flight[m_head % kFlight]) : kNeverNs);
-        m_send_ns = turn(next_send_ns());
-        const u64 first = (m_ack_ns < m_send_ns) ? m_ack_ns : m_send_ns;
-        return (m_frame_period_ns != 0U && m_frame_ns < first) ? m_frame_ns : first;
+        const u64 ack = turn((m_head != m_tail) ? event_ns(m_head) : kNeverNs);
+        const u64 send = turn(next_send_ns());
+        const u64 frame = (m_frame_period_ns != 0U) ? m_frame_ns : kNeverNs;
+        const u64 arrival = next_arrival_ns();
+        u64 first = (ack <= send) ? ack : send;
+        m_event = (ack <= send) ? Event::Ack : Event::Send;
+        if (frame < first)
+        {
+            first = frame;
+            m_event = Event::Frame;
+        }
+        if (arrival < first)
+        {
+            first = arrival;
+            m_event = Event::Arrival;
+        }
+        return first;
     }
 
     // Moves to `at_ns`, the time the last next_event_ns() returned, and handles that event: true for an ACK frame.
     bool step(u64 at_ns)
     {
         now = (at_ns > now) ? at_ns : now;
-        if (m_frame_period_ns != 0U && m_frame_ns < m_ack_ns && m_frame_ns < m_send_ns)
+        switch (m_event)
         {
-            write_frame();
-            return false;
+            case Event::Frame:
+                write_frame();
+                return false;
+            case Event::Arrival:
+                arrive();
+                return false;
+            case Event::Ack:
+                settle();
+                return true;
+            case Event::Send:
+                transmit();
+                return false;
         }
-        if (m_ack_ns <= m_send_ns)
-        {
-            settle();
-            return true;
-        }
-        transmit();
         return false;
     }
 
 private:
     static constexpr usize kFlight = 8192U;
 
+    enum class Event : u8
+    {
+        Ack,
+        Send,
+        Frame,
+        Arrival,
+    };
+
     struct Flight
     {
         CongestionPacket packet;
-        u64 ack_ns = 0U;
+        u64 far_ns = 0U; // when it reaches the far end
+        u64 ack_ns = 0U; // when its ACK arrives; kNeverNs while a return link has not taken one (set_return_link)
+        u64 frame = 0U;  // the return-link ACK that covers it, which acknowledges its packets in one frame; 0: its own
         bool dropped = false;
         bool ce = false;
+        bool ack_dropped = false; // the return link dropped an ACK that covered it
     };
 
-    // A delivered packet's ACK arrives at ack_ns; a dropped one is found lost at the next ACK, or after a probe
-    // timeout when it is the last.
-    [[nodiscard]] u64 event_ns(const Flight& f) const
+    // When the ACK of the delivered packet `index` arrives: its own or a later one's that covers it, or, when the
+    // return link dropped its ACK and no later one has come, the ACK a probe timeout elicits.
+    [[nodiscard]] u64 acked_ns(u64 index) const
     {
-        if (!f.dropped)
+        const Flight& f = m_flight[index % kFlight];
+        if (f.ack_ns != kNeverNs || !f.ack_dropped)
         {
             return f.ack_ns;
         }
-        for (u64 i = m_head + 1U; i != m_tail; ++i)
+        return f.far_ns + m_one_way_ns + 3U * rtt.smoothed_ns / 2U;
+    }
+
+    // A delivered packet's ACK arrives at acked_ns; a dropped one is found lost at the next ACK, or after a probe
+    // timeout when it is the last.
+    [[nodiscard]] u64 event_ns(u64 index) const
+    {
+        const Flight& f = m_flight[index % kFlight];
+        if (!f.dropped)
         {
-            const Flight& later = m_flight[i % kFlight];
-            if (!later.dropped)
+            return acked_ns(index);
+        }
+        for (u64 i = index + 1U; i != m_tail; ++i)
+        {
+            if (!m_flight[i % kFlight].dropped)
             {
-                return (later.ack_ns > f.ack_ns) ? later.ack_ns : f.ack_ns;
+                const u64 later = acked_ns(i);
+                return (later > f.ack_ns) ? later : f.ack_ns;
             }
         }
         return f.ack_ns + 3U * rtt.smoothed_ns / 2U;
+    }
+
+    // When the next delivered packet reaches the far end; kNeverNs for none.
+    [[nodiscard]] u64 next_far_ns()
+    {
+        m_far = (m_far > m_head) ? m_far : m_head;
+        while (m_far != m_tail && m_flight[m_far % kFlight].dropped)
+        {
+            ++m_far;
+        }
+        return (m_far != m_tail) ? m_flight[m_far % kFlight].far_ns : kNeverNs;
+    }
+
+    // The far end's next event while a return link takes its ACKs: a packet's arrival or the ACK delay's end.
+    [[nodiscard]] u64 next_arrival_ns()
+    {
+        if (m_return == nullptr)
+        {
+            return kNeverNs;
+        }
+        const u64 packet = next_far_ns();
+        return (m_ack_due_ns < packet) ? m_ack_due_ns : packet;
+    }
+
+    // The far end's event: the ACK delay ends, or a packet arrives, its bytes going to the echo and its arrival
+    // counting toward the next ACK.
+    void arrive()
+    {
+        if (m_ack_due_ns < next_far_ns())
+        {
+            send_ack();
+            return;
+        }
+        const u64 index = m_far++;
+        if (m_echo != nullptr)
+        {
+            m_echo->add_data(m_flight[index % kFlight].packet.bytes);
+        }
+        if (++m_unacked >= m_ack_every)
+        {
+            send_ack();
+        }
+        else if (m_unacked == 1U)
+        {
+            m_ack_due_ns = now + m_ack_delay_ns;
+        }
+    }
+
+    // An ACK datagram leaves the far end into the return link, covering every packet that has reached it and that no
+    // delivered ACK has covered; a full buffer drops it.
+    void send_ack()
+    {
+        m_unacked = 0U;
+        m_ack_due_ns = kNeverNs;
+        const bool full = m_return->queue_bytes(now) + m_ack_bytes > m_return->buffer;
+        if (!full)
+        {
+            const u64 start = (m_return->free_ns > now) ? m_return->free_ns : now;
+            m_return->free_ns = start + m_ack_bytes * kBottleneckSecond / m_return->rate;
+        }
+        acks_dropped += full ? 1U : 0U;
+        for (u64 i = (m_covered > m_head) ? m_covered : m_head; i != m_far; ++i)
+        {
+            Flight& f = m_flight[i % kFlight];
+            if (!f.dropped && f.ack_ns == kNeverNs)
+            {
+                f.ack_dropped = full;
+                f.ack_ns = full ? kNeverNs : m_return->free_ns + m_one_way_ns;
+                f.frame = m_far; // the largest packet it acknowledges, plus one: never 0
+            }
+        }
+        m_covered = full ? m_covered : m_far;
     }
 
     // When an ACK that leaves the far end at `far_ns` arrives (set_return_queue).
@@ -307,7 +445,8 @@ private:
         else
         {
             m_link->free_ns = start + kBottleneckMss * kBottleneckSecond / m_link->rate;
-            f.ack_ns = returned_ns(m_link->free_ns + m_one_way_ns);
+            f.far_ns = m_link->free_ns + m_one_way_ns;
+            f.ack_ns = (m_return != nullptr) ? kNeverNs : returned_ns(f.far_ns);
             f.packet.received_ns = m_timestamps ? m_link->free_ns + m_one_way_ns + m_clock_offset_ns : kNeverNs;
             const u64 over = (m_link->ce_queue != 0U && queue > m_link->ce_queue) ? queue - m_link->ce_queue : 0U;
             f.ce = over != 0U && (m_link->ce_ramp == 0U || (m_seed >> 11U) % m_link->ce_ramp < over);
@@ -327,17 +466,33 @@ private:
             ctl->on_lost(f.packet, now);
             return;
         }
-        acked_bytes += f.packet.bytes;
+        // One ACK frame: this packet and the delivered ones after it that the same return-link ACK covers.
         delivery.on_ack_begin();
-        delivery.on_acked(f.packet.delivery, f.packet.bytes, f.packet.sent_ns, f.packet.number, now,
-                          f.packet.received_ns);
-        ctl->on_acked(f.packet, now);
+        u64 packets = 0U;
+        u64 ce = 0U;
+        for (;;)
+        {
+            acked_bytes += f.packet.bytes;
+            delivery.on_acked(f.packet.delivery, f.packet.bytes, f.packet.sent_ns, f.packet.number, now,
+                              f.packet.received_ns);
+            ctl->on_acked(f.packet, now);
+            ++packets;
+            ce += f.ce ? 1U : 0U;
+            const Flight& next = m_flight[m_head % kFlight];
+            if (f.frame == 0U || m_head == m_tail || next.dropped || next.frame != f.frame)
+            {
+                break;
+            }
+            f = next;
+            ++m_head;
+            in_flight -= f.packet.bytes;
+        }
         rtt.sample(now - f.packet.sent_ns, 0U, true, 0U, now);
         delivery.on_ack_end(rtt.min_ns);
         if (m_link->ce_queue != 0U)
         {
-            marked += f.ce ? 1U : 0U;
-            ctl->on_ecn(1U, f.ce ? 1U : 0U, f.packet.sent_ns, now);
+            marked += ce;
+            ctl->on_ecn(packets, ce, f.packet.sent_ns, now);
         }
         ctl->on_ack_end(rtt, true, in_flight, now);
     }
@@ -357,9 +512,17 @@ private:
     u64 m_return_period_ns = 0U;
     u64 m_return_rise_ns = 0U;
     u64 m_return_peak_ns = 0U;
+    Link* m_return = nullptr;
+    u64 m_ack_bytes = 0U;
+    Flow* m_echo = nullptr;
+    u64 m_ack_every = 1U;
+    u64 m_ack_delay_ns = 0U;
+    u64 m_ack_due_ns = kNeverNs; // when the far end acknowledges the packets waiting for an ACK
+    u64 m_unacked = 0U;          // packets that reached the far end since its last ACK
+    u64 m_far = 0U;     // the first packet that may not have reached the far end
+    u64 m_covered = 0U; // the first packet that no ACK on the return link has covered
+    Event m_event = Event::Send;
     u64 m_seed = 0x853C49E6748FEA9BU;
-    u64 m_ack_ns = kNeverNs;
-    u64 m_send_ns = kNeverNs;
     u64 m_number = 0U;
     u64 m_head = 0U;
     u64 m_tail = 0U;
