@@ -494,8 +494,7 @@ TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()
     poller.close(2U, true);
 }
 
-TEST_CASE("TcpPoller: the host keeps the ready set on Linux, and on Windows where it has socket notifications",
-          "[net][tcp][poller]")
+TEST_CASE("TcpPoller: the host keeps the ready set on Linux and Windows", "[net][tcp][poller]")
 {
     Listening net;
     TcpPoller poller(net.allocator, kSlots, &net.listener);
@@ -503,13 +502,12 @@ TEST_CASE("TcpPoller: the host keeps the ready set on Linux, and on Windows wher
 #if CRD_OS_LINUX
     CHECK(poller.queued());
 #elif CRD_OS_WINDOWS
-    // ProcessSocketNotifications came with build 20348; CRD_NET_STREAM_QUEUE=0 keeps the poll set (its CTest arm).
-    const HMODULE winsock = ::GetModuleHandleW(L"ws2_32.dll");
-    const bool host = winsock != nullptr && ::GetProcAddress(winsock, "ProcessSocketNotifications") != nullptr;
+    // Socket notifications from build 20348, AFD's poll before; CRD_NET_STREAM_QUEUE=0 keeps the poll set (its CTest
+    // arm).
     char value[4] = {};
     const bool off = crd::read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) == crd::EnvironmentRead::Set &&
                      std::strcmp(value, "0") == 0;
-    CHECK(poller.queued() == (host && !off));
+    CHECK(poller.queued() != off);
 #else
     CHECK_FALSE(poller.queued());
 #endif
@@ -599,6 +597,26 @@ TEST_CASE("TcpPoller: a closed slot is reused and only reports its new socket", 
     REQUIRE(again != nullptr);
     CHECK(wait_for(pair.poller, 1U, kStreamWritable) != 0U);
     CHECK(pair.poller.connected(1U) == SocketError::None);
+}
+
+TEST_CASE("TcpPoller: a slot closed while it waits takes a new socket at once and reports that one's bytes",
+          "[net][tcp][poller]")
+{
+    // On Windows before socket notifications, the closed socket's poll is still pending when the next one comes.
+    Accepted pair;
+    SocketError error = SocketError::None;
+    TcpSocket client = TcpSocket::connect(pair.net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(wait_for(pair.poller, kStreamListener, kStreamReadable) == kStreamReadable);
+    pair.poller.close(1U, false);
+    StreamSocket* const again = pair.poller.accept(1U, error);
+    REQUIRE(again != nullptr);
+    const u8 byte = 0x5AU;
+    REQUIRE(client.write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    CHECK((wait_long(pair.poller, 1U, kStreamReadable).ready & kStreamReadable) != 0U);
+    u8 read = 0U;
+    CHECK(again->read(Span<u8>(&read, 1U)).bytes == 1U);
+    CHECK(read == byte);
 }
 
 TEST_CASE("TcpPoller: a full report list starves nobody", "[net][tcp][poller]")

@@ -110,9 +110,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
-# Windows keeps a stream host's ready set in socket notifications on a completion port where the host has them; the
-# poll set the older hosts use runs every stream case again (CRD_NET_STREAM_QUEUE=0).
+# Windows keeps a stream host's ready set on a completion port: socket notifications where the host has them, AFD's
+# poll before build 20348. AFD's poll (CRD_NET_STREAM_QUEUE=afd) and the poll set a refused port falls back to
+# (CRD_NET_STREAM_QUEUE=0) run every stream case again.
 if(WIN32)
+    add_test(NAME crd-net-stream-afd-poll
+             COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]")
+    set_tests_properties(crd-net-stream-afd-poll PROPERTIES TIMEOUT 600 LABELS "net"
+                         ENVIRONMENT "CRD_NET_STREAM_QUEUE=afd")
     add_test(NAME crd-net-stream-poll-set
              COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]")
     set_tests_properties(crd-net-stream-poll-set PROPERTIES TIMEOUT 600 LABELS "net"

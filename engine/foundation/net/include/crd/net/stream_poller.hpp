@@ -10,8 +10,9 @@
 //   interest  a slot is reported for its interests only, but an error or the peer's end always is. A host asks for
 //             kStreamWritable only while a write is blocked, so an ordinary turn makes no system call to change it.
 //   memory    a TcpPoller's tables come from the injected allocator at construction; nothing is allocated after.
-//   cost      what is ready, not what is watched: epoll on Linux, socket notifications on a completion port on
-//             Windows build 20348 and later (queued()); elsewhere a dense poll set, O(live connections) per wait.
+//   cost      what is ready, not what is watched (queued()): epoll on Linux; on Windows a completion port, with
+//             socket notifications from build 20348 and AFD's poll before; elsewhere a dense poll set, O(live
+//             connections) per wait.
 //   time      a wait ends within the host timer's precision of its time: ppoll() on Linux, the port or the poll set's
 //             event beside the thread's high-resolution timer on Windows; macOS's poll() waits whole milliseconds.
 //   threads   one thread at a time.
@@ -86,8 +87,8 @@ public:
     // False when the slots are out of range (0 or over kStreamMaxSlots), the listener is closed, or the host or the
     // allocator refused.
     [[nodiscard]] bool ready() const noexcept { return m_sockets != nullptr; }
-    // Whether the host keeps the ready set (epoll; Windows' socket notifications where the host has them and
-    // CRD_NET_STREAM_QUEUE=0 does not keep the poll set), so a wait costs what is ready, not what is watched.
+    // Whether the host keeps the ready set (epoll; a completion port on Windows unless CRD_NET_STREAM_QUEUE=0 keeps
+    // the poll set, "afd" choosing AFD's poll where socket notifications are), so a wait costs what is ready.
     [[nodiscard]] bool queued() const noexcept;
 
     [[nodiscard]] StreamSocket* accept(u32 slot, SocketError& error) noexcept override;

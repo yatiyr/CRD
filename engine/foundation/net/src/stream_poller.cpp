@@ -14,6 +14,7 @@
 #include <crd/core/environment.hpp>
 
 #include <cstring>
+#include <winternl.h>
 #endif
 
 namespace crd::net
@@ -133,6 +134,11 @@ constexpr u32 kNoPlace = ~u32{0};
 // The network events that set the set's event: every change a poll entry can report.
 constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE;
 
+// A poll set's wait sleeps in WSAPoll() itself, one look over the set, until this long before its time, and on the
+// set's event beside the high-resolution timer after: a port's or WSAPoll()'s own wait takes whole milliseconds and
+// ends on the timer tick (15.625 ms unless a process raised the host's timer resolution).
+constexpr u64 kTickMarginNs = 16'000'000U;
+
 // Whether an entry is ready now: WSAPoll() without a wait, which refuses an empty set. A failed look finds nothing,
 // and the wait then ends at its time.
 [[nodiscard]] bool any_ready(PollEntry* entries, u32 count) noexcept
@@ -140,40 +146,52 @@ constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLO
     return count != 0U && ::WSAPoll(entries, count, 0) > 0;
 }
 
-// ---- Socket notifications on a completion port (Windows build 20348 and later) ----
+// Where a stream host keeps its ready set (CRD_NET_STREAM_QUEUE): the best the host has (unset), the poll set ("0"), or
+// AFD's poll even where the host has socket notifications ("afd"); each forced choice is a CTest arm and an operator's
+// way back to it.
+enum class StreamQueue : u8
+{
+    Best,
+    PollSet,
+    Afd,
+};
 
-using NotifyFunction = DWORD(WSAAPI*)(HANDLE, UINT32, SOCK_NOTIFY_REGISTRATION*, UINT32, ULONG, OVERLAPPED_ENTRY*,
-                                      UINT32*);
+[[nodiscard]] StreamQueue stream_queue() noexcept
+{
+    char value[4] = {};
+    if (read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) != EnvironmentRead::Set)
+    {
+        return StreamQueue::Best;
+    }
+    if (std::strcmp(value, "0") == 0)
+    {
+        return StreamQueue::PollSet;
+    }
+    return (std::strcmp(value, "afd") == 0) ? StreamQueue::Afd : StreamQueue::Best;
+}
 
-static_assert(sizeof(ULONG_PTR) >= sizeof(u64), "a completion key carries a token and its generation");
+// Adds `ready` to `token`'s report among the `filled` in `out`, one report a token; the reports then filled.
+[[nodiscard]] usize add_report(cont::Span<StreamReady> out, usize filled, u32 token, u8 ready) noexcept
+{
+    usize place = 0U;
+    while (place < filled && out[place].token != token)
+    {
+        ++place;
+    }
+    if (place == filled)
+    {
+        out[filled++] = StreamReady{token, 0U};
+    }
+    out[place].ready = static_cast<u8>(out[place].ready | ready);
+    return filled;
+}
 
-// The notifications one take moves into a wait's reports.
+// ---- The ready set on a completion port ----
+
+// The completions one take moves into a wait's reports.
 constexpr ULONG kNotifyBatch = 64U;
-// A port's own wait takes whole milliseconds and ends on the timer tick (15.625 ms unless a process raised the host's
-// timer resolution): a wait sleeps there until this long before its time, and on the high-resolution timer after.
-constexpr u64 kTickMarginNs = 16'000'000U;
 // The packet a new port is checked with, taken back before any socket registers.
 constexpr ULONG_PTR kProbeKey = ~ULONG_PTR{0};
-
-// ProcessSocketNotifications, resolved at run time so crd-net loads on hosts before build 20348; null there, and
-// where CRD_NET_STREAM_QUEUE=0 keeps the poll set (its CTest arm and an operator's way back to it).
-[[nodiscard]] NotifyFunction notify_function() noexcept
-{
-    static const NotifyFunction kResolved = []() noexcept -> NotifyFunction
-    {
-        const HMODULE winsock = ::GetModuleHandleW(L"ws2_32.dll");
-        if (winsock == nullptr)
-        {
-            return nullptr;
-        }
-        // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
-        return reinterpret_cast<NotifyFunction>(::GetProcAddress(winsock, "ProcessSocketNotifications"));
-    }();
-    char value[4] = {};
-    const bool off = read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) == EnvironmentRead::Set &&
-                     std::strcmp(value, "0") == 0;
-    return off ? nullptr : kResolved;
-}
 
 // Whether a wait on `port` ends once a completion is queued, and takes none. Windows documents neither, and the
 // high-resolution timer joins a port's wait only so: a port that fails is closed and the poll set used.
@@ -190,6 +208,46 @@ constexpr ULONG_PTR kProbeKey = ~ULONG_PTR{0};
     const bool back = ::GetQueuedCompletionStatusEx(port, &entry, 1U, &taken, 0U, FALSE) != FALSE && taken == 1U &&
                       entry.lpCompletionKey == kProbeKey;
     return signalled && back;
+}
+
+// Takes what `port` holds until `done` says, from what each take holds, that nothing more is owed; bounded at a second,
+// however busy the port is (a ready socket's notification is queued again at every take).
+template <typename Done> void drain(HANDLE port, Done done) noexcept
+{
+    const i64 began = time::TickClock::now_ns();
+    for (bool finished = false; !finished && time::TickClock::now_ns() - began < 1'000'000'000;)
+    {
+        OVERLAPPED_ENTRY completions[kNotifyBatch];
+        ULONG taken = 0U;
+        if (::GetQueuedCompletionStatusEx(port, completions, kNotifyBatch, &taken, 1000U, FALSE) == FALSE)
+        {
+            return; // never posted: nothing more can come
+        }
+        finished = done(completions, taken);
+    }
+}
+
+// ---- Socket notifications (Windows build 20348 and later) ----
+
+using NotifyFunction = DWORD(WSAAPI*)(HANDLE, UINT32, SOCK_NOTIFY_REGISTRATION*, UINT32, ULONG, OVERLAPPED_ENTRY*,
+                                      UINT32*);
+
+static_assert(sizeof(ULONG_PTR) >= sizeof(u64), "a completion key carries a token and its generation");
+
+// ProcessSocketNotifications, resolved at run time so crd-net loads on hosts before build 20348; null there.
+[[nodiscard]] NotifyFunction notify_function() noexcept
+{
+    static const NotifyFunction kResolved = []() noexcept -> NotifyFunction
+    {
+        const HMODULE winsock = ::GetModuleHandleW(L"ws2_32.dll");
+        if (winsock == nullptr)
+        {
+            return nullptr;
+        }
+        // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
+        return reinterpret_cast<NotifyFunction>(::GetProcAddress(winsock, "ProcessSocketNotifications"));
+    }();
+    return kResolved;
 }
 
 [[nodiscard]] UINT16 notify_events(u8 interests) noexcept
@@ -221,86 +279,141 @@ constexpr ULONG_PTR kProbeKey = ~ULONG_PTR{0};
            change.registrationResult == ERROR_SUCCESS;
 }
 
-// Takes what `port` holds into `out`, waiting up to `timeout_ns` for it: each live registration's events within its
-// token's `interests` (by token, the listener's after the `slots`), one report a token. A take that reports nothing (a
-// notification queued before its socket closed or paused, or a removal) waits again for the time left.
-[[nodiscard]] usize take_notified(HANDLE port, const u32* generations, const u8* interests, u32 slots,
-                                  cont::Span<StreamReady> out, u64 timeout_ns) noexcept
+// ---- AFD's poll (hosts before build 20348) ----
+// The request WSAPoll() itself makes of the socket driver, made one socket at a time as libuv, mio and wepoll make
+// it: a poll pending on the set's own \Device\Afd handle completes on the port once its socket is ready. It is one-shot
+// and is made again at the next wait, after the host took what was reported, so readiness stays level-triggered and a
+// wait costs what is ready. Windows documents neither the device nor the request: any refusal keeps the poll set.
+
+// IOCTL_AFD_POLL (FSCTL_AFD_BASE 0x12, function 9, METHOD_BUFFERED) and the events it takes and reports.
+constexpr ULONG kAfdPoll = 0x00012024U;
+constexpr ULONG kAfdReceive = 0x0001U;
+constexpr ULONG kAfdSend = 0x0004U;
+constexpr ULONG kAfdDisconnect = 0x0008U;
+constexpr ULONG kAfdAbort = 0x0010U;
+constexpr ULONG kAfdAccept = 0x0080U;
+constexpr ULONG kAfdConnectFail = 0x0100U;
+// What is reported whatever the interests, as poll() reports a hang-up or an error.
+constexpr ULONG kAfdFailed = kAfdDisconnect | kAfdAbort | kAfdConnectFail;
+
+struct AfdPollHandle
 {
-    const ULONG room = (out.size() < kNotifyBatch) ? static_cast<ULONG>(out.size()) : kNotifyBatch;
-    if (room == 0U)
+    HANDLE handle;
+    ULONG events;
+    LONG status;
+};
+
+struct AfdPollInfo
+{
+    LARGE_INTEGER timeout;
+    ULONG count;
+    BOOLEAN exclusive;
+    AfdPollHandle handles[1];
+};
+
+static_assert(sizeof(AfdPollHandle) == sizeof(HANDLE) + 8U && sizeof(AfdPollInfo) == 32U, "AFD's poll layout");
+
+using NtCreateFileFunction = LONG(NTAPI*)(HANDLE*, ACCESS_MASK, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, LARGE_INTEGER*,
+                                          ULONG, ULONG, ULONG, ULONG, void*, ULONG);
+using NtDeviceIoControlFileFunction = LONG(NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, IO_STATUS_BLOCK*, ULONG,
+                                                   void*, ULONG, void*, ULONG);
+
+struct AfdCalls
+{
+    NtCreateFileFunction create = nullptr;
+    NtDeviceIoControlFileFunction control = nullptr;
+};
+
+// ntdll's two calls AFD's poll needs, resolved once; null where the host lacks one.
+[[nodiscard]] const AfdCalls& afd_calls() noexcept
+{
+    static const AfdCalls kResolved = []() noexcept
     {
-        return 0U;
-    }
-    const i64 began = time::TickClock::now_ns();
-    DWORD wait_ms = 0U; // the first take never waits
-    for (;;)
-    {
-        OVERLAPPED_ENTRY entries[kNotifyBatch];
-        ULONG taken = 0U;
-        if (::GetQueuedCompletionStatusEx(port, entries, room, &taken, wait_ms, FALSE) == FALSE)
+        AfdCalls calls;
+        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (ntdll != nullptr)
         {
-            taken = 0U; // the time passed, or a failed take, which finds nothing
+            // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
+            calls.create = reinterpret_cast<NtCreateFileFunction>(::GetProcAddress(ntdll, "NtCreateFile"));
+            // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
+            calls.control =
+                reinterpret_cast<NtDeviceIoControlFileFunction>(::GetProcAddress(ntdll, "NtDeviceIoControlFile"));
         }
-        usize filled = 0U;
-        for (ULONG at = 0U; at < taken; ++at)
-        {
-            const u64 key = entries[at].lpCompletionKey;
-            const u32 token = static_cast<u32>(key);
-            if (token != kStreamListener && token >= slots)
-            {
-                continue;
-            }
-            const u32 index = (token == kStreamListener) ? slots : token;
-            const u32 events = SocketNotificationRetrieveEvents(&entries[at]);
-            const u8 wanted = interests[index];
-            if (generations[index] != static_cast<u32>(key >> 32U) || (events & SOCK_NOTIFY_EVENT_REMOVE) != 0U)
-            {
-                continue;
-            }
-            const bool failed = (events & (SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_ERR)) != 0U;
-            const u8 ready = failed
-                                 ? wanted
-                                 : static_cast<u8>(((((events & SOCK_NOTIFY_EVENT_IN) != 0U) ? kStreamReadable : 0U) |
-                                                    (((events & SOCK_NOTIFY_EVENT_OUT) != 0U) ? kStreamWritable : 0U)) &
-                                                   wanted);
-            if (ready == 0U)
-            {
-                continue;
-            }
-            usize place = 0U;
-            while (place < filled && out[place].token != token)
-            {
-                ++place;
-            }
-            if (place == filled)
-            {
-                out[filled++] = StreamReady{token, 0U};
-            }
-            out[place].ready = static_cast<u8>(out[place].ready | ready);
-        }
-        if (filled != 0U)
-        {
-            return filled;
-        }
-        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
-        if (spent >= timeout_ns)
-        {
-            return 0U;
-        }
-        const u64 left = timeout_ns - spent;
-        if (left > kTickMarginNs)
-        {
-            wait_ms = static_cast<DWORD>(wait_milliseconds(left - kTickMarginNs));
-            continue;
-        }
-        wait_ms = 0U;
-        if (!wait_events(&port, 1U, left))
-        {
-            return 0U;
-        }
-    }
+        return calls;
+    }();
+    return kResolved;
 }
+
+// A \Device\Afd handle whose polls complete on `port`; null where the host refused.
+[[nodiscard]] HANDLE open_afd(HANDLE port) noexcept
+{
+    const AfdCalls& calls = afd_calls();
+    if (calls.create == nullptr || calls.control == nullptr)
+    {
+        return nullptr;
+    }
+    wchar_t name[] = L"\\Device\\Afd\\Cerid";
+    UNICODE_STRING path{};
+    path.Length = static_cast<USHORT>(sizeof(name) - sizeof(wchar_t));
+    path.MaximumLength = static_cast<USHORT>(sizeof(name));
+    path.Buffer = name;
+    OBJECT_ATTRIBUTES attributes{};
+    attributes.Length = sizeof(attributes);
+    attributes.ObjectName = &path;
+    IO_STATUS_BLOCK opened{};
+    HANDLE afd = nullptr;
+    if (calls.create(&afd, SYNCHRONIZE, &attributes, &opened, nullptr, 0U, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                     FILE_OPEN, 0U, nullptr, 0U) < 0)
+    {
+        return nullptr;
+    }
+    if (::CreateIoCompletionPort(afd, port, 0U, 0U) == nullptr ||
+        ::SetFileCompletionNotificationModes(afd, FILE_SKIP_SET_EVENT_ON_HANDLE) == FALSE)
+    {
+        ::CloseHandle(afd);
+        return nullptr;
+    }
+    return afd;
+}
+
+// The base provider's socket under `handle`, which AFD's poll names (a layered provider may answer only the second
+// request); null where neither names one.
+[[nodiscard]] HANDLE base_socket(u64 handle) noexcept
+{
+    constexpr DWORD requests[] = {SIO_BASE_HANDLE, SIO_BSP_HANDLE_POLL};
+    for (const DWORD request : requests)
+    {
+        SOCKET base = INVALID_SOCKET;
+        DWORD bytes = 0U;
+        if (::WSAIoctl(native(handle), request, nullptr, 0U, &base, sizeof(base), &bytes, nullptr, nullptr) == 0 &&
+            base != INVALID_SOCKET)
+        {
+            // A socket is a kernel handle.
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return reinterpret_cast<HANDLE>(base);
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] ULONG afd_events(u8 interests) noexcept
+{
+    return (((interests & kStreamReadable) != 0U) ? (kAfdReceive | kAfdAccept) : 0U) |
+           (((interests & kStreamWritable) != 0U) ? kAfdSend : 0U) | kAfdFailed;
+}
+
+// One token's poll: at most one is pending, and its block and reply stay ours until the port hands its completion back
+// (the driver writes them before it queues the completion).
+struct AfdPoll
+{
+    OVERLAPPED overlapped{}; // the pending poll's status block and its completion's context: first, so it names this
+    AfdPollInfo info{};      // the request, and the reply
+    HANDLE base = nullptr;   // the socket the next poll names
+    u32 generation = 0U;     // its token's generation when it was made
+    u8 armed = 0U;           // the interests it was made for
+    bool pending = false;
+    bool listed = false; // made at the next wait
+};
 #endif
 } // namespace
 
@@ -313,45 +426,300 @@ struct TcpPoller::Native
     u32 count = 0U;
     u32 rotation = 0U; // where the next report starts, so a full `out` starves nobody
 #if CRD_OS_WINDOWS
-    // Set by every watched socket's network events (WSAEventSelect), so a wait sleeps on it beside the thread's
-    // high-resolution timer instead of in WSAPoll(), which waits whole milliseconds and ends on the timer tick.
+    // Set by every watched socket's network events (WSAEventSelect), so the end of a wait sleeps on it beside the
+    // thread's high-resolution timer instead of in WSAPoll().
     WSAEVENT event = WSA_INVALID_EVENT;
-    // Where the host has socket notifications, the set is a completion port instead and the poll set is not made:
-    // each watched socket's registration (level-triggered, persistent) queues it while it is ready, again after each
-    // take, so a wait costs what is ready, not what is watched.
+    // Where the host lets it, the set is a completion port instead and the poll set is not made: a wait costs what is
+    // ready, not what is watched. With socket notifications each watched socket's registration (level-triggered,
+    // persistent) queues it while it is ready, again after each take; before them, each has AFD's poll.
     HANDLE port = nullptr;
     NotifyFunction notify = nullptr;
-    // Per token, the generation its completion key names: a close moves it on, so what was queued for a closed
-    // socket reports nothing for the one that takes its slot.
+    // Per token, the generation its completions name: a close moves it on, so what was queued for a closed socket
+    // reports nothing for the one that takes its slot.
     u32* generations = nullptr;
+    // AFD's poll: the set's \Device\Afd handle, each token's poll, the tokens whose poll is made at the next wait, and
+    // how many are pending (each taken back before the polls are freed).
+    HANDLE afd = nullptr;
+    AfdPoll* polls = nullptr;
+    u32* arms = nullptr;
+    u32 arm_count = 0U;
+    u32 pending = 0U;
+
+    [[nodiscard]] bool open_port() noexcept;
+    void close_port(u64 listener, u32 slots) noexcept;
+    [[nodiscard]] bool arm(u32 index, u8 interests) noexcept;
+    void list(u32 index) noexcept;
+    void arm_listed(u8* interests) noexcept;
+    [[nodiscard]] usize take(u8* interests, u32 slots, cont::Span<StreamReady> out, u64 timeout_ns) noexcept;
+    [[nodiscard]] usize report_notified(OVERLAPPED_ENTRY* completions, ULONG taken, const u8* interests, u32 slots,
+                                        cont::Span<StreamReady> out) const noexcept;
+    [[nodiscard]] usize report_polled(OVERLAPPED_ENTRY* completions, ULONG taken, const u8* interests, u32 slots,
+                                      cont::Span<StreamReady> out) noexcept;
 #endif
 };
+
+#if CRD_OS_WINDOWS
+// Opens the port, with socket notifications or AFD's poll as CRD_NET_STREAM_QUEUE and the host allow; false keeps the
+// poll set.
+bool TcpPoller::Native::open_port() noexcept
+{
+    const StreamQueue choice = stream_queue();
+    notify = (choice == StreamQueue::Best) ? notify_function() : nullptr;
+    if (choice == StreamQueue::PollSet)
+    {
+        return false;
+    }
+    port = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0U, 1U);
+    if (port != nullptr && port_waitable(port))
+    {
+        if (notify != nullptr)
+        {
+            return true;
+        }
+        afd = open_afd(port);
+        if (afd != nullptr)
+        {
+            return true;
+        }
+    }
+    if (port != nullptr)
+    {
+        ::CloseHandle(port);
+        port = nullptr;
+    }
+    notify = nullptr;
+    return false;
+}
+
+void TcpPoller::Native::close_port(u64 listener, u32 slots) noexcept
+{
+    if (notify != nullptr && listener != 0U && generations != nullptr)
+    {
+        // The borrowed listener outlives the port: its registration goes, and the port closes once the removal is
+        // taken (a socket registers with one port at a time). Its sockets close with the poller.
+        const ULONG_PTR key = key_of(kStreamListener, generations[slots]);
+        if (notify_change(notify, port, listener, key, 0U, SOCK_NOTIFY_OP_REMOVE))
+        {
+            drain(port,
+                  [key](OVERLAPPED_ENTRY* completions, ULONG taken) noexcept
+                  {
+                      bool removed = false;
+                      for (ULONG at = 0U; at < taken; ++at)
+                      {
+                          removed =
+                              removed ||
+                              (completions[at].lpCompletionKey == key &&
+                               (SocketNotificationRetrieveEvents(&completions[at]) & SOCK_NOTIFY_EVENT_REMOVE) != 0U);
+                      }
+                      return removed;
+                  });
+        }
+    }
+    if (afd != nullptr)
+    {
+        // The driver writes a poll's reply until its completion is queued: every pending poll is cancelled and taken
+        // back before the polls are freed. A poll names its socket, never registers it, so the listener keeps nothing.
+        if (pending != 0U)
+        {
+            static_cast<void>(::CancelIoEx(afd, nullptr));
+            drain(port,
+                  [this](OVERLAPPED_ENTRY* completions, ULONG taken) noexcept
+                  {
+                      for (ULONG at = 0U; at < taken; ++at)
+                      {
+                          if (completions[at].lpOverlapped != nullptr)
+                          {
+                              reinterpret_cast<AfdPoll*>(completions[at].lpOverlapped)->pending = false;
+                              --pending;
+                          }
+                      }
+                      return pending == 0U;
+                  });
+        }
+        ::CloseHandle(afd);
+    }
+    ::CloseHandle(port);
+}
+
+// Makes the poll of token `index` for `interests`; false when the host refused it.
+bool TcpPoller::Native::arm(u32 index, u8 interests) noexcept
+{
+    AfdPoll& poll = polls[index];
+    poll.info = AfdPollInfo{};
+    poll.info.timeout.QuadPart = LLONG_MAX;
+    poll.info.count = 1U;
+    poll.info.handles[0].handle = poll.base;
+    poll.info.handles[0].events = afd_events(interests);
+    poll.overlapped = OVERLAPPED{};
+    // The overlapped's first two members are the status block the driver completes.
+    const LONG status = afd_calls().control(afd, nullptr, nullptr, &poll.overlapped,
+                                            reinterpret_cast<IO_STATUS_BLOCK*>(&poll.overlapped), kAfdPoll, &poll.info,
+                                            sizeof(poll.info), &poll.info, sizeof(poll.info));
+    if (status < 0)
+    {
+        return false; // refused at once: nothing is queued
+    }
+    poll.pending = true;
+    poll.armed = interests;
+    poll.generation = generations[index];
+    ++pending;
+    return true;
+}
+
+void TcpPoller::Native::list(u32 index) noexcept
+{
+    if (!polls[index].listed)
+    {
+        polls[index].listed = true;
+        arms[arm_count++] = index;
+    }
+}
+
+// Makes the listed polls. One still pending is listed again once its completion is taken; a paused token makes none;
+// a token whose poll the host refuses is left unreported, as its interests then say, and a later interest() tries
+// again.
+void TcpPoller::Native::arm_listed(u8* interests) noexcept
+{
+    for (u32 at = 0U; at < arm_count; ++at)
+    {
+        const u32 index = arms[at];
+        polls[index].listed = false;
+        if (!polls[index].pending && interests[index] != 0U && !arm(index, interests[index]))
+        {
+            interests[index] = 0U;
+        }
+    }
+    arm_count = 0U;
+}
+
+// Takes what the port holds into `out`, waiting up to `timeout_ns` for it: each live token's events within its
+// `interests` (by token, the listener's after the `slots`), one report a token. A take that reports nothing (a
+// notification queued before its socket closed or paused, a removal, a cancelled poll) waits again for the time left:
+// in the port's own wait until a timer tick before its time, then on the port beside the high-resolution timer.
+usize TcpPoller::Native::take(u8* interests, u32 slots, cont::Span<StreamReady> out, u64 timeout_ns) noexcept
+{
+    const ULONG room = (out.size() < kNotifyBatch) ? static_cast<ULONG>(out.size()) : kNotifyBatch;
+    if (room == 0U)
+    {
+        return 0U;
+    }
+    const i64 began = time::TickClock::now_ns();
+    DWORD wait_ms = 0U; // the first take never waits
+    u64 fine_ns = 0U;   // the time left a take waits for on the port and the timer first
+    for (;;)
+    {
+        arm_listed(interests); // before any sleep: what the last take or the host's turn listed
+        if (fine_ns != 0U && !wait_events(&port, 1U, fine_ns))
+        {
+            return 0U;
+        }
+        OVERLAPPED_ENTRY completions[kNotifyBatch];
+        ULONG taken = 0U;
+        if (::GetQueuedCompletionStatusEx(port, completions, room, &taken, wait_ms, FALSE) == FALSE)
+        {
+            taken = 0U; // the time passed, or a failed take, which finds nothing
+        }
+        const usize filled = (afd != nullptr) ? report_polled(completions, taken, interests, slots, out)
+                                              : report_notified(completions, taken, interests, slots, out);
+        if (filled != 0U)
+        {
+            return filled;
+        }
+        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
+        if (spent >= timeout_ns)
+        {
+            return 0U;
+        }
+        const u64 left = timeout_ns - spent;
+        wait_ms = (left > kTickMarginNs) ? static_cast<DWORD>(wait_milliseconds(left - kTickMarginNs)) : 0U;
+        fine_ns = (left > kTickMarginNs) ? 0U : left;
+    }
+}
+
+usize TcpPoller::Native::report_notified(OVERLAPPED_ENTRY* completions, ULONG taken, const u8* interests, u32 slots,
+                                         cont::Span<StreamReady> out) const noexcept
+{
+    usize filled = 0U;
+    for (ULONG at = 0U; at < taken; ++at)
+    {
+        const u64 key = completions[at].lpCompletionKey;
+        const u32 token = static_cast<u32>(key);
+        if (token != kStreamListener && token >= slots)
+        {
+            continue;
+        }
+        const u32 index = (token == kStreamListener) ? slots : token;
+        const u32 events = SocketNotificationRetrieveEvents(&completions[at]);
+        if (generations[index] != static_cast<u32>(key >> 32U) || (events & SOCK_NOTIFY_EVENT_REMOVE) != 0U)
+        {
+            continue;
+        }
+        const u8 wanted = interests[index];
+        const bool failed = (events & (SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_ERR)) != 0U;
+        const u8 ready = failed ? wanted
+                                : static_cast<u8>(((((events & SOCK_NOTIFY_EVENT_IN) != 0U) ? kStreamReadable : 0U) |
+                                                   (((events & SOCK_NOTIFY_EVENT_OUT) != 0U) ? kStreamWritable : 0U)) &
+                                                  wanted);
+        if (ready != 0U)
+        {
+            filled = add_report(out, filled, token, ready);
+        }
+    }
+    return filled;
+}
+
+usize TcpPoller::Native::report_polled(OVERLAPPED_ENTRY* completions, ULONG taken, const u8* interests, u32 slots,
+                                       cont::Span<StreamReady> out) noexcept
+{
+    usize filled = 0U;
+    for (ULONG at = 0U; at < taken; ++at)
+    {
+        // Only this set's polls complete on the port (the probe was taken back before any was made), each naming its
+        // own: the overlapped is an AfdPoll's first member.
+        AfdPoll& poll = *reinterpret_cast<AfdPoll*>(completions[at].lpOverlapped);
+        const u32 index = static_cast<u32>(&poll - polls);
+        poll.pending = false;
+        --pending;
+        const u8 wanted = interests[index];
+        if (wanted != 0U)
+        {
+            list(index); // again at the next wait, after the host took what this reports
+        }
+        if (poll.generation != generations[index] || static_cast<LONG>(poll.overlapped.Internal) != 0 ||
+            poll.info.count == 0U)
+        {
+            continue; // a closed socket's, a cancelled one, or one that ended with nothing
+        }
+        const ULONG events = poll.info.handles[0].events;
+        const u8 ready = ((events & kAfdFailed) != 0U)
+                             ? wanted
+                             : static_cast<u8>(((((events & (kAfdReceive | kAfdAccept)) != 0U) ? kStreamReadable : 0U) |
+                                                (((events & kAfdSend) != 0U) ? kStreamWritable : 0U)) &
+                                               wanted);
+        if (ready != 0U)
+        {
+            filled = add_report(out, filled, (index == slots) ? kStreamListener : index, ready);
+        }
+    }
+    return filled;
+}
+#endif
 
 bool TcpPoller::open_set() noexcept
 {
     Native& set = *m_native;
     const usize tokens = usize{m_slots} + 1U;
 #if CRD_OS_WINDOWS
-    set.notify = notify_function();
-    if (set.notify != nullptr)
+    if (set.open_port())
     {
-        set.port = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0U, 1U);
-        if (set.port != nullptr && port_waitable(set.port))
+        set.generations = memory::try_construct_array<u32>(m_allocator, tokens);
+        if (set.afd == nullptr)
         {
-            set.generations = memory::try_construct_array<u32>(m_allocator, tokens);
-            if (set.generations != nullptr)
-            {
-                return true;
-            }
-            ::CloseHandle(set.port);
-            set.port = nullptr;
-            return false;
+            return set.generations != nullptr;
         }
-        if (set.port != nullptr)
-        {
-            ::CloseHandle(set.port);
-            set.port = nullptr;
-        }
+        set.polls = memory::try_construct_array<AfdPoll>(m_allocator, tokens);
+        set.arms = memory::try_construct_array<u32>(m_allocator, tokens);
+        return set.generations != nullptr && set.polls != nullptr && set.arms != nullptr;
     }
 #endif
     set.entries = memory::try_construct_array<PollEntry>(m_allocator, tokens);
@@ -375,51 +743,26 @@ bool TcpPoller::open_set() noexcept
 
 void TcpPoller::close_set() noexcept
 {
+    const usize tokens = usize{m_slots} + 1U;
 #if CRD_OS_WINDOWS
+    const bool borrowed = m_listener != nullptr && m_listener->is_open();
     if (m_native->port != nullptr)
     {
-        // The borrowed listener outlives the port: its registration goes, and the port closes once the removal is
-        // taken (a socket registers with one port at a time). Its sockets close with the poller.
-        if (m_listener != nullptr && m_listener->is_open())
-        {
-            const ULONG_PTR key = key_of(kStreamListener, m_native->generations[m_slots]);
-            if (notify_change(m_native->notify, m_native->port, m_listener->m_handle, key, 0U, SOCK_NOTIFY_OP_REMOVE))
-            {
-                // Bounded: a ready socket's notification is queued again at every take, so the drain ends on the
-                // removal or after a second however busy the port is.
-                const i64 began = time::TickClock::now_ns();
-                for (bool removed = false; !removed && time::TickClock::now_ns() - began < 1'000'000'000;)
-                {
-                    OVERLAPPED_ENTRY entries[kNotifyBatch];
-                    ULONG taken = 0U;
-                    if (::GetQueuedCompletionStatusEx(m_native->port, entries, kNotifyBatch, &taken, 1000U, FALSE) ==
-                        FALSE)
-                    {
-                        break; // never posted: nothing more can come
-                    }
-                    for (ULONG at = 0U; at < taken; ++at)
-                    {
-                        removed = removed ||
-                                  (entries[at].lpCompletionKey == key &&
-                                   (SocketNotificationRetrieveEvents(&entries[at]) & SOCK_NOTIFY_EVENT_REMOVE) != 0U);
-                    }
-                }
-            }
-        }
-        ::CloseHandle(m_native->port);
+        m_native->close_port(borrowed ? m_listener->m_handle : 0U, m_slots);
     }
-    memory::destroy_array(m_allocator, m_native->generations, usize{m_slots} + 1U);
+    memory::destroy_array(m_allocator, m_native->generations, tokens);
+    memory::destroy_array(m_allocator, m_native->polls, tokens);
+    memory::destroy_array(m_allocator, m_native->arms, tokens);
     if (m_native->event != WSA_INVALID_EVENT)
     {
         // The borrowed listener outlives the set: it leaves the event (its sockets close with the poller).
-        if (m_listener != nullptr && m_listener->is_open())
+        if (borrowed)
         {
             static_cast<void>(::WSAEventSelect(native(m_listener->m_handle), nullptr, 0));
         }
         ::WSACloseEvent(m_native->event);
     }
 #endif
-    const usize tokens = usize{m_slots} + 1U;
     memory::destroy_array(m_allocator, m_native->entries, tokens);
     memory::destroy_array(m_allocator, m_native->tokens, tokens);
     memory::destroy_array(m_allocator, m_native->places, tokens);
@@ -430,6 +773,20 @@ bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
     Native& set = *m_native;
 #if CRD_OS_WINDOWS
     const u32 index = (token == kStreamListener) ? m_slots : token;
+    if (set.afd != nullptr)
+    {
+        AfdPoll& poll = set.polls[index];
+        poll.base = base_socket(handle);
+        if (poll.base == nullptr)
+        {
+            return false;
+        }
+        if (poll.pending)
+        {
+            return true; // the closed socket's poll is taken at the next wait, and this one's is made then
+        }
+        return set.arm(index, interests);
+    }
     if (set.port != nullptr)
     {
         return notify_change(set.notify, set.port, handle, key_of(token, set.generations[index]),
@@ -457,6 +814,10 @@ void TcpPoller::forget(u32 token) noexcept
     if (set.port != nullptr)
     {
         ++set.generations[index]; // its socket closes next, which ends the registration
+        if (set.afd != nullptr && set.polls[index].pending)
+        {
+            static_cast<void>(::CancelIoEx(set.afd, &set.polls[index].overlapped));
+        }
         return;
     }
 #endif
@@ -487,6 +848,22 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
     const u64 handle = (token == kStreamListener) ? m_listener->m_handle : m_sockets[token].m_handle;
 #if CRD_OS_WINDOWS
     Native& set = *m_native;
+    if (set.afd != nullptr)
+    {
+        // A pending poll that asks for less is cancelled and made again once taken; a paused token's reports are
+        // dropped and its poll is not made again.
+        current = interests;
+        AfdPoll& poll = set.polls[index];
+        if (interests != 0U && (!poll.pending || (poll.armed & interests) != interests))
+        {
+            if (poll.pending)
+            {
+                static_cast<void>(::CancelIoEx(set.afd, &poll.overlapped));
+            }
+            set.list(index);
+        }
+        return;
+    }
     if (set.port != nullptr)
     {
         // The registration stays and pauses: its key stays the one it was made with. A failed change leaves the slot
@@ -521,30 +898,36 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
 #if CRD_OS_WINDOWS
     if (set.port != nullptr)
     {
-        return take_notified(set.port, set.generations, m_interests, m_slots, out, timeout_ns);
+        return set.take(m_interests, m_slots, out, timeout_ns);
     }
-    // A socket's network event sets the event once, and again only after the call that takes it (recv, send refused
-    // for room, accept), so the event says only that something may have changed: readiness is WSAPoll()'s look. The
-    // event is reset before a second look, so a change after that look sets it again; a wake that finds nothing (a
-    // paused socket's bytes, an event no interest asks for) waits again for the time left.
+    // Most of a long wait sleeps in WSAPoll() itself, one look over the set. Its last tick sleeps on the event: a
+    // socket's network event sets it once, and again only after the call that takes it (recv, send refused for room,
+    // accept), so it says only that something may have changed, and readiness is WSAPoll()'s look. The event is reset
+    // before the look, so a change after the look sets it again; a wake that finds nothing (a paused socket's bytes,
+    // an event no interest asks for) waits again for the time left.
     const i64 began = time::TickClock::now_ns();
     for (;;)
     {
-        if (any_ready(set.entries, set.count))
-        {
-            break;
-        }
         const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
-        if (spent >= timeout_ns)
+        const u64 left = (spent < timeout_ns) ? timeout_ns - spent : 0U;
+        if (left > kTickMarginNs && set.count != 0U)
         {
-            return 0U;
+            const int fired = ::WSAPoll(set.entries, set.count, wait_milliseconds(left - kTickMarginNs));
+            if (fired > 0)
+            {
+                break;
+            }
+            if (fired == 0)
+            {
+                continue;
+            }
         }
         static_cast<void>(::WSAResetEvent(set.event));
         if (any_ready(set.entries, set.count))
         {
             break;
         }
-        if (!wait_events(&set.event, 1U, timeout_ns - spent))
+        if (left == 0U || !wait_events(&set.event, 1U, left))
         {
             return 0U;
         }
