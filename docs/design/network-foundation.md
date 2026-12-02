@@ -566,8 +566,11 @@ it in order; `take` consumes the handshake's copy, so the sent bytes stay here u
   never marks bytes another copy had acknowledged; the room frees as the acknowledged prefix grows.
 - **Credit** (sections 4.1, 4.2 and 13.3). `QuicSendCredit` only rises and owes one DATA_BLOCKED or
   STREAM_DATA_BLOCKED per limit while data waits, again if that frame is lost. `QuicReceiveWindow` checks every end
-  against the limit, owes an update once half the window was read, when the peer reports itself blocked (only if the
-  limit can rise) or when the latest update was lost, and doubles the window up to its maximum when updates come
+  against the limit, owes an update once half the window was read, when the peer reports itself blocked at the latest
+  limit (only if it can rise; one blocked at an older limit sent that before the latest update arrived, which is on
+  its way or owed again by its loss: answering it doubled a window the path did not need, 2 to 4 MiB on a 312 KB path,
+  [2026-12-02](../sessions/2026-12-02-net-path-stream-window.md)) or when the latest update was lost, and doubles the
+  window up to its maximum when updates come
   within two smoothed RTTs (the auto-tuning of Chromium's QUIC flow controller), so the window follows the
   path's bandwidth-delay product without a configured guess; a stream's maximum is its buffer's capacity. An update
   owed only because the latest was lost goes again unchanged and tunes nothing (a loss says nothing of the reader).
