@@ -174,6 +174,7 @@ void QuicPathControl::build(u64 entropy) noexcept
     m_pacer = Pacer{};
     m_pace_timer_ns = kNeverNs;
     m_dry_flight = ~u64{0};
+    m_acked_ns = kNeverNs;
     m_held = false;
     m_dry_held = false;
     m_turn_half = false;
@@ -212,6 +213,7 @@ void QuicPathControl::reset(u64 now_ns) noexcept
     m_controller->reset(now_ns); // RFC 9002 section 6.3: congestion control starts over with recovery
     m_pacer = Pacer{};
     m_dry_flight = ~u64{0};
+    m_acked_ns = kNeverNs;
     m_held = false;
     m_dry_held = false;
     m_turn_half = false;
@@ -347,6 +349,14 @@ void QuicPathControl::on_sent(QuicSpace space, const QuicSentPacket& packet, boo
     {
         m_controller->on_sent(congestion_packet(space, packet), in_flight, now_ns);
         m_dry_flight = (in_flight > m_dry_flight) ? in_flight : m_dry_flight;
+        // A flight after idle (from nothing in flight, nothing acknowledged in the send quantum before it: the window
+        // controllers' cold flight) is a new one: what held the flight before says nothing of its data, as a
+        // handshake's says nothing of the first data's.
+        if (in_flight <= packet.bytes && (m_acked_ns == kNeverNs || now_ns - m_acked_ns >= kCongestionSendQuantumNs))
+        {
+            m_held = false;
+            m_dry_held = false;
+        }
         m_pacer.on_sent(packet.bytes, now_ns, m_controller->pacing_rate(rtt), burst(rtt));
     }
 }
@@ -374,6 +384,7 @@ void QuicPathControl::on_acked(QuicSpace space, const QuicSentPacket& packet, u6
         m_delivery.on_acked(packet.delivery, packet.bytes, packet.sent_ns, delivery_order(space, packet.number), now_ns,
                             received);
         m_controller->on_acked(congestion_packet(space, packet, received), now_ns);
+        m_acked_ns = now_ns;
     }
 }
 

@@ -481,6 +481,8 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         u64 min_rtt_ns = 0U; // and its minimum RTT
         u64 widest = 0U;     // the path's widest burst at a turn's end, from the first turn its bound held it on
         u64 controller = 0U; // the controller's widest burst there
+        u64 again = 0U;      // bytes a second over a second 16 MiB write after an idle (`Shape::again`)
+        u64 again_lost = 0U; // and the datagrams the path dropped in it
     };
     // `served`: the handshake runs at the turns too, not on exact timers first; `jitter`: each turn comes up to that
     // percent early or late (a fixed sequence).
@@ -492,6 +494,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         u64 delay_ns = kMs; // each way
         bool served = false;
         u64 jitter = 0U;
+        bool again = false; // then idles 8 turns and a send quantum at least, and writes 16 MiB more
     };
     const auto transfer = [](const Shape& shape)
     {
@@ -571,6 +574,24 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         out.reductions = state.reductions;
         out.drops = pair.net->dropped[0];
         out.rate = (bulk.read - half_read) * kNanosPerSecond / (at - half_at); // 32 MiB at most
+        if (shape.again)
+        {
+            const u64 idle_from = at;
+            for (usize turn = 0U; turn < 8U || at - idle_from < kCongestionSendQuantumNs; ++turn)
+            {
+                next();
+            }
+            const u64 again_at = at;
+            const u64 again_read = bulk.read;
+            bulk.total += 16U << 20U;
+            while (!bulk.step())
+            {
+                next();
+                REQUIRE(at - again_at < 60000U * kMs);
+            }
+            out.again = (bulk.read - again_read) * kNanosPerSecond / (at - again_at);
+            out.again_lost = pair.net->dropped[0] - out.drops;
+        }
         out.turn_ns = state.host_turn_ns;
         out.min_rtt_ns = pair.client.recovery().rtt().min_ns;
         return out;
@@ -612,17 +633,22 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // every 500 us over a 100 us path held each turn to the initial window, 23% of 1 Gbit/s, and one every 50 us over
     // 40 us to 25% of 10 Gbit/s. Until a flight ran dry after the window or the pacer held it, the bound is the
     // handshake's, which says nothing of the data's flight: the controller's burst goes, which fills the link (96%).
-    for (const Shape shape :
-         {Shape{500000U, kGigabit, 1U << 20U, 50000U}, Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U}})
+    // A flight after idle (a send quantum with nothing acknowledged) is a new one the same way: a second 16 MiB write
+    // after it met the bound the first one's tail left, half a flight of two bursts (28.5 MB/s at 500 us).
+    for (const Shape shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
+                              Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
     {
         const Transfer polled = transfer(shape);
         INFO("turn " << shape.turn_ns << ": " << polled.rate << " bytes a second, " << polled.reductions
-                     << " reductions, " << polled.drops << " drops");
+                     << " reductions, " << polled.drops << " drops; again " << polled.again << ", " << polled.again_lost
+                     << " drops");
         CHECK(polled.turn_ns == shape.turn_ns);
         CHECK(2U * polled.turn_ns >= polled.min_rtt_ns);
         CHECK(polled.rate * 10U >= shape.rate * 9U);
         CHECK(polled.reductions <= 8U);
         CHECK(polled.drops <= 1000U);
+        CHECK(polled.again * 10U >= shape.rate * 9U);
+        CHECK(polled.again_lost <= 1000U);
     }
     // Once one did (a fixed 64 KiB stream window that credit holds), a sub-millisecond turn keeps the bound: the
     // loopback board's fixed windows, whose ends wake on each other's datagrams, moved 505 MiB a wall second without it
