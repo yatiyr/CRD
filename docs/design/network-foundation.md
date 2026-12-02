@@ -569,7 +569,9 @@ it in order; `take` consumes the handshake's copy, so the sent bytes stay here u
   against the limit, owes an update once half the window was read, when the peer reports itself blocked at the latest
   limit (only if it can rise; one blocked at an older limit sent that before the latest update arrived, which is on
   its way or owed again by its loss: answering it doubled a window the path did not need, 2 to 4 MiB on a 312 KB path,
-  [2026-12-02](../sessions/2026-12-02-net-path-stream-window.md)) or when the latest update was lost, and doubles the
+  [2026-12-02](../sessions/2026-12-02-net-path-stream-window.md); at the window's maximum, which cannot double, it is
+  owed the read since, which keeps a fixed window at its rate:
+  [2026-12-02](../sessions/2026-12-02-net-path-fixed-window.md)) or when the latest update was lost, and doubles the
   window up to its maximum when updates come
   within two smoothed RTTs (the auto-tuning of Chromium's QUIC flow controller), so the window follows the
   path's bandwidth-delay product without a configured guess; a stream's maximum is its buffer's capacity. An update

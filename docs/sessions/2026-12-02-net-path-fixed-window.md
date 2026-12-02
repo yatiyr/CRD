@@ -25,10 +25,17 @@ fix: 46824516077 (b9108935) ended green; 46860208420 (9aa9eaba) has no failed jo
   under it, nothing), the stream-set case (both frame kinds at the maximum: MAX_STREAM_DATA 16684, MAX_DATA 24876)
   and crd-fuzz-net-quic-stream (owed after a stale block equals owed before, or the maximum with a raise).
 - crd-net-tests linux-gcc-debug: 1,238 cases, 1,776,252,963 assertions pass. libFuzzer (seed 20261203, scratch
-  directory): crd-fuzz-net-quic-stream 1,175,575 runs, -stream-set 564,453, clean.
+  directory): crd-fuzz-net-quic-stream 1,175,575 runs, -stream-set 564,453, clean. The committed corpus did not
+  reach the new clause (it replays clean on HEAD's rule): seed `window-stale-at-maximum` (seed-ddad22a6cf933a6c)
+  fails HEAD's rule on the oracle and passes the fix.
+- linux-gcc-public-checks: the six interop CTests pass (QUIC against ngtcp2, picoquic and msquic, HTTP/3 against
+  nghttp3 and quiche, `crd-net-quic-board-check`). LLVM 22 tidy (win-debug database) clean on the six changed engine
+  and test sources; the board source is outside that database.
 - Board, `--fixed-windows` (new: crd-net's windows stay at `--window`), 1 MiB, netem `delay 10ms`, 3 interleaved
-  rounds each: 48 MiB/s wall against 27 at HEAD; 49 against 49 for a build answering every block. MiB per CPU-second
-  460 against 473 and 445 against 460, with equal datagrams, ACKs and waits per MiB (the two-binary layout floor).
+  rounds each: 48 MiB/s wall against 27 at HEAD (27.7 against 41.3 datagrams a send message, 17 against 14 ACKs and
+  15 against 4 client waits per MiB: HEAD stalls on credit and bursts); 49 against 49 for a build answering every
+  block, with equal mechanics (32.4 against 33.1 datagrams a message, 19 ACKs and 18 client waits per MiB each), so
+  its 445 against 460 MiB per CPU-second is the two-binary layout floor (460 against 473 against HEAD).
 - Tuned loopback rows against HEAD: 1 MiB 618 against 627 MiB per CPU-second (1,049 against 1,028 wall); 64 KiB
   613 against 610 (1,010 against 1,088), repeated over 5 rounds 621 against 618 (1,119 against 1,029); mechanics
   equal per MiB. `--check` passes with and without `--fixed-windows`.
