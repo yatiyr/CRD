@@ -38,6 +38,7 @@ struct DeliveryStamp
     bool received = false;
     bool app_limited = false;
 };
+static_assert(sizeof(DeliveryStamp) == 48U); // every stored packet carries one
 
 // What one ACK frame tells of delivery (section 4.1.2.3's RS), from its most recently sent acknowledged packet.
 struct DeliverySample

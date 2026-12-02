@@ -11,8 +11,9 @@ linux-clang-fuzz). **CI first:** nothing to fix; 46754853982 (472bae66) still sh
 ## The fixture (bottleneck_fixture.hpp)
 
 `Flow::set_return_queue(first, period, rise, peak)`: the far end's upload queues ahead of its ACKs, rising to `peak`
-over `rise`, then draining, so every ACK that leaves during the drain arrives at once. A self-test checks that ACK
-times never fall, the round trip rises by the peak and one instant releases ACKs whose round trips span the fall.
+over `rise`, then draining, so every ACK that leaves during the drain arrives at once; it refuses a shape whose queue
+has not drained before the next builds (ACKs keep their order). A self-test checks that the round trip rises by the
+peak and one instant releases ACKs whose round trips span the fall.
 On HEAD, with the 2.5 MB/s, 30 ms, 150 KB relay row and a 35 ms peak, four shapes (rise/period 25/60, 50/100,
 100/700 and 300/1700 ms) read 3.08 to 3.41 MB/s, in Startup and in ProbeBW Up. Drops stay at 0.1 to 0.4%, so this
 fixture reproduces the over-reading but not the relay's 2% drop bursts. A one-shot rise does not over-read
@@ -22,9 +23,10 @@ fixture reproduces the over-reading but not the relay's 2% drop bursts. A one-sh
 
 - `DeliveryRateSampler`: a sample's interval is the longest of the send, ACK and receive intervals. The receive
   interval is used when the peer reports receive times for both ends and they are in order. The stamp holds 1,024 ns
-  ticks modulo 2^32 in its padding, so `DeliveryStamp` stays at 48 bytes and the `QuicSentPacket` static_assert
-  holds. An idle restart clears the receive time. `QuicPathControl` passes the receive time, but never a handover's.
-- Without receive times nothing changes. No interop peer negotiates them, so the interop rows run the old intervals.
+  ticks modulo 2^32 in its padding, so `DeliveryStamp` stays at 48 bytes (now a static_assert of its own). An idle
+  restart clears the receive time. `QuicPathControl` passes the receive time, but never a handover's.
+- Without receive times nothing changes, and `max_receive_timestamps_per_ack` defaults to 0 with no interop peer
+  setting it: the relay rows, their 1% exit condition and `kQuicBbrSentPackets` stand exactly where they were.
 
 ## Evidence
 
@@ -47,5 +49,7 @@ what an over-reading does, in BBR itself.
 
 ## Next
 
-1. BBR without receive times, on the same fixture with timestamps off: bound the over-reading's effect on Startup's
-   window and the ProbeBW Up queue, and keep the relay rows' utilisation. Then the interop rows.
+1. A failing oracle for the relay rows' actual failure with receive times off: the fixture reproducing Startup's
+   drop burst (or a window bound counting the bytes the return queue holds), before any BBR change.
+2. Whether Cerid peers negotiate receive timestamps by default under BBR, with their ACK overhead measured: that
+   makes this change live on the Cerid-to-Cerid rows.

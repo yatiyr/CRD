@@ -385,13 +385,12 @@ TEST_CASE("BBR: with the peer's receive times, a return path whose delay falls 3
     constexpr u64 relay_buffer = 150000U;
     constexpr u64 queue_peak = 35U * kMs;
 
-    // The fixture: on a light flow, ACK times never fall, the round trip rises by the queue's 35 ms and the drain
-    // releases at one instant ACKs whose round trips span that fall.
+    // The fixture: on a light flow, the round trip rises by the queue's 35 ms and the drain releases at one instant
+    // ACKs whose round trips span that fall.
     {
         Flow path(CongestionPolicy{}, relay_rate, relay_one_way, relay_buffer);
         path.set_return_queue(0U, 200U * kMs, 100U * kMs, queue_peak);
         path.set_data(0U);
-        u64 last_ns = 0U;
         u64 highest = 0U;
         u64 instant_ns = kNeverNs;
         u64 instant_high = 0U;
@@ -403,8 +402,6 @@ TEST_CASE("BBR: with the peer's receive times, a return path whose delay falls 3
             path.run(t * 5U * kMs,
                      [&]
                      {
-                         CHECK(path.now >= last_ns);
-                         last_ns = path.now;
                          const u64 rtt = path.rtt.latest_ns;
                          highest = (rtt > highest) ? rtt : highest;
                          if (path.now != instant_ns)
@@ -436,7 +433,6 @@ TEST_CASE("BBR: with the peer's receive times, a return path whose delay falls 3
                               Shape{100U * kMs, 700U * kMs, 45U * kMs}, Shape{300U * kMs, 1700U * kMs, 0U}})
     {
         Flow path(bbr_policy(), relay_rate, relay_one_way, relay_buffer);
-        REQUIRE(shape.rise + queue_peak <= shape.period); // a queue that drains before the next one builds
         path.set_return_queue(shape.first, shape.period, shape.rise, queue_peak);
         u64 peak = 0U;
         path.run(20U * kSecond,

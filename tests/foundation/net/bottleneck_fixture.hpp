@@ -85,9 +85,11 @@ public:
     // A loaded return path: from `first_ns`, every `period_ns` (0: once), the far end's upload builds a FIFO queue
     // ahead of its ACKs that grows to `peak_ns` of delay over `rise_ns` and then drains, so every ACK that leaves the
     // far end while it drains arrives at once: the round trip rises by `peak_ns` and falls back within one drain
-    // (compressed ACKs). Set before the packets it delays leave; `peak_ns` 0 for none.
+    // (compressed ACKs). A queue drains before the next builds, so ACKs keep their order. Set before the packets it
+    // delays leave; `peak_ns` 0 for none.
     void set_return_queue(u64 first_ns, u64 period_ns, u64 rise_ns, u64 peak_ns)
     {
+        REQUIRE((period_ns == 0U || rise_ns + peak_ns <= period_ns));
         m_return_first_ns = first_ns;
         m_return_period_ns = period_ns;
         m_return_rise_ns = rise_ns;
