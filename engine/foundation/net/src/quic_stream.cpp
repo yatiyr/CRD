@@ -753,7 +753,7 @@ u64 QuicReceiveWindow::step() const noexcept
 {
     // Half-window steps, whose pace take_update reads. At its maximum a window read at the pace that would double it
     // holds its peer: half a window's lag kept one that sends no blocked frame to 55% of it a round trip, so it is
-    // told each eighth read, which keeps seven eighths in flight (91%). A slower reader keeps half steps, whose
+    // told each eighth read, which keeps seven eighths in flight. A slower reader keeps half steps, whose
     // updates draw fewer ACKs (an eighth on a 4 MiB window the path never fills drew 3.7 times the sender's ACKs).
     return (m_window == m_max_window && m_paced) ? 8U : 2U;
 }

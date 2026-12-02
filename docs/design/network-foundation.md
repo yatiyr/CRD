@@ -568,7 +568,7 @@ it in order; `take` consumes the handshake's copy, so the sent bytes stay here u
   STREAM_DATA_BLOCKED per limit while data waits, again if that frame is lost. `QuicReceiveWindow` checks every end
   against the limit, owes an update once half the window was read (an eighth at the window's maximum while read at
   the pace that would double it, an eighth within half a round trip: half a window's lag held a peer that sends no
-  blocked frame to 55% of it a round trip, seven eighths keep 91%; a slower reader keeps half steps, whose updates
+  blocked frame to 55% of it a round trip, seven eighths at least 85% in the unit model; a slower reader keeps half steps, whose updates
   draw fewer ACKs, [2026-12-02](../sessions/2026-12-02-net-path-window-eighth.md)), when the peer reports itself
   blocked at the latest
   limit (only if it can rise; one blocked at an older limit sent that before the latest update arrived, which is on
