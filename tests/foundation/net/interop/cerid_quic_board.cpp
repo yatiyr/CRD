@@ -254,7 +254,7 @@ private:
             const QuicCloseInfo& close = connection.close_info();
             std::fprintf(stderr,
                          "unestablished: tls=%u local=%d application=%d idle=%d reset=%d code=%llu frame=%llu\n",
-                         static_cast<unsigned>(state),close.local ? 1 : 0, close.application ? 1 : 0,
+                         static_cast<unsigned>(state), close.local ? 1 : 0, close.application ? 1 : 0,
                          close.idle ? 1 : 0, close.stateless_reset ? 1 : 0,
                          static_cast<unsigned long long>(close.error_code),
                          static_cast<unsigned long long>(close.frame_type));

@@ -722,9 +722,9 @@ void QuicReceiveWindow::on_consumed(u64 consumed) noexcept
     m_consumed = max_u64(m_consumed, min_u64(consumed, m_limit));
 }
 
-void QuicReceiveWindow::on_peer_blocked() noexcept
+void QuicReceiveWindow::on_peer_blocked(u64 limit) noexcept
 {
-    m_blocked = true;
+    m_blocked = m_blocked || limit >= m_limit;
 }
 
 bool QuicReceiveWindow::update_owed() const noexcept

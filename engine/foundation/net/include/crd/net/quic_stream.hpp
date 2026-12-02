@@ -259,8 +259,10 @@ public:
     // The application has read up to `consumed` (a stream's read_offset, or the connection's sum; a reset stream
     // counts as read to its final size).
     void on_consumed(u64 consumed) noexcept;
-    // The peer said it is blocked (DATA_BLOCKED or STREAM_DATA_BLOCKED): an update is owed if it would raise the limit.
-    void on_peer_blocked() noexcept;
+    // The peer said it is blocked at `limit` (DATA_BLOCKED or STREAM_DATA_BLOCKED): an update is owed if it would raise
+    // the limit. A limit under the latest was named before the update that raised it arrived, which is on its way or,
+    // lost, owed again by its loss: that one owes nothing, so it neither resends an update nor tunes the window.
+    void on_peer_blocked(u64 limit) noexcept;
 
     // An update (MAX_DATA or MAX_STREAM_DATA) is owed: less than half the window left, the peer blocked, or the
     // latest update lost.

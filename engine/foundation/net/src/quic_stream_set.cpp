@@ -729,7 +729,7 @@ QuicTransportError QuicStreamSet::on_frame(const QuicFrame& frame, bool early) n
             m_credit.raise(frame.value);
             return QuicTransportError::NoError;
         case QuicFrameKind::DataBlocked:
-            m_window.on_peer_blocked();
+            m_window.on_peer_blocked(frame.value);
             return QuicTransportError::NoError;
         case QuicFrameKind::MaxStreams:
         {
@@ -786,7 +786,7 @@ QuicTransportError QuicStreamSet::on_frame(const QuicFrame& frame, bool early) n
             error = on_reset_at(frame, *slot);
             break;
         case QuicFrameKind::StreamDataBlocked:
-            slot->window.on_peer_blocked();
+            slot->window.on_peer_blocked(frame.value);
             break;
         case QuicFrameKind::StopSending:
             if (sending(slot->send))
@@ -1616,6 +1616,12 @@ u64 QuicStreamSet::received_end(u64 id) const noexcept
 {
     const Slot* const slot = find(id);
     return (slot != nullptr && slot->recv != QuicRecvState::None) ? slot->in.received_end() : 0U;
+}
+
+u64 QuicStreamSet::receive_window(u64 id) const noexcept
+{
+    const Slot* const slot = find(id);
+    return (slot != nullptr && slot->recv != QuicRecvState::None) ? slot->window.window() : 0U;
 }
 
 u64 QuicStreamSet::reset_size(u64 id) const noexcept

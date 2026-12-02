@@ -498,8 +498,14 @@ void window_op(World& w, Input& in)
         CRD_FUZZ_REQUIRE(window.consumed() <= window.limit());
         break;
     case 2U:
-        window.on_peer_blocked();
+    {
+        // Blocked at the latest limit, or (value under 128) at one `value` under it, named before it arrived.
+        const u64  named = (value >= 128U || value > before) ? before : before - value;
+        const bool owed  = window.update_owed();
+        window.on_peer_blocked(named);
+        CRD_FUZZ_REQUIRE(named == before || window.update_owed() == owed);
         break;
+    }
     case 3U:
         if (window.update_owed())
         {

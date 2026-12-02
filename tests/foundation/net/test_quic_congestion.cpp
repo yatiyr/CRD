@@ -64,15 +64,23 @@ struct Storage
     u32 frames = 4096U;
 };
 
-QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed, Storage storage = {})
+// A stream's receive window: the first one granted and its tuned maximum, the receive buffer's limit.
+struct Windows
+{
+    u32 first = 1U << 20U;
+    u32 most = 1U << 20U;
+};
+
+QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed, Storage storage = {},
+                                 Windows windows = {})
 {
     QuicConnectionConfig config = config_for(side, identity, QuicVersion::V1, seed);
     QuicStreamLimits& limits = config.streams;
     limits.peer_bidi = 1U;
     limits.local_bidi = 1U;
-    limits.receive_bytes = 1U << 20U;
+    limits.receive_bytes = windows.most;
     limits.send_bytes = 1U << 20U;
-    limits.stream_window = 1U << 20U;
+    limits.stream_window = windows.first;
     limits.connection_window = 1U << 22U;
     limits.connection_max_window = 1U << 22U;
     config.sent_packets = storage.packets;
@@ -156,10 +164,11 @@ struct Pair
 
     // `client_times` and `server_times`: the receive timestamps each end asks for (0: none).
     explicit Pair(const CongestionPolicy& policy, usize seed = 0U, bool ecn = true, u64 client_times = 0U,
-                  u64 server_times = 0U, Storage storage = {})
-        : client(allocator, with(bulk_config(QuicSide::Client, identity, seed, storage), policy, ecn, client_times)),
+                  u64 server_times = 0U, Storage storage = {}, Windows windows = {})
+        : client(allocator,
+                 with(bulk_config(QuicSide::Client, identity, seed, storage, windows), policy, ecn, client_times)),
           server(allocator,
-                 with(bulk_config(QuicSide::Server, identity, seed + 1U, storage), policy, ecn, server_times))
+                 with(bulk_config(QuicSide::Server, identity, seed + 1U, storage, windows), policy, ecn, server_times))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -698,6 +707,53 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
         else
         {
             CHECK(watch.peak * 2U >= 3U * kOldFlight);
+            CHECK(rate * 100U >= kRate * 90U);
+        }
+    }
+}
+
+TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first window to what the path needs, and "
+          "one held to its first window holds the rate",
+          "[net][net-path][quic-connection]")
+{
+    // 50 Mbit/s over the Pair's 50 ms round trip: 312 KB in flight fill the link, where a 64 KiB window carries 64 KiB
+    // a round trip (21% of it). Tuned, the window doubles while its updates come within two round trips
+    // (QuicReceiveWindow::take_update; msquic doubles while a quarter window drains within one, stream_recv.c), so it
+    // passes the path's need and, at the link's rate, an update every half window stops it under four times that
+    // before its last doubling: far below the 4 MiB it may reach, which is what tuning holds it to.
+    static constexpr u64 kRate = 6250000U;
+    static constexpr u64 kBdp = kRate / 1000U * 50U;
+    static constexpr u32 kFirst = 64U << 10U;
+    for (const u32 most : {kFirst, 4U << 20U})
+    {
+        INFO("receive_bytes " << most);
+        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, Windows{kFirst, most});
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = kBdp / 2U;
+        pair.confirm();
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        u64 peak = 0U;
+        const auto step = [&]
+        {
+            const u64 window = pair.server.streams().receive_window(kStream);
+            peak = (window > peak) ? window : peak;
+            return bulk.step();
+        };
+        REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || step(); }));
+        const u64 half_ns = pair.net->now;
+        const u64 half_bytes = bulk.read;
+        REQUIRE(pair.net->run_until(step));
+        const u64 rate = (bulk.read - half_bytes) * 1000U * kMs / (pair.net->now - half_ns); // the second half's
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        if (most == kFirst)
+        {
+            CHECK(peak == kFirst);
+            CHECK(rate * 100U <= kRate * 25U);
+        }
+        else
+        {
+            CHECK(peak > kBdp);
+            CHECK(peak <= 8U * kBdp);
             CHECK(rate * 100U >= kRate * 90U);
         }
     }
@@ -2430,7 +2486,8 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     pair.net->path[0].buffer = kLeoRate / 1000U * 40U;
     pair.confirm();
     const u64 start = pair.net->now;
-    Handovers handovers(*pair.net, start + link.first_ns, link.period_ns, link.outage_ns, link.spike_ns, link.spike_for_ns);
+    Handovers handovers(*pair.net, start + link.first_ns, link.period_ns, link.outage_ns, link.spike_ns,
+                        link.spike_for_ns);
     handovers.drop_at = (link.genuine_at_ns == kNeverNs) ? kNeverNs : start + link.genuine_at_ns;
     handovers.stop_at = (link.stop_ns == kNeverNs) ? kNeverNs : start + link.stop_ns;
     pair.net->filter = &handovers;

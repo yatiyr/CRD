@@ -292,6 +292,9 @@ public:
     [[nodiscard]] QuicRecvState recv_state(u64 id) const noexcept;
     // The highest offset of a stream received so far, its final size once known; 0 for a stream not receiving.
     [[nodiscard]] u64 received_end(u64 id) const noexcept;
+    // This side's receive window on a stream as tuned so far (QuicReceiveWindow::window()), 0 for a stream not
+    // receiving.
+    [[nodiscard]] u64 receive_window(u64 id) const noexcept;
     // The final size of this side's reset of a stream: what the peer's flow control counts, 0 for one not reset.
     [[nodiscard]] u64 reset_size(u64 id) const noexcept;
     // The bytes written to a stream and not yet acknowledged (on QMux: not yet handed to the path), 0 once its send
