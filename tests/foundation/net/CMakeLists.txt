@@ -110,6 +110,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
+# Windows keeps a stream host's ready set in socket notifications on a completion port where the host has them; the
+# poll set the older hosts use runs every stream case again (CRD_NET_STREAM_QUEUE=0).
+if(WIN32)
+    add_test(NAME crd-net-stream-poll-set
+             COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]")
+    set_tests_properties(crd-net-stream-poll-set PROPERTIES TIMEOUT 600 LABELS "net"
+                         ENVIRONMENT "CRD_NET_STREAM_QUEUE=0")
+endif()
+
 # The register identifiers header is scripts/gen-register-ids.py's output for cmake/standards-register.json.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)

@@ -15,6 +15,15 @@
 #include <random>
 #include <thread>
 
+#if CRD_OS_WINDOWS
+#include <crd/core/environment.hpp>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
 using namespace crd;
@@ -206,6 +215,17 @@ TEST_CASE("TcpPoller: slots and listeners are checked, and an allocator's refusa
         CountingAllocator refusing;
         refusing.refuse_after(refuse);
         const TcpPoller poller(refusing, kSlots, nullptr);
+        made = poller.ready();
+        CHECK((made || refusing.calls() == refuse));
+    }
+    CHECK(made);
+    Listening net; // every refusal again with a borrowed listener on the set, which leaves it usable
+    made = false;
+    for (usize refuse = 0U; refuse < 16U && !made; ++refuse)
+    {
+        CountingAllocator refusing;
+        refusing.refuse_after(refuse);
+        const TcpPoller poller(refusing, kSlots, &net.listener);
         made = poller.ready();
         CHECK((made || refusing.calls() == refuse));
     }
@@ -472,6 +492,99 @@ TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()
     }
     CHECK(answer == SocketError::Refused);
     poller.close(2U, true);
+}
+
+TEST_CASE("TcpPoller: the host keeps the ready set on Linux, and on Windows where it has socket notifications",
+          "[net][tcp][poller]")
+{
+    Listening net;
+    TcpPoller poller(net.allocator, kSlots, &net.listener);
+    REQUIRE(poller.ready());
+#if CRD_OS_LINUX
+    CHECK(poller.queued());
+#elif CRD_OS_WINDOWS
+    // ProcessSocketNotifications came with build 20348; CRD_NET_STREAM_QUEUE=0 keeps the poll set (its CTest arm).
+    const HMODULE winsock = ::GetModuleHandleW(L"ws2_32.dll");
+    const bool host = winsock != nullptr && ::GetProcAddress(winsock, "ProcessSocketNotifications") != nullptr;
+    char value[4] = {};
+    const bool off = crd::read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) == crd::EnvironmentRead::Set &&
+                     std::strcmp(value, "0") == 0;
+    CHECK(poller.queued() == (host && !off));
+#else
+    CHECK_FALSE(poller.queued());
+#endif
+}
+
+TEST_CASE("TcpPoller: a listener serves a second poller after the first ends with a connection unreported",
+          "[net][tcp][poller]")
+{
+    Listening net;
+    TcpSocket first_client;
+    {
+        TcpPoller first(net.allocator, kSlots, &net.listener);
+        REQUIRE(first.ready());
+        SocketError error = SocketError::None;
+        first_client = TcpSocket::connect(net.address, TcpOptions{}, error);
+        REQUIRE(error == SocketError::None);
+        REQUIRE(wait_for(first, kStreamListener, kStreamReadable) == kStreamReadable);
+    }
+    TcpPoller second(net.allocator, kSlots, &net.listener);
+    REQUIRE(second.ready());
+    CHECK(wait_for(second, kStreamListener, kStreamReadable) == kStreamReadable);
+    SocketError error = SocketError::None;
+    REQUIRE(second.accept(0U, error) != nullptr);
+    TcpSocket second_client = TcpSocket::connect(net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    CHECK(wait_for(second, kStreamListener, kStreamReadable) == kStreamReadable);
+    CHECK(second.accept(1U, error) != nullptr);
+}
+
+TEST_CASE("TcpPoller: what was ready on a closed slot is not reported for the socket that takes it",
+          "[net][tcp][poller]")
+{
+    Accepted pair;
+    const u8 byte = 5U;
+    REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    SocketError error = SocketError::None;
+    TcpSocket client = TcpSocket::connect(pair.net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(wait_for(pair.poller, kStreamListener, kStreamReadable) == kStreamReadable);
+    REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) != 0U);
+    // Its bytes never read, the slot's report may still wait in the host when the next socket takes it at once.
+    pair.poller.close(1U, true);
+    REQUIRE(pair.poller.accept(1U, error) != nullptr);
+    for (usize turn = 0U; turn < 3U; ++turn)
+    {
+        StreamReady reports[kReports];
+        const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), kWaitNs);
+        for (usize at = 0U; at < count; ++at)
+        {
+            CHECK(reports[at].token != 1U);
+        }
+    }
+}
+
+TEST_CASE("TcpPoller: bytes for a slot reported writable on each wait are reported readable by the next",
+          "[net][tcp][poller]")
+{
+    // A writable socket is reported at every wait; Windows' port may carry one report's events a take behind.
+    Accepted pair;
+    pair.poller.interest(1U, static_cast<u8>(kStreamReadable | kStreamWritable));
+    REQUIRE(wait_for(pair.poller, 1U, kStreamWritable) != 0U);
+    const u8 byte = 6U;
+    REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    std::this_thread::sleep_for(kLater);
+    u8 seen = 0U;
+    for (usize turn = 0U; turn < 2U; ++turn)
+    {
+        StreamReady reports[kReports];
+        const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), kWaitNs);
+        for (usize at = 0U; at < count; ++at)
+        {
+            seen = static_cast<u8>(seen | ((reports[at].token == 1U) ? reports[at].ready : 0U));
+        }
+    }
+    CHECK((seen & kStreamReadable) != 0U);
 }
 
 TEST_CASE("TcpPoller: a closed slot is reused and only reports its new socket", "[net][tcp][poller]")
