@@ -32,10 +32,13 @@ of half the minimum RTT keeps the controller's burst until such a held flight ru
 - crd-net-tests (linux-gcc-debug): 1,241 cases, 1,233 pass and 8 skip, 2,070,703,590 assertions. libFuzzer
   (`fuzz.py run`, linux-clang-fuzz): net-quic-connection two jobs 286 s, 32,352 runs; net-congestion 173 s,
   362,863 runs; no artifact.
+- linux-gcc-public-checks: the 38 `crd-check`, `crd-no-` and `crd-net` CTests pass, interop rows among them.
 - LLVM 22 tidy clean on the three changed sources; clang-format changes no added line.
 
 ## Next
 
-1. The 64 KiB polled host (27.0 MB/s under the bound, 39.9 at the controller's burst) without losing the board's
-   fixed windows: what separates a host whose turn spaces its sends from one woken by its peer's datagrams.
+1. The fix covers a connection's first write only: a second 16 MiB write after 8 idle turns (500 us, 1 MiB windows)
+   meets the bound from the first write's dry tail, 28.5 MB/s, as does the 64 KiB polled host (27.0, 39.9 at the
+   controller's burst). Find what separates a host whose turn spaces its sends from one woken by its peer's
+   datagrams, keeping the board's fixed windows.
 2. The slow-start window held to the flight the burst leaves (the 60 Hz reductions and drops), then BBR's turn.
