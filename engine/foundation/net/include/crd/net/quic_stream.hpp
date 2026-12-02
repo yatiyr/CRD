@@ -17,7 +17,8 @@
 //               DATA_BLOCKED or STREAM_DATA_BLOCKED owed once per limit; QuicReceiveWindow is the limit this side
 //               grants, checked on every frame (FLOW_CONTROL_ERROR), updated once half the window was read and
 //               doubled up to its maximum when updates come within two round trips (the window keeps pace with the
-//               path's bandwidth-delay product), the latest value resent when a frame carrying it is lost (13.3).
+//               path's bandwidth-delay product), at its maximum and that pace updated each eighth read, the latest
+//               value resent when a frame carrying it is lost (13.3).
 //   storage     the buffers allocate nothing: each buffer's capacity is a multiple of kQuicStreamChunk, and its
 //               bitmaps are quic_stream_bitmap_words(capacity) words each, all the caller's. grow() moves what a
 //               buffer holds into larger storage the caller gives, and release() gives the storage up once the buffer
@@ -267,16 +268,19 @@ public:
     // without, 90% with).
     void on_peer_blocked(u64 limit) noexcept;
 
-    // An update (MAX_DATA or MAX_STREAM_DATA) is owed: less than half the window left, the peer blocked, or the
-    // latest update lost.
+    // An update (MAX_DATA or MAX_STREAM_DATA) is owed: half the window read since the latest (an eighth at its
+    // maximum while read at the pace that would double it), the peer blocked, or the latest update lost.
     [[nodiscard]] bool update_owed() const noexcept;
     // Settles the owed update and returns its limit, the consumed bytes plus the window; when the last update was
-    // taken less than two `rtt_ns` (the smoothed RTT) before `now_ns`, the window doubles first, up to its maximum.
+    // taken less than two `rtt_ns` (the smoothed RTT) before `now_ns` (half a round trip after an eighth step), the
+    // window doubles first, up to its maximum.
     // An update owed only because the latest was lost returns that limit unchanged and tunes nothing.
     [[nodiscard]] u64  take_update(u64 now_ns, u64 rtt_ns) noexcept;
     // A packet carrying an update of `limit` was lost: owed again while that is still the latest (section 13.3).
     void               on_update_lost(u64 limit) noexcept;
 
+    // An update is owed each 1/step() of the window read: 2, or 8 at the maximum while read at the doubling pace.
+    [[nodiscard]] u64 step() const noexcept;
     [[nodiscard]] u64 limit() const noexcept { return m_limit; }
     [[nodiscard]] u64 window() const noexcept { return m_window; }
     [[nodiscard]] u64 received() const noexcept { return m_received; }
@@ -292,6 +296,7 @@ private:
     u64  m_consumed   = 0U;
     u64  m_updated_ns = 0U;
     bool m_updated    = false; // an update was taken (m_updated_ns is its time)
+    bool m_paced      = false; // and it came at the pace that doubles a window (take_update)
     bool m_blocked    = false;
     bool m_lost       = false;
 };

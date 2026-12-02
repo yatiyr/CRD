@@ -903,6 +903,25 @@ TEST_CASE("quic receive window: limits, updates, auto-tuning and lost updates", 
     window.on_consumed(5U);
     CHECK(window.consumed() == 10002U);
 
+    // At its maximum, read at the pace that would double it (an update 100 ms after the last, within two round trips),
+    // an update is owed each eighth of the window read (500 of 4000), while that pace holds (an eighth within half a
+    // round trip); under the maximum, or slower, each half.
+    CHECK(window.step() == 8U);
+    CHECK(window.take_update(9120U * kMs, 100U * kMs) == 14002U);
+    window.on_consumed(10501U);
+    CHECK_FALSE(window.update_owed());
+    window.on_consumed(10502U);
+    CHECK(window.update_owed());
+    CHECK(window.take_update(9130U * kMs, 100U * kMs) == 14502U);
+    CHECK(window.window() == 4000U);
+    window.on_consumed(11002U);
+    CHECK(window.take_update(9200U * kMs, 100U * kMs) == 15002U); // 70 ms: past half a round trip
+    CHECK(window.step() == 2U);
+    window.on_consumed(12001U);
+    CHECK_FALSE(window.update_owed());
+    window.on_consumed(13002U);
+    CHECK(window.update_owed());
+
     // Under its maximum a stale block owes nothing and tunes nothing; one at the latest is owed its update.
     QuicReceiveWindow tuned;
     tuned.reset(1000U, 4000U);
@@ -915,6 +934,11 @@ TEST_CASE("quic receive window: limits, updates, auto-tuning and lost updates", 
     CHECK(tuned.update_owed());
     CHECK(tuned.take_update(1000U * kMs, 100U * kMs) == 1600U);
     CHECK(tuned.window() == 1000U);
+    tuned.on_consumed(1099U); // 499 read: an eighth, not half
+    CHECK_FALSE(tuned.update_owed());
+    CHECK(tuned.step() == 2U);
+    tuned.on_consumed(1100U);
+    CHECK(tuned.update_owed());
 
     QuicReceiveWindow none;
     none.reset(0U, 0U);
@@ -925,6 +949,57 @@ TEST_CASE("quic receive window: limits, updates, auto-tuning and lost updates", 
     huge.reset(kQuicMaxVarint, kQuicMaxVarint);
     huge.on_consumed(kQuicMaxVarint);
     CHECK_FALSE(huge.update_owed()); // the limit cannot pass 2^62 - 1
+}
+
+namespace
+{
+// A peer paced at `rate` bytes a millisecond sends within the latest limit that reached it, 25 ms each way, and never
+// says it is blocked; this end reads all that arrives at once and sends each owed update then. Returns the updates.
+u64 paced_peer(QuicReceiveWindow& window, u64 rate, u64 ticks)
+{
+    constexpr usize one_way = 25U; // milliseconds
+    u64 data[one_way] = {};        // the end sent one_way ticks ago, arriving now
+    u64 updates[one_way] = {};     // the limit sent one_way ticks ago (0: none)
+    u64 credit = window.limit();
+    u64 sent = 0U;
+    u64 count = 0U;
+    for (u64 tick = 0U; tick < ticks; ++tick)
+    {
+        const usize slot = static_cast<usize>(tick % one_way);
+        const u64 arrived = data[slot];
+        credit = (updates[slot] > credit) ? updates[slot] : credit;
+        sent += (credit - sent < rate) ? credit - sent : rate;
+        data[slot] = sent;
+        REQUIRE(window.on_received(arrived));
+        window.on_consumed(arrived);
+        updates[slot] = 0U;
+        if (window.update_owed())
+        {
+            updates[slot] = window.take_update(tick * kMs, 2U * one_way * kMs);
+            ++count;
+        }
+    }
+    return count;
+}
+} // namespace
+
+TEST_CASE("quic receive window: at its maximum a peer held by credit that never says it is blocked moves seven eighths "
+          "of the window a round trip, with an update each eighth read",
+          "[net][quic][stream]")
+{
+    // 64 KiB over a 50 ms round trip through a link that carries 312 KB in that time: credit, not the link, holds the
+    // peer, which reads the window at the pace that would double it. Told each half window read, it moved 55% of the
+    // window a round trip; each eighth, at least 85%.
+    static constexpr u64 kWindow = 64U << 10U;
+    static constexpr u64 kTicks = 4000U; // 80 round trips
+    QuicReceiveWindow window;
+    window.reset(kWindow, kWindow);
+    const u64 updates = paced_peer(window, 6250U, kTicks);
+    const u64 per_trip = window.consumed() / (kTicks / 50U);
+    INFO("per round trip " << per_trip << ", updates " << updates);
+    CHECK(per_trip * 100U >= kWindow * 85U);
+    CHECK(updates * (kWindow / 8U) <= window.consumed() + kWindow); // none before an eighth was read
+    CHECK(window.window() == kWindow);
 }
 
 TEST_CASE("quic stream: delivered whole over a path that loses, reorders and duplicates", "[net][quic][stream]")

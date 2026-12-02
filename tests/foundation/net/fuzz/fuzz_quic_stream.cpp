@@ -522,8 +522,13 @@ void window_op(World& w, Input& in)
         break;
     }
     CRD_FUZZ_REQUIRE(window.limit() >= before);
-    CRD_FUZZ_REQUIRE(window.limit() <= window.consumed() + w.window_max);
+    CRD_FUZZ_REQUIRE(window.limit() - window.consumed() <= window.window());
     CRD_FUZZ_REQUIRE(window.window() <= w.window_max);
+    // An update is owed once half the window was read since the latest, an eighth only at the maximum.
+    const u64 read = window.window() - (window.limit() - window.consumed());
+    const u64 step = window.step();
+    CRD_FUZZ_REQUIRE(step == 2U || (step == 8U && window.window() == w.window_max));
+    CRD_FUZZ_REQUIRE(read * step < window.window() || window.update_owed());
 }
 } // namespace
 
@@ -615,6 +620,11 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     // A window at its maximum from the start (96 bytes), 10 read, then blocked at a limit 5 under the latest: owed.
     const u8 stale[] = {0x00U, 0x40U, 0x07U, 0x01U, 0x0AU, 0x07U, 0x02U, 0x05U, 0x07U, 0x03U, 0x01U};
     sink.add("window-stale-at-maximum", stale, sizeof(stale));
+    // A window at its maximum (64 bytes) read half at time 0, then half 10 ms later, within two round trips of 50 ms:
+    // its updates go each eighth, so 8 bytes read owe one.
+    const u8 eighth[] = {0x00U, 0x20U, 0x07U, 0x01U, 0x20U, 0x07U, 0x03U, 0x00U, 0x07U,
+                         0x01U, 0x20U, 0x07U, 0x03U, 0x0AU, 0x07U, 0x01U, 0x08U};
+    sink.add("window-eighth-at-maximum", eighth, sizeof(eighth));
     // Both buffers grown while data is held with gaps, owed, lost and acknowledged across the storage's end, then
     // grown again, past a FIN known ahead of the window.
     const u8 growth[] = {0x10U, 0x40U, 0x02U, 0x40U, 0x04U, 0x30U, 0xFFU, 0x06U, 0x00U, 0x05U, 0x01U, 0x00U,
