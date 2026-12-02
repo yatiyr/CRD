@@ -1342,7 +1342,12 @@ waits).
 
 - **Seam.** `StreamSocket` is one connection; `StreamPoller` is the set: accept and connect into numbered slots, interest, close, and a `wait` of
   level-triggered reports. `TcpPoller` is the host's TCP (epoll on Linux, a dense `WSAPoll` or `poll` set elsewhere: O(live connections) per wait,
-  acceptable for the fallback path and measured under NET.4). NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  acceptable for the fallback path and measured under NET.4). A wait ends within the host timer's precision of its time on Linux (the epoll
+  descriptor in `ppoll`) and Windows: every watched socket's network events set one event (`WSAEventSelect`), a wait sleeps on it beside the
+  thread's high-resolution timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that
+  takes it (`recv`, a `send` refused for room, `accept`), so it is reset before a second look and a wake that finds nothing waits for the time
+  left; `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. A turn with a ready socket costs one look,
+  as before; a wait that sleeps costs a second look and a reset. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report
