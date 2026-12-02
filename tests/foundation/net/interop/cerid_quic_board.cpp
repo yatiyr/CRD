@@ -16,7 +16,8 @@
 //                and the client closes once that FIN arrives: no byte is generated or checked. The answer comes after
 //                both ends finished the handshake, which a close right after the client's own completion would not
 //                wait for (it drops the client's unsent Finished, RFC 9000 section 10.2)
-//   window       each stream's receive window and send buffer; the connection's window is 16 of them
+//   window       each stream's first receive window and send buffer; the connection's window is 16 of them, and
+//                both stream sizes tune up to it (at most kQuicMaxStreamBuffer), as msquic's stream window does
 //   offload      1 (the default): the sockets hand the host segmented trains and take coalesced ones (GSO and GRO
 //                where the host has them); 0: one datagram a call each way, as on a NIC without either
 //   hold         1: a client keeps each connection open, idle, once its work is done, and closes them all once every
@@ -385,8 +386,12 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     config.parameters.max_idle_timeout = 30000U;
     config.streams.peer_bidi = 1U;
     config.streams.local_bidi = 1U;
-    config.streams.receive_bytes = static_cast<u32>(options.window);
+    // The stream window doubles as the reader keeps up, the send buffer when it held the stream.
+    const u32 tuned = static_cast<u32>((options.window * 16U < kQuicMaxStreamBuffer) ? options.window * 16U
+                                                                                     : kQuicMaxStreamBuffer);
+    config.streams.receive_bytes = tuned;
     config.streams.send_bytes = static_cast<u32>(options.window);
+    config.streams.send_max_bytes = tuned;
     config.streams.stream_window = static_cast<u32>(options.window);
     config.streams.connection_window = options.window * 16U;
     config.streams.connection_max_window = options.window * 16U;
@@ -657,8 +662,9 @@ bool parse(int argc, char** argv, Options& options)
     }
     return argc % 2 == 1 && role && seed && options.port <= 65535U && options.connections != 0U &&
            options.parallel != 0U && options.parallel <= kSlots && (!options.hold || options.connections <= kSlots) &&
-           options.window >= 4096U && options.window <= (u64{1} << 26U) && (!options.client || options.port != 0U) &&
-           options.bursts != 0U && (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
+           options.window >= 4096U && options.window <= kQuicMaxStreamBuffer &&
+           (!options.client || options.port != 0U) && options.bursts != 0U &&
+           (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets;
 }
 } // namespace

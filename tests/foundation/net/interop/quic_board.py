@@ -3,8 +3,9 @@
 
 Each arm is one implementation's board program as server and client (cerid_quic_board.cpp, msquic_quic_board.c), in
 their own processes over real UDP, with equal settings: QUIC v1, AES-128-GCM, secp256r1, the server's Ed25519
-certificate pinned by the client, CUBIC, one stream's receive window `window` and the connection's 16 of them. Three
-workloads every arm runs, and a fourth only crd-net's program has:
+certificate pinned by the client, CUBIC, one stream's first receive window `window` and the connection's 16 of them,
+the stream's window tuned up to the connection's (crd-net's send buffer too: from `window`, grown when it held the
+stream). Three workloads every arm runs, and a fourth only crd-net's program has:
 
   handshakes  a client runs `connections` connections, `parallel` under way at once, each writing an empty stream
               with a FIN, which the server answers with its FIN, and closing once that came: the answer follows both
@@ -376,7 +377,8 @@ def main():
     parser.add_argument('--gaps', type=pair, default=(20, 300),
                         help='ms between bursts: below three PTOs (kept), then past them (trimmed)')
     parser.add_argument('--parallel', type=int, default=16, help='connections under way at once')
-    parser.add_argument('--window', type=int, default=MIB, help="a stream's receive window")
+    parser.add_argument('--window', type=int, default=MIB,
+                        help="a stream's first receive window (and crd-net's send buffer)")
     parser.add_argument('--sent-packets', type=int, default=0,
                         help="crd-net's sent-packet storage on its arms (0: the engine's)")
     parser.add_argument('--netem', help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay 10ms': the "
