@@ -1347,15 +1347,24 @@ waits).
   keyed by token and a generation a close moves on). A wait there takes what is queued without waiting, sleeps in the port's own wait until 16 ms
   (one default timer tick) before its time, and after that on the port beside the thread's high-resolution timer; the port is checked as waitable
   when it is made, which Windows does not document, and a port that fails keeps the poll set. A borrowed listener's registration is removed, and
-  its removal taken, before the port closes. Elsewhere (macOS, older Windows, `CRD_NET_STREAM_QUEUE=0`) it is a dense `WSAPoll` or `poll` set,
-  O(live connections) per wait. A wait ends within the host timer's precision of its time on Linux (the epoll descriptor in `ppoll`) and
-  Windows. On the Windows poll set every watched socket's network events set one event (`WSAEventSelect`), a wait sleeps on it beside the
-  thread's high-resolution timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that
-  takes it (`recv`, a `send` refused for room, `accept`), so it is reset before a second look and a wake that finds nothing waits for the time
-  left; `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. A ready turn there costs one look; a
-  sleeping one looks twice before it sleeps and once after a wake. On this PC (2026-12-03, win-release) a woken turn on the port costs 9.6 to
-  15.7 thousand cycles from 1 to 1,024 idle connections, against 17.0 thousand to 1.25 million for one sleeping `WSAPoll`, and a ready turn
-  1.9 to 3.3 thousand. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  its removal taken, before the port closes. Before build 20348 the port holds AFD's poll instead (`IOCTL_AFD_POLL` on the set's own
+  `\Device\Afd` handle through ntdll's calls resolved at run time: the request `WSAPoll` itself makes, made one socket at a time as libuv, mio
+  and wepoll make it). Each token has at most one poll pending, naming its socket's base provider handle; it is one-shot and is made again at
+  the next wait, after the host took what it reported, so readiness stays level-triggered without a report the host already drained. A close,
+  or an interest the pending poll does not cover, cancels it, and a slot's next socket gets its poll once the old one is taken; every pending
+  poll is cancelled and taken back before the set frees them (the driver writes the reply before it queues the completion). Windows documents
+  neither the device nor the request, so any refusal keeps the poll set; `CRD_NET_STREAM_QUEUE=afd` chooses AFD's poll where notifications
+  exist, and its CTest arm runs every stream case on it. Elsewhere (macOS, a Windows host that refuses both, `CRD_NET_STREAM_QUEUE=0`) it is
+  a dense `WSAPoll` or `poll` set, O(live connections) per wait. A wait ends within the host timer's precision of its time on Linux (the epoll
+  descriptor in `ppoll`) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for
+  the rest every watched socket's network events set one event (`WSAEventSelect`), the wait sleeps on it beside the thread's high-resolution
+  timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that takes it (`recv`, a
+  `send` refused for room, `accept`), so it is reset before the look and a wake that finds nothing waits for the time left; `TcpSocket::write`
+  retries a short send until the host refuses, which is what arms `FD_WRITE`. On this PC (2026-12-03, win-release, two runs) a woken turn
+  costs 7.4 to 15.9 thousand cycles from 1 to 1,024 idle connections with notifications and 9.6 to 20.5 thousand with AFD's poll, against
+  12.9 thousand to 1.38 million for one sleeping `WSAPoll`; a ready turn 1.8 to 3.3 thousand and 6.2 to 13.0 thousand (the poll made again)
+  against 12.2 thousand to 1.48 million. The poll set's long wait costs one sleeping `WSAPoll`; a wait under a tick looks twice. macOS's
+  `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report
