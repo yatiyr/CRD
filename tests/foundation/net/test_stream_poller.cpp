@@ -9,9 +9,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <random>
+#include <thread>
 
 namespace
 {
@@ -83,6 +85,64 @@ struct Accepted
     }
 };
 
+// Far longer than a prompt wake: a wait that slept through its socket's change ends only at this time.
+constexpr u64 kLongWaitNs = 5'000'000'000U;
+constexpr auto kPrompt = std::chrono::milliseconds(1000);
+// What a thread does before it changes a socket under a wait, so the wait is asleep by then.
+constexpr auto kLater = std::chrono::milliseconds(20);
+
+struct Woken
+{
+    u8 ready = 0U;
+    std::chrono::steady_clock::duration spent{};
+};
+
+// Waits up to kLongWaitNs in all for `token` with one of `wanted`, taking at most `room` reports a wait.
+Woken wait_long(TcpPoller& poller, u32 token, u8 wanted, usize room = kReports)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto end = start + std::chrono::nanoseconds(kLongWaitNs);
+    Woken woken;
+    for (auto now = start; now < end && woken.ready == 0U; now = std::chrono::steady_clock::now())
+    {
+        StreamReady reports[kReports];
+        const u64 left = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - now).count());
+        const usize count = poller.wait(Span<StreamReady>(reports, room), left);
+        for (usize at = 0U; at < count; ++at)
+        {
+            if (reports[at].token == token && (reports[at].ready & wanted) != 0U)
+            {
+                woken.ready = reports[at].ready;
+            }
+        }
+    }
+    woken.spent = std::chrono::steady_clock::now() - start;
+    return woken;
+}
+
+crd::containers::Array<u8> filled_bytes()
+{
+    crd::containers::Array<u8> filled;
+    filled.resize(64U * 1024U, u8{9U});
+    return filled;
+}
+
+// Writes `bytes` again and again until the host refuses room; the bytes it took.
+usize fill(StreamSocket& socket, const crd::containers::Array<u8>& bytes)
+{
+    usize total = 0U;
+    for (usize turn = 0U; turn < 4096U; ++turn)
+    {
+        const StreamResult result = socket.write(ConstSpan<u8>(bytes.data(), bytes.size()));
+        total += result.bytes;
+        if (result.error == SocketError::Busy)
+        {
+            break;
+        }
+    }
+    return total;
+}
+
 } // namespace
 
 TEST_CASE("TcpPoller: a wait with nothing ready returns nothing, in time", "[net][tcp][poller]")
@@ -94,28 +154,29 @@ TEST_CASE("TcpPoller: a wait with nothing ready returns nothing, in time", "[net
     CHECK(poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
 }
 
-#if CRD_OS_LINUX
-TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux", "[net][tcp][poller]")
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux and Windows", "[net][tcp][poller]")
 {
-    // epoll_wait() waits whole milliseconds; the set's own descriptor waits in ppoll(). The shortest of 16 waits holds
-    // on a busy host.
+    // epoll_wait() and WSAPoll() wait whole milliseconds (WSAPoll to the timer tick, ending some waits early): Linux
+    // waits for the set's own descriptor in ppoll(), Windows for the set's event on the thread's high-resolution timer.
+    // No wait ends early, and the middle one of 16 ends within a millisecond on a busy host.
     constexpr u64 fine_ns = 300'000U;
     // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
     constexpr auto clock_floor = std::chrono::microseconds(250);
     Listening net;
     TcpPoller poller(net.allocator, kSlots, &net.listener);
     REQUIRE(poller.ready());
-    auto shortest = std::chrono::steady_clock::duration::max();
-    for (usize round = 0U; round < 16U; ++round)
+    std::chrono::steady_clock::duration spans[16] = {};
+    for (auto& span : spans)
     {
         StreamReady reports[kReports];
         const auto start = std::chrono::steady_clock::now();
         CHECK(poller.wait(Span<StreamReady>(reports, kReports), fine_ns) == 0U);
-        const auto spent = std::chrono::steady_clock::now() - start;
-        shortest = (spent < shortest) ? spent : shortest;
+        span = std::chrono::steady_clock::now() - start;
+        CHECK(span >= clock_floor);
     }
-    CHECK(shortest >= clock_floor);
-    CHECK(shortest < std::chrono::milliseconds(1));
+    std::nth_element(spans, spans + 8, spans + 16);
+    CHECK(spans[8] < std::chrono::milliseconds(1));
 }
 #endif
 
@@ -199,6 +260,130 @@ TEST_CASE("TcpPoller: a slot is reported for its interests only", "[net][tcp][po
     CHECK(pair.poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
 }
 
+TEST_CASE("TcpPoller: a wait wakes for bytes, a connection and room that come while it waits", "[net][tcp][poller]")
+{
+    // Windows sets the set's event once per network event, armed again only by the call that takes it: each change
+    // here comes after the wait's last look, so only the event can end the wait before kLongWaitNs.
+    SECTION("bytes")
+    {
+        Accepted pair;
+        std::thread writer(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                const u8 byte = 3U;
+                static_cast<void>(pair.client->write(ConstSpan<u8>(&byte, 1U)));
+            });
+        const Woken woken = wait_long(pair.poller, 1U, kStreamReadable);
+        writer.join();
+        CHECK(woken.ready == kStreamReadable);
+        CHECK(woken.spent < kPrompt);
+    }
+    SECTION("a connection")
+    {
+        Listening net;
+        TcpPoller poller(net.allocator, kSlots, &net.listener);
+        REQUIRE(poller.ready());
+        TcpSocket client;
+        std::thread connector(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                SocketError error = SocketError::None;
+                client = TcpSocket::connect(net.address, TcpOptions{}, error);
+            });
+        const Woken woken = wait_long(poller, kStreamListener, kStreamReadable);
+        connector.join();
+        CHECK(client.is_open());
+        CHECK(woken.ready == kStreamReadable);
+        CHECK(woken.spent < kPrompt);
+    }
+    SECTION("room")
+    {
+        Accepted pair;
+        const crd::containers::Array<u8> bytes = filled_bytes();
+        const usize total = fill(*pair.client, bytes);
+        REQUIRE(total != 0U);
+        pair.poller.interest(0U, kStreamWritable);
+        pair.poller.interest(1U, 0U);
+        std::thread drainer(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                crd::containers::Array<u8> sink;
+                sink.resize(256U * 1024U, u8{0U});
+                const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                for (usize drained = 0U; drained < total && std::chrono::steady_clock::now() < give_up;)
+                {
+                    const StreamResult result = pair.server->read(Span<u8>(sink.data(), sink.size()));
+                    drained += result.bytes;
+                    if (result.bytes == 0U)
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        const Woken woken = wait_long(pair.poller, 0U, kStreamWritable);
+        drainer.join();
+        CHECK(woken.ready == kStreamWritable);
+        CHECK(woken.spent < kPrompt);
+    }
+}
+
+TEST_CASE("TcpPoller: what a wait left unreported is reported by the next at once", "[net][tcp][poller]")
+{
+    Accepted pair;
+    const u8 byte = 4U;
+    REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    REQUIRE(pair.server->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) != 0U);
+    REQUIRE(wait_for(pair.poller, 0U, kStreamReadable) != 0U);
+    SECTION("bytes left unread")
+    {
+        const Woken woken = wait_long(pair.poller, 1U, kStreamReadable);
+        CHECK(woken.ready == kStreamReadable);
+        CHECK(woken.spent < kPrompt);
+    }
+    SECTION("a report a full list had no room for")
+    {
+        StreamReady report;
+        REQUIRE(pair.poller.wait(Span<StreamReady>(&report, 1U), kWaitNs) == 1U);
+        const u32 other = (report.token == 0U) ? 1U : 0U;
+        const Woken woken = wait_long(pair.poller, other, kStreamReadable, 1U);
+        CHECK(woken.ready == kStreamReadable);
+        CHECK(woken.spent < kPrompt);
+    }
+}
+
+TEST_CASE("TcpPoller: a wake that reports nothing waits for the time left, and a resumed slot is seen",
+          "[net][tcp][poller]")
+{
+    // Bytes for a paused slot set the Windows set's event and make no report: the wait goes on to its time. Resumed,
+    // the slot is reported at once, though its network event was spent on the paused wait.
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+    constexpr u64 wait_ns = 60'000'000U;
+    Accepted pair;
+    pair.poller.interest(1U, 0U);
+    std::thread writer(
+        [&]
+        {
+            std::this_thread::sleep_for(kLater);
+            const u8 byte = 6U;
+            static_cast<void>(pair.client->write(ConstSpan<u8>(&byte, 1U)));
+        });
+    StreamReady reports[kReports];
+    const auto start = std::chrono::steady_clock::now();
+    const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), wait_ns);
+    const auto spent = std::chrono::steady_clock::now() - start;
+    writer.join();
+    CHECK(count == 0U);
+    CHECK(spent >= std::chrono::nanoseconds(wait_ns) - clock_floor);
+    pair.poller.interest(1U, kStreamReadable);
+    const Woken woken = wait_long(pair.poller, 1U, kStreamReadable);
+    CHECK(woken.ready == kStreamReadable);
+    CHECK(woken.spent < kPrompt);
+}
+
 TEST_CASE("TcpPoller: the listener's interest pauses and resumes its reports", "[net][tcp][poller]")
 {
     Listening net;
@@ -217,22 +402,8 @@ TEST_CASE("TcpPoller: the listener's interest pauses and resumes its reports", "
 TEST_CASE("TcpPoller: a socket that fills is reported writable once it drains", "[net][tcp][poller]")
 {
     Accepted pair;
-    const crd::containers::Array<u8> bytes = []
-    {
-        crd::containers::Array<u8> filled;
-        filled.resize(64U * 1024U, u8{9U});
-        return filled;
-    }();
-    usize total = 0U;
-    for (usize turn = 0U; turn < 4096U; ++turn)
-    {
-        const StreamResult result = pair.client->write(ConstSpan<u8>(bytes.data(), bytes.size()));
-        total += result.bytes;
-        if (result.error == SocketError::Busy)
-        {
-            break;
-        }
-    }
+    const crd::containers::Array<u8> bytes = filled_bytes();
+    const usize total = fill(*pair.client, bytes);
     REQUIRE(total != 0U);
     pair.poller.interest(0U, kStreamWritable);
     pair.poller.interest(1U, 0U);

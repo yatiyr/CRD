@@ -11,6 +11,8 @@
 //             kStreamWritable only while a write is blocked, so an ordinary turn makes no system call to change it.
 //   memory    a TcpPoller's tables come from the injected allocator at construction; nothing is allocated after.
 //   cost      epoll on Linux; a dense poll set elsewhere, O(connections) per wait, the live ones only.
+//   time      a wait ends within the host timer's precision of its time: ppoll() on Linux, the set's event beside the
+//             thread's high-resolution timer on Windows; macOS's poll() waits whole milliseconds.
 //   threads   one thread at a time.
 
 #include <crd/containers/span.hpp>

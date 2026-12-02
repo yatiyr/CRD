@@ -306,30 +306,39 @@ StreamResult TcpSocket::write(cont::ConstSpan<u8> bytes) noexcept
         result.error = SocketError::Closed;
         return result;
     }
-    if (bytes.empty())
+    // A short send is tried again for the rest, so a write that hands over less than it was given ended on the host's
+    // refusal: that refusal is what lets Windows signal FD_WRITE once room returns (TcpPoller's wait). A refusal or a
+    // failure after some bytes went is the next write's to report.
+    while (result.bytes < bytes.size())
     {
-        return result;
-    }
-    for (;;)
-    {
+        const cont::ConstSpan<u8> rest = bytes.subspan(result.bytes);
 #if CRD_OS_WINDOWS
         const int sent =
-            ::send(native(m_handle), reinterpret_cast<const char*>(bytes.data()), call_size(bytes.size()), kSendFlags);
+            ::send(native(m_handle), reinterpret_cast<const char*>(rest.data()), call_size(rest.size()), kSendFlags);
 #else
-        const ssize_t sent = ::send(native(m_handle), bytes.data(), bytes.size(), kSendFlags);
+        const ssize_t sent = ::send(native(m_handle), rest.data(), rest.size(), kSendFlags);
 #endif
-        if (sent >= 0)
+        if (sent > 0)
         {
-            result.bytes = static_cast<usize>(sent);
-            return result;
+            result.bytes += static_cast<usize>(sent);
+            continue;
+        }
+        if (sent == 0)
+        {
+            return result; // a host that takes nothing without refusing: the caller waits for room
         }
         const int code = last_error();
-        if (!interrupted(code))
+        if (interrupted(code))
+        {
+            continue;
+        }
+        if (result.bytes == 0U)
         {
             result.error = map_error(code, true);
-            return result;
         }
+        return result;
     }
+    return result;
 }
 
 SocketError TcpSocket::shutdown_send() noexcept

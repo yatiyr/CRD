@@ -119,10 +119,21 @@ constexpr u32 kNoPlace = ~u32{0};
     return static_cast<short>((((interests & kStreamReadable) != 0U) ? kPollReadable : 0) |
                               (((interests & kStreamWritable) != 0U) ? kPollWritable : 0));
 }
+
+#if CRD_OS_WINDOWS
+// The network events that set the set's event: every change a poll entry can report.
+constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE;
+
+// Whether an entry is ready now: WSAPoll() without a wait, which refuses an empty set. A failed look finds nothing,
+// and the wait then ends at its time.
+[[nodiscard]] bool any_ready(PollEntry* entries, u32 count) noexcept
+{
+    return count != 0U && ::WSAPoll(entries, count, 0) > 0;
+}
+#endif
 } // namespace
 
-// The polled sockets are kept dense: a slot that is free or paused costs a wait nothing, and an empty set is a sleep
-// (WSAPoll refuses one).
+// The polled sockets are kept dense: a slot that is free or paused costs a wait nothing, and an empty set is a sleep.
 struct TcpPoller::Native
 {
     PollEntry* entries = nullptr;
@@ -130,6 +141,11 @@ struct TcpPoller::Native
     u32* places = nullptr; // slot, then the listener, to entry
     u32 count = 0U;
     u32 rotation = 0U; // where the next report starts, so a full `out` starves nobody
+#if CRD_OS_WINDOWS
+    // Set by every watched socket's network events (WSAEventSelect), so a wait sleeps on it beside the thread's
+    // high-resolution timer instead of in WSAPoll(), which waits whole milliseconds and ends on the timer tick.
+    WSAEVENT event = WSA_INVALID_EVENT;
+#endif
 };
 
 bool TcpPoller::open_set() noexcept
@@ -147,11 +163,27 @@ bool TcpPoller::open_set() noexcept
     {
         set.places[index] = kNoPlace;
     }
+#if CRD_OS_WINDOWS
+    set.event = ::WSACreateEvent();
+    return set.event != WSA_INVALID_EVENT;
+#else
     return true;
+#endif
 }
 
 void TcpPoller::close_set() noexcept
 {
+#if CRD_OS_WINDOWS
+    if (m_native->event != WSA_INVALID_EVENT)
+    {
+        // The borrowed listener outlives the set: it leaves the event (its sockets close with the poller).
+        if (m_listener != nullptr && m_listener->is_open())
+        {
+            static_cast<void>(::WSAEventSelect(native(m_listener->m_handle), nullptr, 0));
+        }
+        ::WSACloseEvent(m_native->event);
+    }
+#endif
     const usize tokens = usize{m_slots} + 1U;
     memory::destroy_array(m_allocator, m_native->entries, tokens);
     memory::destroy_array(m_allocator, m_native->tokens, tokens);
@@ -161,6 +193,12 @@ void TcpPoller::close_set() noexcept
 bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
 {
     Native& set = *m_native;
+#if CRD_OS_WINDOWS
+    if (::WSAEventSelect(native(handle), set.event, kSetEvents) != 0)
+    {
+        return false;
+    }
+#endif
     set.entries[set.count] = PollEntry{};
     set.entries[set.count].fd = native(handle);
     set.entries[set.count].events = poll_events(interests);
@@ -217,19 +255,39 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
 {
     Native& set = *m_native;
 #if CRD_OS_WINDOWS
-    if (set.count == 0U)
+    // A socket's network event sets the event once, and again only after the call that takes it (recv, send refused
+    // for room, accept), so the event says only that something may have changed: readiness is WSAPoll()'s look. The
+    // event is reset before a second look, so a change after that look sets it again; a wake that finds nothing (a
+    // paused socket's bytes, an event no interest asks for) waits again for the time left.
+    const i64 began = time::TickClock::now_ns();
+    for (;;)
     {
-        ::Sleep(static_cast<DWORD>(wait_milliseconds(timeout_ns)));
-        return 0U;
+        if (any_ready(set.entries, set.count))
+        {
+            break;
+        }
+        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
+        if (spent >= timeout_ns)
+        {
+            return 0U;
+        }
+        static_cast<void>(::WSAResetEvent(set.event));
+        if (any_ready(set.entries, set.count))
+        {
+            break;
+        }
+        if (!wait_events(&set.event, 1U, timeout_ns - spent))
+        {
+            return 0U;
+        }
     }
-    const int fired = ::WSAPoll(set.entries, set.count, wait_milliseconds(timeout_ns));
 #else
     const int fired = ::poll(set.entries, set.count, wait_milliseconds(timeout_ns));
-#endif
     if (fired <= 0 || set.count == 0U)
     {
         return 0U;
     }
+#endif
     usize filled = 0U;
     const u32 start = set.rotation % set.count;
     for (u32 step = 0U; step < set.count && filled < out.size(); ++step)
