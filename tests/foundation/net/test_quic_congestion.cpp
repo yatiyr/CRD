@@ -483,6 +483,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         u64 controller = 0U; // the controller's widest burst there
         u64 again = 0U;      // bytes a second over a second 16 MiB write after an idle (`Shape::again`)
         u64 again_lost = 0U; // and the datagrams the path dropped in it
+        u64 idle_ns = 0U;    // the idle before it
     };
     // `served`: the handshake runs at the turns too, not on exact timers first; `jitter`: each turn comes up to that
     // percent early or late (a fixed sequence).
@@ -577,10 +578,11 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         if (shape.again)
         {
             const u64 idle_from = at;
-            for (usize turn = 0U; turn < 8U || at - idle_from < kCongestionSendQuantumNs; ++turn)
+            for (usize turn = 0U; turn < 8U; ++turn)
             {
                 next();
             }
+            out.idle_ns = at - idle_from;
             const u64 again_at = at;
             const u64 again_read = bulk.read;
             bulk.total += 16U << 20U;
@@ -633,8 +635,9 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // every 500 us over a 100 us path held each turn to the initial window, 23% of 1 Gbit/s, and one every 50 us over
     // 40 us to 25% of 10 Gbit/s. Until a flight ran dry after the window or the pacer held it, the bound is the
     // handshake's, which says nothing of the data's flight: the controller's burst goes, which fills the link (96%).
-    // A flight after idle (a send quantum with nothing acknowledged) is a new one the same way: a second 16 MiB write
-    // after it met the bound the first one's tail left, half a flight of two bursts (28.5 MB/s at 500 us).
+    // A flight after idle (nothing acknowledged for a smoothed RTT, or a send quantum when shorter) is a new one the
+    // same way: a second 16 MiB write after 8 idle turns met the bound the first one's tail left, half a flight of two
+    // bursts (28.5 MB/s at 500 us; 285 MB/s at 50 us, whose 400 us idle is under a quantum).
     for (const Shape shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
                               Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
     {
@@ -647,6 +650,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         CHECK(polled.rate * 10U >= shape.rate * 9U);
         CHECK(polled.reductions <= 8U);
         CHECK(polled.drops <= 1000U);
+        CHECK((polled.idle_ns < kCongestionSendQuantumNs) == (shape.turn_ns == 50000U)); // both sides of a quantum
         CHECK(polled.again * 10U >= shape.rate * 9U);
         CHECK(polled.again_lost <= 1000U);
     }

@@ -147,8 +147,9 @@ public:
     // The pacer's burst: the controller's, under a policy of version 8 or later at most half the flight that last ran
     // out of data or any larger one since (congestion_flight_burst), except on a host whose turn, at the last ACK
     // frame's end, was half the minimum RTT or more and either a send quantum or longer or the flight that ran dry
-    // was the one before the window or the pacer first held the path since it started or last idled for a send
-    // quantum (a handshake's, or the write's before an idle).
+    // was the one before the window or the pacer first held the path since it started or last idled (nothing in
+    // flight, nothing acknowledged for a smoothed RTT or a send quantum, the shorter: a handshake's, or the write's
+    // before an idle).
     [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept;
     // The pacer's timer: the earliest release a held datagram waits for (kNeverNs for none).
     [[nodiscard]] u64 pace_timer_ns() const noexcept { return m_pace_timer_ns; }

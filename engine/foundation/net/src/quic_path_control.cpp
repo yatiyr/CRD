@@ -349,10 +349,14 @@ void QuicPathControl::on_sent(QuicSpace space, const QuicSentPacket& packet, boo
     {
         m_controller->on_sent(congestion_packet(space, packet), in_flight, now_ns);
         m_dry_flight = (in_flight > m_dry_flight) ? in_flight : m_dry_flight;
-        // A flight after idle (from nothing in flight, nothing acknowledged in the send quantum before it: the window
-        // controllers' cold flight) is a new one: what held the flight before says nothing of its data, as a
-        // handshake's says nothing of the first data's.
-        if (in_flight <= packet.bytes && (m_acked_ns == kNeverNs || now_ns - m_acked_ns >= kCongestionSendQuantumNs))
+        // A flight after idle (from nothing in flight, nothing acknowledged for a smoothed RTT, or a send quantum on a
+        // longer path) is a new one: what held the flight before says nothing of its data, as a handshake's says
+        // nothing of the first data's. A host turning every 50 us over 40 us idled 400 us between two writes, under a
+        // quantum, and its second write met the first one's dry tail (285 MB/s of 10 Gbit/s); on the loopback board's
+        // fixed 64 KiB windows, whose flights credit drains and refills within a round trip, the round trip's idle
+        // lifts the bound twice a GiB, the quantum's never.
+        const u64 idle_ns = (rtt.smoothed_ns < kCongestionSendQuantumNs) ? rtt.smoothed_ns : kCongestionSendQuantumNs;
+        if (in_flight <= packet.bytes && (m_acked_ns == kNeverNs || now_ns - m_acked_ns >= idle_ns))
         {
             m_held = false;
             m_dry_held = false;
