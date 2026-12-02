@@ -1645,3 +1645,37 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
     }
 }
 
+// The window controllers' grid, the oracle a change to their trains, bursts or growth is judged on against the
+// commit before it: every row's link share, drops and reductions, printed one row a line for a diff of two builds.
+// Hidden (it runs 400 ten-second flows); run it with `crd-net-tests "[.grid]"`.
+TEST_CASE("congestion: the window controllers' grid of rates, paths, queues and host turns", "[.grid]")
+{
+    constexpr u64 rates[] = {12500000U, 125000000U};
+    constexpr u64 ways[] = {100000U, kMs, 2U * kMs, 10U * kMs, 20U * kMs};
+    constexpr u64 turns[] = {0U, 50000U, 250000U, kMs, 16666667U};
+    constexpr u64 queues[] = {65536U, 131072U, 262144U, 524288U};
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const u64 rate : rates)
+        {
+            for (const u64 way : ways)
+            {
+                for (const u64 turn : turns)
+                {
+                    for (const u64 queue : queues)
+                    {
+                        crd::net::testing::Flow flow(policy_of(algorithm, true), rate, way, queue);
+                        flow.set_turn(turn);
+                        flow.run(10U * kSecond);
+                        const u64 basis = rate * 10U;
+                        // One line under the console's 80 columns: algorithm, rate, one way, turn and queue, then
+                        // the link's share in hundredths of a percent, the drops and the reductions.
+                        WARN("G" << static_cast<int>(algorithm) << ' ' << rate / 125000U << ' ' << way / 1000U << ' '
+                                 << turn / 1000U << ' ' << queue / 1024U << " : " << flow.acked_bytes * 10000U / basis
+                                 << ' ' << flow.dropped << ' ' << flow.ctl->state().reductions);
+                    }
+                }
+            }
+        }
+    }
+}
