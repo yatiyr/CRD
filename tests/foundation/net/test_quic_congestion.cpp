@@ -706,19 +706,29 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
 TEST_CASE("QUIC congestion: a sent-packet storage that holds the flight back keeps the window from growing",
           "[net][net-path][quic-connection]")
 {
-    // RFC 9002 section 7.8: a window the flight does not use does not grow. 128 packets carry under 192 KB, below the
-    // 250 KB a 1 Gbit/s link holds over the Pair's 2 ms round trip, so once the flight reaches them the storage holds
-    // it, on an exact-timer host as on an executor serving both ends once a millisecond. Before (2026-12-02), the
-    // pacer's holds between the storage's grew the window on: 510 KB on exact timers and 31 MB on 1 ms turns.
+    // RFC 9002 section 7.8: a window the flight does not use does not grow. 128 packets, or 128 settled frames (about
+    // one stream frame a packet), carry under 192 KB, below the 250 KB a 1 Gbit/s link holds over the Pair's 2 ms
+    // round trip, so once the flight reaches them the sent-packet storage, the frame ledger or both hold it, on an
+    // exact-timer host as on an executor serving both ends once a millisecond. Before (2026-12-02), the pacer's holds
+    // between the storage's grew the window on: 510 KB on exact timers and 31 MB on 1 ms turns.
     static constexpr u64 kFlight = (128U + 8U) * 1500U; // the storage, its reserve for ACK-only packets and probes
-    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    struct Case
+    {
+        CongestionAlgorithm algorithm;
+        Storage storage;
+    };
+    for (const Case& c : {Case{CongestionAlgorithm::NewReno, Storage{128U, 1024U}},
+                          Case{CongestionAlgorithm::Cubic, Storage{128U, 1024U}},
+                          Case{CongestionAlgorithm::Cubic, Storage{1024U, 128U}},
+                          Case{CongestionAlgorithm::Cubic, Storage{128U, 128U}}})
     {
         for (const u64 turn_ns : {u64{0U}, kMs})
         {
-            INFO("algorithm " << static_cast<unsigned>(algorithm) << ", turn " << turn_ns);
+            INFO("algorithm " << static_cast<unsigned>(c.algorithm) << ", packets " << c.storage.packets << ", frames "
+                              << c.storage.frames << ", turn " << turn_ns);
             CongestionPolicy policy;
-            policy.algorithm = algorithm;
-            Pair pair(policy, 0U, true, 0U, 0U, Storage{128U, 1024U});
+            policy.algorithm = c.algorithm;
+            Pair pair(policy, 0U, true, 0U, 0U, c.storage);
             for (Path& path : pair.net->path)
             {
                 path.delay_ns = kMs;

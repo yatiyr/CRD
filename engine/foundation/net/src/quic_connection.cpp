@@ -2411,10 +2411,11 @@ bool QuicConnection::storage_holds(usize slot, u64 now_ns) const noexcept
     {
         return false;
     }
-    if (!storage_room(application, slot))
+    if (!storage_room(application, slot) && has_data(application, now_ns))
     {
-        return has_data(application, now_ns);
+        return true;
     }
+    // has_data() counts no stream frame while the ledger is full: one waits on the ledger, whatever the storage holds.
     return m_frame_count >= m_sent_limits.frames && m_streams.has_frame(stream_route(true));
 }
 
