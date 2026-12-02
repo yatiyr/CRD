@@ -31,6 +31,9 @@ Operator rules applied: the 1% drop bound stays absolute; a queue reference must
 
 ## Pacer release quantum (interface version 9), measured and not landed
 
+Correction, later 2026-12-02: the board figures below came from unoptimised builds and are void; see
+[the release quantum](2026-12-02-net-path-release-quantum.md).
+
 The rule: after a send runs the pacer's credit out, the next release waits until half the burst is back (the other
 half absorbs a late wake, as Linux fq forgives one). The diff is kept outside the tree.
 - Board (netem 100 Mbit/s, 20 ms, `--sent-packets 8192`, 16 and 64 MiB, 3 interleaved rounds against HEAD): 130
