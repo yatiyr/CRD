@@ -25,20 +25,28 @@ All runs on this PC (WSL2 linux-gcc-public-checks); the engine is unchanged. **C
 ## What the fixture lacks: traces of the real rows (BBR storage lifted, scratch prints, since removed)
 
 - The server's BBR and the relay share the monotonic clock. Each ACK frame acknowledges 2944 bytes (2 datagrams
-  of 1472 bytes). Between 20% and 29% of ACKs arrive within 50 us of the previous one.
-- On the 3 CUBIC and Reno client rows, 18 to 34 ACKs land within 1 ms at about 220-250 ms, with the round trip
-  falling by 20 to 30 ms. The relay shows why: the ngtcp2 client sends its upload in bursts of 58-74 datagrams per
-  10 ms. Its tail drops (11-12 per burst) are followed by a pause, so the 60 ms queue toward the server drains and
-  the ACKs behind it leave together.
-- Each burst raises `extra_acked`: from 15 to 60 KB, then to 94 KB. Startup's window reaches 314 KB, and rate
-  samples read up to 3.37 MB/s. The Reno row failed in this run: 24 tail drops toward the client and a 34.3 ms
-  mean queue.
-- The fixture with Cerid's CUBIC or NewReno client, paced or not and with or without HyStart++, has no such bursts.
-  The server's Startup ends near 360 ms at 0.98 MB/s, so it cannot fail on HEAD.
+  of 1472 bytes). Between 19% and 29% of ACKs arrive within 50 us of the previous one.
+- Measured on the Reno client row, in one run (the row failed the 30 ms queue check with a 34.3 ms mean and
+  24 tail drops toward the client, 0.69%):
+  - Burst at 249 ms: 21 ACKs within 1 ms, with the round trip falling from 82 to 58 ms. Burst at 345 ms: 23 ACKs.
+  - In the relay's 10 ms bins, the client's upload is on/off. At 190-200 ms and again at 280-290 ms, only ACK-only
+    datagrams enter toward the server, and the queue there falls from about 52 to 34 ms and from 50 to 39 ms.
+  - Then come bursts of 58-74 datagrams per 10 ms. The first tail drop (12 datagrams) comes at 220 ms, after the
+    first pause.
+  - The ACKs that entered during each pause arrive together, at 249 and 345 ms.
+  - Each burst raises `extra_acked`: from 15 to 60 KB, then to 94.5 KB. Startup's window reaches 300 KB, and rate
+    samples read up to 3.39 MB/s.
+  - The two CUBIC rows and the CUBIC row with 1% random loss show bursts of 18 at 220-250 ms in another run.
+- The fixture with Cerid's own client does not reproduce this. With CUBIC and ACKs every second packet it showed
+  one burst of 10 ACKs at 308 ms; the other client variants were not checked for bursts. The variants were CUBIC or
+  NewReno, paced or not, and with or without HyStart++. In all of them the server's Startup ends near 360 ms at
+  0.98 MB/s, so the fixture cannot fail on HEAD.
 
 ## Next
 
-1. Drive the fixture's reverse traffic from a failing row's recorded upload: the relay's entry times and sizes
-   toward the server, added as a pinned test input. The test then fails on HEAD by Startup's peak flight against
-   225 KB, with receive times off.
+1. Drive the fixture's reverse traffic from a failing row's recorded upload, as a pinned test input: the
+   relay's entry times and sizes of the data datagrams toward the server, 1472 bytes each. The fixture makes the
+   ACKs itself. The test then fails on HEAD by Startup's peak flight against 225 KB, with receive times off.
+   The replay is open loop, so the real rows stay the oracle for the fix. Add a case where every ACK is dropped,
+   to exercise the probe-timeout cover.
 2. Bound what bursty ACK aggregation adds in Startup, held to the real rows (5 of 5 behind both clients).
