@@ -77,7 +77,7 @@ public:
             p.delivery = m_delivery.on_sent(kMss, in_flight, now);
             ctl->on_sent(p, in_flight, now);
         }
-        ctl->on_limited(true, now);
+        ctl->on_limited(CongestionHold::Window, now);
         now = first_sent + r.rtt_ns;
         const u64 per_frame = (n + r.frames - 1U) / r.frames;
         for (u64 frame = 0U; frame * per_frame < n; ++frame)

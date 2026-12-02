@@ -123,7 +123,7 @@ struct Trains
             c->on_sent(out, (drained ? 0U : 100000U) + before + kMss, now);
             ++next;
         }
-        c->on_limited(false, now);
+        c->on_limited(CongestionHold::Pacer, now);
         return first;
     }
 
@@ -300,7 +300,7 @@ TEST_CASE("congestion: a held flight's burst is a millisecond of its pacing rate
         CHECK(fast->burst(rtt_of(kMs, kMs)) == 12000U);
         fast.send(1U, 4U, kMs, kMss);
         CHECK(fast->burst(rtt_of(kMs, kMs)) == 12000U);
-        fast->on_limited(false, kMs);
+        fast->on_limited(CongestionHold::Pacer, kMs);
         CHECK(fast->burst(rtt_of(kMs, kMs)) == train);
         fast.send(5U, 5U, kMs, 5U * kMss);
         CHECK(fast->burst(rtt_of(kMs, kMs)) == train);
@@ -320,7 +320,7 @@ TEST_CASE("congestion: a held flight's burst is a millisecond of its pacing rate
         // An initial window past the cap (datagrams of 65000 bytes, two of them) is still the floor.
         const Controller jumbo(policy_of(algorithm), 65000U);
         REQUIRE(jumbo->window() == 130000U);
-        jumbo->on_limited(false, 0U);
+        jumbo->on_limited(CongestionHold::Pacer, 0U);
         CHECK(jumbo->burst(rtt_of(kMs, kMs)) == 130000U);
     }
 }
@@ -692,7 +692,7 @@ TEST_CASE("congestion: a flight restarted from nothing in flight paces at one wi
             CHECK(c->pacing_rate(rtt) == at(125U)); // nothing sent yet: no flight restarted
             c.send(0U, 9U, 0U);                     // from nothing in flight
             CHECK(c->pacing_rate(rtt) == at(restarted));
-            c->on_limited(false, 0U); // the pacer holding it back ends the restart's burst, not its round
+            c->on_limited(CongestionHold::Pacer, 0U); // the pacer holding it back ends the restart's burst, not its round
             CHECK(c->pacing_rate(rtt) == at(restarted));
             c.ack(0U, 0U, 10U * kMs, 10U * kMs, 10U * kMs); // its first acknowledgement: the ACK clock runs again
             CHECK(c->pacing_rate(rtt) == at(125U));
@@ -723,7 +723,7 @@ TEST_CASE("congestion: a flight restarted from nothing in flight paces at one wi
                 return c->window() * gain * (kNanosPerSecond / 100U) / rtt.smoothed_ns;
             };
             c.send(0U, 9U, 0U, 20U * kMss); // packets in flight: no restart
-            c->on_limited(false, 0U);       // the pacer holds the rest
+            c->on_limited(CongestionHold::Pacer, 0U);       // the pacer holds the rest
             c.ack(9U, 0U, 10U * kMs, 10U * kMs, 10U * kMs);
             c.send(10U, 10U, 11U * kMs); // from nothing in flight, the pacer having held it
             CHECK(c->pacing_rate(rtt) == at(125U));
@@ -758,7 +758,7 @@ TEST_CASE("congestion: NewReno grows by what is acknowledged, then by a datagram
     CHECK(reno->window() == 12000U);
     CHECK_FALSE(reno->state().limited);
     // A send the window held back lets it grow.
-    reno->on_limited(true, 100U * kMs);
+    reno->on_limited(CongestionHold::Window, 100U * kMs);
     reno.send(2U, 2U, 100U * kMs);
     reno.ack(2U, 100U * kMs, 200U * kMs, 100U * kMs);
     CHECK(reno->window() == 13200U);
@@ -787,7 +787,7 @@ TEST_CASE("congestion: NewReno grows by what is acknowledged, then by a datagram
     CHECK(reno->state().phase == CongestionPhase::Recovery);
 
     // A packet sent after the period began ends it; avoidance adds mss * acked / window, its remainder carried.
-    reno->on_limited(true, 410U * kMs);
+    reno->on_limited(CongestionHold::Window, 410U * kMs);
     reno.send(17U, 18U, 410U * kMs, 10000U);
     const u64 half = window / 2U;
     reno.ack(17U, 410U * kMs, 510U * kMs, 100U * kMs);
@@ -803,6 +803,50 @@ TEST_CASE("congestion: NewReno grows by what is acknowledged, then by a datagram
     CHECK(reno->state().phase == CongestionPhase::SlowStart);
     CHECK(reno->state().recovery_start_ns == kNeverNs);
     CHECK(reno->state().slow_start_threshold == half);
+}
+
+TEST_CASE("congestion: a window the sender's storage held back grows in no round the storage held, nor the round after",
+          "[net][net-path][congestion]")
+{
+    // RFC 9002 section 7.8: once the sent-packet storage holds the flight, the window is not what limits it, whatever
+    // the pacer held in the same rounds.
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const Controller c(policy_of(algorithm));
+        const u64 initial = c->window();
+        c->on_limited(CongestionHold::Pacer, 0U);
+        c.send(0U, 1U, 0U);
+        c.ack(0U, 0U, 100U * kMs, 100U * kMs); // ends the first round, which the pacer held: it grows
+        const u64 grown = c->window();
+        CHECK(grown > initial);
+        CHECK(c->state().limited);
+        c->on_limited(CongestionHold::Storage, 100U * kMs);
+        c->on_limited(CongestionHold::Pacer, 100U * kMs);
+        c->on_limited(CongestionHold::Window, 100U * kMs);
+        c.ack(1U, 0U, 101U * kMs, 100U * kMs);
+        CHECK(c->window() == grown); // the storage held this round
+        c.send(2U, 3U, 101U * kMs, kMss);
+        c.ack(2U, 101U * kMs, 201U * kMs, 100U * kMs); // ends it
+        CHECK(c->window() == grown);
+        c->on_limited(CongestionHold::Pacer, 201U * kMs);
+        c.ack(3U, 101U * kMs, 202U * kMs, 100U * kMs);
+        CHECK(c->window() == grown); // nor the round after
+        c.send(4U, 5U, 202U * kMs, kMss);
+        c.ack(4U, 202U * kMs, 302U * kMs, 100U * kMs); // ends it
+        CHECK(c->window() == grown);
+        c->on_limited(CongestionHold::Pacer, 302U * kMs);
+        c.ack(5U, 202U * kMs, 303U * kMs, 100U * kMs);
+        CHECK(c->window() > grown); // a round with no storage hold after one with none: the pacer's hold counts again
+    }
+    // BBR's window is its model's; the storage marks no round as held by its window.
+    const Controller bbr(policy_of(CongestionAlgorithm::Bbr));
+    bbr->on_limited(CongestionHold::Storage, 0U);
+    bbr->on_limited(CongestionHold::Pacer, 0U);
+    CHECK_FALSE(bbr->state().limited);
+    bbr->on_limited(CongestionHold::Window, 0U);
+    CHECK(bbr->state().limited);
 }
 
 TEST_CASE("congestion: slow start without pacing grows by at most eight datagrams an acknowledgement under HyStart++",
@@ -837,7 +881,7 @@ TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the 
         CHECK(reno->window() == 24000U);
         // Round 3 at 120 ms: past 100 + 12.5 ms once eight samples are in, so CSS from the eighth on (a quarter).
         reno.send(10U, 19U, 100U * kMs);
-        reno->on_limited(true, 100U * kMs);
+        reno->on_limited(CongestionHold::Window, 100U * kMs);
         reno.ack(10U, 100U * kMs, 220U * kMs, 120U * kMs); // ends round 2, whose minimum stays 100 ms
         CHECK(reno->state().phase == CongestionPhase::SlowStart);
         for (u64 n = 11U; n <= 17U; ++n)
@@ -857,7 +901,7 @@ TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the 
         {
             // A sample under the baseline once the round holds eight: the rise was not lasting.
             reno.send(20U, 29U, 220U * kMs);
-            reno->on_limited(true, 220U * kMs);
+            reno->on_limited(CongestionHold::Window, 220U * kMs);
             reno.ack(20U, 220U * kMs, 320U * kMs, 100U * kMs);
             CHECK(reno->state().phase == CongestionPhase::SlowStart);
             CHECK(reno->window() == 35400U);
@@ -868,7 +912,7 @@ TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the 
         for (u64 first = 20U; first <= 50U; first += 10U)
         {
             reno.send(first, first + 9U, now);
-            reno->on_limited(true, now);
+            reno->on_limited(CongestionHold::Window, now);
             for (u64 n = first; n <= first + 9U; ++n)
             {
                 reno.ack(n, now, now + 120U * kMs, 120U * kMs);
@@ -877,7 +921,7 @@ TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the 
             CHECK(reno->state().phase == CongestionPhase::ConservativeSlowStart);
         }
         reno.send(60U, 69U, now);
-        reno->on_limited(true, now);
+        reno->on_limited(CongestionHold::Window, now);
         reno.ack(60U, now, now + 120U * kMs, 120U * kMs);
         CHECK(reno->state().phase == CongestionPhase::Avoidance);
         CHECK(reno->window() == 34200U + 41U * 300U);
@@ -916,7 +960,7 @@ TEST_CASE("congestion: CUBIC follows RFC 9438's curve from W_max, in the integer
     u64 number = 1U;
     const auto step = [&](u64 now)
     {
-        cubic->on_limited(true, now);
+        cubic->on_limited(CongestionHold::Window, now);
         cubic->on_sent(packet(number, now), 60000U, now);
         cubic.ack(number, now, now, 100U * kMs);
         ++number;
@@ -955,7 +999,7 @@ TEST_CASE("congestion: CUBIC's Reno-friendly estimate leads where the curve is s
     for (u64 i = 0U; i <= 200U; ++i)
     {
         const u64 now = 3U * kSecond + i * kMs;
-        cubic->on_limited(true, now);
+        cubic->on_limited(CongestionHold::Window, now);
         cubic->on_sent(packet(i + 1U, now), 6000U, now);
         cubic.ack(i + 1U, now, now, 10U * kMs, 10U * kMs);
         if (i == 0U)
@@ -978,7 +1022,7 @@ TEST_CASE("congestion: CUBIC's Reno-friendly estimate leads where the curve is s
         seed.window = 120000U;
         Controller c(policy, kMss, &seed);
         c->on_lost(packet(0U, 0U), 2U * kSecond);
-        c->on_limited(true, 3U * kSecond);
+        c->on_limited(CongestionHold::Window, 3U * kSecond);
         c.send(1U, 1U, 3U * kSecond, 60000U);
         c.ack(1U, 3U * kSecond, 3U * kSecond, 100U * kMs);
         CHECK(c->window() == 84035U);
@@ -987,7 +1031,7 @@ TEST_CASE("congestion: CUBIC's Reno-friendly estimate leads where the curve is s
         u64 n = 3U;
         const auto step = [&](u64 now)
         {
-            c->on_limited(true, now);
+            c->on_limited(CongestionHold::Window, now);
             c.send(n, n, now, 60000U);
             c.ack(n, now, now, 100U * kMs);
             ++n;
@@ -1012,12 +1056,12 @@ TEST_CASE("congestion: an idle period does not count toward CUBIC's curve", "[ne
         seed.window = 120000U;
         Controller cubic(policy_of(CongestionAlgorithm::Cubic), kMss, &seed);
         cubic->on_lost(packet(0U, 0U), 2U * kSecond);
-        cubic->on_limited(true, 3U * kSecond);
+        cubic->on_limited(CongestionHold::Window, 3U * kSecond);
         cubic.send(1U, 1U, 3U * kSecond, 60000U);
         cubic.ack(1U, 3U * kSecond, 3U * kSecond, 100U * kMs); // the epoch starts
         // Idle: the next packet leaves with nothing in flight 10 s later, and the curve's time stands still for it.
         const u64 gap = (idle == 1U) ? 10U * kSecond : 0U;
-        cubic->on_limited(true, 3U * kSecond + gap);
+        cubic->on_limited(CongestionHold::Window, 3U * kSecond + gap);
         cubic->on_sent(packet(2U, 3U * kSecond + gap), (idle == 1U) ? kMss : 60000U, 3U * kSecond + gap);
         cubic.ack(2U, 3U * kSecond + gap, 4U * kSecond + gap, 100U * kMs);
         windows[idle] = cubic->window();
@@ -1102,7 +1146,7 @@ TEST_CASE("congestion: a live swap carries the window, threshold and recovery pe
     CHECK(reno->state().phase == CongestionPhase::Recovery);
     CHECK(reno->state().reductions == 1U);
     // Still in the period: a packet sent before it grows nothing and its loss reduces nothing.
-    reno->on_limited(true, 210U * kMs);
+    reno->on_limited(CongestionHold::Window, 210U * kMs);
     reno.ack(11U, 150U * kMs, 210U * kMs, 100U * kMs);
     reno->on_lost(packet(12U, 150U * kMs), 210U * kMs);
     CHECK(reno->window() == held.window);
@@ -1445,7 +1489,7 @@ TEST_CASE("congestion: a host's turn is the shortest gap of its last eight paced
         // of two leaves.
         const auto instant = [&](u64 gap_ns, bool paced)
         {
-            c->on_limited(!paced, now);
+            c->on_limited(paced ? CongestionHold::Pacer : CongestionHold::Window, now);
             now += gap_ns;
             CongestionPacket first;
             first.bytes = kMss;

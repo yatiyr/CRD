@@ -253,11 +253,16 @@ public:
         sent(packet, in_flight, now_ns);
     }
 
-    void on_limited(bool window, u64 /*now_ns*/) noexcept override
+    void on_limited(CongestionHold hold, u64 /*now_ns*/) noexcept override
     {
+        if (hold == CongestionHold::Storage)
+        {
+            m_stored = true; // section 7.8: the window is not what limits the flight
+            return;
+        }
         m_limited = true; // section 7.8: the window or the pacer
         m_restarted = false;
-        if (!window)
+        if (hold == CongestionHold::Pacer)
         {
             m_turn.held();
         }
@@ -295,7 +300,7 @@ public:
             m_round_min_ns = min_u64(m_round_min_ns, rtt.latest_ns);
             ++m_samples;
         }
-        if (m_acked != 0U && (m_limited || m_limited_before))
+        if (m_acked != 0U && (m_limited || m_limited_before) && !(m_stored || m_stored_before))
         {
             grow(min_u64(m_acked, m_window), rtt, now_ns);
         }
@@ -309,6 +314,8 @@ public:
             m_samples = 0U;
             m_limited_before = m_limited;
             m_limited = false;
+            m_stored_before = m_stored;
+            m_stored = false;
             grow_train(rtt, now_ns);
             if (m_phase == CongestionPhase::ConservativeSlowStart && ++m_css_rounds >= kHystartCssRounds)
             {
@@ -784,6 +791,8 @@ private:
     bool m_round_ended = false;
     bool m_limited = false;        // this round
     bool m_limited_before = false; // the round before
+    bool m_stored = false;         // the storage held sending back this round (CongestionHold::Storage)
+    bool m_stored_before = false;  // the round before
     bool m_restarted = false;      // the flight started from nothing in flight and nothing has held it back since
     bool m_restart_round = false;  // the flight started from nothing in flight and nothing of it is acknowledged yet
     bool m_cold_round = false;     // so did it, with no acknowledgement just before (on_sent)
@@ -1111,9 +1120,9 @@ public:
         }
     }
 
-    void on_limited(bool window, u64 /*now_ns*/) noexcept override
+    void on_limited(CongestionHold hold, u64 /*now_ns*/) noexcept override
     {
-        m_cwnd_limited = m_cwnd_limited || window;
+        m_cwnd_limited = m_cwnd_limited || hold == CongestionHold::Window;
     }
 
     void on_acked(const CongestionPacket& packet, u64 /*now_ns*/) noexcept override
@@ -2394,7 +2403,7 @@ public:
         m_max_in_flight = max_u64(m_max_in_flight, in_flight);
     }
 
-    void on_limited(bool /*window*/, u64 /*now_ns*/) noexcept override {}
+    void on_limited(CongestionHold /*hold*/, u64 /*now_ns*/) noexcept override {}
 
     // Section 4.1.2's bytes_newly_acked, and section 4.5.2's loss rate decaying with every delivered packet.
     void on_acked(const CongestionPacket& packet, u64 /*now_ns*/) noexcept override
@@ -3602,7 +3611,7 @@ public:
         m_probing.on_sent(packet, now_ns);
     }
 
-    void on_limited(bool /*window*/, u64 /*now_ns*/) noexcept override {}
+    void on_limited(CongestionHold /*hold*/, u64 /*now_ns*/) noexcept override {}
 
     // The acknowledged rate counts the packet when its acknowledgement arrived (one clock), application limited while
     // the ALR detector says so, and moves fast again once a packet sent after the region's end is acknowledged; the

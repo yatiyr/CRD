@@ -2362,7 +2362,7 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
         }
         else if (!m_own_open)
         {
-            path.on_limited(!room, now_ns);
+            path.on_limited(room ? CongestionHold::Pacer : CongestionHold::Window, now_ns);
             if (room)
             {
                 path.arm_pace(release);
@@ -2382,18 +2382,40 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
             // sample shows the application's rate, not the path's (draft-ietf-ccwg-bbr-07 section 4.1.2.4).
             path.on_app_limited(in_flight);
         }
+        else if (!waiting && storage_holds(slot, now_ns))
+        {
+            path.on_limited(CongestionHold::Storage, now_ns);
+        }
         return waiting;
     }
     if (sendable && (probe_wants || has_data(application, now_ns)))
     {
         // Section 7.8: the window is what holds sending back, so it may grow; a window with room waits for the pacer.
-        path.on_limited(!room, now_ns);
+        path.on_limited(room ? CongestionHold::Pacer : CongestionHold::Window, now_ns);
         if (room)
         {
             path.arm_pace(release);
         }
     }
+    else if (room && storage_holds(slot, now_ns))
+    {
+        path.on_limited(CongestionHold::Storage, now_ns); // it would hold the data the pacer released
+    }
     return false;
+}
+
+bool QuicConnection::storage_holds(usize slot, u64 now_ns) const noexcept
+{
+    const QuicSpace application = QuicSpace::Application;
+    if (m_space_gone[quic_space_index(application)] || !m_protection.can_send(send_type(application)))
+    {
+        return false;
+    }
+    if (!storage_room(application, slot))
+    {
+        return has_data(application, now_ns);
+    }
+    return m_frame_count >= m_sent_limits.frames && m_streams.has_frame(stream_route(true));
 }
 
 bool QuicConnection::set_congestion(const CongestionPolicy& policy) noexcept

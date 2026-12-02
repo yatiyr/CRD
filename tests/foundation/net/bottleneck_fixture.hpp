@@ -391,18 +391,19 @@ private:
         }
         if (in_flight + kBottleneckMss > ctl->window())
         {
-            ctl->on_limited(true, now);
+            ctl->on_limited(CongestionHold::Window, now);
             return kNeverNs;
         }
         if (m_tail - m_head == kFlight)
         {
+            ctl->on_limited(CongestionHold::Storage, now); // the fixture's record of the flight is full
             return kNeverNs;
         }
         const u64 release =
             m_pacer.release_ns(now, ctl->pacing_rate(rtt), ctl->burst(rtt), ctl->release_quantum(rtt));
         if (release > now)
         {
-            ctl->on_limited(false, now);
+            ctl->on_limited(CongestionHold::Pacer, now);
         }
         return release;
     }

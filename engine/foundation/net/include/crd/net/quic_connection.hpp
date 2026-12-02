@@ -1048,6 +1048,9 @@ private:
     // ceiling set live left larger (set_congestion()), fewer entries held (QuicRecovery::held()) than
     // m_sent_limits.packets, as a storage of that ceiling would answer.
     [[nodiscard]] bool storage_room(QuicSpace space, usize slot) const noexcept;
+    // Whether this slot's Application data waits on its sent-packet storage or the frame ledger, not on the window or
+    // the pacer (CongestionHold::Storage): the window is then not what limits the flight (RFC 9002 section 7.8).
+    [[nodiscard]] bool storage_holds(usize slot, u64 now_ns) const noexcept;
     // Whether the Application space may carry this slot's own work while it yields its data (m_own_open): copies of
     // redundant datagrams another path sent and the datagrams and stream data pinned here, inside its own window and
     // pacer, as data.

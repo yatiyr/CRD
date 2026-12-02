@@ -12,14 +12,14 @@
 // Then operations of two bytes, an operation and its parameter, on one controller, the delivery rate sampler and one
 // pacer, driven as a connection drives them: packets sent with their stamps, acknowledged in ACK frames with any RTT
 // samples and the peer's receive times (on any clock), lost, acknowledged after their loss, ECN feedback (marked
-// packets and CE, a peer's inflated CE too) and a path without ECN, persistent congestion, sends held back and
-// application-limited periods, time, live swaps through the six algorithms and resets, and the pacer's sends at its
-// release times or before them.
+// packets and CE, a peer's inflated CE too) and a path without ECN, persistent congestion, sends held back (by the
+// window, the pacer or the sender's storage) and application-limited periods, time, live swaps through the six
+// algorithms and resets, and the pacer's sends at its release times or before them.
 //
 // Oracles. The window stays between the minimum and kCongestionMaxWindow and the threshold at or above the minimum;
 // avoidance holds a window at or above its threshold; reductions only rise, undos never pass them, and persistent
-// congestion leaves the minimum window. A window controller nothing ever held back, with no BBR run before it, never
-// grows past its initial window. Only an acknowledgement, an undo, a reset, a swap to BBR (whose floor is four
+// congestion leaves the minimum window. A window controller neither the window nor the pacer ever held back (the
+// storage may), with no BBR run before it, never grows past its initial window. Only an acknowledgement, an undo, a reset, a swap to BBR (whose floor is four
 // datagrams) or BBR leaving ProbeRTT on a restart from idle raises the window, and a reset restores the initial one.
 // A live swap keeps the window, threshold and recovery period. The pacing rate is 0 without pacing and never 0 for
 // BBR, whose bandwidth is never above a rate the sampler gave and whose window after an ACK frame is at least four
@@ -499,7 +499,7 @@ void run(World& w, u8 op, u8 parameter)
                                           : w.ctl->window() == w.policy.minimum_packets * w.datagram);
             break;
         }
-        case 7U: // held back by the window or the pacer, or nothing to send; or the path carries no ECN
+        case 7U: // held back by the window, the pacer or the storage, or nothing to send; or the path carries no ECN
             if ((parameter & 4U) != 0U)
             {
                 each(w, [&](CongestionController& c) { c.on_ecn_unavailable(); });
@@ -510,8 +510,18 @@ void run(World& w, u8 op, u8 parameter)
                 CRD_FUZZ_REQUIRE(w.delivery.app_limited());
                 break;
             }
+            if ((parameter & 8U) != 0U)
+            {
+                // The storage holds the flight: the window is not what limits it, so it does not grow.
+                each(w, [&](CongestionController& c) { c.on_limited(CongestionHold::Storage, w.now); });
+                break;
+            }
             w.ever_limited = true;
-            each(w, [&](CongestionController& c) { c.on_limited((parameter & 2U) != 0U, w.now); });
+            each(w,
+                 [&](CongestionController& c)
+                 {
+                     c.on_limited(((parameter & 2U) != 0U) ? CongestionHold::Window : CongestionHold::Pacer, w.now);
+                 });
             break;
         case 8U:
             w.now += (u64{parameter} * parameter) * kMs / 4U;

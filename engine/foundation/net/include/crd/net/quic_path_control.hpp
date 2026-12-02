@@ -151,8 +151,8 @@ public:
     [[nodiscard]] u64 pace_timer_ns() const noexcept { return m_pace_timer_ns; }
     void arm_pace(u64 release_ns) noexcept;
     void disarm_pace() noexcept { m_pace_timer_ns = kNeverNs; }
-    // Data waits: the window (`by_window`) or the pacer holds it (RFC 9002 section 7.8).
-    void on_limited(bool by_window, u64 now_ns) noexcept { m_controller->on_limited(by_window, now_ns); }
+    // Data waits and `hold` holds it back (RFC 9002 section 7.8).
+    void on_limited(CongestionHold hold, u64 now_ns) noexcept { m_controller->on_limited(hold, now_ns); }
     // Nothing waits while the window and the pacer would let it go: rate samples show the application's rate, and
     // the flight of `in_flight` bytes bounds the burst.
     void on_app_limited(u64 in_flight) noexcept

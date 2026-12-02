@@ -205,6 +205,16 @@ struct CongestionPolicy
 // Whether a policy is one this build runs: its version, algorithm and bounds.
 [[nodiscard]] bool congestion_policy_valid(const CongestionPolicy& policy) noexcept;
 
+// What held back data waiting to be sent (CongestionController::on_limited).
+enum class CongestionHold : u8
+{
+    Window, // the window was full
+    Pacer,  // the window had room and the pacer held the data until its release
+    // The window had room and the sender's own storage held the data: its sent-packet storage or frame ledger was full
+    // (QuicConnectionConfig::sent_packets and sent_frames). The window is then not what limits the flight.
+    Storage,
+};
+
 enum class CongestionPhase : u8
 {
     SlowStart,
@@ -279,8 +289,9 @@ public:
     [[nodiscard]] virtual CongestionAlgorithm algorithm() const noexcept = 0;
     // `packet` left at `now_ns`; `in_flight` holds it.
     virtual void on_sent(const CongestionPacket& packet, u64 in_flight, u64 now_ns) noexcept = 0;
-    // Sending had more to send and the window (`window`) or the pacer held it back.
-    virtual void on_limited(bool window, u64 now_ns) noexcept = 0;
+    // Sending had more to send and `hold` held it back. The window controllers grow only in rounds the window or the
+    // pacer held, and in none the storage held, nor the round after (RFC 9002 section 7.8).
+    virtual void on_limited(CongestionHold hold, u64 now_ns) noexcept = 0;
     // `packet`, newly acknowledged by the ACK frame being processed (with its peer receive time when reported).
     virtual void on_acked(const CongestionPacket& packet, u64 now_ns) noexcept = 0;
     // The ACK frame's end, after the sampler's: `rtt` holds its sample when `sampled`, and `in_flight` bytes are in

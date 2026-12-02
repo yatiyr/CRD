@@ -703,6 +703,76 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
     }
 }
 
+TEST_CASE("QUIC congestion: a sent-packet storage that holds the flight back keeps the window from growing",
+          "[net][net-path][quic-connection]")
+{
+    // RFC 9002 section 7.8: a window the flight does not use does not grow. 128 packets carry under 192 KB, below the
+    // 250 KB a 1 Gbit/s link holds over the Pair's 2 ms round trip, so once the flight reaches them the storage holds
+    // it, on an exact-timer host as on an executor serving both ends once a millisecond. Before (2026-12-02), the
+    // pacer's holds between the storage's grew the window on: 510 KB on exact timers and 31 MB on 1 ms turns.
+    static constexpr u64 kFlight = (128U + 8U) * 1500U; // the storage, its reserve for ACK-only packets and probes
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const u64 turn_ns : {u64{0U}, kMs})
+        {
+            INFO("algorithm " << static_cast<unsigned>(algorithm) << ", turn " << turn_ns);
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            Pair pair(policy, 0U, true, 0U, 0U, Storage{128U, 1024U});
+            for (Path& path : pair.net->path)
+            {
+                path.delay_ns = kMs;
+            }
+            pair.net->path[0].rate = 125000000U;
+            pair.net->path[0].buffer = 524288U;
+            WindowWatch watch(pair.client);
+            pair.net->filter = &watch;
+            pair.confirm();
+            Bulk bulk{pair.client, pair.server, 32U << 20U};
+            u64 half = 0U; // the window halfway, long after the storage first held the flight
+            const auto halfway = [&]
+            {
+                if (half == 0U && bulk.read >= bulk.total / 2U)
+                {
+                    half = pair.client.congestion().window();
+                }
+            };
+            if (turn_ns == 0U)
+            {
+                REQUIRE(pair.net->run_until(
+                    [&]
+                    {
+                        halfway();
+                        return bulk.step();
+                    }));
+            }
+            else
+            {
+                const u64 start = pair.net->now;
+                u64 at = start;
+                while (!bulk.step())
+                {
+                    halfway();
+                    at += turn_ns;
+                    REQUIRE(at - start < 60000U * kMs);
+                    pair.net->run_at(at);
+                    pair.net->flush();
+                }
+            }
+            const CongestionState state = pair.client.congestion().state();
+            CHECK(watch.peak <= kFlight);
+            CHECK(half != 0U);
+            CHECK(state.window == half);
+            if (turn_ns == 0U)
+            {
+                CHECK(state.window <= 2U * kFlight); // slow start's last round, which the storage ended
+            }
+            CHECK(state.reductions == 0U);
+            CHECK(pair.client.state() == QuicConnectionState::Established);
+        }
+    }
+}
+
 // BBR's defaulted storage is kQuicBbrSentPackets until its Startup stops overshooting a shallow queue (2026-12-02):
 // this case pins it, so lifting the bound is a deliberate change here.
 TEST_CASE("QUIC BBR: a defaulted storage holds its flight to kQuicBbrSentPackets, an explicit one and every other "
