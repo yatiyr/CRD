@@ -637,12 +637,16 @@ sans-I/O (`receive`, `send` until 0, `next_timer_ns`, `on_timeout`), so NET-SIM 
   space's sent-packet storage starts at 22 entries (the reserve, two probes and the next packet, twice) and, after
   each packet recorded, keeps that much room past what it holds, doubling up to `sent_packets` plus the reserve, so
   `QuicRecovery` answers exactly as the full storage would (`swap_storage` moves the entries, oldest first). A refused
-  growth keeps the smaller storage, which only holds packets back sooner. `sent_packets` defaults to its maximum,
-  65,536 (`kQuicMaxSentPackets`), and `sent_frames` to eight records a packet (2026-12-02): a table costs only what
-  the flight uses, so the congestion window and the peer's credit bound a flight (measured to about 11,700 packets,
-  one stream's 16 MiB buffer). The earlier 128 held any 20 ms path to about 9 MiB/s, on real kernel sockets as in the
-  simulator
-  ([session](../sessions/2026-12-02-net-path-paced-host.md)). Every slot's first storage is taken at
+  growth keeps the smaller storage, which only holds packets back sooner. A `sent_packets` or `sent_frames` of 0 (the
+  default) takes the controller's (`quic_sent_limits()`): the maximum, 65,536 packets (`kQuicMaxSentPackets`), and
+  eight records a packet (2026-12-02): a table costs only what the flight uses, so the congestion window and the
+  peer's credit bound a flight (measured to about 11,700 packets, one stream's 16 MiB buffer). The earlier 128 held
+  any 20 ms path to about 9 MiB/s, on real kernel sockets as in the simulator
+  ([session](../sessions/2026-12-02-net-path-paced-host.md)). BBR keeps that earlier 128 and 1,024
+  (`kQuicBbrSentPackets`, `kQuicBbrSentFrames`) until its Startup stops overshooting the 2.5 MB/s interop rows, a
+  temporary bound pinned by a test. `set_congestion()` reads the limits again; a storage a lower ceiling left larger
+  takes data only while it holds fewer entries a packet cannot reuse (`QuicRecovery::held()`) than the ceiling
+  ([session](../sessions/2026-12-02-net-path-bbr-default-bound.md)). Every slot's first storage is taken at
   construction, so no packet of the peer's makes a connection allocate; Initial's and Handshake's go back at discard
   and a closed slot's returns to the first size. The frame ledger starts at 64 records and doubles up to
   `sent_frames` when a record finds it full; a packet's token is its first record's number (modulo 2^31), so it still
