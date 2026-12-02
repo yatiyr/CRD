@@ -503,6 +503,13 @@ versions, HANDSHAKE_DONE confirming it) and `crd-fuzz-net-quic-packet` (received
   before it (`unsent_from`), so the entry of a packet after a skip is never given up. An ACK naming a number never
   sent, above the last or in a held run, is `AckOfUnsent` (PROTOCOL_VIOLATION, sections 13.1 and 21.4) and changes
   nothing; a given-up number was sent and reports nothing.
+  Settled entries leave only from the head, so a lost packet held a probe period for a late acknowledgement keeps
+  every later one stored while each ACK frame names them again. An acknowledged entry therefore holds a jump to the
+  next entry that may not be (path halving; it shares the loss time's storage), and the ACK walks and loss detection
+  look only at the entries a frame settles, the lost ones and a few jumps; a jump in the loss walk is an
+  acknowledgement between, which ends a persistent-congestion run. Each entry also counts the skips up to it
+  (`gaps`), so a range's `AckOfUnsent` check is two binary searches and its boundary entry. `visited()` counts what
+  the walks looked at (2026-12-02: 14 entries a frame behind a held loss with 8,192 stored, 12,300 before).
 - **Recovery is RFC 9002 appendix A in code.** RTT samples only when the largest acknowledged is newly acknowledged
   and an ack-eliciting packet is among them; min_rtt ignores the delay, the delay is capped at max_ack_delay only
   after confirmation, ignored in Initial, and never takes a sample below min_rtt. Loss by three packets or 9/8 of
