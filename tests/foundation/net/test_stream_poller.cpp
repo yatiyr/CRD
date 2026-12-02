@@ -99,9 +99,9 @@ TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux",
 {
     // epoll_wait() waits whole milliseconds; the set's own descriptor waits in ppoll(). The shortest of 16 waits holds
     // on a busy host.
-    constexpr u64 kFineNs = 300'000U;
+    constexpr u64 fine_ns = 300'000U;
     // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
-    constexpr auto kFloor = std::chrono::microseconds(250);
+    constexpr auto clock_floor = std::chrono::microseconds(250);
     Listening net;
     TcpPoller poller(net.allocator, kSlots, &net.listener);
     REQUIRE(poller.ready());
@@ -110,11 +110,11 @@ TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux",
     {
         StreamReady reports[kReports];
         const auto start = std::chrono::steady_clock::now();
-        CHECK(poller.wait(Span<StreamReady>(reports, kReports), kFineNs) == 0U);
+        CHECK(poller.wait(Span<StreamReady>(reports, kReports), fine_ns) == 0U);
         const auto spent = std::chrono::steady_clock::now() - start;
         shortest = (spent < shortest) ? spent : shortest;
     }
-    CHECK(shortest >= kFloor);
+    CHECK(shortest >= clock_floor);
     CHECK(shortest < std::chrono::milliseconds(1));
 }
 #endif

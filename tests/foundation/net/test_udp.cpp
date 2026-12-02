@@ -523,9 +523,9 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     // Linux waits in ppoll() and Windows on the thread's high-resolution timer; a wait rounded up to whole
     // milliseconds, or one ended on Windows' timer tick, takes a millisecond at least. The shortest of 16 waits each
     // holds on a busy host.
-    constexpr u64 kFineNs = 300'000U;
+    constexpr u64 fine_ns = 300'000U;
     // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
-    constexpr auto kFloor = std::chrono::microseconds(250);
+    constexpr auto clock_floor = std::chrono::microseconds(250);
     UdpSocket a = open_on(IpAddress::v4_loopback());
     UdpSocket b = open_on(IpAddress::v4_loopback());
     crd::net::DatagramSocket* both[] = {&a, &b};
@@ -535,15 +535,15 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     for (usize round = 0U; round < 16U; ++round)
     {
         const auto start = std::chrono::steady_clock::now();
-        CHECK_FALSE(a.wait_readable(kFineNs));
+        CHECK_FALSE(a.wait_readable(fine_ns));
         const auto middle = std::chrono::steady_clock::now();
-        CHECK_FALSE(set.wait_readable(kFineNs));
+        CHECK_FALSE(set.wait_readable(fine_ns));
         const auto end = std::chrono::steady_clock::now();
         one = (middle - start < one) ? middle - start : one;
         two = (end - middle < two) ? end - middle : two;
     }
-    CHECK(one >= kFloor);
-    CHECK(two >= kFloor);
+    CHECK(one >= clock_floor);
+    CHECK(two >= clock_floor);
 #if CRD_OS_LINUX || CRD_OS_WINDOWS
     CHECK(one < std::chrono::milliseconds(1));
     CHECK(two < std::chrono::milliseconds(1));
