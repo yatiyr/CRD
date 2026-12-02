@@ -17,7 +17,7 @@ has no failed job yet (19 running) and 46898600128 (48e3e1df) is pending.
   a 64 KiB window fixed on the stream, on the connection or on both, 4 MiB per run. The client writes only within
   the server's grants in one arm and past them in the other. The case checks that the arms differ in exactly that,
   that neither window tuned, and that credit, not the link, holds the rate. The oracle comes from the model, not the
-  run: seven eighths in flight over 50 ms plus one eighth's 1.4 ms through the link is 85.3%.
+  run: seven eighths in flight over 50 ms plus one eighth's 1.3 ms through the link (8 KiB at 50 Mbit/s) is 85.3%.
 
 ## Evidence
 
@@ -32,7 +32,8 @@ has no failed job yet (19 running) and 46898600128 (48e3e1df) is pending.
   "both, blocked".
 - crd-net-tests (linux-gcc-debug): 1,241 cases, 1,233 pass and 8 skip, 1,902,637,186 assertions; the crd-net
   CTests pass. MSVC win-debug builds crd-net-tests (with the last batch's `step()` and probe gate) and passes the
-  new cases. LLVM 22 tidy is clean on the changed sources; clang-format changes none of the added lines.
+  new cases. linux-gcc-public-checks builds and passes them; the 19 `crd-check`/`crd-no-` guards pass. LLVM 22
+  tidy is clean on the changed sources; clang-format changes none of the added lines.
 
 ## Next
 

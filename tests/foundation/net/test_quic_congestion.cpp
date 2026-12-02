@@ -810,7 +810,7 @@ TEST_CASE("QUIC congestion: a peer that never says it is blocked keeps a fixed s
     // waits on credit, so the client sends no STREAM_DATA_BLOCKED or DATA_BLOCKED, as a peer that never sends them,
     // and only the server's updates feed it. Each window at its maximum read at the pace that would double it is told
     // each eighth read (QuicReceiveWindow::step), so seven eighths stay in flight: over the Pair's 50 ms, plus the
-    // 1.4 ms an eighth's datagrams take through the 50 Mbit/s link, at least 85.3% of the window a 50 ms round trip
+    // 1.3 ms an eighth takes through the 50 Mbit/s link, at least 85.3% of the window a 50 ms round trip
     // (90.5% read). Told each half window it moved 50.6%. The windows bind one at a time and together, each beside a
     // writer that does send blocked frames (97.3% alone, 92.9% together; 71.9% together when told each half).
     static constexpr u64 kRate = 6250000U;
