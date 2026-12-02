@@ -3677,8 +3677,13 @@ usize QuicConnection::send_path_probe(cont::Span<u8> out, u64 now_ns) noexcept
     {
         return 0U;
     }
-    // RFC 8899 section 3: probes are congestion controlled, though their loss is no signal.
-    if (m_recovery->bytes_in_flight(slot) + probe > path.congestion().window())
+    // RFC 8899 section 3: probes are congestion controlled, though their loss is no signal. None joins a flight in a
+    // recovery period (Linux's TCP probes only in its Open state): the queue that started it would take the probe,
+    // read as a size the path cannot carry (a LEO path's 50 ms queue overflowing settled a 1472-byte path at 1471).
+    // With nothing in flight the queue has drained, and a probe may end a period no data is left to end.
+    const u64 in_flight = m_recovery->bytes_in_flight(slot);
+    if (in_flight + probe > path.congestion().window() ||
+        (in_flight != 0U && path.congestion().state().phase == CongestionPhase::Recovery))
     {
         return 0U;
     }
