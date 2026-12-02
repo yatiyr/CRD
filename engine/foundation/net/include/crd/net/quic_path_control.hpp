@@ -146,20 +146,26 @@ public:
     [[nodiscard]] u64 release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept;
     // The pacer's burst: the controller's, under a policy of version 8 or later at most half the flight that last ran
     // out of data or any larger one since (congestion_flight_burst), except on a host whose turn, at the last ACK
-    // frame's end, was a send quantum or longer and half the minimum RTT or more.
+    // frame's end, was half the minimum RTT or more and either a send quantum or longer or the flight that ran dry
+    // was the one before the window or the pacer first held the path (a handshake's).
     [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept;
     // The pacer's timer: the earliest release a held datagram waits for (kNeverNs for none).
     [[nodiscard]] u64 pace_timer_ns() const noexcept { return m_pace_timer_ns; }
     void arm_pace(u64 release_ns) noexcept;
     void disarm_pace() noexcept { m_pace_timer_ns = kNeverNs; }
     // Data waits and `hold` holds it back (RFC 9002 section 7.8).
-    void on_limited(CongestionHold hold, u64 now_ns) noexcept { m_controller->on_limited(hold, now_ns); }
+    void on_limited(CongestionHold hold, u64 now_ns) noexcept
+    {
+        m_held = m_held || hold != CongestionHold::Storage;
+        m_controller->on_limited(hold, now_ns);
+    }
     // Nothing waits while the window and the pacer would let it go: rate samples show the application's rate, and
     // the flight of `in_flight` bytes bounds the burst.
     void on_app_limited(u64 in_flight) noexcept
     {
         m_delivery.on_app_limited(in_flight);
         m_dry_flight = in_flight;
+        m_dry_held = m_held;
     }
     // A packet of `bytes` in flight leaving with `in_flight` bytes in flight after it: its delivery stamp.
     [[nodiscard]] DeliveryStamp stamp(u64 bytes, u64 in_flight, u64 now_ns) noexcept;
@@ -216,7 +222,10 @@ private:
     Pacer m_pacer;
     u64 m_pace_timer_ns = kNeverNs;
     u64 m_dry_flight = ~u64{0}; // the flight that last ran out of data, raised by larger ones since; none before
-    bool m_turn_paced = false;  // a coarse host turn of half the minimum RTT or more, read at each ACK frame's end
+    bool m_held = false;        // the window or the pacer held this path's sending since it started or reset
+    bool m_dry_held = false;    // m_dry_flight ran out of data after such a hold, not before (a handshake's)
+    bool m_turn_half = false;   // a host turn of half the minimum RTT or more, read at each ACK frame's end
+    bool m_turn_coarse = false; // and that turn a send quantum or longer
     QuicEcnValidator m_ecn;
     QuicPathMtu m_pmtu;
     u32 m_ceiling = 0U; // the peer's, 0 until known

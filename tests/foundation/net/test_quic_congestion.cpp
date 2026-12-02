@@ -462,7 +462,7 @@ TEST_CASE("QUIC congestion: the pacer holds a window with room, and its release 
 
 TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures the turn, and once a millisecond "
           "sends more than a train a turn, losing nothing where its window fits the path and no more than a finer host "
-          "where it does not, and once a 60 Hz frame fills the link",
+          "where it does not, and once a 60 Hz frame or a turn of half the round trip fills the link",
           "[net][net-path][quic-connection]")
 {
     // The executor serves both ends once a turn (an event loop on a 1 ms timer, a game's 60 Hz frame): each turn's
@@ -476,34 +476,60 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     {
         u64 reductions = 0U;
         u64 drops = 0U;
-        u64 rate = 0U; // bytes a second over the transfer's second half
+        u64 rate = 0U;       // bytes a second over the transfer's second half
+        u64 turn_ns = 0U;    // the client's measured host turn at the end
+        u64 min_rtt_ns = 0U; // and its minimum RTT
+        u64 widest = 0U;     // the path's widest burst at a turn's end, from the first turn its bound held it on
+        u64 controller = 0U; // the controller's widest burst there
     };
     // `served`: the handshake runs at the turns too, not on exact timers first; `jitter`: each turn comes up to that
     // percent early or late (a fixed sequence).
-    const auto transfer = [](u64 turn_ns, u64 rate, u32 window, bool served = false, u64 jitter = 0U)
+    struct Shape
     {
-        INFO("turn " << turn_ns << ", window " << window << ", served " << served << ", jitter " << jitter);
+        u64 turn_ns;
+        u64 rate;
+        u32 window;
+        u64 delay_ns = kMs; // each way
+        bool served = false;
+        u64 jitter = 0U;
+    };
+    const auto transfer = [](const Shape& shape)
+    {
+        INFO("turn " << shape.turn_ns << ", window " << shape.window << ", delay " << shape.delay_ns << ", served "
+                     << shape.served << ", jitter " << shape.jitter);
         Windows windows;
-        windows.first = window;
-        windows.most = window;
+        windows.first = shape.window;
+        windows.most = shape.window;
         Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, windows);
         for (Path& path : pair.net->path)
         {
-            path.delay_ns = kMs;
+            path.delay_ns = shape.delay_ns;
         }
-        pair.net->path[0].rate = rate;
+        pair.net->path[0].rate = shape.rate;
         pair.net->path[0].buffer = 524288U;
-        const u64 spread = turn_ns * jitter / 100U;
+        const u64 turn_ns = shape.turn_ns;
+        const u64 spread = turn_ns * shape.jitter / 100U;
         u64 sequence = 1U;
         u64 at = pair.net->now;
+        Transfer out;
+        bool bounded = false;
         const auto next = [&]
         {
             sequence = sequence * 6364136223846793005U + 1442695040888963407U; // Knuth's MMIX generator
             at += turn_ns - spread + (sequence >> 33U) % (2U * spread + 1U);
             pair.net->run_at(at);
             pair.net->flush();
+            const QuicRtt& rtt = pair.client.recovery().rtt();
+            const u64 path_burst = pair.client.path_control().burst(rtt);
+            const u64 controller = pair.client.congestion().burst(rtt);
+            bounded = bounded || path_burst < controller;
+            if (bounded)
+            {
+                out.widest = (path_burst > out.widest) ? path_burst : out.widest;
+                out.controller = (controller > out.controller) ? controller : out.controller;
+            }
         };
-        if (!served)
+        if (!shape.served)
         {
             pair.confirm();
             at = pair.net->now;
@@ -532,33 +558,38 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             REQUIRE(at - start < 60000U * kMs);
         }
         CHECK(pair.client.state() == QuicConnectionState::Established);
-        if (turn_ns >= kMs && jitter == 0U)
+        const CongestionState state = pair.client.congestion().state();
+        if (turn_ns >= kMs && shape.jitter == 0U)
         {
-            CHECK(pair.client.congestion().state().host_turn_ns == turn_ns);
+            CHECK(state.host_turn_ns == turn_ns);
         }
         if (turn_ns == kMs)
         {
             const u64 turns = (at - half_at) / turn_ns;
             CHECK((bulk.read - half_read) * 2U >= turns * u64{kMaxUdpPayloadV4} * 3U);
         }
-        const u64 moved = (bulk.read - half_read) * kNanosPerSecond / (at - half_at); // 32 MiB at most
-        return Transfer{pair.client.congestion().state().reductions, pair.net->dropped[0], moved};
+        out.reductions = state.reductions;
+        out.drops = pair.net->dropped[0];
+        out.rate = (bulk.read - half_read) * kNanosPerSecond / (at - half_at); // 32 MiB at most
+        out.turn_ns = state.host_turn_ns;
+        out.min_rtt_ns = pair.client.recovery().rtt().min_ns;
+        return out;
     };
     static constexpr u64 kGigabit = 125000000U;
     static constexpr u64 kHolds = kGigabit / 1000U * 2U + 524288U;
-    const Transfer fits = transfer(kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk));
+    const Transfer fits = transfer({kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk)});
     CHECK(fits.reductions == 0U);
     CHECK(fits.drops == 0U);
-    const Transfer coarse = transfer(kMs, kGigabit, 1U << 20U);
-    const Transfer fine = transfer(50000U, kGigabit, 1U << 20U);
+    const Transfer coarse = transfer({kMs, kGigabit, 1U << 20U});
+    const Transfer fine = transfer({50000U, kGigabit, 1U << 20U});
     INFO("1 ms: " << coarse.reductions << " reductions, " << coarse.drops << " drops; 50 us: " << fine.reductions
                   << ", " << fine.drops);
     CHECK(coarse.reductions <= fine.reductions);
     CHECK(coarse.drops <= fine.drops);
     // A game frame polls the transport at 60 Hz over a 2 ms path: each burst's acknowledgements come two frames later,
     // so a round holds two bursts and half the flight is one. The flight-burst bound, kept from a flight that ran dry
-    // before the data was written, held each frame to the initial window: 7% of 100 Mbit/s. A turn of a third of the
-    // minimum RTT or more keeps the controller's burst, which grows to the link's, as the controller's own
+    // before the data was written, held each frame to the initial window: 7% of 100 Mbit/s. A turn of half the minimum
+    // RTT or more keeps the controller's burst, which grows to the link's, as the controller's own
     // (test_congestion.cpp's 60 Hz rows: 90% of the link, a probe's drops and a few reductions as slow start finds the
     // 512 KiB queue): with the handshake on exact timers (a 2 ms minimum), served at the frames too (two frames), and
     // with frames 5% early or late. The smoothed RTT in place of the minimum held the first to 77%: a queue's delay
@@ -570,13 +601,37 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     };
     for (const Frames frames : {Frames{false, 0U}, Frames{true, 0U}, Frames{true, 5U}})
     {
-        const Transfer frame = transfer(16666667U, 12500000U, 1U << 20U, frames.served, frames.jitter);
+        const Transfer frame = transfer({16666667U, 12500000U, 1U << 20U, kMs, frames.served, frames.jitter});
         INFO("60 Hz, served " << frames.served << ", jitter " << frames.jitter << ": " << frame.rate
                               << " bytes a second, " << frame.reductions << " reductions, " << frame.drops << " drops");
         CHECK(frame.rate * 10U >= 12500000U * 9U);
         CHECK(frame.reductions <= 8U);
         CHECK(frame.drops <= 1000U);
     }
+    // A host polling finer than a millisecond whose turn is half the minimum RTT or more locks the same way: a turn
+    // every 500 us over a 100 us path held each turn to the initial window, 23% of 1 Gbit/s, and one every 50 us over
+    // 40 us to 25% of 10 Gbit/s. Until a flight ran dry after the window or the pacer held it, the bound is the
+    // handshake's, which says nothing of the data's flight: the controller's burst goes, which fills the link (96%).
+    for (const Shape shape :
+         {Shape{500000U, kGigabit, 1U << 20U, 50000U}, Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U}})
+    {
+        const Transfer polled = transfer(shape);
+        INFO("turn " << shape.turn_ns << ": " << polled.rate << " bytes a second, " << polled.reductions
+                     << " reductions, " << polled.drops << " drops");
+        CHECK(polled.turn_ns == shape.turn_ns);
+        CHECK(2U * polled.turn_ns >= polled.min_rtt_ns);
+        CHECK(polled.rate * 10U >= shape.rate * 9U);
+        CHECK(polled.reductions <= 8U);
+        CHECK(polled.drops <= 1000U);
+    }
+    // Once one did (a fixed 64 KiB stream window that credit holds), a sub-millisecond turn keeps the bound: the
+    // loopback board's fixed windows, whose ends wake on each other's datagrams, moved 505 MiB a wall second without it
+    // against 693 (each end read both halves of the window in one wake and acknowledged once). Held to the bound here
+    // (the path's burst under the controller's), this polled host moves 27 MB/s where the controller's burst moved 40.
+    const Transfer held = transfer({500000U, kGigabit, 65536U, 50000U});
+    CHECK(held.turn_ns == 500000U);
+    CHECK(2U * held.turn_ns >= held.min_rtt_ns);
+    CHECK(held.controller > held.widest);
 }
 
 TEST_CASE("QUIC congestion: a full window holds data while ACK-only packets still go",

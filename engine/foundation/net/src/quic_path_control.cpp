@@ -174,7 +174,10 @@ void QuicPathControl::build(u64 entropy) noexcept
     m_pacer = Pacer{};
     m_pace_timer_ns = kNeverNs;
     m_dry_flight = ~u64{0};
-    m_turn_paced = false;
+    m_held = false;
+    m_dry_held = false;
+    m_turn_half = false;
+    m_turn_coarse = false;
     // The policy and the size were checked (start).
     m_controller = make_congestion(m_config.congestion, m_datagram_bytes, nullptr,
                                    cont::Span<u8>(m_storage, m_storage_bytes), m_delivery, entropy, m_coupling);
@@ -209,7 +212,10 @@ void QuicPathControl::reset(u64 now_ns) noexcept
     m_controller->reset(now_ns); // RFC 9002 section 6.3: congestion control starts over with recovery
     m_pacer = Pacer{};
     m_dry_flight = ~u64{0};
-    m_turn_paced = false;
+    m_held = false;
+    m_dry_held = false;
+    m_turn_half = false;
+    m_turn_coarse = false;
 }
 
 bool QuicPathControl::set_congestion(const CongestionPolicy& policy, u64 entropy) noexcept
@@ -311,7 +317,7 @@ u64 QuicPathControl::release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept
 u64 QuicPathControl::burst(const QuicRtt& rtt) const noexcept
 {
     const u64 controller = m_controller->burst(rtt);
-    if (m_config.congestion.version < 8U || m_turn_paced)
+    if (m_config.congestion.version < 8U || (m_turn_half && (m_turn_coarse || !m_dry_held)))
     {
         return controller;
     }
@@ -458,14 +464,17 @@ QuicPathSignals QuicPathControl::on_ack_end(QuicSpace space, const QuicAck& ack,
     }
     // An RTT a scheduled handover may have lengthened is the estimate's, never a delay signal.
     m_controller->on_ack_end(rtt, outcome.rtt_sampled && !outcome.rtt_handover, in_flight, now_ns);
-    // A coarse host reads each burst's acknowledgements a whole number of turns after it, and two turns (a turn of half
-    // the minimum RTT or more) make a round of two bursts: half its flight is one, and a flight-burst bound kept from a
-    // flight that ran dry never rises (60 Hz over 2 ms sent the initial window a frame, 7% of 100 Mbit/s, from a flight
-    // that ran dry before any data was written). The bursts the bound keeps apart are a turn apart already. A finer
-    // host's turn is not known to hold its sends apart (HostTurn); a third of the minimum RTT took a 1 ms host's bound
+    // A host polled once a turn reads each burst's acknowledgements a whole number of turns after it, and two turns (a
+    // turn of half the minimum RTT or more) make a round of two bursts: half its flight is one, and a flight-burst
+    // bound kept from a flight that ran dry never rises (60 Hz over 2 ms sent the initial window a frame, 7% of
+    // 100 Mbit/s; 500 us over 100 us 23% of 1 Gbit/s). The bursts the bound keeps apart are a turn apart already. A
+    // host turning finer than a send quantum keeps the bound once a flight the window or the pacer held ran dry: the
+    // loopback board's ends wake on each other's datagrams, and a fixed 64 KiB window sent whole was read in one wake
+    // and acknowledged once (505 against 693 MiB a wall second). A third of the minimum RTT took a 1 ms host's bound
     // off a path its window fits, which then lost packets.
     const u64 turn_ns = m_controller->state().host_turn_ns;
-    m_turn_paced = turn_ns >= kCongestionSendQuantumNs && 2U * turn_ns >= rtt.min_ns;
+    m_turn_half = turn_ns != 0U && 2U * turn_ns >= rtt.min_ns;
+    m_turn_coarse = turn_ns >= kCongestionSendQuantumNs;
     end_detection(outcome.lost, rtt, now_ns);
     return signals;
 }
