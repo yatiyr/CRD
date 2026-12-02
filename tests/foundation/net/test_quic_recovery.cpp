@@ -974,6 +974,36 @@ TEST_CASE("quic recovery: persistent congestion needs a span, no acknowledgement
     CHECK_FALSE(out.lost.persistent_congestion);
 }
 
+TEST_CASE("quic recovery: an acknowledgement from an earlier frame still splits a run of lost packets",
+          "[net][quic][recovery]")
+{
+    // The loss walk jumps the stretch an earlier frame acknowledged (QuicSentEntry::jump); the jump is that
+    // acknowledgement between, and it ends the run as one in this frame does.
+    const auto run = [](bool acked_earlier)
+    {
+        Fixture f;
+        f.confirmed_with_rtt(10U * kMs);
+        const u64 duration = f.recovery.persistent_congestion_ns();
+        const u64 start = 20U * kMs;
+        f.send(QuicSpace::Application, 1U, start);
+        f.send(QuicSpace::Application, 2U, start + kMs);
+        if (acked_earlier)
+        {
+            REQUIRE(f.ack(QuicSpace::Application, 2U, 2U, start + 2U * kMs).lost.packets == 0U);
+        }
+        f.send(QuicSpace::Application, 3U, start + duration);
+        f.send(QuicSpace::Application, 4U, start + 2U * duration);
+        f.send(QuicSpace::Application, 8U, start + 2U * duration + kMs);
+        return f.ack(QuicSpace::Application, 8U, 8U, start + 2U * duration + 2U * kMs).lost;
+    };
+    const QuicLoss whole = run(false);
+    CHECK(whole.packets == 4U);
+    CHECK(whole.persistent_congestion);
+    const QuicLoss split = run(true);
+    CHECK(split.packets == 3U);
+    CHECK_FALSE(split.persistent_congestion); // 1 alone, then 3 and 4 a single duration apart
+}
+
 TEST_CASE("quic recovery: packets a scheduled handover may take neither start nor end persistent congestion, and "
           "name the RTT samples they give",
           "[net][quic][recovery][handover]")
@@ -1157,6 +1187,76 @@ TEST_CASE("quic recovery: a skipped number stays unsent once the packets around 
     CHECK(f.ack(QuicSpace::Application, 5U, 6U, 14U * kMs).error == QuicRecoveryError::AckOfUnsent);
     CHECK(f.ack(QuicSpace::Application, 2U, 2U, 15U * kMs).acked_packets == 1U);
     CHECK(f.ack(QuicSpace::Application, 5U, 5U, 16U * kMs).acked_packets == 1U);
+}
+
+TEST_CASE("quic recovery: a range joining two acknowledged stretches across a skipped number is refused",
+          "[net][quic][recovery]")
+{
+    Fixture f(QuicSide::Server);
+    for (u64 n = 0U; n < 10U; ++n)
+    {
+        if (n != 5U)
+        {
+            f.send(QuicSpace::Application, n, n * kMs);
+        }
+    }
+    // 0 lost and held for a late acknowledgement keeps both stretches stored.
+    REQUIRE(f.ack(QuicSpace::Application, 1U, 4U, 20U * kMs).lost.packets == 1U);
+    REQUIRE(f.ack(QuicSpace::Application, 6U, 9U, 21U * kMs).acked_packets == 4U);
+    CHECK(f.ack(QuicSpace::Application, 1U, 9U, 22U * kMs).error == QuicRecoveryError::AckOfUnsent);
+    CHECK(f.ack(QuicSpace::Application, 3U, 7U, 23U * kMs).error == QuicRecoveryError::AckOfUnsent);
+    CHECK(f.ack(QuicSpace::Application, 4U, 6U, 24U * kMs).error == QuicRecoveryError::AckOfUnsent);
+    CHECK(f.ack(QuicSpace::Application, 5U, 5U, 25U * kMs).error == QuicRecoveryError::AckOfUnsent);
+    const QuicAckOutcome again = f.ack(QuicSpace::Application, 1U, 4U, 26U * kMs);
+    CHECK(again.error == QuicRecoveryError::None);
+    CHECK(again.acked_packets == 0U);
+    CHECK(f.ack(QuicSpace::Application, 6U, 9U, 27U * kMs).error == QuicRecoveryError::None);
+}
+
+TEST_CASE("quic recovery: an ACK frame costs what it settles, never the acknowledged entries stored behind a held "
+          "loss",
+          "[net][quic][recovery]")
+{
+    // A lost packet waits a probe period for a late acknowledgement at the head (RFC 9002 section 6.1), so every
+    // packet acknowledged after it stays stored while each frame names them again (its first range reaches back to
+    // the loss). The walks jump that stretch: per frame they look at the entries it settles, the held loss and a
+    // few jumps, however many are stored.
+    constexpr usize kStored = 8192U;
+    static QuicSentEntry application[kStored];
+    QuicSentEntry initial[1];
+    QuicSentEntry handshake[1];
+    QuicRecovery recovery(QuicRecoveryConfig{QuicSide::Server}, Span<QuicSentEntry>(initial, 1U),
+                          Span<QuicSentEntry>(handshake, 1U), Span<QuicSentEntry>(application, kStored));
+    Events events;
+    for (u64 n = 0U; n < kStored; ++n)
+    {
+        REQUIRE(recovery.on_sent(QuicSpace::Application, packet(n, n * 1000U), events) == QuicRecoveryError::None);
+    }
+    const u64 now = 10U * kMs;
+    REQUIRE(recovery.on_ack(QuicSpace::Application, ack_of(1U, 3U).ack(), now, events).lost.packets == 1U);
+    const u64 before = recovery.visited();
+    usize frames = 0U;
+    u64 acked = 0U;
+    for (u64 largest = 5U; largest < kStored; largest += 2U)
+    {
+        const QuicAckOutcome out =
+            recovery.on_ack(QuicSpace::Application, ack_of(1U, largest).ack(), now + largest, events);
+        REQUIRE(out.error == QuicRecoveryError::None);
+        REQUIRE(out.lost.packets == 0U);
+        acked += out.acked_packets;
+        ++frames;
+    }
+    CHECK(acked == kStored - 4U);
+    CHECK(recovery.stored(QuicSpace::Application) == kStored); // the held loss keeps every one
+    CHECK(recovery.visited() - before <= 16U * frames);
+
+    // The late acknowledgement finds the loss below the whole stretch, and the head then gives every entry back.
+    const QuicAckOutcome late =
+        recovery.on_ack(QuicSpace::Application, ack_of(0U, kStored - 1U).ack(), now + kMs, events);
+    CHECK(late.spurious_packets == 1U);
+    CHECK(late.acked_packets == 0U);
+    CHECK(recovery.bytes_in_flight() == 0U);
+    CHECK(recovery.stored(QuicSpace::Application) == 0U);
 }
 
 TEST_CASE("quic recovery: a probe timeout over a storage full of unacknowledged packets declares the oldest lost so "

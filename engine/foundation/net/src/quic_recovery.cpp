@@ -72,6 +72,18 @@ constexpr u64 kNanosPerMicro = 1000U;
 {
     return state == kAcked || state == kAckedPending;
 }
+
+// An entry's acknowledgement settles: from here on the walks jump it (QuicSentEntry::jump).
+void settle_acked(QuicSentEntry& slot) noexcept
+{
+    slot.state = kAcked;
+    slot.jump = 1U;
+}
+
+[[nodiscard]] constexpr bool after_gap(const QuicSentEntry& slot) noexcept
+{
+    return slot.unsent_from < slot.packet.number;
+}
 } // namespace
 
 // ---- QuicReceiveTimestampLog ----
@@ -616,11 +628,32 @@ usize QuicRecovery::lower_bound(const Space& space, u64 number) noexcept
     return low;
 }
 
+usize QuicRecovery::live(Space& space, usize index) noexcept
+{
+    while (index < space.count)
+    {
+        QuicSentEntry& slot = entry(space, index);
+        ++m_visited;
+        if (slot.state != kAcked)
+        {
+            return index;
+        }
+        const usize next = index + slot.jump;
+        if (next < space.count && entry(space, next).state == kAcked)
+        {
+            slot.jump += entry(space, next).jump; // only acknowledged entries lie between, and they stay so
+        }
+        index += slot.jump;
+    }
+    return space.count;
+}
+
 bool QuicRecovery::acknowledges_unsent(const Space& space, const QuicAck& ack) noexcept
 {
     // A number at or past the next was never sent, nor was one an entry's skipped run holds (from its unsent_from up
     // to its own number). The entries above a range's smallest number, up to the first above the range, hold those
-    // that could meet it.
+    // that could meet it: every one below that first entry meets it by any run, which their gaps count, and that
+    // first one by a run reaching into the range.
     QuicAckRanges walk(ack);
     QuicAckRange  range;
     while (walk.next(range))
@@ -629,11 +662,20 @@ bool QuicRecovery::acknowledges_unsent(const Space& space, const QuicAck& ack) n
         {
             return true;
         }
+        const usize first = lower_bound(space, range.smallest + 1U);
         const usize last = lower_bound(space, range.largest + 1U);
-        for (usize i = lower_bound(space, range.smallest + 1U); i <= last && i < space.count; ++i)
+        if (first < last)
         {
-            const QuicSentEntry& held = entry(space, i);
-            if (held.unsent_from < held.packet.number && held.unsent_from <= range.largest)
+            const QuicSentEntry& low = entry(space, first);
+            if (entry(space, last - 1U).gaps - low.gaps + (after_gap(low) ? 1U : 0U) != 0U)
+            {
+                return true;
+            }
+        }
+        if (last < space.count)
+        {
+            const QuicSentEntry& held = entry(space, last);
+            if (after_gap(held) && held.unsent_from <= range.largest)
             {
                 return true;
             }
@@ -1006,6 +1048,8 @@ QuicRecoveryError QuicRecovery::on_sent(QuicSpace id, const QuicSentPacket& pack
     QuicSentEntry& slot = entry(space, space.count);
     slot.packet         = packet;
     slot.unsent_from = space.next_number;
+    space.gaps += after_gap(slot) ? 1U : 0U;
+    slot.gaps = space.gaps;
     slot.packet.in_flight = packet.in_flight || packet.ack_eliciting; // an ack-eliciting packet is in flight
     slot.state          = kOutstanding;
     ++space.count;
@@ -1100,8 +1144,14 @@ QuicLoss QuicRecovery::detect_lost(QuicSpace id, usize path, u64 now_ns, QuicRec
         }
         run_first = kNeverNs;
     };
-    for (usize i = 0U; i < space.count; ++i)
+    usize next = 0U; // the entry after the last one looked at: one further on means an acknowledged stretch between
+    for (usize i = live(space, 0U); i < space.count; i = live(space, i + 1U))
     {
+        if (i != next)
+        {
+            close_run();
+        }
+        next = i + 1U;
         QuicSentEntry&        slot   = entry(space, i);
         const QuicSentPacket& packet = slot.packet;
         if (packet.number > space.largest_acked)
@@ -1160,12 +1210,13 @@ QuicLoss QuicRecovery::detect_lost(QuicSpace id, usize path, u64 now_ns, QuicRec
 
 usize QuicRecovery::room(const Space& space) noexcept
 {
-    usize free = space.entries.size() - space.count + space.spares;
-    for (usize i = 0U; i < space.count && settled(entry(space, i).state); ++i)
+    usize settled_run = 0U;
+    while (settled_run < space.count && settled(entry(space, settled_run).state))
     {
-        ++free;
+        const QuicSentEntry& slot = entry(space, settled_run);
+        settled_run += (slot.state == kAcked) ? static_cast<usize>(slot.jump) : 1U;
     }
-    return free;
+    return space.entries.size() - space.count + space.spares + settled_run;
 }
 
 QuicLoss QuicRecovery::make_room(QuicSpace id, usize path, usize entries, u64 now_ns,
@@ -1243,7 +1294,7 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
         while (walk.next(range))
         {
             const usize end = lower_bound(space, range.largest + 1U);
-            for (usize i = lower_bound(space, range.smallest); i < end; ++i)
+            for (usize i = live(space, lower_bound(space, range.smallest)); i < end; i = live(space, i + 1U))
             {
                 QuicSentEntry& slot = entry(space, i);
                 const bool counted = on_path(id, slot.packet);
@@ -1251,10 +1302,10 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
                 {
                     reordering = max_u64(reordering, prior_largest - slot.packet.number + 1U);
                     by_time    = by_time || slot.state == kLostByTime;
-                    slot.state = kAcked;
                     ++out.spurious_packets;
                     out.spurious_bytes += (slot.packet.in_flight && counted) ? slot.packet.bytes : 0U;
                     events.on_spurious(id, slot.packet, slot.lost_ns);
+                    settle_acked(slot); // after the event: its jump takes the loss time's storage
                 }
                 else if (slot.state == kOutstanding)
                 {
@@ -1328,14 +1379,14 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
     while (walk.next(range))
     {
         const usize end = lower_bound(space, range.largest + 1U);
-        for (usize i = lower_bound(space, range.smallest); i < end; ++i)
+        for (usize i = live(space, lower_bound(space, range.smallest)); i < end; i = live(space, i + 1U))
         {
             QuicSentEntry& slot = entry(space, i);
             if (slot.state != kAckedPending)
             {
                 continue;
             }
-            slot.state = kAcked;
+            settle_acked(slot);
             events.on_acked(id, slot.packet);
         }
     }

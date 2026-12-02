@@ -216,8 +216,17 @@ struct QuicSentPacket
 struct QuicSentEntry
 {
     QuicSentPacket packet;
-    u64 lost_ns = 0U;     // when it was declared lost
+    union
+    {
+        u64 lost_ns = 0U; // lost: when it was declared lost
+        // Acknowledged: entries from it to one that may not be, every entry between acknowledged too (QuicRecovery's
+        // walks jump an acknowledged stretch with it, so an ACK costs what it settles, not what the storage holds).
+        u64 jump;
+    };
     u64 unsent_from = 0U; // the first of the numbers skipped right before it: its own number when none
+    // Its space's entries with skipped numbers before them, its own included, since the space began (modulo 2^32):
+    // two entries' difference tells whether a skipped number lies between them.
+    u32 gaps = 0U;
     u8 state = 0U;
 };
 
@@ -350,6 +359,7 @@ class QuicPathRecovery
         u64                       reorder_round = 0U; // next_number when the window last grew: one step a round
         usize                     eliciting_in_flight = 0U;
         usize spares = 0U; // outstanding ACK-only entries on_sent() may take (QuicRecovery::spare)
+        u32 gaps = 0U;     // the newest entry's QuicSentEntry::gaps
         bool                      discarded = false;
         QuicAckTracker            received;
     };
@@ -542,6 +552,9 @@ public:
     // When packet `number` of `space` was sent, while no ACK frame acknowledged it (lost ones included); kNeverNs for
     // a packet acknowledged, never sent or no longer held.
     [[nodiscard]] u64 unacknowledged_sent_ns(QuicSpace space, u64 number, usize path = 0U) const noexcept;
+    // The stored entries every space's ACK frames and loss detections looked at, since construction: what they cost
+    // grows with the entries they settle and the lost ones held, never with the acknowledged ones stored between.
+    [[nodiscard]] u64 visited() const noexcept { return m_visited; }
 
     // ---- Storage ----
 
@@ -580,6 +593,9 @@ private:
     [[nodiscard]] static QuicSentEntry& entry(Space& space, usize index) noexcept;
     [[nodiscard]] static const QuicSentEntry& entry(const Space& space, usize index) noexcept;
     [[nodiscard]] static usize lower_bound(const Space& space, u64 number) noexcept;
+    // The first entry of `space` from `index` on that is not acknowledged (count when none), the jumps it took halved
+    // on the way (path halving), each entry looked at counted in visited().
+    [[nodiscard]] usize live(Space& space, usize index) noexcept;
     [[nodiscard]] static bool acknowledges_unsent(const Space& space, const QuicAck& ack) noexcept;
     void settle(QuicSpace id, Space& space, QuicSentEntry& slot) noexcept;
     // Every outstanding packet of `id` in slot `path` leaves bytes in flight as on_discarded, and the space holds
@@ -616,6 +632,7 @@ private:
     u64              m_peer_ack_delay_exponent = kQuicDefaultAckDelayExponent;
     u64              m_initial_rtt_ns;
     u64              m_timer_ns = kNeverNs;
+    u64              m_visited = 0U; // visited()
     usize            m_reserved_entries = 0U;
     bool             m_confirmed = false;
     bool             m_handshake_keys = false;
