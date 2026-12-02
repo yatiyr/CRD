@@ -41,7 +41,6 @@ constexpr usize kCreditBytes = 9U; // a MAX_DATA or MAX_STREAMS frame at most: i
     return bytes != 0U && bytes % kQuicStreamChunk == 0U && bytes <= kQuicMaxStreamBuffer;
 }
 
-// The size a buffer of `capacity` bytes doubles to, up to `limit`, until it holds `needed` (at most `limit`).
 [[nodiscard]] bool fits(const QuicFrame& frame, usize room) noexcept
 {
     const usize bytes = quic_frame_bytes(frame);
@@ -84,11 +83,13 @@ bool QuicStreamSet::limits_valid(const QuicStreamLimits& limits) noexcept
                         l.local_bidi <= kQuicMaxStreamSlots && l.local_uni <= kQuicMaxStreamSlots;
     const bool receives = l.peer_bidi != 0U || l.peer_uni != 0U || l.local_bidi != 0U;
     const bool sends = l.peer_bidi != 0U || l.local_bidi != 0U || l.local_uni != 0U;
+    const bool tuned = l.send_max_bytes == 0U || (chunk_bytes_ok(l.send_max_bytes) && l.send_max_bytes >= l.send_bytes);
     return counts && !(l.in_order && l.reset_stream_at) &&
            (!receives ||
             (chunk_bytes_ok(l.receive_bytes) && l.stream_window != 0U && l.stream_window <= l.receive_bytes)) &&
-           (!sends || chunk_bytes_ok(l.send_bytes)) && (!(receives || sends) || chunk_bytes_ok(l.first_bytes)) &&
-           l.connection_window <= l.connection_max_window && l.connection_max_window <= kQuicMaxVarint;
+           (!sends || (chunk_bytes_ok(l.send_bytes) && tuned)) &&
+           (!(receives || sends) || chunk_bytes_ok(l.first_bytes)) && l.connection_window <= l.connection_max_window &&
+           l.connection_max_window <= kQuicMaxVarint;
 }
 
 u32 QuicStreamSet::type_index(bool local, bool bidirectional) const noexcept
@@ -351,8 +352,32 @@ bool QuicStreamSet::hold_in(Slot& slot, u64 end) noexcept
 void QuicStreamSet::hold_out(Slot& slot, usize more) noexcept
 {
     // Refused, the buffer takes what fits.
-    static_cast<void>(quic_hold(*m_allocator, slot.out, m_stores[index_of(slot)].out, more, m_limits.send_bytes,
+    static_cast<void>(quic_hold(*m_allocator, slot.out, m_stores[index_of(slot)].out, more, out_limit(slot),
                                 m_buffer_allocations, m_limits.first_bytes));
+}
+
+u32 QuicStreamSet::out_limit(const Slot& slot) const noexcept
+{
+    const u32 tuned = m_stores[index_of(slot)].out_limit;
+    return (tuned != 0U) ? tuned : m_limits.send_bytes;
+}
+
+bool QuicStreamSet::out_held(const Slot& slot) const noexcept
+{
+    const u32 limit = out_limit(slot);
+    return limit < m_limits.send_max_bytes && slot.out.capacity() >= limit && slot.out.room() == 0U &&
+           !slot.out.pending();
+}
+
+void QuicStreamSet::widen_out(Slot& slot, usize wanted) noexcept
+{
+    if (slot.out.room() < wanted && (slot.send_held || (slot.want_writable && out_held(slot))))
+    {
+        const u32 limit = out_limit(slot);
+        m_stores[index_of(slot)].out_limit =
+            (limit > m_limits.send_max_bytes / 2U) ? m_limits.send_max_bytes : limit * 2U;
+    }
+    slot.send_held = false;
 }
 
 QuicStreamSet::Lookup QuicStreamSet::reach(u64 id, Slot*& slot, QuicTransportError& error) noexcept
@@ -1016,6 +1041,14 @@ bool QuicStreamSet::data_frame(Slot& slot, usize room, QuicFrame& frame, QuicStr
         m_sent += end - slot.out.sent_end(); // fresh bytes take the connection's credit; lost ones do not
     }
     slot.out.on_sent(chunk);
+    if (slot.want_writable && out_held(slot))
+    {
+        // The buffer, not credit or congestion, holds the stream: the writer's next call widens it (not here, where
+        // the frame's data still points into the buffer).
+        slot.send_held = true;
+        slot.want_writable = false;
+        raise(slot, kQuicStreamWritable);
+    }
     if (chunk.fin)
     {
         slot.send = QuicSendState::DataSent;
@@ -1180,9 +1213,10 @@ void QuicStreamSet::on_all_acked() noexcept
     {
         for (u32 at = 0U; at < type.capacity; ++at)
         {
-            const Slot& slot = m_slots[type.first + at];
+            Slot& slot = m_slots[type.first + at];
             if (slot.active)
             {
+                slot.send_held = false; // everything sent was delivered as it went: no round trip held the buffer
                 QuicStreamRecord record;
                 record.stream_id = slot.id;
                 // limits_valid() keeps RESET_STREAM_AT away from this transport, so a reset here is a plain one.
@@ -1236,6 +1270,7 @@ void QuicStreamSet::on_lost(const QuicStreamRecord& record) noexcept
             // Marked for resending; data_frame sends data only while the part is sending, and after a reset only
             // what a RESET_STREAM_AT keeps, the rest being gone from the buffer.
             slot->out.on_lost(record.value, record.length, record.fin);
+            slot->send_held = false; // a loss, not the buffer, holds it now
             break;
         case QuicFrameKind::ResetStream:
             slot->reset_owed = slot->reset_owed || slot->send == QuicSendState::ResetSent;
@@ -1306,6 +1341,7 @@ QuicStreamError QuicStreamSet::write(u64 id, cont::ConstSpan<u8> data, bool fin,
     {
         return QuicStreamError::Ended;
     }
+    widen_out(*slot, data.size());
     hold_out(*slot, data.size());
     taken = slot->out.write(data);
     if (taken < data.size())
@@ -1595,6 +1631,7 @@ usize QuicStreamSet::send_room(u64 id, usize wanted) noexcept
     {
         return 0U;
     }
+    widen_out(*slot, wanted);
     hold_out(*slot, wanted);
     const usize room = slot->out.room();
     if (room < wanted)
@@ -1635,6 +1672,12 @@ u64 QuicStreamSet::send_owed(u64 id) const noexcept
     const Slot* const slot = find(id);
     return (slot != nullptr && slot->send != QuicSendState::None) ? slot->out.written_end() - slot->out.acked_end()
                                                                    : 0U;
+}
+
+u32 QuicStreamSet::send_limit(u64 id) const noexcept
+{
+    const Slot* const slot = find(id);
+    return (slot != nullptr && slot->send != QuicSendState::None) ? out_limit(*slot) : 0U;
 }
 
 bool QuicStreamSet::stream_closed(u64 id) const noexcept

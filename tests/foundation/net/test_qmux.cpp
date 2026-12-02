@@ -381,6 +381,45 @@ TEST_CASE("QMux: a transfer past every window arrives whole, with flow control b
     CHECK(pair.client.state() == QmuxState::Established);
 }
 
+TEST_CASE("QMux: a send buffer keeps its limit, the transport acknowledging what it takes", "[net][qmux][path]")
+{
+    Identity identity;
+    CountingAllocator allocator;
+    QmuxConnection client;
+    QmuxConnection server;
+    QmuxConfig configs[2] = {config_of(identity.client), config_of(identity.server)};
+    for (QmuxConfig& config : configs)
+    {
+        config.streams = stream_limits(1U << 20U);
+        config.streams.send_bytes = 8192U;
+        config.streams.send_max_bytes = 1U << 20U;
+    }
+    REQUIRE(client.init(allocator, configs[0]));
+    REQUIRE(server.init(allocator, configs[1]));
+    u64 now = kNow;
+    REQUIRE(client.start(now));
+    REQUIRE(server.start(now));
+    pump(client, server, now);
+    REQUIRE(client.state() == QmuxState::Established);
+    u64 id = 0U;
+    REQUIRE(client.streams().open(true, id) == QuicStreamError::None);
+    const u64 size = 1U << 20U;
+    u64 written = 0U;
+    u64 read = 0U;
+    bool done = false;
+    for (usize turn = 0U; turn < 20000U && !done; ++turn)
+    {
+        // The writer fills the buffer every turn and the transport takes all of it: it never held the stream.
+        write_pattern(client.streams(), id, written, size, 3U);
+        pump(client, server, now);
+        done = drain(server.streams(), id, read, 3U);
+        now += kMs;
+    }
+    CHECK(done);
+    CHECK(read == size);
+    CHECK(client.streams().send_limit(id) == 8192U);
+}
+
 TEST_CASE("QMux: a stream's reset and its stop request cross the record layer", "[net][qmux]")
 {
     Pair pair;

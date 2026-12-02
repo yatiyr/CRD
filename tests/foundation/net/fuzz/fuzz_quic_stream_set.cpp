@@ -15,7 +15,9 @@
 // exactly the path IDs open in no slot, and a stream is pinned exactly as the model says. Every frame given fits its
 // room, is what write_quic_frame writes and reads back. Frames an end wrote never make its peer close (unless that peer
 // was given injected frames), every byte read is the byte its writer wrote at that offset, the receiver never counts
-// more than the sender sent, open streams stay within the slots, and nothing allocates after init().
+// more than the sender sent, open streams stay within the slots, and nothing allocates after init(). A stream's send
+// limit changes only in its writer's write(), by one doubling at most, up to send_max_bytes (send_bytes without
+// one), and its bytes owed never pass it.
 #include <crd/containers/wire_bytes.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/quic_stream_set.hpp>
@@ -95,6 +97,8 @@ struct World
     u8 pins[2][4][kIds] = {};            // per end, type and index: the path slot pinned to, kNoPin for none
     u64 path_ids[2][kQuicMaxPaths] = {}; // per end: each open slot's path ID
     u8 open[2] = {1U, 1U};               // per end: the open slots, a bit each (slot 0 holds path ID 0 from init())
+    u32 send_limits[2][4][kIds] = {};    // per end, type and index: the send limit last seen, 0 for none
+    u32 send_max[2] = {};                // per end: the send limit's ceiling
 };
 
 // The open slot holding `path_id` at `side`, kQuicNoPath for none.
@@ -269,7 +273,7 @@ void path_op(World& w, Input& in, usize side, u8 op)
     check_pin(w, side, id);
 }
 
-void write(World& w, Input& in, usize side)
+u64 write(World& w, Input& in, usize side)
 {
     const u64 id = id_of(in.byte());
     const usize length = in.byte() * 4U;
@@ -285,6 +289,7 @@ void write(World& w, Input& in, usize side)
     CRD_FUZZ_REQUIRE(error == QuicStreamError::None || taken == 0U);
     CRD_FUZZ_REQUIRE(taken <= length);
     offset += taken;
+    return id;
 }
 
 void read(World& w, Input& in, usize side)
@@ -356,7 +361,11 @@ QuicStreamLimits limits_from(Input& in)
     l.local_bidi = in.byte() % 4U;
     l.local_uni = in.byte() % 3U;
     l.receive_bytes = 64U * (1U + (in.byte() % 8U));
-    l.send_bytes = 64U * (1U + (in.byte() % 8U));
+    // Its bits 3 and 4: the send limit tuned to 2, 4 or 8 times send_bytes, or not at all.
+    const u8 send = in.byte();
+    l.send_bytes = 64U * (1U + (send % 8U));
+    const u32 tune = (send >> 3U) % 4U;
+    l.send_max_bytes = (tune == 0U) ? 0U : l.send_bytes << tune;
     l.first_bytes = 64U; // the buffers start at one chunk and grow under every operation
     l.stream_window = 1U + (in.byte() % l.receive_bytes);
     l.connection_window = 64U * in.byte();
@@ -364,10 +373,46 @@ QuicStreamLimits limits_from(Input& in)
     return l;
 }
 
-void check(World& w)
+// Every stream `side` sends on, up to the grants: its send limit as the oracle says. `written` names the stream whose
+// writer just wrote (side and ID), or none (side 2).
+void check_send_limits(World& w, usize side, usize written_side, u64 written_id)
+{
+    const QuicStreamSet& set = w.end[side];
+    for (u64 type = 0U; type < 4U; ++type)
+    {
+        const bool local = (type & 1U) == side;
+        const bool bidirectional = (type & 2U) == 0U; // bit 1: unidirectional
+        if (!local && !bidirectional)
+        {
+            continue; // the peer's unidirectional streams send nothing here
+        }
+        const u64 grant = local ? set.peer_limit(bidirectional) : set.granted(bidirectional);
+        for (u64 index = 0U; index < kIds && index < grant; ++index)
+        {
+            const u64 id = (index << 2U) | type;
+            u32& seen = w.send_limits[side][type][index];
+            const u32 limit = set.send_limit(id);
+            if (limit == 0U)
+            {
+                seen = 0U;
+                continue;
+            }
+            CRD_FUZZ_REQUIRE(limit <= w.send_max[side] && set.send_owed(id) <= limit);
+            if (seen != 0U && limit != seen)
+            {
+                CRD_FUZZ_REQUIRE(side == written_side && id == written_id &&
+                                 limit == ((seen > w.send_max[side] / 2U) ? w.send_max[side] : seen * 2U));
+            }
+            seen = limit;
+        }
+    }
+}
+
+void check(World& w, usize written_side = 2U, u64 written_id = 0U)
 {
     for (usize side = 0U; side < 2U; ++side)
     {
+        check_send_limits(w, side, written_side, written_id);
         CRD_FUZZ_REQUIRE(w.end[side].open_streams() <= w.slots[side]);
         if (!w.tainted[0] && !w.tainted[1])
         {
@@ -399,6 +444,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     CRD_FUZZ_REQUIRE(w.end[1].init(w.allocator, server, QuicSide::Server));
     w.slots[0] = client.peer_bidi + client.peer_uni + client.local_bidi + client.local_uni;
     w.slots[1] = server.peer_bidi + server.peer_uni + server.local_bidi + server.local_uni;
+    w.send_max[0] = (client.send_max_bytes != 0U) ? client.send_max_bytes : client.send_bytes;
+    w.send_max[1] = (server.send_max_bytes != 0U) ? server.send_max_bytes : server.send_bytes;
     QuicTransportParameters parameters[2];
     w.end[0].fill_parameters(parameters[0]);
     w.end[1].fill_parameters(parameters[1]);
@@ -416,6 +463,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         const usize side = (op >> 7U) & 1U;
         QuicStreamSet& set = w.end[side];
         u64 id = 0U;
+        usize written = 2U; // a write's side, with `id` its stream
         QuicStreamEvent event;
         switch (op & 0x0FU)
         {
@@ -428,7 +476,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 break;
             case 2U:
             case 3U:
-                write(w, in, side);
+                id = write(w, in, side);
+                written = side;
                 break;
             case 4U:
                 read(w, in, side);
@@ -488,7 +537,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 }
                 break;
         }
-        check(w);
+        check(w, written, id);
         CRD_FUZZ_REQUIRE(others() == live);
     }
     return 0;

@@ -38,11 +38,19 @@
 //              of slots: at most one entry per slot, so it never fills.
 //   memory     the slots come from the injected allocator at init(). A slot's buffers come from it when its stream
 //              first has data for them, first_bytes each (or the limit when smaller), and double as its data needs
-//              them up to receive_bytes and send_bytes: a receive buffer before it stores data the windows allow, a
-//              send buffer before write() or send_room() would find no room. A stream that carries no data (a bare
+//              them up to receive_bytes and the send limit: a receive buffer before it stores data the windows allow,
+//              a send buffer before write() or send_room() would find no room. A stream that carries no data (a bare
 //              FIN, a reset) takes none. A slot keeps its buffers for the streams it holds later, so a steady load
-//              allocates nothing. Room the windows granted that the
-//              allocator refuses closes the connection (INTERNAL_ERROR); a send buffer that cannot grow takes less.
+//              allocates nothing. Room the windows granted that the allocator refuses closes the connection
+//              (INTERNAL_ERROR); a send buffer that cannot grow takes less.
+//   send       a slot's send limit starts at send_bytes and doubles, up to send_max_bytes, at a write() or send_room()
+//   buffer     after its buffer held the stream: full at its limit with every byte written sent (none lost, none
+//              waiting on credit) while the writer waited for room. Flow control or congestion holding the stream
+//              leaves data unsent, a loss leaves data to resend, and a transport that acknowledges by taking frames
+//              (QMux, on_all_acked()) frees the buffer as it sends, so none of them grows it: the limit follows the
+//              bytes the path keeps in flight, as Linux's TCP grows a socket's send buffer only when the buffer, not
+//              the window, limited it. The slot keeps the limit with its buffer for its later streams, and trim()
+//              gives both back.
 //   threads    a stream set belongs to its connection's thread.
 
 #include <crd/containers/span.hpp>
@@ -78,6 +86,9 @@ struct QuicStreamLimits
     // buffers grow to them as the stream's data needs.
     u32 receive_bytes = 0U;
     u32 send_bytes = 0U;
+    // The send limit's tuned maximum (see "send buffer" above): 0 keeps it at send_bytes, otherwise a multiple of
+    // kQuicStreamChunk from send_bytes to kQuicMaxStreamBuffer.
+    u32 send_max_bytes = 0U;
     // A stream buffer's first size (the limit when smaller), doubled as its data needs: a multiple of
     // kQuicStreamChunk, at most kQuicMaxStreamBuffer. At the limits, a slot's buffers come whole with its first data.
     u32 first_bytes = kQuicStreamFirstBytes;
@@ -300,6 +311,8 @@ public:
     // The bytes written to a stream and not yet acknowledged (on QMux: not yet handed to the path), 0 once its send
     // buffer is empty and for a stream not sending.
     [[nodiscard]] u64 send_owed(u64 id) const noexcept;
+    // A stream's send limit as tuned so far (see "send buffer" above), 0 for a stream not sending.
+    [[nodiscard]] u32 send_limit(u64 id) const noexcept;
     // Whether a stream existed and has gone: unlike a stream not yet opened, it never comes back.
     [[nodiscard]] bool stream_closed(u64 id) const noexcept;
     // Streams open, of every type.
@@ -350,6 +363,7 @@ private:
         bool stop_owed = false;
         bool stopped = false; // this side asked the peer to stop: arriving data is dropped
         bool want_writable = false;
+        bool send_held = false; // its buffer held it since the last write() or send_room()
     };
 
     // One of the four stream types (section 2.1): its slots, their open order and its limits.
@@ -381,6 +395,7 @@ private:
     {
         QuicBufferStore in;
         QuicBufferStore out;
+        u32 out_limit = 0U; // the send limit tuned so far; 0 for send_bytes
     };
 
     enum class Lookup : u8
@@ -405,6 +420,11 @@ private:
     [[nodiscard]] bool hold_in(Slot& slot, u64 end) noexcept;
     // The send buffer grows, as far as its limit and the allocator let it, so `more` bytes fit after those owed.
     void hold_out(Slot& slot, usize more) noexcept;
+    [[nodiscard]] u32 out_limit(const Slot& slot) const noexcept;
+    // Whether the send buffer holds the stream now: full at its limit, below the maximum, with nothing to send.
+    [[nodiscard]] bool out_held(const Slot& slot) const noexcept;
+    // A writer wants `wanted` bytes: a buffer that held the stream doubles its limit first.
+    void widen_out(Slot& slot, usize wanted) noexcept;
     // Every slot free, every type's counters and both credits as init() leaves them.
     void reset_state() noexcept;
     void try_free(Slot& slot) noexcept;

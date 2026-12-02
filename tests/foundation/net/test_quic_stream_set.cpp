@@ -282,6 +282,18 @@ TEST_CASE("QUIC stream set: limits are checked and fill this side's parameters",
     bad = limits();
     bad.receive_bytes = kQuicMaxStreamBuffer + kQuicStreamChunk;
     CHECK_FALSE(QuicStreamSet::limits_valid(bad));
+    // The send limit's maximum: none, or a chunk multiple from send_bytes to the largest buffer.
+    QuicStreamLimits tuned = limits();
+    tuned.send_max_bytes = tuned.send_bytes;
+    CHECK(QuicStreamSet::limits_valid(tuned));
+    tuned.send_max_bytes = kQuicMaxStreamBuffer;
+    CHECK(QuicStreamSet::limits_valid(tuned));
+    for (const u32 send_max : {tuned.send_bytes - static_cast<u32>(kQuicStreamChunk), tuned.send_bytes + 100U,
+                               kQuicMaxStreamBuffer + static_cast<u32>(kQuicStreamChunk)})
+    {
+        tuned.send_max_bytes = send_max;
+        CHECK_FALSE(QuicStreamSet::limits_valid(tuned));
+    }
     // A side that only sends unidirectional streams needs no receive buffer.
     QuicStreamLimits sender;
     sender.local_uni = 2U;
@@ -1562,6 +1574,208 @@ TEST_CASE("QUIC stream set: a slot keeps its grown buffers, so the streams that 
         }
         CHECK(pair.allocator.calls() == allocations);
     }
+}
+
+// The records of the frames end 0 sent and end 1 received, not yet settled.
+struct Flight
+{
+    static constexpr usize kRecords = 512U;
+    QuicStreamRecord records[kRecords];
+    usize count = 0U;
+};
+
+// Every frame end 0 has now goes to end 1 and into `flight`: as if the congestion window had room for all of it.
+void send_all(Pair& pair, Flight& flight)
+{
+    while (pair.end[0].has_frame())
+    {
+        const Packet packet = pair.take(0U);
+        REQUIRE(packet.count != 0U);
+        REQUIRE(pair.deliver(packet) == QuicTransportError::NoError);
+        for (usize at = 0U; at < packet.count; ++at)
+        {
+            REQUIRE(flight.count < Flight::kRecords);
+            flight.records[flight.count++] = packet.records[at];
+        }
+    }
+}
+
+void ack_all(Pair& pair, Flight& flight)
+{
+    for (usize at = 0U; at < flight.count; ++at)
+    {
+        pair.end[0].on_acked(flight.records[at]);
+    }
+    flight.count = 0U;
+}
+
+// 8 KiB send buffers tuned up to `send_max`, under windows that never hold the stream.
+QuicStreamLimits tuned_limits(u32 send_max, u32 bidi = 2U)
+{
+    QuicStreamLimits l = limits(bidi, 0U, 1U << 20U);
+    l.receive_bytes = 1U << 20U;
+    l.send_bytes = 8192U;
+    l.send_max_bytes = send_max;
+    l.connection_window = 1U << 22U;
+    l.connection_max_window = 1U << 22U;
+    return l;
+}
+
+// What the writer takes now, writing the pattern on from `offset`.
+u64 write_more(QuicStreamSet& set, u64 id, u64& offset)
+{
+    const u64 before = offset;
+    CHECK_FALSE(write_pattern(set, id, offset, 1U << 24U, 1U, false));
+    return offset - before;
+}
+
+bool writable(QuicStreamSet& set, u64 id)
+{
+    u8 mask = 0U;
+    static_cast<void>(events_of(set, id, mask));
+    return (mask & kQuicStreamWritable) != 0U;
+}
+
+TEST_CASE("QUIC stream set: a send buffer that held its stream doubles its limit at the writer's next call, up to "
+          "send_max_bytes; without one it keeps send_bytes",
+          "[net][path][quic-stream-set]")
+{
+    for (const u32 send_max : {u32{0}, u32{32768}})
+    {
+        const bool tunes = send_max != 0U;
+        Pair pair(tuned_limits(send_max), tuned_limits(send_max));
+        u64 id = 0U;
+        REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+        u64 offset = 0U;
+        Flight flight;
+        CHECK(write_more(pair.end[0], id, offset) == 8192U);
+        CHECK(pair.end[0].send_limit(id) == 8192U);
+        for (const u32 limit : {u32{16384}, u32{32768}})
+        {
+            // Every byte written is in flight and none acknowledged while the writer waits: the buffer holds the
+            // stream, which says it is writable (the next call widens it).
+            send_all(pair, flight);
+            CHECK(writable(pair.end[0], id) == tunes);
+            CHECK(write_more(pair.end[0], id, offset) == (tunes ? limit / 2U : 0U));
+            CHECK(pair.end[0].send_limit(id) == (tunes ? limit : 8192U));
+        }
+        // At the maximum it holds the stream as any buffer does.
+        send_all(pair, flight);
+        CHECK_FALSE(writable(pair.end[0], id));
+        CHECK(write_more(pair.end[0], id, offset) == 0U);
+        CHECK(pair.end[0].send_limit(id) == (tunes ? 32768U : 8192U));
+        CHECK(pair.end[0].send_owed(id) == (tunes ? 32768U : 8192U));
+        ack_all(pair, flight);
+        CHECK(writable(pair.end[0], id));
+        CHECK(write_more(pair.end[0], id, offset) == (tunes ? 32768U : 8192U));
+        CHECK(pair.end[0].send_limit(99U) == 0U); // no such stream
+    }
+}
+
+TEST_CASE("QUIC stream set: credit, a congestion window, a loss and an acknowledgement on taking leave the send "
+          "limit; a refused growth takes less and doubles no further",
+          "[net][path][quic-stream-set]")
+{
+    {
+        // The peer's 4 KiB stream window holds the stream: data waits on credit, so the buffer held nothing.
+        QuicStreamLimits server = tuned_limits(32768U);
+        server.stream_window = 4096U;
+        Pair pair(tuned_limits(32768U), server);
+        u64 id = 0U;
+        REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+        u64 offset = 0U;
+        Flight flight;
+        CHECK(write_more(pair.end[0], id, offset) == 8192U);
+        send_all(pair, flight);
+        CHECK_FALSE(writable(pair.end[0], id));
+        CHECK(write_more(pair.end[0], id, offset) == 0U);
+        CHECK(pair.end[0].send_limit(id) == 8192U);
+    }
+    Pair pair(tuned_limits(65536U), tuned_limits(65536U));
+    u64 id = 0U;
+    REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+    u64 offset = 0U;
+    Flight flight;
+    CHECK(write_more(pair.end[0], id, offset) == 8192U);
+    // The congestion window takes one packet: the rest stays unsent.
+    const Packet first = pair.take(0U);
+    REQUIRE(first.count != 0U);
+    REQUIRE(pair.deliver(first) == QuicTransportError::NoError);
+    CHECK(write_more(pair.end[0], id, offset) == 0U);
+    CHECK(pair.end[0].send_limit(id) == 8192U);
+    // The rest goes, and one packet is lost before the writer comes back: the loss holds the stream now.
+    send_all(pair, flight);
+    CHECK(writable(pair.end[0], id));
+    pair.end[0].on_lost(flight.records[0]);
+    CHECK(write_more(pair.end[0], id, offset) == 0U);
+    CHECK(pair.end[0].send_limit(id) == 8192U);
+    // Resent, the buffer holds it again.
+    send_all(pair, flight);
+    CHECK(writable(pair.end[0], id));
+    CHECK(write_more(pair.end[0], id, offset) == 8192U);
+    CHECK(pair.end[0].send_limit(id) == 16384U);
+
+    // A transport that acknowledges by taking frames (QMux) frees the buffer as it sends: the buffer that held the
+    // stream for a moment held it for no round trip, so even a write larger than the buffer finds the limit as it was.
+    send_all(pair, flight);
+    pair.end[0].on_all_acked();
+    flight.count = 0U;
+    CHECK(writable(pair.end[0], id));
+    static u8 large[40000];
+    for (usize at = 0U; at < sizeof(large); ++at)
+    {
+        large[at] = pattern(1U, offset + at);
+    }
+    usize taken = 0U;
+    REQUIRE(pair.end[0].write(id, ConstSpan<u8>(large, sizeof(large)), false, taken) == QuicStreamError::None);
+    CHECK(taken == 16384U);
+    offset += taken;
+    CHECK(pair.end[0].send_limit(id) == 16384U);
+
+    // The allocator refuses the doubled buffer: the limit doubled, the writer takes nothing, nothing closes, and a
+    // buffer short of its limit never doubles it again.
+    send_all(pair, flight);
+    CHECK(writable(pair.end[0], id));
+    const usize bytes = pair.end[0].buffer_bytes();
+    pair.allocator.refuse_after(pair.allocator.calls());
+    CHECK(write_more(pair.end[0], id, offset) == 0U);
+    CHECK(pair.end[0].send_limit(id) == 32768U);
+    CHECK(write_more(pair.end[0], id, offset) == 0U);
+    CHECK(pair.end[0].send_limit(id) == 32768U);
+    CHECK(pair.end[0].buffer_bytes() == bytes);
+    pair.allocator.refuse_after(~usize{0});
+    CHECK(write_more(pair.end[0], id, offset) == 16384U);
+    CHECK(pair.end[0].send_limit(id) == 32768U);
+}
+
+TEST_CASE("QUIC stream set: a slot's later streams keep its tuned send limit until trim() gives the buffer back",
+          "[net][path][quic-stream-set]")
+{
+    Pair pair(tuned_limits(32768U, 1U), tuned_limits(32768U, 1U));
+    u64 id = 0U;
+    REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+    u64 offset = 0U;
+    Flight flight;
+    CHECK(write_more(pair.end[0], id, offset) == 8192U);
+    send_all(pair, flight);
+    CHECK(write_more(pair.end[0], id, offset) == 8192U);
+    CHECK(pair.end[0].send_limit(id) == 16384U);
+    ack_all(pair, flight);
+    pair.settle();
+    u64 read = 0U;
+    CHECK_FALSE(drain(pair.end[1], id, read, 1U));
+    CHECK(read == offset);
+    finish_both(pair, id);
+    pair.settle(); // the slot freed, its MAX_STREAMS
+    REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+    CHECK(id == 4U);
+    CHECK(pair.end[0].send_limit(id) == 16384U);
+    finish_both(pair, id);
+    pair.settle();
+    pair.end[0].trim();
+    REQUIRE(pair.end[0].open(true, id) == QuicStreamError::None);
+    CHECK(id == 8U);
+    CHECK(pair.end[0].send_limit(id) == 8192U);
 }
 
 TEST_CASE("QUIC stream set: a server marks the bytes 0-RTT packets carried as replayable, up to their highest end",
