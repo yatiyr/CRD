@@ -7402,8 +7402,15 @@ TEST_CASE("QUIC connection: by the lowest RTT data rides the faster path while i
           "[net][net-path][quic-connection][multipath]")
 {
     // S78's scheduling (RFC 10069 section 5.5 leaves it to the implementation): path ID 1 is 60 ms slower each round
-    // trip, then path ID 0 is.
-    MultipathPair pair;
+    // trip, then path ID 0 is. The flood's credit covers it, so a congestion window, not flow control, holds path ID 0
+    // back (a 16 KiB stream window spilled only bursts of credit, which a window told each eighth read no longer has).
+    QuicStreamLimits flood_limits = stream_limits();
+    flood_limits.receive_bytes = 512U << 10U;
+    flood_limits.send_bytes = 512U << 10U;
+    flood_limits.stream_window = 512U << 10U;
+    flood_limits.connection_window = 1U << 20U;
+    flood_limits.connection_max_window = 1U << 20U;
+    MultipathPair pair(2U, 2U, false, true, 1024U, false, 0U, true, flood_limits);
     Host spare(pair.allocator, 0U, ConstSpan<u8>(kClientCid, sizeof(kClientCid)));
     QuicConnectionConfig refused =
         pair.made(QuicSide::Client, 2U, true, false, spare, 1024U, false, 0U, true, stream_limits());

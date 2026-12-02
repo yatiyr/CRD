@@ -443,27 +443,34 @@ TEST_CASE("QUIC congestion: the pacer holds a window with room, and its release 
 }
 
 TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures the turn, and once a millisecond "
-          "sends more than a train a turn",
+          "sends more than a train a turn, losing nothing where its window fits the path and no more than a finer host "
+          "where it does not",
           "[net][net-path][quic-connection]")
 {
     // The executor serves both ends once a turn (an event loop on a 1 ms timer, a game's 60 Hz frame): each turn's
     // arrivals and timers run at the turn, then everything due leaves. The turns' acknowledgements and paced sends
     // show the turn. At 1 ms over a 1 Gbit/s link with a 512 KiB queue, the bursts grow past a train (at most 65,507
-    // bytes): the second half of the transfer moves more than 1.5 trains a turn, where one train a turn held it.
-    struct Case
+    // bytes): the second half of the transfer moves more than 1.5 trains a turn, where one train a turn held it. A
+    // window the path holds (250 KB in the link, 512 KiB queued) loses nothing; a 1 MiB one passes it, where CUBIC
+    // probes the queue on any host, and the 1 ms host loses no more than one served every 50 us (before 2026-12-02,
+    // credit told each half window held that flight to 848 KB: 50 drops, and no reduction).
+    struct Transfer
     {
-        u64 turn_ns;
-        u64 rate;
+        u64 reductions = 0U;
+        u64 drops = 0U;
     };
-    for (const Case& c : {Case{kMs, 125000000U}, Case{16666667U, 12500000U}})
+    const auto transfer = [](u64 turn_ns, u64 rate, u32 window)
     {
-        INFO("turn " << c.turn_ns);
-        Pair pair(CongestionPolicy{});
+        INFO("turn " << turn_ns << ", window " << window);
+        Windows windows;
+        windows.first = window;
+        windows.most = window;
+        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, windows);
         for (Path& path : pair.net->path)
         {
             path.delay_ns = kMs;
         }
-        pair.net->path[0].rate = c.rate;
+        pair.net->path[0].rate = rate;
         pair.net->path[0].buffer = 524288U;
         pair.confirm();
         Bulk bulk{pair.client, pair.server, 32U << 20U};
@@ -478,20 +485,36 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
                 half_at = at;
                 half_read = bulk.read;
             }
-            at += c.turn_ns;
+            at += turn_ns;
             REQUIRE(at - start < 60000U * kMs);
             pair.net->run_at(at);
             pair.net->flush();
         }
-        CHECK(pair.client.congestion().state().host_turn_ns == c.turn_ns);
-        CHECK(pair.client.congestion().state().reductions == 0U);
         CHECK(pair.client.state() == QuicConnectionState::Established);
-        if (c.turn_ns == kMs)
+        if (turn_ns >= kMs)
         {
-            const u64 turns = (at - half_at) / c.turn_ns;
+            CHECK(pair.client.congestion().state().host_turn_ns == turn_ns);
+        }
+        if (turn_ns == kMs)
+        {
+            const u64 turns = (at - half_at) / turn_ns;
             CHECK((bulk.read - half_read) * 2U >= turns * u64{kMaxUdpPayloadV4} * 3U);
         }
-    }
+        return Transfer{pair.client.congestion().state().reductions, pair.net->dropped[0]};
+    };
+    static constexpr u64 kGigabit = 125000000U;
+    static constexpr u64 kHolds = kGigabit / 1000U * 2U + 524288U;
+    const Transfer fits = transfer(kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk));
+    CHECK(fits.reductions == 0U);
+    CHECK(fits.drops == 0U);
+    const Transfer coarse = transfer(kMs, kGigabit, 1U << 20U);
+    const Transfer fine = transfer(50000U, kGigabit, 1U << 20U);
+    INFO("1 ms: " << coarse.reductions << " reductions, " << coarse.drops << " drops; 50 us: " << fine.reductions
+                  << ", " << fine.drops);
+    CHECK(coarse.reductions <= fine.reductions);
+    CHECK(coarse.drops <= fine.drops);
+    // At 60 Hz over 100 Mbit/s the flight (29 KB, a turn longer than the round trip) fits the path.
+    CHECK(transfer(16666667U, 12500000U, 1U << 20U).reductions == 0U);
 }
 
 TEST_CASE("QUIC congestion: a full window holds data while ACK-only packets still go",
