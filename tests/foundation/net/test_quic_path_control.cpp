@@ -3,9 +3,10 @@
 // signal, a spurious loss's data was delivered), the trains its pacer counts and a train probe's loss that reduces
 // nothing, a burst bounded by half the flight that last ran out of data, ECN validation and CE, the PMTU search's
 // size reaching the controller, persistent congestion, a rebinding that keeps the state and a restart, a live policy
-// swap, the handover schedule and learning, the pacer's timer, a Retry's reset, two paths' controls never touching
-// each other, and the storage reserve() takes: sized to the controller built, a learner only for a path that learns,
-// a larger controller's swap and every refusal changing nothing.
+// swap, delivery samples spaced by the peer's receive times (never a handover's), the handover schedule and learning,
+// the pacer's timer, a Retry's reset, two paths' controls never touching each other, and the storage reserve() takes:
+// sized to the controller built, a learner only for a path that learns, a larger controller's swap and every refusal
+// changing nothing.
 
 #include "ingress_fixture.hpp"
 
@@ -216,6 +217,39 @@ TEST_CASE("A path's loss reduces its own window and no other path's", "[path_con
     // Recovery started over (a Retry): congestion control does too.
     two.b.reset(300U * kMs);
     CHECK(two.b.congestion().window() == initial);
+}
+
+TEST_CASE("A path's delivery samples read the peer's receive times, and not a handover's", "[path_control]")
+{
+    // A warm packet the peer received at 5 ms on its clock, acknowledged at 10 ms; one sent at 12 ms that it received
+    // 38 ms after the warm one, whose ACK a drained return queue brought only 30 ms after the warm one's.
+    const auto end_frame = [](QuicPathControl& control, u64 now_ns)
+    {
+        const QuicPathSignals signals =
+            control.on_ack_end(QuicSpace::Application, QuicAck{}, QuicAckOutcome{}, rtt_of(10U * kMs), 0U, now_ns);
+        CHECK_FALSE(signals.ecn_signal);
+    };
+    const auto interval = [&](bool handover)
+    {
+        QuicPathControl control;
+        REQUIRE(begin(control, QuicPathControlConfig{}, path_v4(1), 1U));
+        QuicSentPacket warm = packet(0U, 0U);
+        send(control, warm, 0U, 0U);
+        control.on_ack_begin();
+        control.on_acked(QuicSpace::Application, warm, 5U * kMs, 10U * kMs);
+        end_frame(control, 10U * kMs);
+        QuicSentPacket later = packet(1U, 12U * kMs);
+        later.handover = handover;
+        send(control, later, warm.bytes, 12U * kMs);
+        control.on_ack_begin();
+        control.on_acked(QuicSpace::Application, later, 43U * kMs, 40U * kMs);
+        end_frame(control, 40U * kMs);
+        return control.delivery().sample().interval_ns;
+    };
+    const u64 received = interval(false);
+    CHECK(received + (u64{1} << kDeliveryReceiveShift) > 38U * kMs); // whole 1,024 ns ticks
+    CHECK(received < 38U * kMs + (u64{1} << kDeliveryReceiveShift));
+    CHECK(interval(true) == 30U * kMs); // a scheduled handover may have held it: the ACK interval alone
 }
 
 TEST_CASE("A lost PMTU probe and a handover's loss are no congestion signal", "[path_control][multipath]")

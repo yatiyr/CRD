@@ -419,11 +419,12 @@ void run(World& w, u8 op, u8 parameter)
                     p->state = 1U;
                     w.in_flight -= p->sent.bytes;
                     w.acked += p->sent.bytes;
-                    w.delivery.on_acked(p->sent.delivery, p->sent.bytes, p->sent.sent_ns, p->sent.number, w.now);
                     const u64 offset = ((parameter & 0x10U) != 0U) ? u64{1} << 62U : 0U;
                     p->sent.received_ns = ((parameter & 0x20U) != 0U)
                                               ? p->sent.sent_ns + offset + (k + 1U) * (parameter >> 2U) * kMs
                                               : kNeverNs;
+                    w.delivery.on_acked(p->sent.delivery, p->sent.bytes, p->sent.sent_ns, p->sent.number, w.now,
+                                        p->sent.received_ns);
                     each(w, [&](CongestionController& c) { c.on_acked(p->sent, w.now); });
                 }
             }

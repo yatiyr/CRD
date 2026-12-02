@@ -6,7 +6,8 @@
 // flow with its own propagation delay and random loss, sending bulk data or a media source's frames (#scream), its
 // packets' receive times reported as QUIC receive timestamps would report them (#gcc) unless turned off, and padding
 // when the controller's bandwidth probe wants bytes the source has not written (CongestionController::probe_bytes),
-// its sender woken at exact times or, as an event loop on a coarse timer, once a host turn.
+// its sender woken at exact times or, as an event loop on a coarse timer, once a host turn, and its ACKs queued on a
+// loaded return path that then drains (compressed ACKs).
 
 #include <crd/net/congestion.hpp>
 
@@ -80,6 +81,17 @@ public:
     {
         m_timestamps = on;
         m_clock_offset_ns = offset_ns;
+    }
+    // A loaded return path: from `first_ns`, every `period_ns` (0: once), the far end's upload builds a FIFO queue
+    // ahead of its ACKs that grows to `peak_ns` of delay over `rise_ns` and then drains, so every ACK that leaves the
+    // far end while it drains arrives at once: the round trip rises by `peak_ns` and falls back within one drain
+    // (compressed ACKs). Set before the packets it delays leave; `peak_ns` 0 for none.
+    void set_return_queue(u64 first_ns, u64 period_ns, u64 rise_ns, u64 peak_ns)
+    {
+        m_return_first_ns = first_ns;
+        m_return_period_ns = period_ns;
+        m_return_rise_ns = rise_ns;
+        m_return_peak_ns = peak_ns;
     }
     // The link's step-marking threshold (Link::ce_queue); 0 marks nothing and turns ECN off.
     void set_ce_queue(u64 bytes) { m_link->ce_queue = bytes; }
@@ -198,6 +210,27 @@ private:
         return f.ack_ns + 3U * rtt.smoothed_ns / 2U;
     }
 
+    // When an ACK that leaves the far end at `far_ns` arrives (set_return_queue).
+    [[nodiscard]] u64 returned_ns(u64 far_ns) const
+    {
+        if (m_return_peak_ns == 0U || far_ns < m_return_first_ns)
+        {
+            return far_ns + m_one_way_ns;
+        }
+        const u64 since = far_ns - m_return_first_ns;
+        const u64 into = (m_return_period_ns != 0U) ? since % m_return_period_ns : since;
+        u64 queue = 0U;
+        if (into < m_return_rise_ns)
+        {
+            queue = m_return_peak_ns * into / m_return_rise_ns;
+        }
+        else if (into < m_return_rise_ns + m_return_peak_ns)
+        {
+            queue = m_return_rise_ns + m_return_peak_ns - into; // drains as fast as time passes
+        }
+        return far_ns + queue + m_one_way_ns;
+    }
+
     // The host turn `at_ns` waits for.
     [[nodiscard]] u64 turn(u64 at_ns) const
     {
@@ -266,13 +299,13 @@ private:
         if (queue + kBottleneckMss > m_link->buffer || random_loss)
         {
             f.dropped = true;
-            f.ack_ns = start + 2U * m_one_way_ns;
+            f.ack_ns = returned_ns(start + m_one_way_ns);
             ++dropped;
         }
         else
         {
             m_link->free_ns = start + kBottleneckMss * kBottleneckSecond / m_link->rate;
-            f.ack_ns = m_link->free_ns + 2U * m_one_way_ns;
+            f.ack_ns = returned_ns(m_link->free_ns + m_one_way_ns);
             f.packet.received_ns = m_timestamps ? m_link->free_ns + m_one_way_ns + m_clock_offset_ns : kNeverNs;
             const u64 over = (m_link->ce_queue != 0U && queue > m_link->ce_queue) ? queue - m_link->ce_queue : 0U;
             f.ce = over != 0U && (m_link->ce_ramp == 0U || (m_seed >> 11U) % m_link->ce_ramp < over);
@@ -294,7 +327,8 @@ private:
         }
         acked_bytes += f.packet.bytes;
         delivery.on_ack_begin();
-        delivery.on_acked(f.packet.delivery, f.packet.bytes, f.packet.sent_ns, f.packet.number, now);
+        delivery.on_acked(f.packet.delivery, f.packet.bytes, f.packet.sent_ns, f.packet.number, now,
+                          f.packet.received_ns);
         ctl->on_acked(f.packet, now);
         rtt.sample(now - f.packet.sent_ns, 0U, true, 0U, now);
         delivery.on_ack_end(rtt.min_ns);
@@ -317,6 +351,10 @@ private:
     bool m_timestamps = true;
     u64 m_clock_offset_ns = 0U;
     u64 m_turn_ns = 0U;
+    u64 m_return_first_ns = 0U;
+    u64 m_return_period_ns = 0U;
+    u64 m_return_rise_ns = 0U;
+    u64 m_return_peak_ns = 0U;
     u64 m_seed = 0x853C49E6748FEA9BU;
     u64 m_ack_ns = kNeverNs;
     u64 m_send_ns = kNeverNs;

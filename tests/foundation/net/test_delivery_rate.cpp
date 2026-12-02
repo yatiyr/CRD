@@ -1,8 +1,9 @@
 // crd-net -- delivery rate sampling (NET-PATH; docs/design/network-foundation.md#bbr, draft-ietf-ccwg-bbr-07 section
 // 4.1): each field of a sample by hand on a paced flight, the longer interval deciding against an ACK burst and a slow
-// sender, a sample under the min RTT kept for its rounds but given no rate, the most recently sent packet chosen with
-// ties broken by order, losses counted from a packet's stamp, application-limited phases that end once their bytes
-// are delivered, intervals that never span an idle period, and a reset.
+// sender, the peer's receive times spacing a burst that a draining return queue released (wrapping, reordered, missing
+// on either end), a sample under the min RTT kept for its rounds but given no rate, the most recently sent packet
+// chosen with ties broken by order, losses counted from a packet's stamp, application-limited phases that end once
+// their bytes are delivered, intervals that never span an idle period, and a reset.
 
 #include <crd/net/delivery_rate.hpp>
 
@@ -42,6 +43,17 @@ void ack(DeliveryRateSampler& sampler, const Sent* packets, u64 count, u64 now_n
         sampler.on_acked(packets[i].stamp, kBytes, packets[i].sent_ns, packets[i].order, now_ns);
     }
     sampler.on_ack_end(min_rtt_ns);
+}
+
+// One ACK frame for `count` packets, each with the peer's receive time `received[i]` (~0 for none).
+void ack_received(DeliveryRateSampler& sampler, const Sent* packets, const u64* received, u64 count, u64 now_ns)
+{
+    sampler.on_ack_begin();
+    for (u64 i = 0U; i < count; ++i)
+    {
+        sampler.on_acked(packets[i].stamp, kBytes, packets[i].sent_ns, packets[i].order, now_ns, received[i]);
+    }
+    sampler.on_ack_end(0U);
 }
 
 } // namespace
@@ -124,6 +136,66 @@ TEST_CASE("delivery rate: the longer of the send and acknowledgement intervals d
         CHECK(s.delivered == 2U * kBytes);
         CHECK(s.interval_ns == 20U * kMs); // r[2] left 20 ms after r[0]; its ACK came 13 ms after r[0]'s
         CHECK(s.rate == kBytes * 100U);
+    }
+}
+
+TEST_CASE("delivery rate: the peer's receive times space an ACK burst as the bottleneck did",
+          "[net][net-path][delivery-rate]")
+{
+    constexpr u64 none = ~u64{0};
+    // A warm packet received at `origin` + 5 ms on the peer's clock and acknowledged at 10 ms; then ten sent 1 ms apart
+    // from 10 ms leave the bottleneck 2 ms apart from `origin` + 25 ms, and a draining return queue releases their ACKs
+    // at once at 40 ms: the ACK interval (30 ms) reads faster than they arrived (38 ms apart from the warm one).
+    const auto burst = [](u64 origin, bool warm_stamped, bool newest_stamped, u64 newest_received)
+    {
+        DeliveryRateSampler sampler;
+        Sent warm[1];
+        send(sampler, warm, 1U, 0U, 0U, 0U);
+        const u64 warm_received = warm_stamped ? origin + 5U * kMs : none;
+        ack_received(sampler, warm, &warm_received, 1U, 10U * kMs);
+        Sent p[10];
+        send(sampler, p, 10U, 10U * kMs, kMs, kBytes, 1U); // not from idle: the stamps keep the warm one's
+        CHECK(p[0].stamp.received == warm_stamped);
+        u64 received[10];
+        for (u64 i = 0U; i < 10U; ++i)
+        {
+            received[i] = origin + 25U * kMs + i * 2U * kMs;
+        }
+        received[9] = newest_stamped ? origin + newest_received : none;
+        ack_received(sampler, p, received, 10U, 40U * kMs);
+        CHECK(sampler.sample().delivered == 10U * kBytes);
+        return sampler.sample().interval_ns;
+    };
+    const auto near = [](u64 interval, u64 expected)
+    {
+        constexpr u64 tick = u64{1} << kDeliveryReceiveShift; // both ends rounded down to 1,024 ns ticks
+        return interval + tick > expected && interval < expected + tick;
+    };
+    CHECK(near(burst(7U * kMs, true, true, 43U * kMs), 38U * kMs));
+    // On a peer clock whose ticks wrap between the two receive times, and on one far from the sender's.
+    const u64 wrap = u64{1} << (32U + kDeliveryReceiveShift);
+    CHECK(near(burst(wrap - 20U * kMs, true, true, 43U * kMs), 38U * kMs));
+    CHECK(near(burst(u64{1} << 62U, true, true, 43U * kMs), 38U * kMs));
+    // A receive interval shorter than the ACK interval changes nothing: the longest decides.
+    CHECK(burst(7U * kMs, true, true, 20U * kMs) == 30U * kMs);
+    // Missing on either end, or received before the stamp's packet (reordered): the ACK interval alone.
+    CHECK(burst(7U * kMs, false, true, 43U * kMs) == 30U * kMs);
+    CHECK(burst(7U * kMs, true, false, 0U) == 30U * kMs);
+    CHECK(burst(7U * kMs, true, true, 1U * kMs) == 30U * kMs);
+    // The rate follows the receive interval.
+    {
+        DeliveryRateSampler sampler;
+        Sent warm[1];
+        send(sampler, warm, 1U, 0U, 0U, 0U);
+        const u64 warm_received = 0U;
+        ack_received(sampler, warm, &warm_received, 1U, 10U * kMs);
+        Sent p[1];
+        send(sampler, p, 1U, 10U * kMs, 0U, kBytes, 1U);
+        const u64 received = u64{20000} << kDeliveryReceiveShift; // 20.48 ms after the warm one's
+        ack_received(sampler, p, &received, 1U, 11U * kMs);
+        CHECK(sampler.sample().interval_ns == received); // over the 10 ms send and the 1 ms ACK intervals
+        CHECK(sampler.sample().rate < kBytes * 50U);     // under the 20 ms rate
+        CHECK(sampler.sample().rate > kBytes * 45U);
     }
 }
 
@@ -218,13 +290,15 @@ TEST_CASE("delivery rate: an interval never spans an idle period, and a reset st
     DeliveryRateSampler sampler;
     Sent p[1];
     send(sampler, p, 1U, 0U, 0U, 0U);
-    ack(sampler, p, 1U, 10U * kMs);
+    const u64 received = 5U * kMs;
+    ack_received(sampler, p, &received, 1U, 10U * kMs);
     sampler.on_lost(kBytes);
     // A second of idleness, then one packet: its intervals start when it left.
     Sent q[1];
     send(sampler, q, 1U, 1010U * kMs, 0U, 0U, 1U);
     CHECK(q[0].stamp.first_sent_ns == 1010U * kMs);
     CHECK(q[0].stamp.delivered_ns == 1010U * kMs);
+    CHECK_FALSE(q[0].stamp.received); // nor a receive time from before it
     ack(sampler, q, 1U, 1020U * kMs);
     CHECK(sampler.sample().interval_ns == 10U * kMs);
     CHECK(sampler.sample().rate == kBytes * 100U);

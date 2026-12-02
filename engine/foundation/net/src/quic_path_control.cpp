@@ -361,10 +361,10 @@ void QuicPathControl::on_acked(QuicSpace space, const QuicSentPacket& packet, u6
     }
     if (packet.in_flight)
     {
-        m_delivery.on_acked(packet.delivery, packet.bytes, packet.sent_ns, delivery_order(space, packet.number),
-                            now_ns);
-        // A packet a scheduled handover may have delayed carries no queue's delay.
+        // A packet a scheduled handover may have delayed carries no queue's delay, nor the bottleneck's spacing.
         const u64 received = (space == QuicSpace::Application && !packet.handover) ? received_ns : kNeverNs;
+        m_delivery.on_acked(packet.delivery, packet.bytes, packet.sent_ns, delivery_order(space, packet.number), now_ns,
+                            received);
         m_controller->on_acked(congestion_packet(space, packet, received), now_ns);
     }
 }

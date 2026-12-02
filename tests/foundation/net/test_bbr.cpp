@@ -373,3 +373,84 @@ TEST_CASE("BBR: a larger datagram moves the initial window and the floor with it
     CHECK(ctl->window() == 2U * 1452U);
     ctl->~CongestionController();
 }
+
+TEST_CASE("BBR: with the peer's receive times, a return path whose delay falls 35 ms in a round reads no bandwidth "
+          "over the link",
+          "[net][net-path][bbr]")
+{
+    // The 2.5 MB/s, 30 ms, 150 KB relay row of crd-net-quic-interop-ngtcp2, where the far end's upload queues ahead
+    // of its ACKs and then drains, so they arrive at once (docs/sessions/2026-12-02-net-path-bbr-ack-path.md).
+    constexpr u64 relay_rate = 2500000U;
+    constexpr u64 relay_one_way = 15U * kMs;
+    constexpr u64 relay_buffer = 150000U;
+    constexpr u64 queue_peak = 35U * kMs;
+
+    // The fixture: on a light flow, ACK times never fall, the round trip rises by the queue's 35 ms and the drain
+    // releases at one instant ACKs whose round trips span that fall.
+    {
+        Flow path(CongestionPolicy{}, relay_rate, relay_one_way, relay_buffer);
+        path.set_return_queue(0U, 200U * kMs, 100U * kMs, queue_peak);
+        path.set_data(0U);
+        u64 last_ns = 0U;
+        u64 highest = 0U;
+        u64 instant_ns = kNeverNs;
+        u64 instant_high = 0U;
+        u64 instant_low = kNeverNs;
+        u64 widest = 0U; // the largest fall in round trip among the ACKs of one instant
+        for (u64 t = 1U; t <= 400U; ++t)
+        {
+            path.add_data(kMss);
+            path.run(t * 5U * kMs,
+                     [&]
+                     {
+                         CHECK(path.now >= last_ns);
+                         last_ns = path.now;
+                         const u64 rtt = path.rtt.latest_ns;
+                         highest = (rtt > highest) ? rtt : highest;
+                         if (path.now != instant_ns)
+                         {
+                             instant_ns = path.now;
+                             instant_high = 0U;
+                             instant_low = kNeverNs;
+                         }
+                         instant_high = (rtt > instant_high) ? rtt : instant_high;
+                         instant_low = (rtt < instant_low) ? rtt : instant_low;
+                         widest = (instant_high - instant_low > widest) ? instant_high - instant_low : widest;
+                     });
+        }
+        const u64 base = 2U * relay_one_way + kMss * kSecond / relay_rate;
+        CHECK(highest > base + queue_peak - 5U * kMs);
+        CHECK(highest <= base + queue_peak);
+        CHECK(widest >= queue_peak - 5U * kMs);
+    }
+
+    // Four shapes that read 3.08 to 3.41 MB/s without receive times, in Startup and in ProbeBW: the queue's rise and
+    // its period.
+    struct Shape
+    {
+        u64 rise;
+        u64 period;
+        u64 first;
+    };
+    for (const Shape shape : {Shape{25U * kMs, 60U * kMs, 0U}, Shape{50U * kMs, 100U * kMs, 0U},
+                              Shape{100U * kMs, 700U * kMs, 45U * kMs}, Shape{300U * kMs, 1700U * kMs, 0U}})
+    {
+        Flow path(bbr_policy(), relay_rate, relay_one_way, relay_buffer);
+        REQUIRE(shape.rise + queue_peak <= shape.period); // a queue that drains before the next one builds
+        path.set_return_queue(shape.first, shape.period, shape.rise, queue_peak);
+        u64 peak = 0U;
+        path.run(20U * kSecond,
+                 [&]
+                 {
+                     const u64 bw = path.ctl->state().bandwidth;
+                     peak = (bw > peak) ? bw : peak;
+                 });
+        CAPTURE(shape.rise, shape.period, peak);
+        CHECK(peak <= relay_rate * 101U / 100U);
+        CHECK(path.lost_bytes * 100U <= path.sent_bytes);
+        CHECK(path.acked_bytes / 20U >= relay_rate * 94U / 100U);
+    }
+    // Without receive times these shapes still read 3.08 to 3.41 MB/s: a return queue that drains by as much as the
+    // forward one fills gives the sender the send times, ACK times and round trips of a faster link behind a steady
+    // return queue (NET-PATH's Remaining keeps that case).
+}
