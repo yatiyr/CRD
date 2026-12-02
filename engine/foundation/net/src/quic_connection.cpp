@@ -211,8 +211,7 @@ constexpr u64 kNoSequence = kQuicNoSequence; // a path with no peer connection I
            (config.path_refresh_ns == 0U || config.path_refresh_ns >= kQuicGranularityNs) &&
            QuicStreamSet::limits_valid(config.streams) && QuicDatagrams::limits_valid(config.datagrams) &&
            p.active_connection_id_limit >= kQuicDefaultActiveIdLimit &&
-           p.active_connection_id_limit <= kQuicMaxPeerConnectionIds && config.sent_packets != 0U &&
-           config.sent_packets <= kQuicMaxSentPackets && config.sent_frames != 0U &&
+           p.active_connection_id_limit <= kQuicMaxPeerConnectionIds && config.sent_packets <= kQuicMaxSentPackets &&
            config.sent_frames <= kQuicMaxSentFrames && config.crypto_bytes % kQuicStreamChunk == 0U &&
            config.crypto_bytes >= kMinCryptoBytes && config.crypto_bytes <= kMaxCryptoBytes &&
            config.max_datagram_bytes >= kQuicMinInitialDatagram &&
@@ -232,6 +231,21 @@ constexpr u64 kNoSequence = kQuicNoSequence; // a path with no peer connection I
     return accepts ? kQuicEarlyParameterBytes + config.early_context.size() : 0U;
 }
 } // namespace
+
+QuicSentLimits quic_sent_limits(const QuicConnectionConfig& config) noexcept
+{
+    const bool bbr = config.congestion.algorithm == CongestionAlgorithm::Bbr;
+    QuicSentLimits limits{config.sent_packets, config.sent_frames};
+    if (limits.packets == 0U)
+    {
+        limits.packets = bbr ? kQuicBbrSentPackets : kQuicMaxSentPackets;
+    }
+    if (limits.frames == 0U)
+    {
+        limits.frames = bbr ? kQuicBbrSentFrames : kQuicMaxSentFrames;
+    }
+    return limits;
+}
 
 // ---- Events ----
 
@@ -300,8 +314,9 @@ QuicConnection::QuicConnection(memory::IAllocator& allocator, const QuicConnecti
     m_config.entropy_seed = {};
 
     // Each space's first storage, and the ledger's (sent_packets and sent_frames were checked: config_valid).
-    const usize first = first_storage(config.sent_packets);
-    const u32 ledger = first_ledger(config.sent_frames);
+    m_sent_limits = quic_sent_limits(config);
+    const usize first = first_storage(m_sent_limits.packets);
+    const u32 ledger = first_ledger(m_sent_limits.frames);
     // Further path slots only for a limit above path ID 0 (RFC 10069 section 2.1).
     const bool further = config.parameters.has_initial_max_path_id && config.parameters.initial_max_path_id != 0U;
     const usize spaces = further ? kNumberSpaces : kQuicSpaces;
@@ -2122,8 +2137,8 @@ bool QuicConnection::yields_data(usize slot, usize out_bytes, u64 now_ns, u32 he
         const u64 in_flight = m_recovery->bytes_in_flight(other);
         const bool room = in_flight + datagram_limit(other, out_bytes) <= path.congestion().window();
         if (room && path.release_ns(now_ns, m_recovery->rtt(other)) <= now_ns &&
-            m_recovery->can_send_data(QuicSpace::Application, other) &&
-            !path_held(other, tuples(other).active(), held_sockets) && amplification_credit(other) >= kMinUsefulPacket)
+            storage_room(QuicSpace::Application, other) && !path_held(other, tuples(other).active(), held_sockets) &&
+            amplification_credit(other) >= kMinUsefulPacket)
         {
             return true;
         }
@@ -2230,20 +2245,27 @@ bool QuicConnection::data_allowed(QuicSpace space) const noexcept
     // amplification limit; it still counts in bytes in flight.
     const usize slot = send_slot();
     return (space != QuicSpace::Application || (m_data_open && carries_data(slot, m_send_path) && !held_dark(slot))) &&
-           m_recovery->can_send_data(space, (space == QuicSpace::Application) ? slot : 0U);
+           storage_room(space, (space == QuicSpace::Application) ? slot : 0U);
+}
+
+bool QuicConnection::storage_room(QuicSpace space, usize slot) const noexcept
+{
+    const u64 full = u64{m_sent_limits.packets} + kSentPacketReserve;
+    return m_recovery->can_send_data(space, slot) &&
+           (m_recovery->storage_size(space, slot) <= full || m_recovery->stored(space, slot) < m_sent_limits.packets);
 }
 
 bool QuicConnection::own_allowed(QuicSpace space) const noexcept
 {
     const usize slot = send_slot();
     return space == QuicSpace::Application && m_own_open && carries_data(slot, m_send_path) && !held_dark(slot) &&
-           m_recovery->can_send_data(space, slot);
+           storage_room(space, slot);
 }
 
 bool QuicConnection::own_ready(u64 now_ns) const noexcept
 {
     return datagram_ready(now_ns, datagram_paths(true)) ||
-           (m_frame_count < m_config.sent_frames && m_streams.has_frame(stream_route(false)));
+           (m_frame_count < m_sent_limits.frames && m_streams.has_frame(stream_route(false)));
 }
 
 QuicStreamRoute QuicConnection::stream_route(bool any) const noexcept
@@ -2269,7 +2291,7 @@ bool QuicConnection::has_data(QuicSpace space, u64 now_ns) const noexcept
     // A frame that settles through a record waits for room in the ledger, as write_frames() writes it: owed without
     // that room, it would draw packet after packet of nothing but an ACK.
     const usize index = quic_space_index(space);
-    const bool ledger = m_frame_count < m_config.sent_frames;
+    const bool ledger = m_frame_count < m_sent_limits.frames;
     if (ledger && m_levels[index].out.pending())
     {
         return true;
@@ -2317,7 +2339,7 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
     const u64 in_flight = m_recovery->bytes_in_flight(slot);
     const bool room = in_flight + datagram <= path.congestion().window();
     const bool sendable = !m_space_gone[quic_space_index(application)] &&
-                          m_protection.can_send(send_type(application)) && m_recovery->can_send_data(application, slot);
+                          m_protection.can_send(send_type(application)) && storage_room(application, slot);
     if (yields_data(slot, out_bytes, now_ns, held_sockets))
     {
         // Another path takes the data (S78's scheduling). Copies of redundant datagrams the other path sent and the
@@ -2406,6 +2428,7 @@ bool QuicConnection::set_congestion(const CongestionPolicy& policy) noexcept
         }
     }
     m_config.congestion = policy;
+    m_sent_limits = quic_sent_limits(m_config); // a lower ceiling: storage_room()
     return true;
 }
 
@@ -2459,7 +2482,7 @@ QuicDatagramPaths QuicConnection::datagram_paths(bool copies_only) const noexcep
 
 bool QuicConnection::datagram_ready(u64 now_ns, const QuicDatagramPaths& paths) const noexcept
 {
-    return m_datagrams.has_frame(now_ns, paths) && (!m_datagrams.settles() || m_frame_count < m_config.sent_frames);
+    return m_datagrams.has_frame(now_ns, paths) && (!m_datagrams.settles() || m_frame_count < m_sent_limits.frames);
 }
 
 usize QuicConnection::write_datagrams(cont::Span<u8> frames, usize used, u64 packet, u64 now_ns,
@@ -2491,12 +2514,12 @@ usize QuicConnection::write_datagrams(cont::Span<u8> frames, usize used, u64 pac
 bool QuicConnection::record(QuicSpace space, u64 packet, u8 kind, const QuicStreamRecord& frame,
                             Written& written) noexcept
 {
-    if (m_frame_count == m_config.sent_frames)
+    if (m_frame_count >= m_sent_limits.frames)
     {
         return false;
     }
     if (m_frame_count == m_frame_size &&
-        !resize_ledger(static_cast<u32>(min_u64(m_config.sent_frames, 2U * u64{m_frame_size}))))
+        !resize_ledger(static_cast<u32>(min_u64(m_sent_limits.frames, 2U * u64{m_frame_size}))))
     {
         m_ledger_refused = true; // the frame is in the packet already: write_packet closes
         return false;
@@ -2825,7 +2848,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
     }
     if (space == QuicSpace::Application && !early)
     {
-        if (m_handshake_done_owed && m_frame_count < m_config.sent_frames)
+        if (m_handshake_done_owed && m_frame_count < m_sent_limits.frames)
         {
             QuicFrame done;
             done.kind = QuicFrameKind::HandshakeDone;
@@ -2835,7 +2858,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
                 m_handshake_done_owed = false;
             }
         }
-        if (m_new_token_owed && m_frame_count < m_config.sent_frames)
+        if (m_new_token_owed && m_frame_count < m_sent_limits.frames)
         {
             QuicFrame token;
             token.kind = QuicFrameKind::NewToken;
@@ -2848,7 +2871,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
                 m_new_token_owed = false;
             }
         }
-        if (m_max_path_id_owed && m_frame_count < m_config.sent_frames)
+        if (m_max_path_id_owed && m_frame_count < m_sent_limits.frames)
         {
             QuicFrame raised;
             raised.kind = QuicFrameKind::MaxPathId;
@@ -2864,7 +2887,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         for (PathStatusEntry& entry : m_local_statuses)
         {
             // An abandoned path ID's status is read by no one (section 4); it is forgotten as the path ID closes.
-            if (!entry.owed || m_cids.abandoned(entry.path_id) || m_frame_count == m_config.sent_frames)
+            if (!entry.owed || m_cids.abandoned(entry.path_id) || m_frame_count >= m_sent_limits.frames)
             {
                 continue;
             }
@@ -2883,7 +2906,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
             static_cast<void>(record(space, packet, kRecordPathStatus, sent, written));
             entry.owed = false;
         }
-        if (m_paths_blocked_owed && m_frame_count < m_config.sent_frames)
+        if (m_paths_blocked_owed && m_frame_count < m_sent_limits.frames)
         {
             QuicFrame blocked;
             blocked.kind = QuicFrameKind::PathsBlocked;
@@ -2899,7 +2922,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         for (QuicPathAbandon& entry : m_abandons)
         {
             // Never on the path it abandons, which sends nothing more (section 3.4).
-            if (!entry.owed || m_frame_count == m_config.sent_frames || slot_of(entry.path_id) == slot)
+            if (!entry.owed || m_frame_count >= m_sent_limits.frames || slot_of(entry.path_id) == slot)
             {
                 continue;
             }
@@ -2916,7 +2939,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
             static_cast<void>(record(space, packet, kRecordPathAbandon, sent, written));
             entry.owed = false;
         }
-        if (m_cids_blocked != 0U && m_frame_count < m_config.sent_frames)
+        if (m_cids_blocked != 0U && m_frame_count < m_sent_limits.frames)
         {
             QuicFrame blocked;
             blocked.kind = QuicFrameKind::PathCidsBlocked;
@@ -2935,7 +2958,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         // with it (RFC 10069 section 3.2); a record names the frame's path ID and sequence. Then those owed go.
         u64 path_id = 0U;
         u64 sequence = 0U;
-        while (m_frame_count < m_config.sent_frames && m_cids.next_retirement(path_id, sequence))
+        while (m_frame_count < m_sent_limits.frames && m_cids.next_retirement(path_id, sequence))
         {
             QuicFrame retire;
             retire.kind = (path_id == 0U && !m_multipath) ? QuicFrameKind::RetireConnectionId
@@ -2955,7 +2978,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         used += write_owed_ids(frames.subspan(used), packet, written);
     }
     QuicSendBuffer& out = m_levels[index].out;
-    while (m_frame_count < m_config.sent_frames)
+    while (m_frame_count < m_sent_limits.frames)
     {
         // CRYPTO's type, offset and length take at most 1 + 8 + 4 bytes of a datagram-sized packet.
         const usize left = frames.size() - used;
@@ -2991,7 +3014,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         // or a datagram waiting for room would draw ACK-only packets, one after another.
         used = write_datagrams(frames, used, packet, now_ns, written);
         if (ack_later && !early &&
-            (used != 0U || (m_frame_count < m_config.sent_frames && m_streams.has_frame(stream_route(m_data_open)))))
+            (used != 0U || (m_frame_count < m_sent_limits.frames && m_streams.has_frame(stream_route(m_data_open)))))
         {
             put_ack();
         }
@@ -3023,7 +3046,7 @@ usize QuicConnection::write_streams(cont::Span<u8> frames, usize used, u64 packe
     const u64 rtt_ns = m_recovery->rtt(route.slot).smoothed_ns;
     QuicFrame frame;
     QuicStreamRecord taken;
-    while (m_frame_count < m_config.sent_frames &&
+    while (m_frame_count < m_sent_limits.frames &&
            m_streams.next_frame(frames.size() - used, now_ns, rtt_ns, frame, taken, route))
     {
         const usize bytes = write_quic_frame(frame, frames.subspan(used));
@@ -3109,7 +3132,7 @@ usize QuicConnection::write_owed_ids(cont::Span<u8> frames, u64 packet, Written&
     usize used = 0U;
     u64 path_id = 0U;
     const QuicLocalCid* owed = nullptr;
-    while (m_frame_count < m_config.sent_frames && (owed = m_cids.next_owed(path_id)) != nullptr)
+    while (m_frame_count < m_sent_limits.frames && (owed = m_cids.next_owed(path_id)) != nullptr)
     {
         // Retire Prior To never passes the frame's own sequence (section 19.15): a rotated ID carries its own.
         QuicFrame issued;
@@ -3140,7 +3163,7 @@ bool QuicConnection::observation_due(usize index) const noexcept
 {
     return m_peer_known && quic_provides_addresses(m_config.parameters.address_discovery) &&
            quic_wants_addresses(m_peer.address_discovery) && tuples(send_slot()).observation_owed(index) &&
-           tuples(send_slot()).path(index).peer.port != 0U && m_frame_count < m_config.sent_frames;
+           tuples(send_slot()).path(index).peer.port != 0U && m_frame_count < m_sent_limits.frames;
 }
 
 bool QuicConnection::observed_address_frame(const QuicFrame& frame, u64 now_ns) noexcept
@@ -3606,7 +3629,7 @@ usize QuicConnection::send_path_probe(cont::Span<u8> out, u64 now_ns) noexcept
     const QuicPaths& paths = tuples(slot);
     if (m_state != QuicConnectionState::Established || !m_confirmed || !m_peer_known ||
         m_recovery->pto_count(slot) != 0U || m_space_gone[quic_space_index(application)] ||
-        !m_protection.can_send(QuicPacketType::OneRtt) || !m_recovery->can_send_data(application, slot) ||
+        !m_protection.can_send(QuicPacketType::OneRtt) || !storage_room(application, slot) ||
         !carries_data(slot, paths.active()))
     {
         return 0U;
@@ -3697,7 +3720,7 @@ bool QuicConnection::resize_sent(QuicSpace space, usize slot, usize size) noexce
 void QuicConnection::grow_sent(QuicSpace space, usize slot) noexcept
 {
     const usize size = m_sent[number_space(space, slot)].size;
-    const u64 full = u64{m_config.sent_packets} + kSentPacketReserve;
+    const u64 full = u64{m_sent_limits.packets} + kSentPacketReserve;
     if (size >= full)
     {
         return; // a long flight's every packet
@@ -3713,7 +3736,7 @@ void QuicConnection::grow_sent(QuicSpace space, usize slot) noexcept
 void QuicConnection::reset_sent(usize slot) noexcept
 {
     SentStore& store = m_sent[number_space(QuicSpace::Application, slot)];
-    const usize first = first_storage(m_config.sent_packets);
+    const usize first = first_storage(m_sent_limits.packets);
     QuicSentEntry* const entries =
         (store.size > first) ? memory::try_construct_array<QuicSentEntry>(m_allocator, first) : nullptr;
     if (entries != nullptr) // refused, the closed slot keeps the larger one
@@ -3774,7 +3797,7 @@ void QuicConnection::trim_tables(u64 now_ns) noexcept
     }
     m_tables_grown = false;
     m_streams.trim();
-    const usize first = first_storage(m_config.sent_packets);
+    const usize first = first_storage(m_sent_limits.packets);
     for (usize index = 0U; index < kNumberSpaces; ++index)
     {
         // number_space()'s order: Initial, Handshake, then each slot's Application space.
@@ -3789,7 +3812,7 @@ void QuicConnection::trim_tables(u64 now_ns) noexcept
             static_cast<void>(resize_sent(space, slot, fitted)); // refused, it stays
         }
     }
-    const u32 ledger = first_ledger(m_config.sent_frames);
+    const u32 ledger = first_ledger(m_sent_limits.frames);
     const u32 fitted = (m_frame_count <= ledger) ? ledger : 2U * m_frame_count;
     if (fitted < m_frame_size)
     {

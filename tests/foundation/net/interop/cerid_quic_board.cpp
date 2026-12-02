@@ -25,7 +25,7 @@
 //                milliseconds after the last one's answer came (the idle trim's workload; a server answers each
 //                stream as it comes and needs no switch)
 //   sent-packets each connection's sent-packet storage (QuicConnectionConfig::sent_packets, its frame ledger eight
-//                records a packet): 0, the default, keeps the engine's
+//                records a packet): 0, the default, keeps the engine's for the controller (quic_sent_limits())
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers

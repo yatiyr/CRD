@@ -1369,7 +1369,7 @@ TEST_CASE("QUIC connection: configurations and starts out of range are refused",
                 config.max_datagram_bytes = 1199U;
                 break;
             case 8U:
-                config.sent_packets = 0U;
+                config.path_refresh_ns = kQuicGranularityNs - 1U; // 0 (none) or at least the timer granularity
                 break;
             case 9U:
                 config.entropy_seed = short_seed;
@@ -1389,7 +1389,7 @@ TEST_CASE("QUIC connection: configurations and starts out of range are refused",
                 config.sent_frames = kQuicMaxSentFrames + 1U;
                 break;
             case 14U:
-                config.sent_frames = 0U;
+                config.path_choice = static_cast<QuicPathChoice>(static_cast<u8>(QuicPathChoice::Turns) + 1U);
                 break;
             default:
                 config.version = static_cast<QuicVersion>(0x0A0A0A0AU);

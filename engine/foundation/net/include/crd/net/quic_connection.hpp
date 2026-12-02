@@ -165,6 +165,11 @@ inline constexpr usize kQuicMaxReasonBytes = 64U; // of a CONNECTION_CLOSE reaso
 inline constexpr u32 kQuicMaxHeldPackets = 64U; // QuicConnectionConfig::held_packets at most
 inline constexpr u32 kQuicMaxSentPackets = 1U << 16U; // QuicConnectionConfig::sent_packets at most, and its default
 inline constexpr u32 kQuicMaxSentFrames = 8U * kQuicMaxSentPackets; // sent_frames at most, and its default
+// BBR's defaults instead, temporary (2026-12-02): without this bound its Startup overshoots a shallow bottleneck's
+// queue (2 BDP plus extra_acked) and drops over 1% of datagrams on the 2.5 MB/s interop rows. They go once Cerid's
+// BBR drops under 1% behind both the Cerid and the ngtcp2 client on those rows, 5 of 5 runs.
+inline constexpr u32 kQuicBbrSentPackets = 128U;
+inline constexpr u32 kQuicBbrSentFrames = 1024U;
 // A token a connection carries: a client's from Retry or NEW_TOKEN, this build's or another server's (RFC 9000 sets
 // no bound; the Initial still holds 1200 bytes with the longest connection IDs and its CRYPTO data).
 inline constexpr usize kQuicMaxCarriedTokenBytes = 256U;
@@ -254,15 +259,16 @@ struct QuicConnectionConfig
     // max_datagram_bytes; at most kQuicMaxHeldPackets, 0 for none.
     u32 held_packets = 8U;
     bool grease_quic_bit = true; // send grease_quic_bit and accept a cleared QUIC bit (RFC 9287)
-    // Per packet number space: the packets the connection holds in flight at most. The storage grows with the flight
-    // and shrinks once idle, so the ceiling costs only what a flight uses. By default it is 65536 packets (about 93 MB
-    // of full datagrams), so the congestion window and the peer's credit bound the flight (measured to about 11,700
-    // packets, one stream's 16 MiB buffer). 128, the earlier default, held a 20 ms path to about 9 MiB/s whatever its
-    // rate (2026-12-02).
-    u32 sent_packets = kQuicMaxSentPackets;
+    // Per packet number space: the packets the connection holds in flight at most, 0 for the controller's default
+    // (quic_sent_limits()). The storage grows with the flight and shrinks once idle, so the ceiling costs only what a
+    // flight uses. The default is 65536 packets (about 93 MB of full datagrams), so the congestion window and the
+    // peer's credit bound the flight (measured to about 11,700 packets, one stream's 16 MiB buffer); 128, the earlier
+    // default, held a 20 ms path to about 9 MiB/s whatever its rate (2026-12-02). BBR's is kQuicBbrSentPackets.
+    u32 sent_packets = 0U;
     // The frames of those packets settled on acknowledgement or loss (CRYPTO, stream and credit frames, ...): eight
-    // per packet, so a packet carrying several streams' frames still fits; a full ledger holds frames back.
-    u32 sent_frames = kQuicMaxSentFrames;
+    // per packet, so a packet carrying several streams' frames still fits; a full ledger holds frames back. 0 for the
+    // controller's default: kQuicMaxSentFrames, BBR's kQuicBbrSentFrames.
+    u32 sent_frames = 0U;
     // The CRYPTO data each level holds at most in each direction: a multiple of kQuicStreamChunk, at least 4096 (RFC
     // 9000 section 7.5). Its buffers take storage as the data needs it and give it back once they hold nothing, and a
     // discarded level's at once.
@@ -326,6 +332,17 @@ struct QuicConnectionConfig
     // NET-SIM); empty draws a fresh key from the provider.
     cont::ConstSpan<u8> entropy_seed;
 };
+
+// The sent-packet storage and frame ledger a connection holds in flight at most.
+struct QuicSentLimits
+{
+    u32 packets = 0U;
+    u32 frames = 0U;
+};
+
+// `config`'s sent_packets and sent_frames, each 0 taking its default for the controller config.congestion names.
+// The connection reads them again on set_congestion().
+[[nodiscard]] QuicSentLimits quic_sent_limits(const QuicConnectionConfig& config) noexcept;
 
 // A server's view of the client Initial that opens the connection (from the Ingress's decision).
 struct QuicAccept
@@ -634,8 +651,10 @@ public:
     [[nodiscard]] const QuicEcnValidator& ecn() const noexcept { return path_control().ecn(); }
     [[nodiscard]] const QuicPathMtu& path_mtu() const noexcept { return path_control().path_mtu(); }
     // Replaces the congestion policy live on every path: each new controller starts from its path's window, slow start
-    // threshold and recovery period. A larger controller takes storage for every path slot first. False, changing
-    // nothing, for a policy congestion_policy_valid() refuses or storage the allocator refused.
+    // threshold and recovery period. A larger controller takes storage for every path slot first. A defaulted
+    // sent_packets or sent_frames takes the new controller's default (quic_sent_limits()); under a lower one, data
+    // waits until the flight is below it. False, changing nothing, for a policy congestion_policy_valid() refuses or
+    // storage the allocator refused.
     [[nodiscard]] bool set_congestion(const CongestionPolicy& policy) noexcept;
     // Replaces the leading path's handover schedule live (QuicConnectionConfig::handover), for packets sent from
     // now; none clears it. False, changing nothing, for a schedule handover_schedule_valid() refuses.
@@ -1025,6 +1044,9 @@ private:
     // Whether `space` may carry data now: its storage has room and, in the Application space, congestion control lets
     // data go (m_data_open).
     [[nodiscard]] bool data_allowed(QuicSpace space) const noexcept;
+    // Whether `space` of slot `slot` takes a data packet: the recovery's room for one and, in a storage a lower
+    // ceiling set live left larger (set_congestion()), fewer packets held than m_sent_limits.packets.
+    [[nodiscard]] bool storage_room(QuicSpace space, usize slot) const noexcept;
     // Whether the Application space may carry this slot's own work while it yields its data (m_own_open): copies of
     // redundant datagrams another path sent and the datagrams and stream data pinned here, inside its own window and
     // pacer, as data.
@@ -1139,13 +1161,14 @@ private:
     // ---- Growing tables ----
     // A packet number space's sent-packet storage starts at kFirstSentEntries and grows with the flight: after each
     // packet recorded it keeps room for kSentHeadroom more (the reserve, two probes and the next packet), up to
-    // sent_packets plus the reserve, so the recovery answers as the full storage would. A refusal keeps the smaller
-    // storage, which only holds packets back sooner. Every slot's first storage is taken at construction, so no
-    // packet of the peer's makes the connection allocate; a discarded space's goes back at once and a closed slot's
-    // returns to the first size. The ledger grows likewise when a record finds it full under sent_frames; refused,
-    // the packet being written cannot keep its frames and the connection closes with INTERNAL_ERROR. Once nothing
-    // ack-eliciting is in flight, three PTOs after the last one sent, a grown storage or ledger shrinks to its first
-    // size when that holds what it keeps (its entries and room, its records), and to twice that when it does not.
+    // m_sent_limits.packets plus the reserve, so the recovery answers as the full storage would. A storage past that (a
+    // policy with a lower ceiling set live) takes data only while it holds fewer. A refusal keeps the smaller storage,
+    // which only holds packets back sooner. Every slot's first storage is taken at construction, so no packet of the
+    // peer's makes the connection allocate; a discarded space's goes back at once and a closed slot's returns to the
+    // first size. The ledger grows likewise when a record finds it full under m_sent_limits.frames; refused, the packet
+    // being written cannot keep its frames and the connection closes with INTERNAL_ERROR. Once nothing ack-eliciting is
+    // in flight, three PTOs after the last one sent, a grown storage or ledger shrinks to its first size when that
+    // holds what it keeps (its entries and room, its records), and to twice that when it does not.
 
     // `space` of slot `slot` takes a storage of `size` entries (none for 0), the entries it holds moved over. False,
     // changing nothing, on a refusal or a pair the recovery does not hold.
@@ -1213,6 +1236,7 @@ private:
         usize size = 0U;
     };
     SentStore m_sent[kNumberSpaces];
+    QuicSentLimits m_sent_limits; // quic_sent_limits() of m_config, read again by set_congestion()
     SentFrame* m_frames = nullptr;
     u32 m_frame_size = 0U;     // the ledger's records
     u64 m_frame_head = 0U;     // the oldest record's number

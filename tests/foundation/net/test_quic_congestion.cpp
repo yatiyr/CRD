@@ -123,12 +123,18 @@ public:
             const u64 in_flight = m_client.recovery().bytes_in_flight();
             over = over || in_flight > m_client.congestion().window();
             peak = (in_flight > peak) ? in_flight : peak;
+            const usize stored = m_client.recovery().stored(QuicSpace::Application);
+            held = (stored > held) ? stored : held;
+            const usize size = m_client.recovery().storage_size(QuicSpace::Application);
+            storage = (size > storage) ? size : storage;
         }
         return false;
     }
 
     bool over = false;
     u64 peak = 0U;
+    usize held = 0U;    // the most sent packets the Application space held
+    usize storage = 0U; // and its largest storage
 
 private:
     const QuicConnection& m_client;
@@ -663,8 +669,10 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
     static constexpr u64 kBdp = kRate / 1000U * 50U;
     static constexpr u64 kOldFlight = 128U * 1500U;
     const QuicConnectionConfig defaults;
-    CHECK(defaults.sent_packets == kQuicMaxSentPackets);
-    CHECK(defaults.sent_frames == kQuicMaxSentFrames);
+    CHECK(defaults.sent_packets == 0U);
+    CHECK(defaults.sent_frames == 0U);
+    CHECK(quic_sent_limits(defaults).packets == kQuicMaxSentPackets);
+    CHECK(quic_sent_limits(defaults).frames == kQuicMaxSentFrames);
     for (const bool small : {false, true})
     {
         const Storage storage = small ? Storage{128U, 1024U} : Storage{defaults.sent_packets, defaults.sent_frames};
@@ -693,6 +701,78 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
             CHECK(rate * 100U >= kRate * 90U);
         }
     }
+}
+
+// BBR's defaulted storage is kQuicBbrSentPackets until its Startup stops overshooting a shallow queue (2026-12-02):
+// this case pins it, so lifting the bound is a deliberate change here.
+TEST_CASE("QUIC BBR: a defaulted storage holds its flight to kQuicBbrSentPackets, an explicit one and every other "
+          "controller's do not, and a live swap follows the controller",
+          "[net][net-path][quic-connection][bbr]")
+{
+    CHECK(kQuicBbrSentPackets == 128U);
+    CHECK(kQuicBbrSentFrames == 1024U);
+    QuicConnectionConfig config;
+    for (u8 at = 0U; at <= static_cast<u8>(CongestionAlgorithm::Gcc); ++at)
+    {
+        config.congestion.algorithm = static_cast<CongestionAlgorithm>(at);
+        const bool bbr = config.congestion.algorithm == CongestionAlgorithm::Bbr;
+        INFO("algorithm " << unsigned{at});
+        CHECK(quic_sent_limits(config).packets == (bbr ? kQuicBbrSentPackets : kQuicMaxSentPackets));
+        CHECK(quic_sent_limits(config).frames == (bbr ? kQuicBbrSentFrames : kQuicMaxSentFrames));
+    }
+    config.congestion.algorithm = CongestionAlgorithm::Bbr;
+    config.sent_packets = 4096U; // an explicit value is kept, each field on its own
+    CHECK(quic_sent_limits(config).packets == 4096U);
+    CHECK(quic_sent_limits(config).frames == kQuicBbrSentFrames);
+    config.sent_frames = 32768U;
+    CHECK(quic_sent_limits(config).frames == 32768U);
+
+    // The 50 Mbit/s path of the case before: 312 KB fill it, about 215 full datagrams.
+    static constexpr u64 kRate = 6250000U;
+    static constexpr u64 kBdp = kRate / 1000U * 50U;
+    static constexpr u64 kBound = kQuicBbrSentPackets + 8U; // the storage and its reserve for ACK-only packets, probes
+    CongestionPolicy bbr;
+    bbr.algorithm = CongestionAlgorithm::Bbr;
+    for (const bool defaulted : {true, false})
+    {
+        INFO("defaulted " << defaulted);
+        const Storage storage = defaulted ? Storage{0U, 0U} : Storage{kQuicMaxSentPackets, kQuicMaxSentFrames};
+        Pair pair(bbr, 0U, true, 0U, 0U, storage);
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = kBdp / 2U;
+        WindowWatch watch(pair.client);
+        pair.net->filter = &watch;
+        pair.confirm();
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        CHECK((watch.storage <= kBound) == defaulted);
+        CHECK((watch.peak <= kBound * 1500U) == defaulted);
+    }
+
+    // CUBIC's defaulted storage grows past BBR's; a live swap to BBR holds data until the flight is under its bound
+    // and keeps it there, and a swap back lets the flight grow again.
+    Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{0U, 0U});
+    pair.net->path[0].rate = kRate;
+    pair.net->path[0].buffer = kBdp / 2U;
+    WindowWatch watch(pair.client);
+    pair.net->filter = &watch;
+    pair.confirm();
+    Bulk bulk{pair.client, pair.server, 24U << 20U};
+    REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 4U || bulk.step(); }));
+    CHECK(watch.storage > kBound);
+    REQUIRE(pair.client.set_congestion(bbr));
+    REQUIRE(pair.net->run_until(
+        [&] { return pair.client.recovery().stored(QuicSpace::Application) < kQuicBbrSentPackets || bulk.step(); }));
+    REQUIRE(bulk.read < bulk.total / 2U); // drained under the bound well before the end
+    watch.held = 0U;
+    REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || bulk.step(); }));
+    CHECK(watch.held <= kBound);
+    REQUIRE(pair.client.set_congestion(CongestionPolicy{}));
+    watch.held = 0U;
+    REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+    CHECK(watch.held > kBound);
+    CHECK(pair.client.state() == QuicConnectionState::Established);
 }
 
 TEST_CASE("QUIC congestion: a policy out of range is refused at construction", "[net][net-path][quic-connection]")
