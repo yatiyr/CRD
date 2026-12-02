@@ -1353,7 +1353,8 @@ waits).
   the next wait, after the host took what it reported, so readiness stays level-triggered without a report the host already drained. A close,
   or an interest the pending poll does not cover, cancels it, and a slot's next socket gets its poll once the old one is taken; every pending
   poll is cancelled and taken back before the set frees them (the driver writes the reply before it queues the completion). Windows documents
-  neither the device nor the request, so any refusal keeps the poll set; `CRD_NET_STREAM_QUEUE=afd` chooses AFD's poll where notifications
+  neither the device nor the request, so a port or device the host refuses keeps the poll set (a socket with no base provider handle is
+  refused at its accept or connect, as a refused registration is); `CRD_NET_STREAM_QUEUE=afd` chooses AFD's poll where notifications
   exist, and its CTest arm runs every stream case on it. Elsewhere (macOS, a Windows host that refuses both, `CRD_NET_STREAM_QUEUE=0`) it is
   a dense `WSAPoll` or `poll` set, O(live connections) per wait. A wait ends within the host timer's precision of its time on Linux (the epoll
   descriptor in `ppoll`) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for

@@ -22,7 +22,8 @@ first:** nothing to fix: 46967898427 (1f47d44d) has no failed job, 13 still runn
 
 ## Evidence
 
-Thread cycles per `TcpPoller::wait` (median of 10 interleaved rounds of 150 turns, run 1 / run 2), as in the last note.
+Thread cycles per `TcpPoller::wait` (median of 10 interleaved rounds of 150 turns, run 1 / run 2), as in the last note;
+AFD's poll forced with `CRD_NET_STREAM_QUEUE=afd` on this build 26300 (no host before 20348 ran it; Next 1).
 
 | Idle | Path | Woken long | Woken short | Ready |
 |---|---|---|---|---|
@@ -30,10 +31,6 @@ Thread cycles per `TcpPoller::wait` (median of 10 interleaved rounds of 150 turn
 | 1 | AFD poll | 9,625 / 9,648 | 17,760 / 16,776 | 6,223 / 6,166 |
 | 1 | poll set (new) | 13,653 / 12,914 | 38,711 / 37,075 | 7,946 / 8,035 |
 | 1 | WSAPoll (61f77179) | 12,971 / 12,924 | 20,108 / 18,619 | 12,227 / 12,253 |
-| 64 | AFD poll | 11,994 / 11,426 | 22,443 / 21,568 | 7,577 / 7,135 |
-| 64 | WSAPoll | 47,025 / 45,141 | 66,653 / 63,802 | 56,843 / 53,348 |
-| 256 | AFD poll | 12,370 / 13,490 | 24,551 / 27,474 | 7,927 / 8,667 |
-| 256 | WSAPoll | 175,321 / 191,413 | 197,942 / 225,514 | 191,256 / 204,087 |
 | 1,024 | AFD poll | 20,456 / 17,990 | 39,750 / 38,085 | 13,026 / 11,091 |
 | 1,024 | poll set (new) | 1,113,706 / 1,566,848 | 2,467,182 / 3,543,107 | 1,108,528 / 1,620,555 |
 | 1,024 | WSAPoll | 1,113,727 / 1,375,769 | 1,225,829 / 1,472,490 | 1,174,907 / 1,479,461 |
@@ -47,5 +44,5 @@ Thread cycles per `TcpPoller::wait` (median of 10 interleaved rounds of 150 turn
 
 ## Next
 
-1. The poll set's sub-tick waits (only `CRD_NET_STREAM_QUEUE=0` and a host refusing AFD reach them), then
+1. AFD's poll on a real host before build 20348 (Windows 10 or Server 2019, one named run). The poll set's sub-tick waits (only `CRD_NET_STREAM_QUEUE=0` and a host refusing AFD reach them), then
    `TcpSocket::wait` and `TcpListener::wait_readable` on the fine wait. ARM64 builds the AFD path in CI only.
