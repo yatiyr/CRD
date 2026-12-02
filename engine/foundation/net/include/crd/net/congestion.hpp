@@ -97,6 +97,9 @@ namespace crd::net
 // quantum).
 inline constexpr u32 kCongestionInterfaceVersion = 9U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
+// A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
+// whose turn (CongestionState::host_turn_ns) is a quantum or longer is a coarse one, which bursts its turn's datagrams.
+inline constexpr u64 kCongestionSendQuantumNs = 1000000U;
 inline constexpr u32 kCongestionMaxInitialPackets = 64U;
 inline constexpr u32 kCongestionMinPacingGain = 100U; // percent of window per smoothed RTT
 inline constexpr u32 kCongestionMaxPacingGain = 400U;

@@ -208,6 +208,12 @@ struct Pair
     void confirm()
     {
         REQUIRE(net->run_until([&] { return client.confirmed() && server.confirmed(); }));
+        open_stream();
+    }
+
+    // The client's bulk stream, once the handshake is confirmed.
+    void open_stream()
+    {
         u64 id = 0U;
         REQUIRE(client.streams().open(true, id) == QuicStreamError::None);
         REQUIRE(id == kStream);
@@ -456,7 +462,7 @@ TEST_CASE("QUIC congestion: the pacer holds a window with room, and its release 
 
 TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures the turn, and once a millisecond "
           "sends more than a train a turn, losing nothing where its window fits the path and no more than a finer host "
-          "where it does not",
+          "where it does not, and once a 60 Hz frame fills the link",
           "[net][net-path][quic-connection]")
 {
     // The executor serves both ends once a turn (an event loop on a 1 ms timer, a game's 60 Hz frame): each turn's
@@ -470,10 +476,13 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     {
         u64 reductions = 0U;
         u64 drops = 0U;
+        u64 rate = 0U; // bytes a second over the transfer's second half
     };
-    const auto transfer = [](u64 turn_ns, u64 rate, u32 window)
+    // `served`: the handshake runs at the turns too, not on exact timers first; `jitter`: each turn comes up to that
+    // percent early or late (a fixed sequence).
+    const auto transfer = [](u64 turn_ns, u64 rate, u32 window, bool served = false, u64 jitter = 0U)
     {
-        INFO("turn " << turn_ns << ", window " << window);
+        INFO("turn " << turn_ns << ", window " << window << ", served " << served << ", jitter " << jitter);
         Windows windows;
         windows.first = window;
         windows.most = window;
@@ -484,10 +493,32 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         }
         pair.net->path[0].rate = rate;
         pair.net->path[0].buffer = 524288U;
-        pair.confirm();
+        const u64 spread = turn_ns * jitter / 100U;
+        u64 sequence = 1U;
+        u64 at = pair.net->now;
+        const auto next = [&]
+        {
+            sequence = sequence * 6364136223846793005U + 1442695040888963407U; // Knuth's MMIX generator
+            at += turn_ns - spread + (sequence >> 33U) % (2U * spread + 1U);
+            pair.net->run_at(at);
+            pair.net->flush();
+        };
+        if (!served)
+        {
+            pair.confirm();
+            at = pair.net->now;
+        }
+        else
+        {
+            for (usize turn = 0U; !(pair.client.confirmed() && pair.server.confirmed()); ++turn)
+            {
+                REQUIRE(turn < 64U);
+                next();
+            }
+            pair.open_stream();
+        }
         Bulk bulk{pair.client, pair.server, 32U << 20U};
-        const u64 start = pair.net->now;
-        u64 at = start;
+        const u64 start = at;
         u64 half_at = 0U;
         u64 half_read = 0U;
         while (!bulk.step())
@@ -497,13 +528,11 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
                 half_at = at;
                 half_read = bulk.read;
             }
-            at += turn_ns;
+            next();
             REQUIRE(at - start < 60000U * kMs);
-            pair.net->run_at(at);
-            pair.net->flush();
         }
         CHECK(pair.client.state() == QuicConnectionState::Established);
-        if (turn_ns >= kMs)
+        if (turn_ns >= kMs && jitter == 0U)
         {
             CHECK(pair.client.congestion().state().host_turn_ns == turn_ns);
         }
@@ -512,7 +541,8 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             const u64 turns = (at - half_at) / turn_ns;
             CHECK((bulk.read - half_read) * 2U >= turns * u64{kMaxUdpPayloadV4} * 3U);
         }
-        return Transfer{pair.client.congestion().state().reductions, pair.net->dropped[0]};
+        const u64 moved = (bulk.read - half_read) * kNanosPerSecond / (at - half_at); // 32 MiB at most
+        return Transfer{pair.client.congestion().state().reductions, pair.net->dropped[0], moved};
     };
     static constexpr u64 kGigabit = 125000000U;
     static constexpr u64 kHolds = kGigabit / 1000U * 2U + 524288U;
@@ -525,8 +555,28 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
                   << ", " << fine.drops);
     CHECK(coarse.reductions <= fine.reductions);
     CHECK(coarse.drops <= fine.drops);
-    // At 60 Hz over 100 Mbit/s the flight (29 KB, a turn longer than the round trip) fits the path.
-    CHECK(transfer(16666667U, 12500000U, 1U << 20U).reductions == 0U);
+    // A game frame polls the transport at 60 Hz over a 2 ms path: each burst's acknowledgements come two frames later,
+    // so a round holds two bursts and half the flight is one. The flight-burst bound, kept from a flight that ran dry
+    // before the data was written, held each frame to the initial window: 7% of 100 Mbit/s. A turn of a third of the
+    // minimum RTT or more keeps the controller's burst, which grows to the link's, as the controller's own
+    // (test_congestion.cpp's 60 Hz rows: 90% of the link, a probe's drops and a few reductions as slow start finds the
+    // 512 KiB queue): with the handshake on exact timers (a 2 ms minimum), served at the frames too (two frames), and
+    // with frames 5% early or late. The smoothed RTT in place of the minimum held the first to 77%: a queue's delay
+    // kept it just over two turns.
+    struct Frames
+    {
+        bool served;
+        u64 jitter;
+    };
+    for (const Frames frames : {Frames{false, 0U}, Frames{true, 0U}, Frames{true, 5U}})
+    {
+        const Transfer frame = transfer(16666667U, 12500000U, 1U << 20U, frames.served, frames.jitter);
+        INFO("60 Hz, served " << frames.served << ", jitter " << frames.jitter << ": " << frame.rate
+                              << " bytes a second, " << frame.reductions << " reductions, " << frame.drops << " drops");
+        CHECK(frame.rate * 10U >= 12500000U * 9U);
+        CHECK(frame.reductions <= 8U);
+        CHECK(frame.drops <= 1000U);
+    }
 }
 
 TEST_CASE("QUIC congestion: a full window holds data while ACK-only packets still go",

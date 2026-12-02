@@ -145,7 +145,8 @@ public:
     // When the pacer lets a packet go at the controller's rate for `rtt`.
     [[nodiscard]] u64 release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept;
     // The pacer's burst: the controller's, under a policy of version 8 or later at most half the flight that last ran
-    // out of data or any larger one since (congestion_flight_burst).
+    // out of data or any larger one since (congestion_flight_burst), except on a host whose turn, at the last ACK
+    // frame's end, was a send quantum or longer and half the minimum RTT or more.
     [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept;
     // The pacer's timer: the earliest release a held datagram waits for (kNeverNs for none).
     [[nodiscard]] u64 pace_timer_ns() const noexcept { return m_pace_timer_ns; }
@@ -215,6 +216,7 @@ private:
     Pacer m_pacer;
     u64 m_pace_timer_ns = kNeverNs;
     u64 m_dry_flight = ~u64{0}; // the flight that last ran out of data, raised by larger ones since; none before
+    bool m_turn_paced = false;  // a coarse host turn of half the minimum RTT or more, read at each ACK frame's end
     QuicEcnValidator m_ecn;
     QuicPathMtu m_pmtu;
     u32 m_ceiling = 0U; // the peer's, 0 until known

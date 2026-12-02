@@ -48,14 +48,12 @@ constexpr u64 kCubicKScale = (kCubicCDenominator << (3U * kCubicTimeShift)) / kC
 static_assert(kCubicKScale * kCubicCNumerator == (kCubicCDenominator << (3U * kCubicTimeShift)));
 static_assert(kCongestionMaxWindow <= ~u64{0} / kCubicKScale);
 
-// A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train
-// (quantum_max).
-constexpr u64 kSendQuantumNs = 1000000U;
-static_assert(kNanosPerSecond % kSendQuantumNs == 0U);
-// A send quantum of `rate` (bytes a second): rate * kSendQuantumNs / kNanosPerSecond exactly, by a constant divisor.
+static_assert(kNanosPerSecond % kCongestionSendQuantumNs == 0U);
+// A send quantum of `rate` (bytes a second): rate * kCongestionSendQuantumNs / kNanosPerSecond exactly, by a constant
+// divisor.
 [[nodiscard]] constexpr u64 quantum_bytes(u64 rate) noexcept
 {
-    return rate / (kNanosPerSecond / kSendQuantumNs);
+    return rate / (kNanosPerSecond / kCongestionSendQuantumNs);
 }
 // The window controllers' train cap: clean rounds it waits after a train lost a packet before it grows again, and
 // the most that wait doubles to while each growth loses again at once (a probe past what the path holds).
@@ -234,7 +232,7 @@ public:
         // first, or one after idle) bursts the initial window on any host, so its trains prove nothing longer; one
         // that a host turn's acknowledgements emptied (read at the turn's start, its sends a little later) is a
         // coarse host's train.
-        const bool acked_just_before = m_acked_ns != kNeverNs && packet.sent_ns < m_acked_ns + kSendQuantumNs;
+        const bool acked_just_before = m_acked_ns != kNeverNs && packet.sent_ns < m_acked_ns + kCongestionSendQuantumNs;
         m_cold_round = m_cold_round || (in_flight <= packet.bytes && !acked_just_before);
         m_train_longest = m_cold_round ? m_train_longest : max_u64(m_train_longest, packet.train + packet.bytes);
         if (packet.train >= m_train_proven)
@@ -538,7 +536,7 @@ private:
     [[nodiscard]] u64 turn_most(u64 rate) const noexcept
     {
         const u64 turn_ns = m_turn.ns();
-        if (turn_ns < kSendQuantumNs)
+        if (turn_ns < kCongestionSendQuantumNs)
         {
             return m_quantum_max;
         }
