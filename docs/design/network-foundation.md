@@ -724,7 +724,14 @@ credits and their frames. It knows nothing of packets: the connection asks it fo
   still holds (room no longer says it is empty). Measured: on the QUIC board a
   connection made its 1 MiB windows' buffers whole at connect, so its handshakes per CPU-second followed the window
   (915); grown on demand, 3,693 at 1 MiB and 3,626 at 64 KiB, bytes unchanged
-  ([board](../bench/2026-11-24-net-path-stream-buffers.md)). Open streams of a type are kept in ID order (IDs open in rising order, so an
+  ([board](../bench/2026-11-24-net-path-stream-buffers.md)). The send limit follows the path (2026-12-02): with
+  `send_max_bytes` set, a slot's limit doubles from `send_bytes` toward it at the writer's next `write()` or
+  `send_room()` after its buffer held the stream, full at its limit with every byte sent and none lost or waiting on
+  credit while the writer waited (Linux's TCP grows a send buffer only when the buffer, not the window, limited
+  it). Credit, the congestion window, a loss and QMux's acknowledgement on taking leave it; the slot keeps the limit
+  with its buffer until `trim()`, and `send_limit()` reads it. On a 20 ms netem path the board's crd-net arm moved
+  608 MiB/s against 27 with a fixed 1 MiB buffer, the loopback held its cost and memory per held connection was
+  unchanged ([session](../sessions/2026-12-02-net-path-send-buffer.md)). Open streams of a type are kept in ID order (IDs open in rising order, so an
   append keeps it) and found by binary search; a free stack hands out slots. A peer's frame for a higher stream of
   its own opens every lower one (section 3.2); a frame for a stream already freed is ignored; a stream this side
   never opened is STREAM_STATE_ERROR, as is a frame for the part a unidirectional stream lacks, and one past this
