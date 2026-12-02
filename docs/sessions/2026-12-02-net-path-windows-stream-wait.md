@@ -24,15 +24,17 @@ took 3,017 us.
   when the poller ends.
 - `TcpSocket::write` retries a short send until the host refuses room: only that refusal arms `FD_WRITE`, and the
   QMux host marks a short write blocked and waits for writable.
-- A turn with a ready socket costs the one look it did; a sleeping wait adds a look and a reset (110 ns against a
-  1.2 to 1.6 us ready look, win-release).
+- A turn with a ready socket costs the one look it did. A wait that sleeps looks twice before it sleeps and once
+  after a wake, where HEAD's one `WSAPoll` slept, each look O(live connections), with a reset (110 ns against a 1.2
+  to 1.6 us look of 2 sockets, win-release); not yet measured with hundreds of idle slots.
 
 ## Evidence
 
 - Same 64 waits after the fix: 300 us, median 501 us, least 364 us; 2.3 ms, median 2,585 us.
-- New cases in test_stream_poller.cpp: the sub-millisecond case runs on Windows too (median of 16 under 1 ms, none
-  early; HEAD's engine fails it), wakes within a second of a 5 s wait for bytes, a connection and room that come
-  during it, a report left unread or crowded out of a full list returned by the next wait at once, a paused slot's
+- New cases in test_stream_poller.cpp: the sub-millisecond case runs on Windows too (the fourth shortest of 16 under
+  1 ms, none early; HEAD's engine fails it), wakes within a second of a 5 s wait for bytes, a connection and room that come
+  during it (room after a fill that stops at the first short write, as the QMux host does; this PC's loopback never
+  sends short, so the case passes without the retry too, which holds Winsock's documented short send), a report left unread or crowded out of a full list returned by the next wait at once, a paused slot's
   bytes not ending a 60 ms wait early, and that slot reported at once when resumed.
 - crd-net-tests win-debug: 1,243 cases, 1,236 pass and 7 skip, 2,101,012,621 assertions. linux-gcc-debug: 1,244
   cases, 1,236 pass and 8 skip, 2,104,317,649 assertions. LLVM 22 tidy clean on the three

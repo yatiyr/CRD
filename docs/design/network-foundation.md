@@ -1347,7 +1347,7 @@ waits).
   thread's high-resolution timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that
   takes it (`recv`, a `send` refused for room, `accept`), so it is reset before a second look and a wake that finds nothing waits for the time
   left; `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. A turn with a ready socket costs one look,
-  as before; a wait that sleeps costs a second look and a reset. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  as before; a wait that sleeps looks twice before it sleeps and once after a wake (each look O(live connections)), with a reset. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report
