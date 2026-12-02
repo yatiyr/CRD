@@ -1045,7 +1045,8 @@ private:
     // data go (m_data_open).
     [[nodiscard]] bool data_allowed(QuicSpace space) const noexcept;
     // Whether `space` of slot `slot` takes a data packet: the recovery's room for one and, in a storage a lower
-    // ceiling set live left larger (set_congestion()), fewer packets held than m_sent_limits.packets.
+    // ceiling set live left larger (set_congestion()), fewer entries held (QuicRecovery::held()) than
+    // m_sent_limits.packets, as a storage of that ceiling would answer.
     [[nodiscard]] bool storage_room(QuicSpace space, usize slot) const noexcept;
     // Whether the Application space may carry this slot's own work while it yields its data (m_own_open): copies of
     // redundant datagrams another path sent and the datagrams and stream data pinned here, inside its own window and

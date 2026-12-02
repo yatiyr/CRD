@@ -549,6 +549,9 @@ public:
     // both 0 for a pair that is not one (an Application space of a slot not open).
     [[nodiscard]] usize stored(QuicSpace space, usize path = 0U) const noexcept;
     [[nodiscard]] usize storage_size(QuicSpace space, usize path = 0U) const noexcept;
+    // Of those entries, the ones a new packet cannot take: neither ACK-only ones it may reuse nor settled ones from
+    // the head on, which it may drop (stored() less what a full storage would give back).
+    [[nodiscard]] usize held(QuicSpace space, usize path = 0U) const noexcept;
     // Whether `space` is discarded (Initial and Handshake: discard()).
     [[nodiscard]] bool discarded(QuicSpace space) const noexcept;
     // Moves the entries of `space` of slot `path` into `storage`, oldest first, and holds it from then on; `storage`

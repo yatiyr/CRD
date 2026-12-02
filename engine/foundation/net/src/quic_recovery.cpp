@@ -1434,6 +1434,16 @@ usize QuicRecovery::storage_size(QuicSpace space, usize path) const noexcept
     return usable(space, path) ? space_of(space, path).entries.size() : 0U;
 }
 
+usize QuicRecovery::held(QuicSpace space, usize path) const noexcept
+{
+    if (!usable(space, path))
+    {
+        return 0U;
+    }
+    const Space& held_space = space_of(space, path);
+    return held_space.entries.size() - room(held_space);
+}
+
 bool QuicRecovery::discarded(QuicSpace space) const noexcept
 {
     return space != QuicSpace::Application && m_spaces[quic_space_index(space)].discarded;

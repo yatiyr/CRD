@@ -2252,7 +2252,7 @@ bool QuicConnection::storage_room(QuicSpace space, usize slot) const noexcept
 {
     const u64 full = u64{m_sent_limits.packets} + kSentPacketReserve;
     return m_recovery->can_send_data(space, slot) &&
-           (m_recovery->storage_size(space, slot) <= full || m_recovery->stored(space, slot) < m_sent_limits.packets);
+           (m_recovery->storage_size(space, slot) <= full || m_recovery->held(space, slot) < m_sent_limits.packets);
 }
 
 bool QuicConnection::own_allowed(QuicSpace space) const noexcept

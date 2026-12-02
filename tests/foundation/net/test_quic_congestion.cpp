@@ -123,8 +123,8 @@ public:
             const u64 in_flight = m_client.recovery().bytes_in_flight();
             over = over || in_flight > m_client.congestion().window();
             peak = (in_flight > peak) ? in_flight : peak;
-            const usize stored = m_client.recovery().stored(QuicSpace::Application);
-            held = (stored > held) ? stored : held;
+            const usize entries = m_client.recovery().held(QuicSpace::Application);
+            held = (entries > held) ? entries : held;
             const usize size = m_client.recovery().storage_size(QuicSpace::Application);
             storage = (size > storage) ? size : storage;
         }
@@ -133,7 +133,7 @@ public:
 
     bool over = false;
     u64 peak = 0U;
-    usize held = 0U;    // the most sent packets the Application space held
+    usize held = 0U;    // the most sent packets the Application space held (QuicRecovery::held())
     usize storage = 0U; // and its largest storage
 
 private:
@@ -751,28 +751,34 @@ TEST_CASE("QUIC BBR: a defaulted storage holds its flight to kQuicBbrSentPackets
     }
 
     // CUBIC's defaulted storage grows past BBR's; a live swap to BBR holds data until the flight is under its bound
-    // and keeps it there, and a swap back lets the flight grow again.
-    Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{0U, 0U});
-    pair.net->path[0].rate = kRate;
-    pair.net->path[0].buffer = kBdp / 2U;
-    WindowWatch watch(pair.client);
-    pair.net->filter = &watch;
-    pair.confirm();
-    Bulk bulk{pair.client, pair.server, 24U << 20U};
-    REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 4U || bulk.step(); }));
-    CHECK(watch.storage > kBound);
-    REQUIRE(pair.client.set_congestion(bbr));
-    REQUIRE(pair.net->run_until(
-        [&] { return pair.client.recovery().stored(QuicSpace::Application) < kQuicBbrSentPackets || bulk.step(); }));
-    REQUIRE(bulk.read < bulk.total / 2U); // drained under the bound well before the end
-    watch.held = 0U;
-    REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || bulk.step(); }));
-    CHECK(watch.held <= kBound);
-    REQUIRE(pair.client.set_congestion(CongestionPolicy{}));
-    watch.held = 0U;
-    REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
-    CHECK(watch.held > kBound);
-    CHECK(pair.client.state() == QuicConnectionState::Established);
+    // and keeps it there, and a swap back lets the flight grow again: on a clean path and on one that loses 1% of
+    // the client's datagrams, whose lost and acknowledged entries the gate must not count.
+    for (const u32 loss : {0U, 10U})
+    {
+        INFO("loss " << loss);
+        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{0U, 0U});
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = kBdp / 2U;
+        pair.net->path[0].loss = loss;
+        WindowWatch watch(pair.client);
+        pair.net->filter = &watch;
+        pair.confirm();
+        Bulk bulk{pair.client, pair.server, 24U << 20U};
+        REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 4U || bulk.step(); }));
+        CHECK(watch.storage > kBound);
+        REQUIRE(pair.client.set_congestion(bbr));
+        REQUIRE(pair.net->run_until(
+            [&] { return pair.client.recovery().held(QuicSpace::Application) < kQuicBbrSentPackets || bulk.step(); }));
+        REQUIRE(bulk.read < bulk.total / 2U); // drained under the bound well before the end
+        watch.held = 0U;
+        REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || bulk.step(); }));
+        CHECK(watch.held <= kBound);
+        REQUIRE(pair.client.set_congestion(CongestionPolicy{}));
+        watch.held = 0U;
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        CHECK((watch.held > kBound || loss != 0U)); // 1% loss holds CUBIC's window under it
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+    }
 }
 
 TEST_CASE("QUIC congestion: a policy out of range is refused at construction", "[net][net-path][quic-connection]")
