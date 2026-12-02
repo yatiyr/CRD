@@ -500,10 +500,12 @@ void window_op(World& w, Input& in)
     case 2U:
     {
         // Blocked at the latest limit, or (value under 128) at one `value` under it, named before it arrived.
-        const u64  named = (value >= 128U || value > before) ? before : before - value;
-        const bool owed  = window.update_owed();
+        // An older one owes nothing, unless the window is at its maximum (it cannot tune) and a read would raise it.
+        const u64  named  = (value >= 128U || value > before) ? before : before - value;
+        const bool owed   = window.update_owed();
+        const bool raises = window.window() == w.window_max && window.consumed() + window.window() > before;
         window.on_peer_blocked(named);
-        CRD_FUZZ_REQUIRE(named == before || window.update_owed() == owed);
+        CRD_FUZZ_REQUIRE(named == before || window.update_owed() == (owed || raises));
         break;
     }
     case 3U:

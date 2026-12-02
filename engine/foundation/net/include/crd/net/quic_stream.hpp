@@ -261,7 +261,10 @@ public:
     void on_consumed(u64 consumed) noexcept;
     // The peer said it is blocked at `limit` (DATA_BLOCKED or STREAM_DATA_BLOCKED): an update is owed if it would raise
     // the limit. A limit under the latest was named before the update that raised it arrived, which is on its way or,
-    // lost, owed again by its loss: that one owes nothing, so it neither resends an update nor tunes the window.
+    // lost, owed again by its loss: under the window's maximum that one owes nothing, so it neither resends an update
+    // nor doubles the window. At the maximum the window cannot tune, and the peer is starved while that update
+    // travels: the read since it is owed at once (a fixed window's rate rests on it: 51% of the window a round trip
+    // without, 90% with).
     void on_peer_blocked(u64 limit) noexcept;
 
     // An update (MAX_DATA or MAX_STREAM_DATA) is owed: less than half the window left, the peer blocked, or the

@@ -717,14 +717,16 @@ TEST_CASE("QUIC congestion: the default sent-packet storage lets the window fill
 }
 
 TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first window to what the path needs, and "
-          "one held to its first window holds the rate",
+          "one held to its first window moves that window a round trip",
           "[net][net-path][quic-connection]")
 {
     // 50 Mbit/s over the Pair's 50 ms round trip: 312 KB in flight fill the link, where a 64 KiB window carries 64 KiB
     // a round trip (21% of it). Tuned, the window doubles while its updates come within two round trips
     // (QuicReceiveWindow::take_update; msquic doubles while a quarter window drains within one, stream_recv.c), so it
     // passes the path's need and, at the link's rate, an update every half window stops it under four times that
-    // before its last doubling: far below the 4 MiB it may reach, which is what tuning holds it to.
+    // before its last doubling: far below the 4 MiB it may reach, which is what tuning holds it to. Held to 64 KiB, the
+    // rate is 64 KiB a round trip and no less: a block at an older limit, sent while the window's last update was on
+    // its way, is owed what was read since (51% of it when ignored, the half-window updates alone).
     static constexpr u64 kRate = 6250000U;
     static constexpr u64 kBdp = kRate / 1000U * 50U;
     static constexpr u32 kFirst = 64U << 10U;
@@ -753,6 +755,8 @@ TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first w
         {
             CHECK(peak == kFirst);
             CHECK(rate * 100U <= kRate * 25U);
+            INFO("rate " << rate << " of " << u64{kFirst} * 20U);
+            CHECK(rate * 100U >= u64{kFirst} * 20U * 85U); // 20 round trips a second; 90.4% read
         }
         else
         {

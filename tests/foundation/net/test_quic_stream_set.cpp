@@ -560,12 +560,14 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     CHECK(s.connection_window().consumed() == 6000U);
 }
 
-TEST_CASE("QUIC stream set: a peer blocked at an older limit is owed no update, one blocked at the latest is",
+TEST_CASE("QUIC stream set: a peer blocked at an older limit is owed no update below the window's maximum, one "
+          "blocked at the latest is",
           "[net][net-path][quic-stream-set]")
 {
     // STREAM_DATA_BLOCKED and DATA_BLOCKED name the limit the peer was blocked at (RFC 9000 sections 19.13 and 19.12).
     // One under this end's latest was sent before that update arrived, which is on its way or, lost, owed again by its
-    // loss: it owes nothing. Answered, it doubled a window whose updates came within two round trips.
+    // loss: below the window's maximum it owes nothing. Answered, it doubled a window whose updates came within two
+    // round trips.
     using K = QuicFrameKind;
     Pair pair(limits(2U, 1U, 1024U), limits(2U, 1U, 1024U));
     QuicStreamSet& s = pair.end[1];
@@ -609,6 +611,40 @@ TEST_CASE("QUIC stream set: a peer blocked at an older limit is owed no update, 
     u64 own = 0U;
     REQUIRE(s.open(false, own) == QuicStreamError::None);
     CHECK(s.receive_window(own) == 0U);
+
+    // Windows at their maximum cannot tune: a block at an older limit is owed what was read since, and nothing doubles.
+    QuicStreamLimits fixed = limits(2U, 1U, 8192U);
+    fixed.connection_max_window = fixed.connection_window;
+    Pair held(fixed, fixed);
+    QuicStreamSet& h = held.end[1];
+    u8 full[8192];
+    for (u64 at = 0U; at < sizeof(full); ++at)
+    {
+        full[at] = pattern(id, at);
+    }
+    REQUIRE(frame_to(h, K::Stream, id, 0U, ConstSpan<u8>(full, sizeof(full))) == QuicTransportError::NoError);
+    u64 taken = 0U;
+    CHECK_FALSE(drain(h, id, taken, id));
+    const Packet first = held.take(1U); // half of each window read: MAX_STREAM_DATA 16384 and MAX_DATA 24576
+    CHECK(has_kind(first, K::MaxStreamData));
+    CHECK(has_kind(first, K::MaxData));
+    for (u64 at = 0U; at < 300U; ++at)
+    {
+        full[at] = pattern(id, 8192U + at);
+    }
+    REQUIRE(frame_to(h, K::Stream, id, 0U, ConstSpan<u8>(full, 300U), false, 8192U) == QuicTransportError::NoError);
+    CHECK_FALSE(drain(h, id, taken, id));
+    CHECK_FALSE(h.has_frame());
+    CHECK(frame_to(h, K::StreamDataBlocked, id, 8192U) == QuicTransportError::NoError);
+    CHECK(frame_to(h, K::DataBlocked, 0U, 16384U) == QuicTransportError::NoError);
+    const Packet stale = held.take(1U);
+    REQUIRE(stale.count == 2U);
+    for (usize index = 0U; index < stale.count; ++index)
+    {
+        const bool stream = stale.records[index].kind == K::MaxStreamData;
+        CHECK(stale.records[index].value == (stream ? 16684U : 24876U)); // 8492 read, plus each window
+    }
+    CHECK(h.receive_window(id) == 8192U);
 }
 
 TEST_CASE("QUIC stream set: lost credit frames go again as section 13.3 says", "[net][4.2a][quic-stream-set]")

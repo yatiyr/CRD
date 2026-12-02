@@ -887,20 +887,34 @@ TEST_CASE("quic receive window: limits, updates, auto-tuning and lost updates", 
     window.on_consumed(6001U);
     CHECK(window.update_owed());
     CHECK(window.take_update(9000U * kMs, 100U * kMs) == 10001U);
-    // Blocked at a limit under the latest: named before that update arrived, so nothing is owed for it. A peer
-    // blocked at the latest is owed its update.
+    // Blocked at a limit under the latest, named before that update arrived: at its maximum the window cannot tune, so
+    // the peer is owed one that raises the limit, and the window stays.
     window.on_consumed(6002U);
     window.on_peer_blocked(10000U);
-    CHECK_FALSE(window.update_owed());
-    window.on_peer_blocked(10001U);
     CHECK(window.update_owed());
     CHECK(window.take_update(9100U * kMs, 100U * kMs) == 10002U);
+    CHECK(window.window() == 4000U);
+    window.on_peer_blocked(10000U);
+    CHECK_FALSE(window.update_owed()); // nothing read since: no raise
 
     // Consumption is bounded by the limit and never goes back.
     window.on_consumed(20000U);
     CHECK(window.consumed() == 10002U);
     window.on_consumed(5U);
     CHECK(window.consumed() == 10002U);
+
+    // Under its maximum a stale block owes nothing and tunes nothing; one at the latest is owed its update.
+    QuicReceiveWindow tuned;
+    tuned.reset(1000U, 4000U);
+    tuned.on_consumed(500U);
+    CHECK(tuned.take_update(0U, 100U * kMs) == 1500U);
+    tuned.on_consumed(600U);
+    tuned.on_peer_blocked(1000U);
+    CHECK_FALSE(tuned.update_owed());
+    tuned.on_peer_blocked(1500U);
+    CHECK(tuned.update_owed());
+    CHECK(tuned.take_update(1000U * kMs, 100U * kMs) == 1600U);
+    CHECK(tuned.window() == 1000U);
 
     QuicReceiveWindow none;
     none.reset(0U, 0U);
