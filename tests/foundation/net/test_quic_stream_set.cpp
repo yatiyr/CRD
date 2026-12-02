@@ -1656,6 +1656,10 @@ TEST_CASE("QUIC stream set: a send buffer that held its stream doubles its limit
             // stream, which says it is writable (the next call widens it).
             send_all(pair, flight);
             CHECK(writable(pair.end[0], id) == tunes);
+            if (limit == 16384U)
+            {
+                CHECK(pair.end[0].send_room(id, 1U) == (tunes ? limit / 2U : 0U)); // asking for room widens it too
+            }
             CHECK(write_more(pair.end[0], id, offset) == (tunes ? limit / 2U : 0U));
             CHECK(pair.end[0].send_limit(id) == (tunes ? limit : 8192U));
         }

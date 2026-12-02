@@ -16,8 +16,8 @@
 // room, is what write_quic_frame writes and reads back. Frames an end wrote never make its peer close (unless that peer
 // was given injected frames), every byte read is the byte its writer wrote at that offset, the receiver never counts
 // more than the sender sent, open streams stay within the slots, and nothing allocates after init(). A stream's send
-// limit changes only in its writer's write(), by one doubling at most, up to send_max_bytes (send_bytes without
-// one), and its bytes owed never pass it.
+// limit changes only in its writer's write() or send_room(), by one doubling at most, up to send_max_bytes (send_bytes
+// without one), and neither its bytes owed nor the room it reports pass it.
 #include <crd/containers/wire_bytes.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/quic_stream_set.hpp>
@@ -273,7 +273,8 @@ void path_op(World& w, Input& in, usize side, u8 op)
     check_pin(w, side, id);
 }
 
-u64 write(World& w, Input& in, usize side)
+// A write, after asking for room first when `ask`: the stream written.
+u64 write(World& w, Input& in, usize side, bool ask)
 {
     const u64 id = id_of(in.byte());
     const usize length = in.byte() * 4U;
@@ -283,6 +284,11 @@ u64 write(World& w, Input& in, usize side)
     for (usize at = 0U; at < length; ++at)
     {
         chunk[at] = pattern(side, id, offset + at);
+    }
+    if (ask)
+    {
+        const usize room = w.end[side].send_room(id, length);
+        CRD_FUZZ_REQUIRE(room <= w.end[side].send_limit(id));
     }
     usize taken = 0U;
     const QuicStreamError error = w.end[side].write(id, ConstSpan<u8>(chunk, length), fin, taken);
@@ -476,7 +482,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 break;
             case 2U:
             case 3U:
-                id = write(w, in, side);
+                id = write(w, in, side, (op & 1U) != 0U);
                 written = side;
                 break;
             case 4U:
@@ -615,4 +621,22 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         pins[sizeof(limits) + at] = pinned[at];
     }
     sink.add("pins", pins, sizeof(pins));
+    // A tuned send buffer: the client's 256 bytes tune up to 2048 (its send byte's bits 3 and 4), the server's window
+    // takes 256. The client writes 512, all it took goes in one packet while the writer waits, and its room request
+    // doubles the limit; a write and another packet follow.
+    u8 tuned[sizeof(limits) + 14U];
+    for (usize at = 0U; at < sizeof(limits); ++at)
+    {
+        tuned[at] = limits[at];
+    }
+    tuned[5] = 27U;
+    tuned[13] = 7U;
+    tuned[15] = 255U;
+    const u8 tuning[] = {0x00U, 0x02U, 0x00U, 0x80U, 0x00U, 0x09U, 0x03U,
+                         0x00U, 0x80U, 0x00U, 0x09U, 0x0BU, 0x00U, 0x08U};
+    for (usize at = 0U; at < sizeof(tuning); ++at)
+    {
+        tuned[sizeof(limits) + at] = tuning[at];
+    }
+    sink.add("tuned-send-buffer", tuned, sizeof(tuned));
 }

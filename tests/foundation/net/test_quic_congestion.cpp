@@ -64,11 +64,14 @@ struct Storage
     u32 frames = 4096U;
 };
 
-// A stream's receive window: the first one granted and its tuned maximum, the receive buffer's limit.
+// A stream's receive window: the first one granted and its tuned maximum, the receive buffer's limit; and its send
+// buffer's limit with that limit's tuned maximum (0: fixed).
 struct Windows
 {
     u32 first = 1U << 20U;
     u32 most = 1U << 20U;
+    u32 send = 1U << 20U;
+    u32 send_most = 0U;
 };
 
 QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize seed, Storage storage = {},
@@ -79,7 +82,8 @@ QuicConnectionConfig bulk_config(QuicSide side, const Identity& identity, usize 
     limits.peer_bidi = 1U;
     limits.local_bidi = 1U;
     limits.receive_bytes = windows.most;
-    limits.send_bytes = 1U << 20U;
+    limits.send_bytes = windows.send;
+    limits.send_max_bytes = windows.send_most;
     limits.stream_window = windows.first;
     limits.connection_window = 1U << 22U;
     limits.connection_max_window = 1U << 22U;
@@ -755,6 +759,55 @@ TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first w
             CHECK(peak > kBdp);
             CHECK(peak <= 8U * kBdp);
             CHECK(rate * 100U >= kRate * 90U);
+        }
+    }
+}
+
+TEST_CASE("QUIC congestion: a stream's send buffer grows to what a long path keeps in flight, on a short one at most "
+          "once",
+          "[net][net-path][quic-connection]")
+{
+    // 50 Mbit/s with a 64 KiB first send buffer tuned up to 4 MiB and windows that never hold the stream. Over the
+    // Pair's 50 ms round trip 312 KB fill the link: the buffer holds the stream (every byte in flight while the
+    // writer waits), so it doubles until the congestion window holds it instead. Over 2 ms, 12.5 KB fill it: once slow
+    // start's overshoot has let the whole buffer out, the window holds the stream first, and the buffer grows no more.
+    static constexpr u64 kRate = 6250000U;
+    static constexpr u32 kFirst = 64U << 10U;
+    for (const u64 one_way_ns : {25U * kMs, kMs})
+    {
+        INFO("one way " << one_way_ns / kMs << " ms");
+        const u64 bdp = kRate * 2U * one_way_ns / (1000U * kMs);
+        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, Windows{4U << 20U, 4U << 20U, kFirst, 4U << 20U});
+        for (Path& path : pair.net->path)
+        {
+            path.delay_ns = one_way_ns;
+        }
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = static_cast<usize>((bdp > 64000U) ? bdp / 2U : 32000U);
+        pair.confirm();
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        u64 peak = 0U;
+        const auto step = [&]
+        {
+            const u64 limit = pair.client.streams().send_limit(kStream);
+            peak = (limit > peak) ? limit : peak;
+            return bulk.step();
+        };
+        REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || step(); }));
+        const u64 half_ns = pair.net->now;
+        const u64 half_bytes = bulk.read;
+        REQUIRE(pair.net->run_until(step));
+        const u64 rate = (bulk.read - half_bytes) * 1000U * kMs / (pair.net->now - half_ns); // the second half's
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        CHECK(rate * 100U >= kRate * 90U);
+        if (bdp > kFirst)
+        {
+            CHECK(peak > bdp);
+            CHECK(peak <= 8U * bdp);
+        }
+        else
+        {
+            CHECK(peak <= 2U * kFirst);
         }
     }
 }

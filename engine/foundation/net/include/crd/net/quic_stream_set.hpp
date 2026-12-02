@@ -49,8 +49,8 @@
 //              leaves data unsent, a loss leaves data to resend, and a transport that acknowledges by taking frames
 //              (QMux, on_all_acked()) frees the buffer as it sends, so none of them grows it: the limit follows the
 //              bytes the path keeps in flight, as Linux's TCP grows a socket's send buffer only when the buffer, not
-//              the window, limited it. The slot keeps the limit with its buffer for its later streams, and trim()
-//              gives both back.
+//              the window, limited it. A held stream says it is writable, so its writer comes back to widen it. The
+//              slot keeps the limit with its buffer for its later streams, and trim() gives both back.
 //   threads    a stream set belongs to its connection's thread.
 
 #include <crd/containers/span.hpp>
@@ -147,7 +147,7 @@ enum class QuicRecvState : u8
 // QuicStreamEvent::events bits.
 inline constexpr u8 kQuicStreamOpened = 1U << 0U;      // the peer opened it
 inline constexpr u8 kQuicStreamReadable = 1U << 1U;    // data or the end arrived
-inline constexpr u8 kQuicStreamWritable = 1U << 2U;    // a write() that took less than offered has room again
+inline constexpr u8 kQuicStreamWritable = 1U << 2U;    // a short write() has room again, or its buffer held the stream
 inline constexpr u8 kQuicStreamReset = 1U << 3U;       // the peer reset its sending part: reset_error
 inline constexpr u8 kQuicStreamStopSending = 1U << 4U; // the peer asked this side to stop: the send part was reset
 inline constexpr u8 kQuicStreamFinished = 1U << 5U;    // every byte and the FIN were acknowledged
