@@ -578,7 +578,8 @@ void run(World& w, u8 op, u8 parameter)
             rtt.smoothed_ns = (1U + parameter) * kMs;
             const u64 rate = w.ctl->pacing_rate(rtt);
             const u64 burst = w.ctl->burst(rtt);
-            const u64 release = w.pacer.release_ns(w.now, rate, burst);
+            const u64 quantum = w.ctl->release_quantum(rtt);
+            const u64 release = w.pacer.release_ns(w.now, rate, burst, quantum);
             CRD_FUZZ_REQUIRE(release >= w.now);
             // Debt is bounded by the burst of the send that ran it up: BBR's send quantum moves with its rate.
             const i64 limit = static_cast<i64>(burst);
@@ -587,8 +588,11 @@ void run(World& w, u8 op, u8 parameter)
             CRD_FUZZ_REQUIRE(credit <= limit && credit >= -debt_limit);
             if (rate != 0U && release != w.now)
             {
-                CRD_FUZZ_REQUIRE(credit <= 0);
-                CRD_FUZZ_REQUIRE(w.pacer.release_ns(release, rate, burst) == release);
+                // Held: no credit, or less than the quantum (half the burst at most) after a send that ran it out.
+                const u64 held_to = (quantum < burst / 2U) ? quantum : burst / 2U;
+                CRD_FUZZ_REQUIRE(credit <= 0 || credit < static_cast<i64>(held_to));
+                CRD_FUZZ_REQUIRE(w.pacer.release_ns(release, rate, burst, quantum) == release);
+                CRD_FUZZ_REQUIRE(w.pacer.release_ns(release - 1U, rate, burst, quantum) == release); // the first
             }
             // Sends at the release time, or early when the parameter's top bit says so (a probe).
             const u64 at = ((parameter & 0x80U) != 0U) ? w.now : release;

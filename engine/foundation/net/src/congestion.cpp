@@ -445,6 +445,19 @@ public:
         return max_u64(min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most), m_initial);
     }
 
+    // The length past the initial window that the path's losses have proven a train takes (teach_train, grow_train):
+    // an exact-timer host's single datagrams prove none, so its sends stay as smooth as before version 9, and a
+    // coarser host's trains, once proven, let a finer wake release them whole instead of a datagram a wake. At most a
+    // send quantum (a millisecond of the rate): a cap proven at a higher rate holds no slow sender's packet for long.
+    [[nodiscard]] u64 release_quantum(const QuicRtt& rtt) const noexcept override
+    {
+        if (m_policy.version < 9U || !m_trains || m_train_proven <= m_initial)
+        {
+            return 0U;
+        }
+        return min_u64(m_train_proven - m_initial, quantum_bytes(pacing_rate(rtt)));
+    }
+
     [[nodiscard]] CongestionState state() const noexcept override
     {
         CongestionState out;
@@ -4471,15 +4484,18 @@ i64 Pacer::credit(u64 now_ns, u64 rate, u64 burst) const noexcept
     return credit_scaled(now_ns, rate, burst) / static_cast<i64>(kNanosPerSecond);
 }
 
-u64 Pacer::release_ns(u64 now_ns, u64 rate, u64 burst) const noexcept
+u64 Pacer::release_ns(u64 now_ns, u64 rate, u64 burst, u64 quantum) const noexcept
 {
     const i64 held = credit_scaled(now_ns, rate, burst);
-    if (rate == 0U || held > 0)
+    // Positive and, after a send that ran the credit out, at least the quantum (which half the burst caps).
+    const i64 owed = m_spent ? scaled_bytes(min_u64(quantum, burst / 2U)) : 0;
+    const i64 need = (owed > 1) ? owed : 1;
+    if (rate == 0U || held >= need)
     {
         return now_ns;
     }
-    // Credit turns positive once elapsed * rate passes the debt.
-    const u64 wait = static_cast<u64>(-held) / rate + 1U;
+    // The first nanosecond at which held + elapsed * rate reaches it.
+    const u64 wait = (static_cast<u64>(need - held) - 1U) / rate + 1U;
     return (now_ns > kNeverNs - 1U - wait) ? kNeverNs - 1U : now_ns + wait;
 }
 
@@ -4488,6 +4504,7 @@ void Pacer::on_sent(u64 bytes, u64 now_ns, u64 rate, u64 burst) noexcept
     if (rate == 0U)
     {
         m_started = false; // unpaced: the burst is whole once pacing starts
+        m_spent = false;
         return;
     }
     const i64 full = scaled_bytes(burst);
@@ -4496,6 +4513,7 @@ void Pacer::on_sent(u64 bytes, u64 now_ns, u64 rate, u64 burst) noexcept
     m_train = train(now_ns) + bytes;
     m_stamp_ns = max_u64(m_stamp_ns, now_ns);
     m_started = true;
+    m_spent = left <= 0;
 }
 
 } // namespace crd::net

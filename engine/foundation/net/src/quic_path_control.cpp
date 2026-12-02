@@ -303,7 +303,7 @@ Ecn QuicPathControl::marking(u64 now_ns, u64 testing_ns) noexcept
 
 u64 QuicPathControl::release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept
 {
-    return m_pacer.release_ns(now_ns, m_controller->pacing_rate(rtt), burst(rtt));
+    return m_pacer.release_ns(now_ns, m_controller->pacing_rate(rtt), burst(rtt), m_controller->release_quantum(rtt));
 }
 
 u64 QuicPathControl::burst(const QuicRtt& rtt) const noexcept

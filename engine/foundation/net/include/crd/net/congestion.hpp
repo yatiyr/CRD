@@ -68,7 +68,14 @@
 //               train cap unless that window is larger: the longest train the path's losses show it takes, from that
 //               window to the whole datagrams one host train carries (an IPv4 UDP payload's, 44 of 1472 bytes), as
 //               BBR's send quantum is bounded and Linux's segmentation bursts are sized (BBR: its send quantum,
-//               Prague: 250 us of its rate), in exact integer credit.
+//               Prague: 250 us of its rate), in exact integer credit. From version 9 a pacer whose credit ran out
+//               releases again once it has regained its controller's release quantum, at most half its burst: what the
+//               path's losses have proven a train takes past the initial window (the window controllers' train cap; 0
+//               for BBR, Prague and the rate controllers), at most a millisecond of the rate. A host that wakes finer
+//               than its rate fills a datagram then sends trains where the path has shown it absorbs them, and one
+//               datagram a wake where it has not (an exact-timer host proves no train past the initial window); the
+//               other half of the burst absorbs a late wake, as Linux's fq forgives a dequeue up to half a packet's
+//               time late.
 //   time        every call takes the time in nanoseconds; nothing reads a clock.
 //   threads     a controller and a pacer belong to their connection's thread.
 
@@ -84,9 +91,11 @@ namespace crd::net
 // 2 added BBRv3 and the delivery rate samples; 3 added Prague and the ECN feedback's extent (on_ecn); 4 added SCReAM
 // v2 and the source's target rate; 5 added GCC and the peer's receive time of a packet; 6 added GCC's probing and
 // probe_bytes(); 7 added coupling (RFC 6356); 8 added the window controllers' send quantum, a held flight's burst,
-// and their restart pacing. A policy of an earlier version still runs (a GCC of version 5 does not probe, a NewReno of
-// version 6 is not coupled, a CUBIC of version 7 bursts its initial window and restarts at its pacing gain).
-inline constexpr u32 kCongestionInterfaceVersion = 8U;
+// and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt. A policy of an earlier
+// version still runs (a GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a CUBIC of version 7
+// bursts its initial window and restarts at its pacing gain, a window controller of version 8 has no release
+// quantum).
+inline constexpr u32 kCongestionInterfaceVersion = 9U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 inline constexpr u32 kCongestionMaxInitialPackets = 64U;
 inline constexpr u32 kCongestionMinPacingGain = 100U; // percent of window per smoothed RTT
@@ -306,6 +315,11 @@ public:
     // them with ack-eliciting padding, held by the window and the pacer as any packet (QuicConnection pads its 1-RTT
     // packets to the datagram). 0 for none, and always for every controller but GCC.
     [[nodiscard]] virtual u64 probe_bytes() const noexcept { return 0U; }
+    // Bytes of credit a pacer that a send ran out of regains before it releases again with `rtt` (Pacer::release_ns):
+    // from version 9 the length past the initial window that the path's losses have proven a train takes, at most a
+    // millisecond of the pacing rate, so the hold is short at any rate. 0 releases each datagram as its debt is paid,
+    // always for every controller without a train cap (BBR, Prague, SCReAM, GCC).
+    [[nodiscard]] virtual u64 release_quantum(const QuicRtt& /*rtt*/) const noexcept { return 0U; }
     [[nodiscard]] virtual CongestionState state() const noexcept = 0;
 
 protected:
@@ -389,14 +403,16 @@ private:
 };
 
 // Packets spread at a rate: credit accrues at the rate up to a burst, a packet goes while any credit is left and
-// may take it below zero, and the next goes once the debt is paid. Credit is kept in byte-nanoseconds per second,
-// so no rounding loses rate.
+// may take it below zero, and once it has the next goes when the credit is back to a release quantum (at most half
+// the burst; 0: as soon as the debt is paid). Credit is kept in byte-nanoseconds per second, so no rounding loses
+// rate.
 class Pacer
 {
 public:
-    // When a packet may go: `now_ns` while credit is left, else when the debt is paid at `rate` bytes per second.
-    // `rate` 0 is unpaced: always `now_ns`.
-    [[nodiscard]] u64 release_ns(u64 now_ns, u64 rate, u64 burst) const noexcept;
+    // When a packet may go: `now_ns` while credit is left and the last send did not run it out, else when it is
+    // positive again and at least `quantum` bytes, at most half of `burst`, at `rate` bytes per second. `rate` 0 is
+    // unpaced: always `now_ns`.
+    [[nodiscard]] u64 release_ns(u64 now_ns, u64 rate, u64 burst, u64 quantum) const noexcept;
     // `bytes` left at `now_ns`.
     void on_sent(u64 bytes, u64 now_ns, u64 rate, u64 burst) noexcept;
     // Credit in bytes (negative: debt).
@@ -412,6 +428,7 @@ private:
     u64 m_stamp_ns = 0U;
     u64 m_train = 0U;       // bytes that left at m_stamp_ns
     bool m_started = false; // before the first packet the burst is whole
+    bool m_spent = false;   // the last send left no credit: the next waits for the release quantum
 };
 
 } // namespace crd::net

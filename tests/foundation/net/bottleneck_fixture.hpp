@@ -225,7 +225,8 @@ private:
         {
             return kNeverNs;
         }
-        const u64 release = m_pacer.release_ns(now, ctl->pacing_rate(rtt), ctl->burst(rtt));
+        const u64 release =
+            m_pacer.release_ns(now, ctl->pacing_rate(rtt), ctl->burst(rtt), ctl->release_quantum(rtt));
         if (release > now)
         {
             ctl->on_limited(false, now);

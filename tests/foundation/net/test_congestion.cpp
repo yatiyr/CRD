@@ -351,6 +351,9 @@ TEST_CASE("congestion: a send quantum is at most the whole datagrams one host tr
             const Controller c(policy_of(algorithm), size.datagram, &grown);
             CHECK(c->state().train_cap == size.train);
             CHECK(c->burst(rtt_of(kMs, kMs)) == size.train);
+            // Proven past the initial window: the pacer's release quantum (version 9).
+            const u64 initial = congestion_initial_window(policy_of(algorithm), size.datagram);
+            CHECK(c->release_quantum(rtt_of(kMs, kMs)) == size.train - initial);
         }
         // A full pacer at that burst releases one train at an instant: 44 datagrams of 1472 bytes, where 64 KiB of
         // credit released a 45th the host sends alone.
@@ -359,7 +362,7 @@ TEST_CASE("congestion: a send quantum is at most the whole datagrams one host tr
         const u64 rate = ethernet->pacing_rate(rtt_of(kMs, kMs));
         Pacer pacer;
         u32 released = 0U;
-        while (pacer.release_ns(kSecond, rate, burst) == kSecond)
+        while (pacer.release_ns(kSecond, rate, burst, ethernet->release_quantum(rtt_of(kMs, kMs))) == kSecond)
         {
             pacer.on_sent(1472U, kSecond, rate, burst);
             ++released;
@@ -1120,27 +1123,27 @@ TEST_CASE("congestion: a live swap carries the window, threshold and recovery pe
     CHECK(reno->state().slow_start_threshold == kCongestionMaxWindow);
 }
 
-TEST_CASE("pacer: credit accrues exactly at the rate up to the burst, a packet may run it into debt, and the release "
-          "time pays it",
+TEST_CASE("pacer: credit accrues exactly at the rate up to the burst, a packet may run it into debt, and without a "
+          "release quantum (version 8) the release time pays it",
           "[net][net-path][congestion]")
 {
     static constexpr u64 kRate = 1200000U; // 1200 bytes a millisecond
     static constexpr u64 kBurst = 12000U;
     Pacer pacer;
-    CHECK(pacer.release_ns(0U, kRate, kBurst) == 0U);
+    CHECK(pacer.release_ns(0U, kRate, kBurst, 0U) == 0U);
     CHECK(pacer.credit(0U, kRate, kBurst) == static_cast<crd::i64>(kBurst));
     for (u32 i = 0U; i < 10U; ++i)
     {
-        CHECK(pacer.release_ns(0U, kRate, kBurst) == 0U);
+        CHECK(pacer.release_ns(0U, kRate, kBurst, 0U) == 0U);
         pacer.on_sent(kMss, 0U, kRate, kBurst);
     }
     CHECK(pacer.credit(0U, kRate, kBurst) == 0);
-    CHECK(pacer.release_ns(0U, kRate, kBurst) == 1U); // the first nanosecond of credit
+    CHECK(pacer.release_ns(0U, kRate, kBurst, 0U) == 1U); // the first nanosecond of credit
     pacer.on_sent(kMss, 1U, kRate, kBurst);
     // 1200 bytes less 1.2 milli-bytes of debt: paid 999999 ns later, positive the nanosecond after.
-    CHECK(pacer.release_ns(1U, kRate, kBurst) == 1000001U);
-    CHECK(pacer.release_ns(999999U, kRate, kBurst) == 1000001U);
-    CHECK(pacer.release_ns(1000001U, kRate, kBurst) == 1000001U);
+    CHECK(pacer.release_ns(1U, kRate, kBurst, 0U) == 1000001U);
+    CHECK(pacer.release_ns(999999U, kRate, kBurst, 0U) == 1000001U);
+    CHECK(pacer.release_ns(1000001U, kRate, kBurst, 0U) == 1000001U);
     CHECK(pacer.credit(1000002U, kRate, kBurst) == 0); // 0.0024 bytes
     // Debt stops at the burst, so a run of probes cannot hold data back for long.
     for (u32 i = 0U; i < 100U; ++i)
@@ -1148,18 +1151,174 @@ TEST_CASE("pacer: credit accrues exactly at the rate up to the burst, a packet m
         pacer.on_sent(kMss, 2000000U, kRate, kBurst);
     }
     CHECK(pacer.credit(2000000U, kRate, kBurst) == -static_cast<crd::i64>(kBurst));
-    CHECK(pacer.release_ns(2000000U, kRate, kBurst) == 2000000U + 10000001U);
+    CHECK(pacer.release_ns(2000000U, kRate, kBurst, 0U) == 2000000U + 10000001U);
     // A long idle refills the burst and no more, however long.
     CHECK(pacer.credit(2000000U + 3600U * kSecond, kRate, kBurst) == static_cast<crd::i64>(kBurst));
     CHECK(pacer.credit(~u64{0} - 1U, kRate, kBurst) == static_cast<crd::i64>(kBurst));
     // Unpaced: always now, and the burst is whole when pacing starts again.
-    CHECK(pacer.release_ns(2000000U, 0U, kBurst) == 2000000U);
+    CHECK(pacer.release_ns(2000000U, 0U, kBurst, 0U) == 2000000U);
     pacer.on_sent(kMss, 2000000U, 0U, kBurst);
     CHECK(pacer.credit(2000000U, kRate, kBurst) == static_cast<crd::i64>(kBurst));
     // A smaller burst caps credit already held.
     pacer.on_sent(kMss, 2000000U, kRate, kBurst);
     CHECK(pacer.credit(2000000U, kRate, kBurst) == static_cast<crd::i64>(kBurst - kMss));
     CHECK(pacer.credit(2000000U, kRate, 2400U) == 2400);
+}
+
+TEST_CASE("pacer: a pacer that ran out releases again at its release quantum, at most half its burst, a train runs at "
+          "that instant while credit lasts, credit a send left over goes at once, and a wake up to half a burst late "
+          "loses no rate",
+          "[net][net-path][congestion]")
+{
+    static constexpr u64 kRate = 1200000U; // 1200 bytes a millisecond
+    static constexpr u64 kBurst = 12000U;
+    static constexpr u64 kQuantum = kBurst / 2U;
+    Pacer pacer;
+    for (u32 i = 0U; i < 10U; ++i)
+    {
+        REQUIRE(pacer.release_ns(0U, kRate, kBurst, kQuantum) == 0U);
+        pacer.on_sent(kMss, 0U, kRate, kBurst);
+    }
+    // Run out at 0: positive after a nanosecond, released at 6000 bytes of credit, 5 ms later (an ACK that wakes the
+    // host between does not release it).
+    CHECK(pacer.release_ns(0U, kRate, kBurst, kQuantum) == 5000000U);
+    CHECK(pacer.release_ns(2000000U, kRate, kBurst, kQuantum) == 5000000U);
+    CHECK(pacer.release_ns(4999999U, kRate, kBurst, kQuantum) == 5000000U);
+    CHECK(pacer.release_ns(0U, kRate, kBurst, 0U) == 1U);
+    // A quantum past half the burst waits for half the burst; a smaller one for itself.
+    CHECK(pacer.release_ns(0U, kRate, kBurst, 3U * kBurst) == 5000000U);
+    CHECK(pacer.release_ns(0U, kRate, kBurst, 2400U) == 2000000U);
+    // The train at 5 ms: five datagrams, the last of which runs the credit out again.
+    u32 train = 0U;
+    while (pacer.release_ns(5000000U, kRate, kBurst, kQuantum) == 5000000U)
+    {
+        pacer.on_sent(kMss, 5000000U, kRate, kBurst);
+        ++train;
+    }
+    CHECK(train == 5U);
+    CHECK(pacer.train(5000000U) == 5U * kMss);
+    CHECK(pacer.release_ns(5000001U, kRate, kBurst, kQuantum) == 10000000U);
+    // Credit a send left over (the application wrote no more) goes at once when more comes.
+    pacer.on_sent(kMss, 12000000U, kRate, kBurst); // 7200 bytes of credit, 6000 left
+    CHECK(pacer.release_ns(12000010U, kRate, kBurst, kQuantum) == 12000010U);
+    // An unpaced send forgets the debt: the burst is whole when pacing starts again.
+    for (u32 i = 0U; i < 10U; ++i)
+    {
+        pacer.on_sent(kMss, 13000000U, kRate, kBurst);
+    }
+    REQUIRE(pacer.release_ns(13000000U, kRate, kBurst, kQuantum) > 13000000U);
+    pacer.on_sent(kMss, 13000000U, 0U, kBurst);
+    CHECK(pacer.release_ns(13000000U, kRate, kBurst, kQuantum) == 13000000U);
+
+    // A host whose waits end `late` after the release time and that sends a train each wake, for a second: what the
+    // quantum leaves under the burst's cap absorbs a wake up to 5 ms late, so the rate holds; 6 ms late loses rate.
+    struct Run
+    {
+        u64 bytes;
+        u64 trains;
+    };
+    const auto run = [](u64 release_quantum, u64 late_ns, u64 wake_ns)
+    {
+        Pacer paced;
+        Run out{0U, 0U};
+        u64 now = 0U;
+        while (now < kSecond)
+        {
+            const u64 release = paced.release_ns(now, kRate, kBurst, release_quantum);
+            if (release > now)
+            {
+                // The host wakes at its timer (`late` after the release) or at its next wake-up `wake_ns` from now.
+                const u64 timer = release + late_ns;
+                now = (wake_ns != 0U && now + wake_ns < timer) ? now + wake_ns : timer;
+                continue;
+            }
+            out.trains += (paced.train(now) == 0U) ? 1U : 0U;
+            paced.on_sent(kMss, now, kRate, kBurst);
+            out.bytes += kMss;
+        }
+        return out;
+    };
+    for (const u64 late : {u64{0}, u64{100000}, kMs, 5U * kMs})
+    {
+        INFO("late " << late);
+        const Run held = run(kQuantum, late, 0U);
+        CHECK(held.bytes >= kRate);
+        CHECK(held.bytes <= kRate + 2U * kBurst);
+    }
+    CHECK(run(kQuantum, 6U * kMs, 0U).bytes < kRate);
+    // A host that ACKs wake every 10 us sends trains of five datagrams, where a quantum of 0 sends one a wake.
+    const Run fine = run(kQuantum, 0U, 10000U);
+    const Run single = run(0U, 0U, 10000U);
+    CHECK(fine.bytes >= kRate);
+    CHECK(single.bytes >= kRate);
+    CHECK(fine.bytes / kMss >= 5U * (fine.trains - 2U));
+    CHECK(single.trains * kMss >= single.bytes - kBurst);
+}
+
+TEST_CASE("congestion: the release quantum is the train length proven past the initial window, from version 9 and "
+          "only for NewReno and CUBIC, so an exact-timer host keeps its single datagrams and a coarse one its trains",
+          "[net][net-path][congestion]")
+{
+    CongestionState grown;
+    grown.window = 4000000U;
+    grown.limited = true;
+    grown.train_cap = 65536U;
+    const u64 proven = 54U * kMss; // the whole datagrams of 64 KiB
+    const QuicRtt fast = rtt_of(kMs, kMs);
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const CongestionPolicy policy = policy_of(algorithm);
+        CHECK(Controller(policy)->release_quantum(fast) == 0U); // the initial window proves nothing past itself
+        const Controller c(policy, kMss, &grown);
+        CHECK(c->release_quantum(fast) == proven - congestion_initial_window(policy, kMss));
+        CongestionPolicy version8 = policy;
+        version8.version = 8U;
+        CHECK(Controller(version8, kMss, &grown)->release_quantum(fast) == 0U);
+
+        // The same proven cap at a slow rate (a 12 KB window over 100 ms) holds a sender that ran out for a
+        // millisecond of its rate, not for the proven train's bytes: the release comes at most 1 ms after a quantum
+        // of 0 would release it.
+        CongestionState slowed = grown;
+        slowed.window = 12000U;
+        const Controller slow(policy, kMss, &slowed);
+        const QuicRtt far = rtt_of(100U * kMs, 100U * kMs);
+        const u64 rate = slow->pacing_rate(far);
+        const u64 burst = slow->burst(far);
+        const u64 quantum = slow->release_quantum(far);
+        CHECK(quantum > 0U);
+        CHECK(quantum <= rate / 1000U);
+        Pacer pacer;
+        while (pacer.release_ns(0U, rate, burst, quantum) == 0U)
+        {
+            pacer.on_sent(kMss, 0U, rate, burst);
+        }
+        const u64 unheld = pacer.release_ns(0U, rate, burst, 0U);
+        const u64 held = pacer.release_ns(0U, rate, burst, quantum);
+        CHECK(held > unheld);
+        CHECK(held <= unheld + kMs);
+
+        c->reset(kSecond);
+        CHECK(c->release_quantum(fast) == 0U);
+    }
+    // No train cap: BBR's send quantum and Prague's 250 us bound their bursts (SCReAM and GCC keep the default 0).
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Bbr, CongestionAlgorithm::Prague})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        CHECK(Controller(policy_of(algorithm), kMss, &grown)->release_quantum(fast) == 0U);
+    }
+
+    // Over 1 Gbit/s and 20 ms with a BDP queue: an exact timer's sends prove no train past the initial window, so
+    // its pacer releases each datagram as before; a host that wakes once a millisecond proves its turn's trains.
+    const auto quantum_after = [](u64 turn_ns)
+    {
+        crd::net::testing::Flow flow(policy_of(CongestionAlgorithm::Cubic, true), 125000000U, 10U * kMs, 2500000U);
+        flow.set_turn(turn_ns);
+        flow.run(kSecond);
+        return flow.ctl->release_quantum(flow.rtt);
+    };
+    CHECK(quantum_after(0U) == 0U);
+    CHECK(quantum_after(kMs) > 0U);
 }
 
 TEST_CASE("congestion: under coarse host turns the train cap meets the initial window's burst on a shallow queue and "
@@ -1441,3 +1600,4 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
         CHECK(flow.ctl->burst(flow.rtt) <= train);
     }
 }
+
