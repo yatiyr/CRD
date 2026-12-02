@@ -4029,7 +4029,7 @@ sequences against a model of the composition), `test_tls_policy.cpp` (a session 
 - **The window skeleton** shared by NewReno and CUBIC follows RFC 9002 appendix B:
   - slow start, with one reduction per recovery period;
   - persistent congestion drops the window to its minimum (two datagrams);
-  - no growth unless the window or the pacer held sending back that round or the round before (section 7.8);
+  - no growth unless the window or the pacer held sending back that round or the round before, and the sender's own storage (its sent-packet storage or frame ledger, `CongestionHold::Storage`) held it in neither (section 7.8: the window is then not what limits the flight; at 128 packets over 1 Gbit/s and 2 ms the pacer's holds between the storage's grew the window to 31 MB at 1 ms host turns, [2026-12-02](../sessions/2026-12-02-net-path-storage-held-window.md));
   - HyStart++ (RFC 9406) in the first slow start only: rounds by Application packet numbers, eight samples, the conservative phase growing by a quarter, and avoidance after five CSS rounds;
   - an undo when every loss of the period proves spurious (RFC 9438 section 4.9). An ECN mark and persistent congestion are never undone.
 - **CUBIC in integers.** W_max, K and the curve are computed in bytes with time in 2^-10 s steps (an exact integer cube root and 128-bit products). Every platform computes the same window, which NET-SIM's replays need. Within one byte, the curve agrees with RFC 9438's floating-point formula. Also implemented: the Reno-friendly estimate (alpha 9/17, then 1 once past the window before the reduction), fast convergence (W_max to 0.85 of the window) and idle periods taken off the epoch.
