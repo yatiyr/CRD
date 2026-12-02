@@ -1341,13 +1341,21 @@ and fuzzing. Application protocols here take the identifier `qmux-02.<name>`, th
 waits).
 
 - **Seam.** `StreamSocket` is one connection; `StreamPoller` is the set: accept and connect into numbered slots, interest, close, and a `wait` of
-  level-triggered reports. `TcpPoller` is the host's TCP (epoll on Linux, a dense `WSAPoll` or `poll` set elsewhere: O(live connections) per wait,
-  acceptable for the fallback path and measured under NET.4). A wait ends within the host timer's precision of its time on Linux (the epoll
-  descriptor in `ppoll`) and Windows: every watched socket's network events set one event (`WSAEventSelect`), a wait sleeps on it beside the
+  level-triggered reports. `TcpPoller` is the host's TCP, and its set is the host's ready queue where there is one (`queued()`): epoll on Linux,
+  and on Windows build 20348 and later socket notifications on a completion port (`ProcessSocketNotifications`, resolved at run time; each
+  socket's registration level-triggered and persistent, so it is queued again at each take while it stays ready, paused by disabling it and
+  keyed by token and a generation a close moves on). A wait there takes what is queued without waiting, sleeps in the port's own wait until 16 ms
+  (one default timer tick) before its time, and after that on the port beside the thread's high-resolution timer; the port is checked as waitable
+  when it is made, which Windows does not document, and a port that fails keeps the poll set. A borrowed listener's registration is removed, and
+  its removal taken, before the port closes. Elsewhere (macOS, older Windows, `CRD_NET_STREAM_QUEUE=0`) it is a dense `WSAPoll` or `poll` set,
+  O(live connections) per wait. A wait ends within the host timer's precision of its time on Linux (the epoll descriptor in `ppoll`) and
+  Windows. On the Windows poll set every watched socket's network events set one event (`WSAEventSelect`), a wait sleeps on it beside the
   thread's high-resolution timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that
   takes it (`recv`, a `send` refused for room, `accept`), so it is reset before a second look and a wake that finds nothing waits for the time
-  left; `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. A turn with a ready socket costs one look,
-  as before; a wait that sleeps looks twice before it sleeps and once after a wake (each look O(live connections)), with a reset. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  left; `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. A ready turn there costs one look; a
+  sleeping one looks twice before it sleeps and once after a wake. On this PC (2026-12-03, win-release) a woken turn on the port costs 9.6 to
+  15.7 thousand cycles from 1 to 1,024 idle connections, against 17.0 thousand to 1.25 million for one sleeping `WSAPoll`, and a ready turn
+  1.9 to 3.3 thousand. macOS's `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report
