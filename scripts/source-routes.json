@@ -231,6 +231,14 @@
     },
     {
       "paths": [
+        "tests/foundation/net/interop/cerid_quic_peer.cpp",
+        "tests/foundation/net/interop/cerid_quic_board.cpp"
+      ],
+      "built_when": {"target": "crd-quic-peer", "platform": "Linux"},
+      "why": "crd-net's end of every QUIC peer test and of the transport budget board: crd-quic-peer and crd-quic-board, built together whenever any peer is (CRD_BUILD_QUIC_VS_NGTCP2, _PICOQUIC or _MSQUIC, CRD_BUILD_HTTP3_VS_QUICHE, CRD_BUILD_WEBTRANSPORT_VS_QUINN or CRD_BUILD_QMUX_VS_CRATE)."
+    },
+    {
+      "paths": [
         "tests/foundation/net/interop/picoquic_quic_peer.c"
       ],
       "built_when": {"option": "CRD_BUILD_QUIC_VS_PICOQUIC", "platform": "Linux"},
