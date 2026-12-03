@@ -430,6 +430,47 @@ TEST_CASE("quic send buffer: lost data goes first, lowest first, and acknowledge
     CHECK(sender.buffer.lost_bytes() == 0U);
 }
 
+TEST_CASE("quic send buffer: resent losses are not searched again, and a loss below them still goes first",
+          "[net][quic][stream]")
+{
+    const Pattern data;
+    Sender<4096U> sender;
+    REQUIRE(sender.buffer.write(data.at(0U, 4000U)) == 4000U);
+    for (int i = 0; i < 40; ++i)
+    {
+        REQUIRE(sender.send(100U).length == 100U);
+    }
+    sender.buffer.on_lost(1000U, 100U, false);
+    sender.buffer.on_lost(3000U, 100U, false);
+    // A look that sends nothing, then a resend of part of the first loss.
+    QuicSendChunk chunk = sender.buffer.next(1000U, kQuicMaxVarint);
+    CHECK(chunk.offset == 1000U);
+    CHECK(chunk.length == 100U);
+    chunk = sender.send(50U);
+    CHECK(chunk.offset == 1000U);
+    CHECK(chunk.length == 50U);
+    // A loss below everything resent so far goes first, then the rest of the first loss.
+    sender.buffer.on_lost(200U, 100U, false);
+    chunk = sender.send(1000U);
+    CHECK(chunk.offset == 200U);
+    CHECK(chunk.length == 100U);
+    chunk = sender.send(1000U);
+    CHECK(chunk.offset == 1050U);
+    CHECK(chunk.length == 50U);
+    // Another copy acknowledged clears the second loss's start: its remainder goes.
+    sender.buffer.on_acked(3000U, 40U, false);
+    chunk = sender.send(1000U);
+    CHECK(chunk.offset == 3040U);
+    CHECK(chunk.length == 60U);
+    CHECK(sender.buffer.lost_bytes() == 0U);
+    CHECK_FALSE(sender.buffer.pending());
+    // A loss reported once every loss was resent is found again.
+    sender.buffer.on_lost(500U, 100U, false);
+    chunk = sender.send(1000U);
+    CHECK(chunk.offset == 500U);
+    CHECK(chunk.length == 100U);
+}
+
 TEST_CASE("quic send buffer: acknowledgements in order set no bit, and early ones' bits are gone once joined",
           "[net][quic][stream]")
 {

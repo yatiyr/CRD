@@ -462,8 +462,11 @@ QuicSendChunk QuicSendBuffer::next(usize max_bytes, u64 fresh_limit) const noexc
     const Ring ring{capacity()};
     if (m_lost_bytes > 0U)
     {
+        // The first lost byte at or past the bound, which then rises to it: a resend starts there, so no later call
+        // walks the bits it found clear again.
         const u64 low   = max_u64(m_lost_low, m_acked);
         const u64 start = low + run(ring, m_lost_bits, low, m_sent - low, false);
+        m_lost_low      = start;
         const u64 most  = min_u64(min_u64(max_bytes, m_sent - start), capacity() - ring.at(start));
         chunk.offset    = start;
         chunk.length    = static_cast<usize>(run(ring, m_lost_bits, start, most, true));
@@ -508,6 +511,7 @@ void QuicSendBuffer::on_sent(const QuicSendChunk& chunk) noexcept
     if (low < high && m_lost_bytes > 0U)
     {
         m_lost_bytes -= mark(Ring{capacity()}, m_lost_bits, nullptr, low, high - low, false);
+        m_lost_low = (low <= m_lost_low && m_lost_low < high) ? high : m_lost_low;
     }
     if (chunk.offset <= m_sent && end > m_sent)
     {
