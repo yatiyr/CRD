@@ -944,7 +944,6 @@ bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
 bool QuicStreamSet::control_frame(Slot& slot, usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame,
                                   QuicStreamRecord& record) noexcept
 {
-    frame = QuicFrame{};
     frame.stream_id = slot.id;
     record = QuicStreamRecord{};
     record.stream_id = slot.id;
@@ -1005,7 +1004,6 @@ bool QuicStreamSet::control_frame(Slot& slot, usize room, u64 now_ns, u64 rtt_ns
 
 bool QuicStreamSet::data_frame(Slot& slot, usize room, QuicFrame& frame, QuicStreamRecord& record) noexcept
 {
-    frame = QuicFrame{};
     frame.stream_id = slot.id;
     record = QuicStreamRecord{};
     record.stream_id = slot.id;
@@ -1067,6 +1065,9 @@ bool QuicStreamSet::data_frame(Slot& slot, usize room, QuicFrame& frame, QuicStr
 bool QuicStreamSet::next_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame, QuicStreamRecord& record,
                                const QuicStreamRoute& route) noexcept
 {
+    // The frame is cleared once a call, not once a candidate (a 256-byte clear, several a packet, was 6% of a bulk
+    // sender's time): a candidate that does not fit leaves fields behind, and every producer sets each field its
+    // kind writes (QuicFrame's table), so none reads another's.
     frame = QuicFrame{};
     record = QuicStreamRecord{};
     if (route.any && connection_frame(room, now_ns, rtt_ns, frame, record))
@@ -1142,7 +1143,6 @@ bool QuicStreamSet::connection_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFra
                 record.bidirectional = type.bidirectional;
                 return true;
             }
-            frame = QuicFrame{};
         }
     }
     if (m_credit.blocked_owed(m_sent, data_waiting_on_connection()))
@@ -1156,7 +1156,6 @@ bool QuicStreamSet::connection_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFra
             record.value = frame.value;
             return true;
         }
-        frame = QuicFrame{};
     }
     return false;
 }

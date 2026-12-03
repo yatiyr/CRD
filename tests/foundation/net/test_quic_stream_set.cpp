@@ -13,6 +13,7 @@
 #include <crd/net/quic_stream_set.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <cstring>
 #include <memory>
 
 namespace
@@ -2070,6 +2071,48 @@ TEST_CASE("QUIC stream set: a reliable size only falls, with the final size what
     REQUIRE(s.consume(id, 40U) == QuicStreamError::None);
     CHECK(s.peek(id).reset);
     CHECK(s.connection_window().consumed() == sent);
+}
+
+TEST_CASE("QUIC stream set: a frame that does not fit leaves none of its fields in the frame written after it",
+          "[net][4.2a][quic-stream-set]")
+{
+    Pair pair(reliable_limits(), reliable_limits());
+    QuicStreamSet& c = pair.end[0];
+    u64 id = 0U;
+    REQUIRE(c.open(true, id) == QuicStreamError::None);
+    u64 written = 0U;
+    static_cast<void>(write_pattern(c, id, written, 1000U, id, false));
+    const Packet data = pair.take(0U, 300U);
+    REQUIRE(c.reset(id, kQuicMaxVarint, 100U) == QuicStreamError::None);
+    pair.lost(data); // the reliable bytes go again from offset 0
+
+    // RESET_STREAM_AT (an 8-byte error code: 13 bytes or more) does not fit in 12; the STREAM frame resending offset
+    // 0 does, written byte for byte as a frame built on its own: neither its offset nor any other field is the reset's.
+    const Packet resent = pair.take(0U, 12U);
+    REQUIRE(resent.count == 1U);
+    const QuicStreamRecord& record = resent.records[0];
+    REQUIRE(record.kind == QuicFrameKind::Stream);
+    CHECK(record.value == 0U);
+    u8 bytes[kRoom] = {};
+    for (usize index = 0U; index < record.length; ++index)
+    {
+        bytes[index] = pattern(id, index);
+    }
+    QuicFrame alone;
+    alone.kind = QuicFrameKind::Stream;
+    alone.stream_id = id;
+    alone.data = ConstSpan<u8>(bytes, record.length);
+    u8 expected[kRoom] = {};
+    const usize size = write_quic_frame(alone, Span<u8>(expected, kRoom));
+    REQUIRE(size == resent.size);
+    CHECK(std::memcmp(expected, resent.bytes, size) == 0);
+
+    // With room for it the reset goes first, then the lost reliable bytes after those.
+    const Packet both = pair.take(0U, 64U);
+    REQUIRE(both.count == 2U);
+    CHECK(both.records[0].kind == QuicFrameKind::ResetStreamAt);
+    CHECK(both.records[1].kind == QuicFrameKind::Stream);
+    CHECK(both.records[1].value == record.length);
 }
 
 TEST_CASE("QUIC stream set: STOP_SENDING gives up a reliable reset's bytes", "[net][4.2a][quic-stream-set]")
