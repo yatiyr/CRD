@@ -36,9 +36,11 @@ using namespace crd::net::testing;
 constexpr u64 kSecond = 1000U * kMs;
 // How soon a fall is found on the connection cases' 40 ms round trips: mid-transfer, the first suspect detection a
 // round trip in and a canary's acknowledgement a round trip later (192 to 240 ms without canaries); before a flight,
-// a probe timeout first (464 ms without).
+// a probe timeout first (464 ms without). Datagrams alone every 30 ms after a suspicion: two canary PINGs, each
+// after three datagrams and acknowledged a round trip later (219 ms; 348 ms when the canary waits for a timeout).
 constexpr u64 kFallFoundNs = 110U * kMs;
 constexpr u64 kIdleFallFoundNs = 250U * kMs;
+constexpr u64 kCanaryFallFoundNs = 240U * kMs;
 
 // Runs the search against a path that carries `carries` bytes: each probe is acknowledged or lost by its size.
 // Returns the probes sent.
@@ -1017,6 +1019,56 @@ TEST_CASE("QUIC PMTU: DATAGRAM frames grow with the path and a fall drops the qu
     const QuicDatagramCounters& counters = pair.client.datagrams().counters();
     CHECK(counters.sent + counters.oversized == 3U);
     CHECK(pair.server.datagrams().held() == 1U); // only the first arrived
+}
+
+TEST_CASE("QUIC PMTU: datagrams too large for a canary's floor send it as a PING, and a datagram-only flow's black "
+          "hole is found",
+          "[net][net-path][quic-pmtu][quic-datagram]")
+{
+    // The largest DATAGRAM frames, which never split, and nothing else; the peer sends only acknowledgements. The path
+    // falls to 1300 bytes: three datagrams, then a pause past a probe timeout, whose probes' acknowledgement declares
+    // them lost and starts a suspicion. Then a datagram every 30 ms, and a canary owed after each three.
+    Pair pair(1500U);
+    pair.confirm();
+    REQUIRE(pair.net->run_until([&] { return pair.searched(); }));
+    for (Path& path : pair.net->path)
+    {
+        path.mtu = 1300U;
+    }
+    u8 payload[kDatagram] = {};
+    const auto queue = [&]
+    {
+        u64 id = 0U;
+        const usize size = pair.client.datagrams().max_payload();
+        REQUIRE(pair.client.datagrams().queue(ConstSpan<u8>(payload, size), pair.net->now, id) ==
+                QuicDatagramError::None);
+    };
+    const u64 fell = pair.net->now;
+    for (u64 at = fell; at < fell + 90U * kMs; at += 30U * kMs)
+    {
+        queue();
+        pair.net->advance(at + 30U * kMs);
+    }
+    pair.net->advance(fell + 400U * kMs);
+    REQUIRE(pair.client.path_mtu().counters().black_holes == 0U);
+    const u64 resumed = pair.net->now;
+    usize held_most = 0U;
+    for (u64 at = resumed; pair.client.path_mtu().counters().black_holes == 0U && at - resumed < 2U * kSecond;
+         at += kMs)
+    {
+        if ((at - resumed) % (30U * kMs) == 0U)
+        {
+            queue();
+        }
+        pair.net->advance(at);
+        held_most = (pair.client.datagrams().queued() > held_most) ? pair.client.datagrams().queued() : held_most;
+    }
+    INFO("found " << (pair.net->now - resumed) / kMs << " ms after the datagrams resumed");
+    CHECK(pair.client.path_mtu().counters().black_holes == 1U);
+    CHECK(pair.net->now - resumed <= kCanaryFallFoundNs);
+    CHECK(held_most <= 1U); // no datagram waited for a canary
+    CHECK(pair.client.path_mtu().size() == kQuicPmtuFloor);
+    CHECK(pair.client.state() == QuicConnectionState::Established);
 }
 
 TEST_CASE("QUIC PMTU: an IPv6 path's base, and no probes without discovery", "[net][net-path][quic-pmtu]")

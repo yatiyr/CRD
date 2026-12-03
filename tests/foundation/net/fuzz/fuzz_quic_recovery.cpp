@@ -216,6 +216,7 @@ struct World
     QuicSentEntry other_handshake[8];
     QuicSentEntry other_application[kQuicMaxPaths][32];
     bool          moved[kModelSpaces] = {};
+    u64 probed_ns[kModelSpaces] = {};       // each space's latest probe timeout, plus one (0: none)
     QuicPathRecovery states[kQuicMaxPaths]; // each slot's, slot 0's once it reopens
     QuicPathControl controls[kQuicMaxPaths]; // each open slot's, started when it opens
     QuicRecovery  recovery;
@@ -929,6 +930,13 @@ usize op_timeout(World& w)
     CRD_FUZZ_REQUIRE(w.recovery.can_send(out.space, out.path) || space.discarded);
     CRD_FUZZ_REQUIRE(w.recovery.pto_count(owner) == ((pto[owner] < 64U) ? pto[owner] + 1U : pto[owner]));
     CRD_FUZZ_REQUIRE(out.kind != QuicTimeoutKind::AntiDeadlock || w.side == QuicSide::Client);
+    if (out.kind == QuicTimeoutKind::Probe)
+    {
+        // A probe timeout counts as its space's last ack-eliciting packet (quic_recovery.hpp): however late, it probes
+        // once, not in a burst.
+        CRD_FUZZ_REQUIRE(w.probed_ns[index] != w.now + 1U);
+        w.probed_ns[index] = w.now + 1U;
+    }
     return out.path;
 }
 
@@ -989,6 +997,7 @@ void op_toggle(World& w, usize path, u8 p)
         w.moved[2U + path] = false;
         CRD_FUZZ_REQUIRE(w.controls[path].start(QuicPathControlConfig{}, QuicPath{}, path + 1U));
         w.spaces[2U + path] = ModelSpace{};
+        w.probed_ns[2U + path] = 0U; // a new path ID's space
         w.open[path] = true;
         w.last_via[path] = kQuicNoPath;
         w.restarted[path] = false;
