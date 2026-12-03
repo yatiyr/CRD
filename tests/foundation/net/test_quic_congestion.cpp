@@ -2081,48 +2081,60 @@ TEST_CASE("QUIC client migration: a move without probing, the old network gone a
           "over paths that lose, duplicate and reorder",
           "[net][net-path][quic-connection][client-migration]")
 {
-    for (u64 seed = 1U; seed <= 3U; ++seed)
+    // Every entropy seed against each path seed: which of the move's challenges the paths lose is chance.
+    for (usize entropy = 0U; entropy < 4U; ++entropy)
     {
-        INFO("seed " << seed);
-        Hosted pair(seed);
-        Net& net = *pair.net;
-        net.rng.state = seed;
-        for (Path& path : net.path)
+        for (u64 seed = 1U; seed <= 3U; ++seed)
         {
-            path.loss = 20U;
-            path.duplicate = 10U;
-            path.jitter_ns = 10U * kMs;
+            INFO("entropy " << entropy << ", path seed " << seed);
+            Hosted pair(entropy);
+            Net& net = *pair.net;
+            net.rng.state = seed;
+            for (Path& path : net.path)
+            {
+                path.loss = 20U;
+                path.duplicate = 10U;
+                path.jitter_ns = 10U * kMs;
+            }
+            pair.confirm();
+            constexpr u64 total = 1U << 19U;
+            Bulk up{pair.client, pair.server, total};
+            u64 down_written = 0U;
+            u64 down_read = 0U;
+            const auto step = [&]
+            {
+                const bool up_done = up.step();
+                if (pair.server.streams().recv_state(kStream) != QuicRecvState::None && down_written < total)
+                {
+                    static_cast<void>(write_pattern(pair.server.streams(), kStream, down_written, total, 7U, false));
+                }
+                if (pair.client.streams().recv_state(kStream) != QuicRecvState::None)
+                {
+                    static_cast<void>(drain(pair.client.streams(), kStream, down_read, 7U));
+                }
+                return up_done && down_read >= total;
+            };
+            REQUIRE(net.run_until([&] { return step() || (up.read >= total / 3U && down_read >= total / 3U); },
+                                  600000U * kMs));
+            REQUIRE(pair.client.migrate(pair.socket(1U), net.now) == QuicMigration::Started);
+            net.down = 1U; // socket 0's network is gone
+            // Both transfers end, and the move's validation, whose challenges these paths lose too, ends before its
+            // deadline (RFC 9000 section 8.2.4) with socket 0's path given up; either may end first.
+            REQUIRE(net.run_until(
+                [&]
+                {
+                    const bool done = step();
+                    return done && pair.client.paths().proven(pair.client.paths().active()) &&
+                           pair.client.paths().find(pair.socket(0U)) == kQuicNoPath;
+                },
+                600000U * kMs));
+            CHECK(pair.client.counters().path_failures == 0U);
+            CHECK(pair.client.path().socket == 1U);
+            CHECK(pair.server.path().peer == net.socket_at[0]);
+            CHECK(pair.server.recovery().path_floor() != 0U);
+            CHECK(pair.client.state() == QuicConnectionState::Established);
+            CHECK(pair.server.state() == QuicConnectionState::Established);
         }
-        pair.confirm();
-        constexpr u64 total = 1U << 19U;
-        Bulk up{pair.client, pair.server, total};
-        u64 down_written = 0U;
-        u64 down_read = 0U;
-        const auto step = [&]
-        {
-            const bool up_done = up.step();
-            if (pair.server.streams().recv_state(kStream) != QuicRecvState::None && down_written < total)
-            {
-                static_cast<void>(write_pattern(pair.server.streams(), kStream, down_written, total, 7U, false));
-            }
-            if (pair.client.streams().recv_state(kStream) != QuicRecvState::None)
-            {
-                static_cast<void>(drain(pair.client.streams(), kStream, down_read, 7U));
-            }
-            return up_done && down_read >= total;
-        };
-        REQUIRE(net.run_until([&] { return step() || (up.read >= total / 3U && down_read >= total / 3U); },
-                              600000U * kMs));
-        REQUIRE(pair.client.migrate(pair.socket(1U), net.now) == QuicMigration::Started);
-        net.down = 1U; // socket 0's network is gone
-        REQUIRE(net.run_until([&] { return step(); }, 600000U * kMs));
-        CHECK(pair.client.path().socket == 1U);
-        CHECK(pair.client.paths().proven(pair.client.paths().active()));
-        CHECK(pair.client.paths().find(pair.socket(0U)) == kQuicNoPath);
-        CHECK(pair.server.path().peer == net.socket_at[0]);
-        CHECK(pair.server.recovery().path_floor() != 0U);
-        CHECK(pair.client.state() == QuicConnectionState::Established);
-        CHECK(pair.server.state() == QuicConnectionState::Established);
     }
 }
 
@@ -2822,6 +2834,28 @@ public:
         net.path[1].outage_after_ns = m_base_ns;
     }
 
+    void sent(usize from, ConstSpan<u8> /*datagram*/) override
+    {
+        settle();
+        if (from == 0U && handover_covers(watched, m_net.now))
+        {
+            m_overflowed = m_net.overflowed[0];
+            m_outaged = m_net.outaged[0];
+            m_covered = true;
+        }
+    }
+
+    // Counts what the path did to the last covered client datagram: the network decides as it is sent.
+    void settle()
+    {
+        if (m_covered)
+        {
+            covered_dropped += m_net.overflowed[0] - m_overflowed;
+            covered_taken += m_net.outaged[0] - m_outaged;
+            m_covered = false;
+        }
+    }
+
     bool drop(usize from, ConstSpan<u8> /*datagram*/) override
     {
         if (from == 0U && m_net.now >= drop_at)
@@ -2866,6 +2900,10 @@ public:
 
     u64 drop_at = kNeverNs; // the first client datagram sent from then is lost too
     u64 stop_at = kNeverNs; // the link hands over no more from then
+    // The client's schedule, and of the client datagrams it covers, those the queue dropped and the handovers took.
+    HandoverSchedule watched;
+    u64 covered_dropped = 0U;
+    u64 covered_taken = 0U;
 
 private:
     Net& m_net;
@@ -2874,6 +2912,9 @@ private:
     u64 m_period_ns;
     u64 m_spike_ns;
     u64 m_spike_for_ns;
+    usize m_overflowed = 0U;
+    usize m_outaged = 0U;
+    bool m_covered = false;
 };
 
 constexpr u64 kLeoRate = 1250000U; // 10 Mbit/s
@@ -2915,6 +2956,8 @@ struct LeoRun
     u64 elapsed_ns = 0U;
     u64 handovers_lost = 0U;  // datagrams the handovers took
     u64 handover_losses = 0U; // the client's losses it kept from congestion control
+    u64 covered_dropped = 0U; // datagrams its schedule covered that the queue dropped
+    u64 covered_taken = 0U;   // and those the handovers took
     CongestionState state;
     u64 min_window = kNeverNs;      // the window's least from the first handover on
     u64 min_target_rate = kNeverNs; // a real-time controller's least target rate then
@@ -2935,6 +2978,7 @@ std::ostream& operator<<(std::ostream& out, const LeoRun& run)
     return out << run.elapsed_ns / kMs << " ms, reductions " << run.state.reductions << ", undone " << run.state.undone
                << ", least window " << run.min_window << "; least target " << run.min_target_rate << ", least MTU "
                << run.min_mtu << ", taken " << run.handovers_lost << ", kept " << run.handover_losses
+               << " (covered: " << run.covered_dropped << " queue drops, " << run.covered_taken << " taken)"
                << "; after: reductions " << run.after_reductions << ", undone " << run.after_undone << ", bytes "
                << run.after_bytes << " over " << run.measured << "; locks " << run.locks << ", learned " << run.learned
                << ", phase offset " << run.phase_offset_ns / 1000 << " us, locked at " << run.lock_ns / kMs
@@ -2976,7 +3020,8 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     else if (aware != Aware::None)
     {
         const u64 shift = (aware == Aware::Wrong) ? 7000U * kMs : 0U;
-        REQUIRE(pair.client.set_handover(handovers.schedule(link.guard_before_ns, link.guard_after_ns, shift)));
+        handovers.watched = handovers.schedule(link.guard_before_ns, link.guard_after_ns, shift);
+        REQUIRE(pair.client.set_handover(handovers.watched));
     }
     LeoRun run;
     Bulk bulk{pair.client, pair.server, total};
@@ -3030,6 +3075,9 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     run.elapsed_ns = pair.net->now - start;
     run.handovers_lost = handovers.taken();
     run.handover_losses = pair.client.counters().handover_losses;
+    handovers.settle();
+    run.covered_dropped = handovers.covered_dropped;
+    run.covered_taken = handovers.covered_taken;
     run.locks = pair.client.counters().handover_locks;
     run.learned = pair.client.handover_learned();
     if (run.learned)
@@ -3053,27 +3101,37 @@ TEST_CASE("QUIC handover: CUBIC and BBR keep a LEO link's handovers 15 s apart f
           "[net][net-path][quic-connection][handover]")
 {
     // Two handovers in a transfer of about 20 s: 60 ms lost each, then 30 ms more delay for 150 ms. What two
-    // handovers do to the windows is chance (one per seed); the 2 s case below counts it over many.
+    // handovers do to the windows is chance (one per seed); the 2 s case below counts it over many. A schedule keeps
+    // from congestion control what it covers, whatever took it: 7 s off a 15 s period covers nothing the link loses,
+    // only what the queue drops then (two datagrams under BBR's probing on one seed).
     constexpr u64 total = 24U << 20U;
-    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Cubic, CongestionAlgorithm::Bbr})
+    for (usize seed = 0U; seed < 4U; ++seed)
     {
-        INFO("algorithm " << static_cast<u32>(algorithm));
-        CongestionPolicy policy;
-        policy.algorithm = algorithm;
-        const LeoRun blind = leo_transfer(policy, total, LeoLink{}, Aware::None);
-        const LeoRun aware = leo_transfer(policy, total, LeoLink{}, Aware::True);
-        const LeoRun off = leo_transfer(policy, total, LeoLink{}, Aware::Wrong);
-        INFO("blind: " << blind);
-        INFO("aware: " << aware);
-        INFO("off: " << off);
-        CHECK(blind.handovers_lost >= 80U);
-        CHECK(blind.handover_losses == 0U);
-        CHECK(off.handover_losses == 0U); // 7 s off a 15 s period covers nothing the link loses
-        CHECK(aware.handover_losses >= 40U);
-        // The handovers' losses never pass for a black hole: the path MTU search keeps its size.
-        CHECK(blind.min_mtu == kQuicDefaultMaxDatagram);
-        CHECK(aware.min_mtu == kQuicDefaultMaxDatagram);
-        CHECK(off.min_mtu == kQuicDefaultMaxDatagram);
+        LeoLink link;
+        link.seed = seed;
+        for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Cubic, CongestionAlgorithm::Bbr})
+        {
+            INFO("seed " << seed << ", algorithm " << static_cast<u32>(algorithm));
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            const LeoRun blind = leo_transfer(policy, total, link, Aware::None);
+            const LeoRun aware = leo_transfer(policy, total, link, Aware::True);
+            const LeoRun off = leo_transfer(policy, total, link, Aware::Wrong);
+            INFO("blind: " << blind);
+            INFO("aware: " << aware);
+            INFO("off: " << off);
+            CHECK(blind.handovers_lost >= 80U);
+            CHECK(blind.handover_losses == 0U);
+            CHECK(aware.handover_losses >= 40U);
+            CHECK(off.covered_taken == 0U);
+            // Every covered loss and nothing else: no handover's delay spike passed a covered packet for lost.
+            CHECK(aware.handover_losses == aware.covered_taken + aware.covered_dropped);
+            CHECK(off.handover_losses == off.covered_dropped);
+            // The handovers' losses never pass for a black hole: the path MTU search keeps its size.
+            CHECK(blind.min_mtu == kQuicDefaultMaxDatagram);
+            CHECK(aware.min_mtu == kQuicDefaultMaxDatagram);
+            CHECK(off.min_mtu == kQuicDefaultMaxDatagram);
+        }
     }
 }
 
