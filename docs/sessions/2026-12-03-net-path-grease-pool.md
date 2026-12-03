@@ -30,11 +30,14 @@ linux-clang-fuzz; win-debug); no cloud machine.
 - Profile: SipHash 1.58% against 0.09% of the client's samples.
 - Board, two binaries, interleaved over 5 rounds, run twice with the arms swapped (new against HEAD, MiB per
   CPU-second both ends):
-  - 1 MiB windows: 652 against 638 and 666 against 658; the client alone 1,162 against 1,104 and 1,165 against 1,113.
+  - 1 MiB windows: 652 against 638 and 666 against 658; the client alone 1,162 against 1,104 and 1,165 against 1,113,
+    the server alone 1,486 against 1,511 and 1,554 against 1,611 (-1.7% and -3.5%, one run past 2%, while the change
+    only removes work from its ACK packets). Both ends is the gate, and it holds in both runs.
   - Fixed 64 KiB: 431 against 430 and 441 against 436.
 - Neutral: every release case ran alone against HEAD's binary, and 1,262 of 1,273 match to the assertion. The other 11
   are the 8 Windows skips and the 3 cases that already vary between HEAD runs.
-- crd-net-tests debug: 1,273 cases, 1,265 pass, 8 skips. The quic-connection and quic-packet corpus CTests pass.
+- crd-net-tests debug: 1,273 cases, 1,265 pass, 8 skips. The 52 net and wire fuzz replay, `crd-check` and `crd-no-`
+  CTests pass; LLVM 22 tidy is clean on `fuzz_quic_pmtu.cpp` too.
   libFuzzer ran quic-connection for 240 s into a scratch directory: 9,190 runs, no artifact. LLVM 22 tidy is clean on
   the 3 files. The ngtcp2, picoquic and msquic interop CTests pass. MSVC win-debug builds crd-net-tests with no
   warning and passes the changed case.
