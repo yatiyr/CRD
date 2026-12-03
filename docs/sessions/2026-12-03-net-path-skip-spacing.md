@@ -36,11 +36,15 @@ cases; ARM64 stays with CI.
 - crd-net-tests debug 1,266 cases, 1,258 pass, 8 Windows skips; the 49 `crd-fuzz-net`, `crd-check` and `crd-no-`
   replays and guards pass. Interop: ngtcp2, picoquic and msquic CTests pass, picoquic `--ack-frequency` 50 of 50.
   libFuzzer quic-connection 8,523 runs in 181 s from the corpus, no artifact. LLVM 22 tidy clean on both sources.
+  win-debug (MSVC) whole crd-net-tests 1,264 cases, 1,257 pass, 7 skips; win-clang-cl's 207 `[quic-connection]` cases
+  pass. The multipath and both skip cases pass 25 of 25 repeated runs each (seeded entropy).
 - Board, interleaved with HEAD's binary (5 rounds, three runs): 1 MiB windows both ends 652 and 653 against 645 and
   633 MiB per CPU-second best, 648 and 644 against 628 and 611 median, the client 1,110 and 1,095 against 1,082 and
   1,047; fixed 64 KiB 450 against 444 (median 442 against 437). msquic 834 to 838.
 
 ## Next
 
-1. The ACK rate's next cause: the idle rule (`idle_ns` at the smoothed RTT) sent 1,990 of 9,215 ACKs on the loopback.
-2. The black hole false positive of the datagram case's seed 6, then the client's next per-packet cost.
+1. The datagram case's check is wider than it was (`sent + oversized == kCount` where `sent == kCount`): find which
+   three detections stayed suspect on seed 6, fix or prove the black hole detector, and restore the exact check.
+2. The ACK rate's next cause: the idle rule (`idle_ns` at the smoothed RTT) sent 1,990 of 9,215 ACKs on the loopback
+   (counted on the one-in-1,024 stand-in at cap 64, not the landed binary); then the client's next per-packet cost.
