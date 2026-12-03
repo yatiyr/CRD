@@ -286,6 +286,12 @@ public:
     bool client_initials_padded = true;         // every client datagram whose first packet is an Initial had 1200 bytes
     usize smallest[2] = {~usize{0}, ~usize{0}}; // each end's smallest datagram
     usize largest[2] = {};                      // and its largest
+    // max_queued as data datagrams (QUIC's minimum Initial size or larger) found it, since an acknowledgement samples
+    // the queue just behind a full datagram; how many arrived, and with a CE step (Path::ce_queue), how many found
+    // more than the step queued.
+    u64 max_data_queued[2] = {};
+    usize data_queued[2] = {};
+    usize data_past_step[2] = {};
     bool amplification_kept = true; // the server never sent more than three times what it received unvalidated
     // A server behind an ingress: the first client datagrams are classified there, Retry and Version Negotiation
     // answered, and an admitted Initial accepted with what the ingress proved (a Retry token's original ID). `tokens`
@@ -579,6 +585,12 @@ private:
             m_link_free[from] = free + datagram.size() * 1000U * kMs / path[from].rate;
             departs = m_link_free[from];
             max_queued[from] = (queued > max_queued[from]) ? queued : max_queued[from];
+            if (datagram.size() >= kQuicMinInitialDatagram)
+            {
+                max_data_queued[from] = (queued > max_data_queued[from]) ? queued : max_data_queued[from];
+                ++data_queued[from];
+                data_past_step[from] += (path[from].ce_queue != 0U && queued > path[from].ce_queue) ? 1U : 0U;
+            }
             if (path[from].ce_queue != 0U && queued > path[from].ce_queue && ecn == Ecn::Ect1)
             {
                 ecn = Ecn::Ce;
