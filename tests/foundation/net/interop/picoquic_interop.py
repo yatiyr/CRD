@@ -15,7 +15,8 @@ its CUBIC, NewReno or BBR (ECT(0)).
 
 Held in every case: each end marks the codepoint its controller asks for and the other reads it; Cerid validates ECN
 (RFC 9000 section 13.4.2) on ACK frames that count ECT(1) and CE. Through an AQM, every CE an end counts is one the
-relay marked: picoquic reads CE on Cerid's datagrams and Cerid's ACK frames report back the CE it read on picoquic's.
+relay marked: picoquic reads CE on Cerid's datagrams and Cerid's ACK frames report back every CE their counts reached
+on picoquic's (Relay.marks_read), so only a mark a close overtook goes unreported.
 Cerid's Prague moves its alpha off 1 exactly when CE came (section 2.3.2), overflows no buffer and keeps its standing
 queue within three times the step or the ramp's top; its classic detector stays at 0 when picoquic runs Prague too (the
 detector reads the round trip, so picoquic's CUBIC, NewReno or BBR queued in front of Cerid's acknowledgements reads as
@@ -264,13 +265,16 @@ class Case:
         state = f'relay: codepoints {relay.codepoints}, marked {relay.marked}, tail drops {relay.tail_drops}, ' \
                 f'mean queue {mean}, utilisation {used}; {detail}'
         # Each CE an end counts is one the relay marked: picoquic reads Cerid's and Cerid's ACK frames report back
-        # what picoquic read, less what was lost after the AQM or what a close overtook.
+        # what picoquic read. Cerid reports every mark its last counts reached; a mark after them (a close overtook
+        # its report) may stay unreported.
         ce, read, reported = (int(cerid.get('ecn_ce', '0')), int(picoquic.get('ecn_received_ce', '0')),
                               int(picoquic.get('ecn_acked_ce', '0')))
+        counted = sum(int(picoquic.get(f'ecn_acked_{codepoint}', '0')) for codepoint in ('ect0', 'ect1', 'ce'))
+        owed = relay.marks_read(toward_cerid, counted)
         expect(ce <= read <= relay.marked[toward_peer], f'CE counts past the marks toward picoquic: {state}')
         expect(reported <= relay.marked[toward_cerid], f'Cerid reported CE never marked: {state}')
-        if relay.marked[toward_cerid] > 0:
-            expect(reported > 0, f'Cerid reported none of the CE it read: {state}')
+        expect(reported >= owed, f'Cerid reported {reported} of the {owed} CE its {counted} counts reached (mark '
+                                 f'places {relay.mark_places[toward_cerid][-8:]}): {state}')
         driving = self.cerid_is_client or not self.path.get('loss')
         if driving:
             expect(relay.marked[toward_peer] > 0 and ce > 0, f'no CE reached Cerid\'s ACK frames: {state}')
@@ -306,7 +310,7 @@ class Case:
             expect(used[toward_peer] >= busy_floor(relay, used, toward_peer, toward_cerid),
                    f'Prague left the link idle: {state}')
         print(f'  {self.describe()}: alpha {alpha} classic {classic} ce {ce}/{read}/{relay.marked[toward_peer]} '
-              f'reported {reported}/{relay.marked[toward_cerid]} queue {mean} used {used} '
+              f'reported {reported}/{owed}/{relay.marked[toward_cerid]} queue {mean} used {used} '
               f'acks {cerid.get("acks_received")} taken/{cerid.get("acks_sent")} sent, '
               f'{cerid.get("ack_requests")} asks', flush=True)
 

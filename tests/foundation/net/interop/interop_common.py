@@ -124,6 +124,10 @@ class Relay:
         self.classic = classic
         self.codepoints = {'server': [0, 0, 0, 0], 'client': [0, 0, 0, 0]}
         self.marked = {'server': 0, 'client': 0}
+        # Each mark's place among the short-header datagrams forwarded its way (None on a long-header one), and the
+        # datagrams forwarded each way by header form (short, long): what marks_read() needs.
+        self.mark_places = {'server': [], 'client': []}
+        self.forwarded = {'server': [0, 0], 'client': [0, 0]}
         self.server = ('127.0.0.1', server_port)
         self.mtu = {'server': mtu, 'client': mtu}
         self.fall = fall
@@ -202,6 +206,15 @@ class Relay:
         last = full[-1][1]
         return carried / (self.rate * (last - begin)) if last > begin else 0.0
 
+    def marks_read(self, toward, counted):
+        """The CE marks toward `toward` that its end had read once its ACK frames counted `counted` Application-space
+        packets (ECT(0), ECT(1) and CE together): each short-header datagram is one 1-RTT packet and a long-header one
+        holds at most one, so `counted` past the long-header datagrams reaches that many short ones. It holds where
+        datagrams arrive in the relay's order, once each, and the relay's losses come before the AQM."""
+        expect(self.jitter == 0 and self.duplicate == 0, 'reordered or duplicated datagrams move what a count reaches')
+        reach = counted - self.forwarded[toward][1]
+        return sum(1 for place in self.mark_places[toward] if place is not None and place <= reach)
+
     def congested(self, codepoint, waited):
         """Whether the AQM marks CE a datagram of `codepoint` that waited `waited` seconds in the queue."""
         if codepoint == self.ECT1:
@@ -250,11 +263,13 @@ class Relay:
             if self.keep and self.congested(codepoint, start - leaves):
                 codepoint = self.CE
                 self.marked[toward] += 1
+                self.mark_places[toward].append(None if datagram[0] & 0x80 else self.forwarded[toward][0] + 1)
             self.queued[toward] += start - leaves
             self.entered[toward] += 1
             leaves = self.link_free[toward] = start + len(datagram) / self.rate
             if len(datagram) >= self.FULL:
                 self.full[toward].append((start, leaves, len(datagram)))
+        self.forwarded[toward][datagram[0] >> 7] += 1
         copies = 2 if self.random.random() < self.duplicate else 1
         for _ in range(copies):
             due = leaves + self.delay + (self.random.random() * self.jitter)
