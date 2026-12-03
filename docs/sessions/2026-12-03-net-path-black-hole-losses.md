@@ -19,23 +19,31 @@ job, and the runs for 065400161 and ea8a72064 were cancelled before any job ran.
 
 ## Landed (design S68, Black holes)
 
-- `kQuicPmtuBlackHoleLosses = 6`: the held suspect detections must also have lost six large packets together (each
-  detection's count kept beside its time and size, a replaced newest adding its count). Three in a row are random
-  loss's evidence once in a thousand at 10%, six once in a million; a fall loses whole flights in one detection, so
-  the fall cases keep their bounds. Confirmation probes were weighed and not taken: the recovery-period gate holds them back
-  exactly while losses are being declared, and each would add a round trip to every fall.
+- `kQuicPmtuBlackHoleLosses = 6` (791e4508): the held suspect detections must also have lost six large packets
+  together, each detection's count kept beside its time and size. Three in a row are random loss's evidence once in
+  a thousand at 10%, six once in a million; a fall under bulk data loses whole flights in one detection. Confirmation
+  probes were weighed and not taken: the recovery-period gate holds them back exactly while losses are declared.
+- A fourth suspicion joins the newest held one (second commit): it keeps the older send time and the smaller size, so
+  a late acknowledgement of the older losses clears both. Replacing it kept the older count after its packet arrived.
 - `DatagramFlow::check` is exact again: no black hole, and `sent == kCount`.
-- Tests: a new unit case of sparse single losses (five held are none, the sixth a black hole, an acknowledgement as
-  large clears the five); the unit cases that fell on three single-packet detections now lose two a detection, and
-  the congested one checks that five losses are none before the sixth falls.
-- Teeth: `kQuicPmtuBlackHoleLosses = 1` (the old rule) fails the new case (3), the hostile case (4: seed 6, both
-  versions) and the sweep (20 checks over 15 seeds).
-- Sweep 0 of 400. `[quic-pmtu]` 31 cases pass in release with the fall bounds unchanged (110 ms mid-transfer, the
-  two-way fall, 250 ms before a flight). crd-net-tests debug 1,267 cases, 1,259 pass, 8 Windows skips; the 49
-  `crd-fuzz-net`, `crd-check` and `crd-no-` replays and guards pass; libFuzzer quic-pmtu 2,566,079 runs in 241 s
-  from the corpus into a scratch directory, no artifact; the ngtcp2 interop CTest (its falling relays) passes.
+- Tests: sparse single losses (five held are none, the sixth falls, an acknowledgement as large clears the five); a
+  late acknowledgement of a joined detection's packet (six fresh losses needed after it); the unit cases that fell on
+  three single-packet detections now lose two a detection, and the congested one checks five before the sixth.
+- Teeth: `kQuicPmtuBlackHoleLosses = 1` (the old rule) fails the sparse case (3), the hostile case (4: seed 6, both
+  versions) and the sweep (20 checks over 15 seeds); replacing instead of joining fails the late-acknowledgement
+  case (3).
+- Sweep 0 of 400. Fall times read through the bounds, identical under both rules: mid-transfer 101.1 ms (CUBIC and
+  NewReno), the two-way fall 97.4 ms, before a flight 240.0 ms. crd-net-tests release 1,268 cases, 1,260 pass, 8
+  Windows skips (debug before the join: 1,267, 1,259); the 49 `crd-fuzz-net`, `crd-check` and `crd-no-` replays and
+  guards pass; libFuzzer quic-pmtu 2,566,079 runs in 241 s from the corpus into a scratch directory, no artifact;
+  the ngtcp2 interop CTest (its falling relays) passes.
+- Found, not fixed: large datagrams every 30 ms and nothing else over a path fallen to 1300 bytes are never declared
+  lost in 2 s (old rule too): each one re-arms the probe timeout (RFC 9002 section 6.2.1, from the newest
+  ack-eliciting packet; about 70 ms on the 40 ms path) before it fires, and no acknowledgement comes back.
 
 ## Next
 
-1. The ACK rate's next cause on the msquic board: the idle rule (`idle_ns` at the smoothed RTT) sent 1,990 of 9,215
+1. The sparse fall: a flow whose ack-eliciting packets all vanish must probe within a PTO of its oldest one (the
+   parked case: datagrams of the largest payload every 30 ms, the path falling to 1300 bytes), then a bound on it.
+2. The ACK rate's next cause on the msquic board: the idle rule (`idle_ns` at the smoothed RTT) sent 1,990 of 9,215
    ACKs a GiB on the loopback in the last batch's stand-in count; then the client's next per-packet cost.
