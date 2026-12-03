@@ -45,7 +45,7 @@ constexpr u64 kFallFoundNs = 110U * kMs;
 // A fall toward one end of a two-way transfer: that end's acknowledgements are lost with its data, so its first
 // suspicion waits for the acknowledgement of the first small packet it sent after the fall (a flight's tail: 57 or
 // 70 ms over the four entropy seeds, within two round trips), and its first canary's acknowledgement finds the black
-// hole a round trip later (97 or 110 ms; 120 to 123 ms without canaries, 63 ms past the first suspicion).
+// hole a round trip later (97 or 110 ms; without canaries 98 ms on one seed, 120 to 123 ms on the others).
 constexpr u64 kOneEndFallFoundNs = 120U * kMs;
 constexpr u64 kCanaryFoundNs = 41U * kMs; // a 40 ms round trip: the client acknowledges past a gap at once
 constexpr u64 kIdleFallFoundNs = 250U * kMs;
