@@ -1433,13 +1433,14 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         u64 max_queued = 0U; // over the second half
         u64 marks = 0U;
         u64 overflowed = 0U;
+        u64 datagram = 0U; // the path's datagram, which the search found
         CongestionState state;
     };
-    const auto run = [](CongestionAlgorithm algorithm)
+    const auto run = [](CongestionAlgorithm algorithm, usize seed)
     {
         CongestionPolicy policy;
         policy.algorithm = algorithm;
-        Pair pair(policy, 3U);
+        Pair pair(policy, seed);
         pair.net->path[0].rate = kRate;
         pair.net->path[0].buffer = 2U * kBdp;
         pair.net->path[0].ce_queue = kStep;
@@ -1455,26 +1456,36 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         out.max_queued = pair.net->max_queued[0];
         out.marks = pair.net->congested[0];
         out.overflowed = pair.net->overflowed[0];
+        out.datagram = pair.client.path_mtu().size();
         out.state = pair.client.congestion().state();
         CHECK(pair.client.ecn().state() == QuicEcnState::Capable);
         CHECK(pair.client.state() == QuicConnectionState::Established);
         return out;
     };
-    const Run prague = run(CongestionAlgorithm::Prague);
-    const Run cubic = run(CongestionAlgorithm::Cubic);
-    INFO("Prague goodput " << prague.goodput << " max queue " << prague.max_queued << " alpha " << prague.state.alpha
-                           << "; CUBIC goodput " << cubic.goodput << " max queue " << cubic.max_queued << " window "
-                           << cubic.state.window << " reductions " << cubic.state.reductions << " marks " << cubic.marks
-                           << " overflowed " << cubic.overflowed);
-    CHECK(prague.marks > 0U);
-    CHECK(prague.overflowed == 0U);
-    CHECK(prague.goodput >= kRate * 93U / 100U);
-    CHECK(prague.max_queued <= 2U * kStep);               // a datagram past the step, never a classic sawtooth
-    CHECK(prague.state.alpha < kCongestionAlphaOne / 4U); // a small, steady fraction of marks
-    CHECK(prague.state.classic == 0U);
+    const Run cubic = run(CongestionAlgorithm::Cubic, 3U);
+    INFO("CUBIC goodput " << cubic.goodput << " max queue " << cubic.max_queued << " window " << cubic.state.window
+                          << " reductions " << cubic.state.reductions << " marks " << cubic.marks << " overflowed "
+                          << cubic.overflowed);
     CHECK(cubic.marks == 0U); // ECT(0) is classic traffic: the drop-tail queue, unmarked
     CHECK(cubic.goodput >= kRate * 90U / 100U);
-    CHECK(cubic.max_queued >= 20U * prague.max_queued);
+    // Each entropy seed paces its own trajectory: the queue a datagram finds is sampled by whichever datagram arrives,
+    // an acknowledgement just behind a full one included (3,416 to 4,512 bytes over the four seeds).
+    for (usize seed = 0U; seed < 4U; ++seed)
+    {
+        const Run prague = run(CongestionAlgorithm::Prague, seed);
+        INFO("seed " << seed << ": Prague goodput " << prague.goodput << " max queue " << prague.max_queued << " alpha "
+                     << prague.state.alpha);
+        CHECK(prague.marks > 0U);
+        CHECK(prague.overflowed == 0U);
+        CHECK(prague.goodput >= kRate * 93U / 100U);
+        // Never a classic sawtooth: the sender's datagrams arrive two together (within 0.2 ms), the first just under
+        // the step, a round's additive increase adds less than a datagram before the marks reduce, and a datagram
+        // behind the pair finds both.
+        CHECK(prague.max_queued <= kStep + 3U * prague.datagram);
+        CHECK(prague.state.alpha < kCongestionAlphaOne / 4U); // a small, steady fraction of marks
+        CHECK(prague.state.classic == 0U);
+        CHECK(cubic.max_queued >= 20U * prague.max_queued);
+    }
 }
 
 namespace

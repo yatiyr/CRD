@@ -42,6 +42,12 @@ constexpr u64 kSecond = 1000U * kMs;
 // Datagrams alone every 30 ms with no pause: a silence a probe timeout (125 ms) after the first that nothing
 // acknowledged asks for a canary, and suspicions follow its acknowledgement (369 ms; none in 2 s without the silence).
 constexpr u64 kFallFoundNs = 110U * kMs;
+// A fall toward one end of a two-way transfer: that end's acknowledgements are lost with its data, so its first
+// suspicion waits for the acknowledgement of the first small packet it sent after the fall (a flight's tail: 57 or
+// 70 ms over the four entropy seeds, within two round trips), and its first canary's acknowledgement finds the black
+// hole a round trip later (97 or 110 ms; 120 to 123 ms without canaries, 63 ms past the first suspicion).
+constexpr u64 kOneEndFallFoundNs = 120U * kMs;
+constexpr u64 kCanaryFoundNs = 41U * kMs; // a 40 ms round trip: the client acknowledges past a gap at once
 constexpr u64 kIdleFallFoundNs = 250U * kMs;
 constexpr u64 kCanaryFallFoundNs = 240U * kMs;
 constexpr u64 kSilenceFallFoundNs = 380U * kMs;
@@ -843,6 +849,29 @@ struct Pair
     }
 };
 
+// When end `from` first sent a datagram of QUIC's floor once armed (kNeverNs: none): a canary, while the
+// connection's data is larger and no probe timeout is pending.
+class FirstFloor final : public Filter
+{
+public:
+    FirstFloor(const Net& net, usize from) : m_net(net), m_from(from) {}
+
+    void sent(usize from, ConstSpan<u8> datagram) override
+    {
+        if (from == m_from && datagram.size() == kQuicPmtuFloor && at == kNeverNs)
+        {
+            at = m_net.now;
+        }
+    }
+    bool drop(usize /*from*/, ConstSpan<u8> /*datagram*/) override { return false; }
+
+    u64 at = kNeverNs;
+
+private:
+    const Net& m_net;
+    usize m_from = 0U;
+};
+
 } // namespace
 
 TEST_CASE("QUIC PMTU: both ends find the path's MTU exactly while a transfer runs", "[net][net-path][quic-pmtu]")
@@ -943,50 +972,61 @@ TEST_CASE("QUIC PMTU: a path that falls toward one end of a two-way transfer is 
 {
     // The server's acknowledgements ride in its full data packets, which the fallen path drops with the data: the
     // client then hears nothing either, and only the server's own black hole detection ends the silence.
-    Pair pair(1500U,
-              [&](QuicSide, QuicConnectionConfig& config)
-              {
-                  config.streams.stream_window = 1U << 18U;
-                  config.streams.connection_window = 1U << 18U;
-                  config.streams.connection_max_window = 1U << 18U;
-              });
-    pair.confirm();
-    u64 id = 0U;
-    REQUIRE(pair.server.streams().open(true, id) == QuicStreamError::None);
-    Bulk up{pair.client, pair.server, 1U << 19U};
-    Bulk down{pair.server, pair.client, 1U << 19U, 0U, 0U, id};
-    const auto both = [&]
+    for (usize seed = 0U; seed < 4U; ++seed)
     {
-        const bool sent = up.step();
-        return down.step() && sent;
-    };
-    REQUIRE(pair.net->run_until([&] { return both() && pair.searched(); }));
-    up.total += 1U << 20U;
-    down.total += 1U << 20U;
-    const u64 midway = down.read + (1U << 18U);
-    REQUIRE(pair.net->run_until(
-        [&]
+        INFO("seed " << seed);
+        Pair pair(
+            1500U,
+            [&](QuicSide, QuicConnectionConfig& config)
+            {
+                config.streams.stream_window = 1U << 18U;
+                config.streams.connection_window = 1U << 18U;
+                config.streams.connection_max_window = 1U << 18U;
+            },
+            seed);
+        pair.confirm();
+        u64 id = 0U;
+        REQUIRE(pair.server.streams().open(true, id) == QuicStreamError::None);
+        Bulk up{pair.client, pair.server, 1U << 19U};
+        Bulk down{pair.server, pair.client, 1U << 19U, 0U, 0U, id};
+        const auto both = [&]
         {
-            static_cast<void>(both());
-            return down.read >= midway;
-        }));
-    pair.net->path[1].mtu = 1300U; // toward the client alone
-    const u64 fell = pair.net->now;
-    REQUIRE(pair.net->run_until(
-        [&]
-        {
-            static_cast<void>(both());
-            return pair.server.path_mtu().counters().black_holes != 0U;
-        }));
-    CHECK(pair.net->now - fell <= kFallFoundNs);
-    REQUIRE(pair.net->run_until([&] { return both() && pair.searched(); }, 600U * kSecond));
-    CHECK(pair.server.path_mtu().counters().black_holes == 1U);
-    CHECK(pair.server.path_mtu().size() == 1300U);
-    CHECK(pair.client.path_mtu().counters().black_holes == 0U);
-    CHECK(pair.client.path_mtu().size() == 1500U);
-    CHECK(up.read == up.total);
-    CHECK(down.read == down.total);
-    CHECK(pair.server.state() == QuicConnectionState::Established);
+            const bool sent = up.step();
+            return down.step() && sent;
+        };
+        REQUIRE(pair.net->run_until([&] { return both() && pair.searched(); }));
+        up.total += 1U << 20U;
+        down.total += 1U << 20U;
+        const u64 midway = down.read + (1U << 18U);
+        REQUIRE(pair.net->run_until(
+            [&]
+            {
+                static_cast<void>(both());
+                return down.read >= midway;
+            }));
+        pair.net->path[1].mtu = 1300U; // toward the client alone
+        const u64 fell = pair.net->now;
+        FirstFloor canary(*pair.net, 1U);
+        pair.net->filter = &canary;
+        REQUIRE(pair.net->run_until(
+            [&]
+            {
+                static_cast<void>(both());
+                return pair.server.path_mtu().counters().black_holes != 0U;
+            }));
+        pair.net->filter = nullptr;
+        CHECK(pair.net->now - fell <= kOneEndFallFoundNs);
+        REQUIRE(canary.at != kNeverNs);
+        CHECK(pair.net->now - canary.at <= kCanaryFoundNs);
+        REQUIRE(pair.net->run_until([&] { return both() && pair.searched(); }, 600U * kSecond));
+        CHECK(pair.server.path_mtu().counters().black_holes == 1U);
+        CHECK(pair.server.path_mtu().size() == 1300U);
+        CHECK(pair.client.path_mtu().counters().black_holes == 0U);
+        CHECK(pair.client.path_mtu().size() == 1500U);
+        CHECK(up.read == up.total);
+        CHECK(down.read == down.total);
+        CHECK(pair.server.state() == QuicConnectionState::Established);
+    }
 }
 
 TEST_CASE("QUIC PMTU: the search holds over loss, duplication and reordering", "[net][net-path][quic-pmtu]")
