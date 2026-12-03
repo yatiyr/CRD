@@ -34,6 +34,13 @@
 //              only small datagrams shows it without waiting for a probe timeout, and the size in use stays. The
 //              connection also sends 1200-byte datagrams while a probe timeout is pending, so a path that carries
 //              nothing large still gets its acknowledgements through.
+//              Large packets alone and sent more often than a probe timeout (a datagram every 30 ms) are never
+//              acknowledged after such a fall and each arms the timeout again, so no loss is ever declared. A silence
+//              does the suspicion's work: a large packet leaving more than a probe timeout after the first large one
+//              nothing has acknowledged since (RFC 6298 section 5's restart point, an acknowledgement restarting it)
+//              asks for a canary; the canary's acknowledgement declares the large ones lost, and suspicions follow.
+//              Each canary sent restarts the clock, so a silence asks for one a probe timeout. It fires no timeout and
+//              holds no datagram: on a path that carries them, the late acknowledgements end it and nothing is lost.
 //   hints      an ICMP Packet Too Big message (RFC 8899 section 4.6) only lowers: once the connection matched its quote
 //              to a packet it sent (section 4.6.1), a probe above the hop's limit fails at once and the next probe
 //              tries the limit itself; a datagram of the size in use above it means the path shrank, and the size
@@ -81,6 +88,7 @@ struct QuicPmtuCounters
     u64 black_holes = 0U;
     u64 hints = 0U;         // Packet Too Big messages used
     u64 hints_ignored = 0U; // and those inconsistent with the search, or without discovery
+    u64 silences = 0U;      // silences past a probe timeout that asked for a canary
 };
 
 class QuicPathMtu
@@ -107,12 +115,13 @@ public:
     void on_probe_lost(u32 bytes, u64 now_ns) noexcept;
     // A packet of the Application space that was no probe, sent at `sent_ns`, was acknowledged or declared lost.
     void on_acked(u64 sent_ns, u32 bytes) noexcept;
-    // An ack-eliciting packet of `bytes` that was no probe left on the path, in the Application space.
-    void on_sent(u32 bytes) noexcept;
+    // An ack-eliciting packet of `bytes` that was no probe left on the path at `now_ns`, in the Application space,
+    // whose probe timeout is `probe_period_ns` (QuicRecovery::probe_period_ns).
+    void on_sent(u32 bytes, u64 now_ns, u64 probe_period_ns) noexcept;
     // The next ack-eliciting datagram keeps to the floor, as the black hole note says.
     [[nodiscard]] bool canary() const noexcept
     {
-        return m_suspect_count != 0U && m_large_run >= kQuicPmtuCanaryAfter;
+        return (m_suspect_count != 0U || m_silent) && m_large_run >= kQuicPmtuCanaryAfter;
     }
     void on_lost(u64 sent_ns, u32 bytes) noexcept;
     // A loss detection ended, after its ACK frame's acknowledgements, on a path whose round trip is `rtt_ns`
@@ -127,11 +136,19 @@ public:
 private:
     void search(u64 now_ns) noexcept; // Searching from m_low, or SearchComplete when nothing is left between
     void complete(u64 now_ns) noexcept;
+    void heard() noexcept; // an acknowledgement, or a fall: no silence
+    // A search raised the size, which a black hole can take: the size a suspicion or a silence is about.
+    [[nodiscard]] bool raised() const noexcept
+    {
+        return (m_state == QuicPmtuState::Searching || m_state == QuicPmtuState::SearchComplete) &&
+               m_size > kQuicPmtuFloor;
+    }
 
     // The search; the narrow fields first, so the layout pads only before the times.
     QuicPmtuState m_state = QuicPmtuState::Disabled;
     bool m_optimistic = false;  // the next probe of the search is its ceiling
     bool m_burst_small = false; // black hole detection: this detection lost a packet of 1200 bytes or less
+    bool m_silent = false;      // and a silence past a probe timeout asks for a canary
     u8 m_failures = 0U;         // consecutive losses of probes of m_trying
     u8 m_suspect_count = 0U;    // black hole detection: the suspect detections held
     u8 m_large_run = 0U;        // ack-eliciting packets over 1200 bytes sent since the last one of 1200 or less
@@ -157,6 +174,7 @@ private:
     u64 m_large_after_ns = 0U;
     u64 m_suspect_sent_ns[kQuicPmtuBlackHoleDetections] = {};
     u64 m_burst_sent_ns = kNeverNs;
+    u64 m_unheard_ns = kNeverNs; // the first large packet sent since the last acknowledgement (kNeverNs: none)
     QuicPmtuCounters m_counters;
 };
 

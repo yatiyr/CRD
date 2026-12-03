@@ -14,7 +14,10 @@
 // without discovery; nothing is probed or found in Disabled. Counters only rise. A Packet Too Big hint is used exactly
 // when discovery runs and its limit lies between the base and the datagram quoted; it never raises the size, and lowers
 // it only to the floor and only for a limit under the size in use. A canary is asked for only while the size is
-// above the floor and the search raised it, and never after a datagram of the floor until three larger ones left.
+// above the floor and the search raised it, and never after a datagram of the floor until three larger ones left. A
+// silence starts exactly when a large packet leaves more than its probe timeout after the first large one that no
+// acknowledgement, fall, lower ceiling or canary followed, on a raised size, and holds the canaries until one of those
+// ends it.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/quic_pmtu.hpp>
 
@@ -34,7 +37,15 @@ struct World
     u32 flight = 0U;           // the probe sent and not settled, 0 for none
     u64 now = 0U;
     u32 large_run = 0U; // the larger packets sent since the last of the floor or less
+    u64 unheard = kNeverNs; // the silence model: its first large packet, and whether it holds the canaries
+    bool silent = false;
     QuicPmtuCounters counters;
+
+    void heard() noexcept
+    {
+        unheard = kNeverNs;
+        silent = false;
+    }
 };
 
 [[nodiscard]] u32 size_of(u8 p) noexcept
@@ -52,10 +63,15 @@ void check(const World& w)
         CRD_FUZZ_REQUIRE(pmtu.size() > kQuicPmtuFloor && w.large_run >= kQuicPmtuCanaryAfter);
         CRD_FUZZ_REQUIRE(pmtu.state() == QuicPmtuState::Searching || pmtu.state() == QuicPmtuState::SearchComplete);
     }
+    if (w.silent && w.large_run >= kQuicPmtuCanaryAfter)
+    {
+        CRD_FUZZ_REQUIRE(pmtu.canary());
+    }
     const QuicPmtuCounters& c = pmtu.counters();
     CRD_FUZZ_REQUIRE(c.probes_sent >= w.counters.probes_sent && c.probes_acked >= w.counters.probes_acked &&
                      c.probes_lost >= w.counters.probes_lost && c.black_holes >= w.counters.black_holes &&
-                     c.hints >= w.counters.hints && c.hints_ignored >= w.counters.hints_ignored);
+                     c.hints >= w.counters.hints && c.hints_ignored >= w.counters.hints_ignored &&
+                     c.silences >= w.counters.silences);
 }
 
 void settle_probe(World& w, u32 bytes, bool acked)
@@ -65,6 +81,7 @@ void settle_probe(World& w, u32 bytes, bool acked)
     if (acked)
     {
         w.pmtu.on_probe_acked(bytes, w.now);
+        w.heard();
         // An acknowledgement raises the size to what it proves, or leaves it.
         CRD_FUZZ_REQUIRE(w.pmtu.size() == before || (w.pmtu.size() == bytes && bytes > before));
     }
@@ -86,11 +103,23 @@ void run(World& w, u8 op, u8 p)
         {
             if ((q & 4U) != 0U)
             {
-                // An ack-eliciting packet of any size left.
+                // An ack-eliciting packet of any size left, its probe timeout 1 to 28 ms.
                 const u32 bytes = ((p & 1U) != 0U) ? kQuicPmtuFloor - (p >> 1U) : size_of(p);
-                w.pmtu.on_sent(bytes);
+                const u64 period = (u64{q & 3U} * 8U + 1U + (u64{q} >> 3U)) * 1000000U;
+                w.pmtu.on_sent(bytes, w.now, period);
                 CRD_FUZZ_REQUIRE(w.pmtu.size() == before && w.pmtu.state() == state);
                 w.large_run = (bytes <= kQuicPmtuFloor) ? 0U : w.large_run + 1U;
+                const bool raised = (state == QuicPmtuState::Searching || state == QuicPmtuState::SearchComplete) &&
+                                    before > kQuicPmtuFloor;
+                const bool starts = bytes > kQuicPmtuFloor && w.unheard != kNeverNs && !w.silent && raised &&
+                                    w.now - w.unheard > period;
+                w.unheard = (bytes > kQuicPmtuFloor && w.unheard == kNeverNs) ? w.now : w.unheard;
+                w.silent = w.silent || starts;
+                if (bytes <= kQuicPmtuFloor && w.silent)
+                {
+                    w.heard(); // the canary left: the next waits a probe timeout again
+                }
+                CRD_FUZZ_REQUIRE(w.pmtu.counters().silences == w.counters.silences + (starts ? 1U : 0U));
                 break;
             }
             // `busy` is read only when the raise timer is due: otherwise either answer leaves the same search.
@@ -129,6 +158,7 @@ void run(World& w, u8 op, u8 p)
             if ((op & 7U) == 3U)
             {
                 w.pmtu.on_acked(sent_ns, bytes);
+                w.heard();
             }
             else
             {
@@ -146,6 +176,7 @@ void run(World& w, u8 op, u8 p)
                 CRD_FUZZ_REQUIRE(w.pmtu.size() == kQuicPmtuFloor && before > kQuicPmtuFloor);
                 CRD_FUZZ_REQUIRE(state == QuicPmtuState::Searching || state == QuicPmtuState::SearchComplete);
                 CRD_FUZZ_REQUIRE(w.pmtu.counters().black_holes == w.counters.black_holes + 1U);
+                w.heard();
             }
             else
             {
@@ -160,6 +191,10 @@ void run(World& w, u8 op, u8 p)
             w.ceiling = w.pmtu.ceiling();
             w.base = (w.base < w.ceiling) ? w.base : w.ceiling;
             CRD_FUZZ_REQUIRE(w.pmtu.size() == ((before < bound) ? before : bound));
+            if (bound < before)
+            {
+                w.heard();
+            }
             break;
         }
         default:
@@ -194,6 +229,7 @@ void run(World& w, u8 op, u8 p)
                 else
                 {
                     CRD_FUZZ_REQUIRE(w.pmtu.size() == kQuicPmtuFloor);
+                    w.heard();
                 }
                 w.flight = (w.flight > limit && used) ? 0U : w.flight;
             }

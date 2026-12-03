@@ -3,12 +3,13 @@
 // probe losses that fail no size, an IPv6 path's base probed first and its failure, the raise timer that waits for
 // data, a lowered ceiling and stale probes, a spurious loss that proves its size, and black hole detection against
 // congestion's look-alikes, sparse large packets random loss takes one at a time and a reordered train's losses
-// declared a packet at a time, and Packet Too Big hints used,
+// declared a packet at a time, a silence past a probe timeout asking for a canary, and Packet Too Big hints used,
 // ignored and shrinking the path. Then connections over paths
 // of a fixed MTU: both ends finding it exactly while a transfer runs, the peer's max_udp_payload_size as the ceiling,
 // probe losses that reduce no window, a path whose MTU falls mid-transfer found again below it, loss and reordering on
-// the way, DATAGRAM sizes following the path, an IPv6 path's base, no probes without discovery, a reporting hop found
-// in one probe, and forged or stale reports.
+// the way, DATAGRAM sizes following the path, large datagrams alone over a fallen path found from their silence and
+// late acknowledgements taken for no black hole, an IPv6 path's base, no probes without discovery, a reporting hop
+// found in one probe, and forged or stale reports.
 
 #include "ingress_fixture.hpp"
 #include "quic_connection_fixture.hpp"
@@ -38,9 +39,12 @@ constexpr u64 kSecond = 1000U * kMs;
 // round trip in and a canary's acknowledgement a round trip later (192 to 240 ms without canaries); before a flight,
 // a probe timeout first (464 ms without). Datagrams alone every 30 ms after a suspicion: two canary PINGs, each
 // after three datagrams and acknowledged a round trip later (219 ms; 348 ms when the canary waits for a timeout).
+// Datagrams alone every 30 ms with no pause: a silence a probe timeout (125 ms) after the first that nothing
+// acknowledged asks for a canary, and suspicions follow its acknowledgement (369 ms; none in 2 s without the silence).
 constexpr u64 kFallFoundNs = 110U * kMs;
 constexpr u64 kIdleFallFoundNs = 250U * kMs;
 constexpr u64 kCanaryFallFoundNs = 240U * kMs;
+constexpr u64 kSilenceFallFoundNs = 380U * kMs;
 
 // Runs the search against a path that carries `carries` bytes: each probe is acknowledged or lost by its size.
 // Returns the probes sent.
@@ -536,25 +540,25 @@ TEST_CASE("QUIC PMTU: a held suspicion asks for a datagram of the floor after ea
     search(pmtu, 1500U);
     for (u32 index = 0U; index < 10U; ++index)
     {
-        pmtu.on_sent(1500U);
+        pmtu.on_sent(1500U, 0U, kNeverNs);
         CHECK_FALSE(pmtu.canary()); // nothing suspected: every datagram keeps the size in use
     }
     CHECK_FALSE(detect_at(pmtu, at(10U), 2U, rtt, at(55U)));
     CHECK(pmtu.canary()); // three larger ones left already
-    pmtu.on_sent(1200U);
+    pmtu.on_sent(1200U, 0U, kNeverNs);
     CHECK_FALSE(pmtu.canary());
     for (u32 index = 0U; index < kQuicPmtuCanaryAfter; ++index)
     {
         CHECK_FALSE(pmtu.canary());
-        pmtu.on_sent(1400U);
+        pmtu.on_sent(1400U, 0U, kNeverNs);
     }
     CHECK(pmtu.canary());
-    pmtu.on_sent(900U); // any datagram of the floor or less is one
+    pmtu.on_sent(900U, 0U, kNeverNs); // any datagram of the floor or less is one
     CHECK_FALSE(pmtu.canary());
     // An acknowledgement that clears the suspicion ends the canaries.
-    pmtu.on_sent(1500U);
-    pmtu.on_sent(1500U);
-    pmtu.on_sent(1500U);
+    pmtu.on_sent(1500U, 0U, kNeverNs);
+    pmtu.on_sent(1500U, 0U, kNeverNs);
+    pmtu.on_sent(1500U, 0U, kNeverNs);
     REQUIRE(pmtu.canary());
     pmtu.on_acked(at(20U), 1500U);
     CHECK_FALSE(pmtu.canary());
@@ -567,13 +571,82 @@ TEST_CASE("QUIC PMTU: a held suspicion asks for a datagram of the floor after ea
     CHECK_FALSE(pmtu.canary());
     QuicPathMtu lowered = started(1200U, 1500U);
     search(lowered, 1500U);
-    lowered.on_sent(1500U);
-    lowered.on_sent(1500U);
-    lowered.on_sent(1500U);
+    lowered.on_sent(1500U, 0U, kNeverNs);
+    lowered.on_sent(1500U, 0U, kNeverNs);
+    lowered.on_sent(1500U, 0U, kNeverNs);
     CHECK_FALSE(detect_at(lowered, at(10U), 1U, rtt, at(55U)));
     REQUIRE(lowered.canary());
     lowered.limit(1400U);
     CHECK_FALSE(lowered.canary());
+}
+
+TEST_CASE("QUIC PMTU: a silence past a probe timeout asks for a canary each probe timeout until an acknowledgement",
+          "[net][net-path][quic-pmtu]")
+{
+    constexpr u64 pto = 70U * kMs;
+    QuicPathMtu pmtu = started(1200U, 1500U);
+    search(pmtu, 1500U);
+    // Large packets every 30 ms that nothing acknowledges: the one leaving past a probe timeout after the first starts
+    // it, the clock running from the first and never from the newest.
+    u64 now = at(0U);
+    for (; now <= at(0U) + pto; now += 30U * kMs)
+    {
+        pmtu.on_sent(1500U, now, pto);
+        CHECK_FALSE(pmtu.canary());
+    }
+    pmtu.on_sent(1500U, now, pto);
+    CHECK(pmtu.canary());
+    CHECK(pmtu.counters().silences == 1U);
+    // The canary ends it: the next is asked for a probe timeout after the next large packet, unless an
+    // acknowledgement comes first.
+    pmtu.on_sent(1200U, now, pto);
+    const u64 restart = now + 30U * kMs;
+    for (u32 index = 0U; index < kQuicPmtuCanaryAfter; ++index)
+    {
+        pmtu.on_sent(1500U, restart + index * 30U * kMs, pto);
+        CHECK_FALSE(pmtu.canary());
+    }
+    pmtu.on_sent(1500U, restart + pto, pto);
+    CHECK_FALSE(pmtu.canary()); // a probe timeout after the first, not past it
+    pmtu.on_sent(1500U, restart + pto + 1U, pto);
+    CHECK(pmtu.canary());
+    CHECK(pmtu.counters().silences == 2U);
+    // Any acknowledgement ends it, a small packet's too (the canary's: suspicions of the losses it declares follow),
+    // and the clock starts again at the next large packet.
+    now = restart + pto + 1U;
+    pmtu.on_acked(now, 1200U);
+    CHECK_FALSE(pmtu.canary());
+    pmtu.on_sent(1500U, now += 30U * kMs, pto);
+    pmtu.on_sent(1500U, now + pto + 1U, pto);
+    CHECK(pmtu.canary());
+    CHECK(pmtu.counters().silences == 3U);
+    // A probe's acknowledgement ends it too; so do a lower ceiling and a black hole.
+    pmtu.on_probe_acked(1500U, now);
+    CHECK_FALSE(pmtu.canary());
+    pmtu.on_sent(1500U, now, pto);
+    pmtu.on_sent(1500U, now + 2U * pto, pto);
+    REQUIRE(pmtu.canary());
+    pmtu.limit(1400U);
+    CHECK_FALSE(pmtu.canary());
+    pmtu.on_sent(1400U, now, pto);
+    pmtu.on_sent(1400U, now + 2U * pto, pto);
+    REQUIRE(pmtu.canary());
+    CHECK_FALSE(detect_at(pmtu, at(10U), 2U, 40U * kMs, at(55U), 1400U));
+    CHECK_FALSE(detect_at(pmtu, at(60U), 2U, 40U * kMs, at(105U), 1400U));
+    CHECK(detect_at(pmtu, at(110U), 2U, 40U * kMs, at(155U), 1400U));
+    CHECK_FALSE(pmtu.canary());
+    CHECK(pmtu.counters().silences == 5U);
+
+    // The floor, a size no search raised and a path without discovery have no silence: nothing larger to lose.
+    QuicPathMtu floor = started(1200U, 1500U);
+    floor.on_sent(1500U, 0U, pto);
+    floor.on_sent(1500U, 2U * pto, pto);
+    QuicPathMtu fixed = started(1232U, 1500U, false);
+    fixed.on_sent(1232U, 0U, pto);
+    fixed.on_sent(1232U, 2U * pto, pto);
+    CHECK(floor.counters().silences + fixed.counters().silences == 0U);
+    CHECK_FALSE(floor.canary());
+    CHECK_FALSE(fixed.canary());
 }
 
 TEST_CASE("QUIC PMTU: a Packet Too Big hint fails a probe at once and the next probe tries its limit",
@@ -1069,6 +1142,103 @@ TEST_CASE("QUIC PMTU: datagrams too large for a canary's floor send it as a PING
     CHECK(held_most <= 1U); // no datagram waited for a canary
     CHECK(pair.client.path_mtu().size() == kQuicPmtuFloor);
     CHECK(pair.client.state() == QuicConnectionState::Established);
+}
+
+TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout, find a black hole from the silence "
+          "before them",
+          "[net][net-path][quic-pmtu][quic-datagram]")
+{
+    // The path falls to 1300 bytes under a datagram every 30 ms and nothing else: nothing is acknowledged, and each
+    // datagram arms the probe timeout again before it fires, so no loss is ever declared. The silence past a probe
+    // timeout asks for a canary instead, and no probe timeout fires. A 1400-byte stream write every 30 ms is found
+    // sooner (174 ms) with no silence, before the rule and after it: that arm guards that the rule costs it nothing.
+    for (const bool stream : {false, true})
+    {
+        INFO((stream ? "stream writes" : "datagrams"));
+        Pair pair(1500U);
+        pair.confirm();
+        // A transfer first, so the window holds the 2 s of packets that follow.
+        Bulk bulk{pair.client, pair.server, 1U << 19U};
+        REQUIRE(pair.net->run_until([&] { return bulk.step() && pair.searched(); }));
+        for (Path& path : pair.net->path)
+        {
+            path.mtu = 1300U;
+        }
+        u8 payload[kDatagram] = {};
+        const auto send = [&]
+        {
+            if (stream)
+            {
+                bulk.total += 1400U;
+                return;
+            }
+            u64 id = 0U;
+            const usize size = pair.client.datagrams().max_payload();
+            REQUIRE(pair.client.datagrams().queue(ConstSpan<u8>(payload, size), pair.net->now, id) ==
+                    QuicDatagramError::None);
+        };
+        const u64 fell = pair.net->now;
+        usize held_most = 0U;
+        u32 probe_timeouts = 0U;
+        for (u64 at = fell; pair.client.path_mtu().counters().black_holes == 0U && at - fell < 2U * kSecond; at += kMs)
+        {
+            if ((at - fell) % (30U * kMs) == 0U)
+            {
+                send();
+            }
+            static_cast<void>(bulk.step());
+            pair.net->advance(at);
+            held_most = (pair.client.datagrams().queued() > held_most) ? pair.client.datagrams().queued() : held_most;
+            const u32 count = pair.client.recovery().pto_count();
+            probe_timeouts = (count > probe_timeouts) ? count : probe_timeouts;
+        }
+        INFO("found " << (pair.net->now - fell) / kMs << " ms after the fall");
+        CHECK(pair.client.path_mtu().counters().black_holes == 1U);
+        CHECK(pair.net->now - fell <= kSilenceFallFoundNs);
+        CHECK(pair.client.path_mtu().counters().silences == (stream ? 0U : 1U));
+        CHECK(probe_timeouts == 0U);
+        CHECK(held_most <= 1U);
+        CHECK(pair.client.path_mtu().size() == kQuicPmtuFloor);
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+    }
+}
+
+TEST_CASE("QUIC PMTU: large packets that arrive while their acknowledgements come late are no black hole",
+          "[net][net-path][quic-pmtu][quic-datagram]")
+{
+    // A datagram every 30 ms; the return path's delay rises from 20 to 250 ms for 600 ms. The silence asks for a
+    // canary, but every large packet arrives and is acknowledged late: nothing is lost and the size stays.
+    Pair pair(1500U);
+    pair.confirm();
+    Bulk bulk{pair.client, pair.server, 1U << 19U};
+    REQUIRE(pair.net->run_until([&] { return bulk.step() && pair.searched(); }));
+    u8 payload[kDatagram] = {};
+    const u64 start = pair.net->now;
+    usize queued = 0U;
+    for (u64 at = start; at - start < 1500U * kMs; at += kMs)
+    {
+        pair.net->path[1].delay_ns = (at - start >= 300U * kMs && at - start < 900U * kMs) ? 250U * kMs : 20U * kMs;
+        if ((at - start) % (30U * kMs) == 0U)
+        {
+            u64 id = 0U;
+            const usize size = pair.client.datagrams().max_payload();
+            REQUIRE(pair.client.datagrams().queue(ConstSpan<u8>(payload, size), pair.net->now, id) ==
+                    QuicDatagramError::None);
+            ++queued;
+        }
+        pair.net->advance(at);
+    }
+    pair.net->advance(pair.net->now + kSecond);
+    CHECK(pair.client.path_mtu().counters().black_holes == 0U);
+    CHECK(pair.client.path_mtu().size() == 1500U);
+    // Every one arrived (the server's ring, which nothing reads here, held what fit).
+    const QuicDatagramCounters& arrived = pair.server.datagrams().counters();
+    CHECK(arrived.received + arrived.dropped == queued);
+    CHECK(pair.client.datagrams().counters().oversized == 0U);
+    CHECK(pair.net->dropped[0] == 0U);
+    CHECK(pair.client.congestion().state().reductions == 0U);
+    CHECK(pair.client.path_mtu().counters().silences == 2U); // a canary a probe timeout while they were late
 }
 
 TEST_CASE("QUIC PMTU: an IPv6 path's base, and no probes without discovery", "[net][net-path][quic-pmtu]")

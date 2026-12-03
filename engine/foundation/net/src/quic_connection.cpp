@@ -3561,7 +3561,8 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
         }
         static_cast<void>(m_recovery->on_sent(space, sent, m_events)); // can_send held and numbers rise
         grow_sent(space, slot);
-        path.on_sent(space, sent, controlled, m_recovery->bytes_in_flight(slot), m_recovery->rtt(slot), now_ns);
+        path.on_sent(space, sent, controlled, m_recovery->bytes_in_flight(slot), m_recovery->rtt(slot),
+                     m_recovery->probe_period_ns(QuicSpace::Application, slot), now_ns);
         m_counters.probe_fills += written.fill ? 1U : 0U;
         if (written.eliciting && numbers.probes > 0U && carry != Carry::Probe && !off_path)
         {

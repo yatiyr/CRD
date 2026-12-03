@@ -343,12 +343,12 @@ DeliveryStamp QuicPathControl::stamp(u64 bytes, u64 in_flight, u64 now_ns) noexc
 }
 
 void QuicPathControl::on_sent(QuicSpace space, const QuicSentPacket& packet, bool controlled, u64 in_flight,
-                              const QuicRtt& rtt, u64 now_ns) noexcept
+                              const QuicRtt& rtt, u64 probe_period_ns, u64 now_ns) noexcept
 {
     m_ecn.on_sent(space, packet.ecn, now_ns);
     if (space == QuicSpace::Application && packet.ack_eliciting && !packet.path_probe && !packet.off_path)
     {
-        m_pmtu.on_sent(packet.bytes);
+        m_pmtu.on_sent(packet.bytes, now_ns, probe_period_ns);
     }
     if (controlled)
     {

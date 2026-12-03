@@ -56,8 +56,12 @@ void QuicPathMtu::limit(u32 ceiling) noexcept
     }
     m_ceiling = bound;
     m_base = min_u32(m_base, bound);
-    // Suspicions of sizes the path no longer uses are moot.
-    m_suspect_count = (bound < m_size) ? u8{0U} : m_suspect_count;
+    // Suspicions, and a silence, of sizes the path no longer uses are moot.
+    if (bound < m_size)
+    {
+        m_suspect_count = 0U;
+        heard();
+    }
     m_size = min_u32(m_size, bound);
     m_low = min_u32(m_low, bound);
     m_high = min_u32(m_high, bound);
@@ -136,6 +140,7 @@ void QuicPathMtu::on_probe_sent(u32 bytes) noexcept
 void QuicPathMtu::on_probe_acked(u32 bytes, u64 now_ns) noexcept
 {
     ++m_counters.probes_acked;
+    heard();
     m_flight = (bytes == m_flight) ? 0U : m_flight;
     m_failures = (bytes == m_trying) ? u8{0U} : m_failures;
     if (m_state == QuicPmtuState::Disabled || bytes > m_ceiling)
@@ -196,6 +201,7 @@ void QuicPathMtu::on_probe_lost(u32 bytes, u64 now_ns) noexcept
 
 void QuicPathMtu::on_acked(u64 sent_ns, u32 bytes) noexcept
 {
+    heard();
     if (bytes <= kQuicPmtuFloor)
     {
         return;
@@ -221,10 +227,34 @@ void QuicPathMtu::on_acked(u64 sent_ns, u32 bytes) noexcept
     m_suspect_count = static_cast<u8>(kept);
 }
 
-void QuicPathMtu::on_sent(u32 bytes) noexcept
+void QuicPathMtu::on_sent(u32 bytes, u64 now_ns, u64 probe_period_ns) noexcept
 {
-    const u32 run = (bytes <= kQuicPmtuFloor) ? 0U : min_u32(u32{m_large_run} + 1U, kQuicPmtuCanaryAfter);
-    m_large_run = static_cast<u8>(run);
+    if (bytes <= kQuicPmtuFloor)
+    {
+        m_large_run = 0U;
+        if (m_silent)
+        {
+            heard(); // its canary left: the next a probe timeout after the next large packet, unless one is heard
+        }
+        return;
+    }
+    m_large_run = static_cast<u8>(min_u32(u32{m_large_run} + 1U, kQuicPmtuCanaryAfter));
+    if (m_unheard_ns == kNeverNs || now_ns < m_unheard_ns)
+    {
+        m_unheard_ns = now_ns; // RFC 6298 section 5.1: the first packet the path owes an acknowledgement for
+        return;
+    }
+    if (!m_silent && raised() && now_ns - m_unheard_ns > probe_period_ns)
+    {
+        m_silent = true;
+        ++m_counters.silences;
+    }
+}
+
+void QuicPathMtu::heard() noexcept
+{
+    m_unheard_ns = kNeverNs;
+    m_silent = false;
 }
 
 void QuicPathMtu::on_lost(u64 sent_ns, u32 bytes) noexcept
@@ -249,9 +279,8 @@ bool QuicPathMtu::end_detection(u64 now_ns, u64 rtt_ns) noexcept
     m_burst_bytes = 0xFFFFU;
     m_burst_small = false;
     m_burst_losses = 0U;
-    const bool raised = m_state == QuicPmtuState::Searching || m_state == QuicPmtuState::SearchComplete;
     const bool carried = sent_ns < m_large_after_ns && bytes <= m_large_after_bytes;
-    if (sent_ns == kNeverNs || small || !raised || m_size == kQuicPmtuFloor || carried)
+    if (sent_ns == kNeverNs || small || !raised() || carried)
     {
         return false;
     }
@@ -281,6 +310,7 @@ bool QuicPathMtu::end_detection(u64 now_ns, u64 rtt_ns) noexcept
     ++m_counters.black_holes;
     const u32 failed = m_size;
     m_suspect_count = 0U;
+    heard();
     m_size = kQuicPmtuFloor;
     m_low = kQuicPmtuFloor;
     m_high = failed - 1U;
@@ -317,6 +347,7 @@ bool QuicPathMtu::on_too_big(u32 quoted, u32 limit, u64 now_ns) noexcept
         m_size = kQuicPmtuFloor;
         m_low = kQuicPmtuFloor;
         m_suspect_count = 0U;
+        heard();
         m_state = (m_base > kQuicPmtuFloor) ? QuicPmtuState::Base : QuicPmtuState::Searching;
     }
     if (limit < m_high)

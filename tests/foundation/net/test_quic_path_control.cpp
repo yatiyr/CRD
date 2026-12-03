@@ -92,7 +92,7 @@ bool begin(QuicPathControl& control, const QuicPathControlConfig& config, const 
 void send(QuicPathControl& control, QuicSentPacket& sent, u64 in_flight, u64 now_ns)
 {
     sent.delivery = control.stamp(sent.bytes, in_flight + sent.bytes, now_ns);
-    control.on_sent(QuicSpace::Application, sent, true, in_flight + sent.bytes, rtt_of(50U * kMs), now_ns);
+    control.on_sent(QuicSpace::Application, sent, true, in_flight + sent.bytes, rtt_of(50U * kMs), kNeverNs, now_ns);
 }
 
 struct Two
@@ -330,7 +330,7 @@ TEST_CASE("A path's burst past the initial window is at most half the flight tha
     const auto go = [&](QuicSentPacket& sent, u64 in_flight, u64 now_ns)
     {
         sent.delivery = control.stamp(sent.bytes, in_flight + sent.bytes, now_ns);
-        control.on_sent(QuicSpace::Application, sent, true, in_flight + sent.bytes, rtt, now_ns);
+        control.on_sent(QuicSpace::Application, sent, true, in_flight + sent.bytes, rtt, kNeverNs, now_ns);
     };
     const auto sample = [&](u64 now_ns)
     {
@@ -574,7 +574,7 @@ TEST_CASE("A path's pacer timer keeps the earliest release, and an uncounted pac
     const u64 open = control.release_ns(now, rtt);
     QuicSentPacket probe = packet(0U, now);
     probe.off_path = true;
-    control.on_sent(QuicSpace::Application, probe, false, 0U, rtt, now); // a path validation's: not counted
+    control.on_sent(QuicSpace::Application, probe, false, 0U, rtt, kNeverNs, now); // a path validation's: not counted
     CHECK(control.release_ns(now, rtt) == open);
     u64 in_flight = 0U;
     u64 number = 1U;

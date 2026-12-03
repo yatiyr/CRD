@@ -525,7 +525,8 @@ void op_send(World& w, QuicSpace id, usize path, u8 p)
     CRD_FUZZ_REQUIRE(error == (room ? QuicRecoveryError::None : QuicRecoveryError::Full));
     if (error == QuicRecoveryError::None)
     {
-        control.on_sent(id, packet, in_flight, w.recovery.bytes_in_flight(path), w.recovery.rtt(path), w.now);
+        control.on_sent(id, packet, in_flight, w.recovery.bytes_in_flight(path), w.recovery.rtt(path),
+                        w.recovery.probe_period_ns(QuicSpace::Application, path), w.now);
         space.sent[space.count++] =
             Sent{packet.number, w.now, 0U, packet.bytes, packet.ack_eliciting,
                  packet.in_flight || packet.ack_eliciting, kOut};

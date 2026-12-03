@@ -174,9 +174,10 @@ public:
     // Bytes of the train a packet in flight leaving at `now_ns` joins (Pacer::train).
     [[nodiscard]] u64 train(u64 now_ns) const noexcept { return m_pacer.train(now_ns); }
     // `packet` left (recovery recorded it): `controlled` when it is in flight on this path, which the controller and
-    // the pacer then count, with `in_flight` bytes in flight and `rtt` the path's estimate.
+    // the pacer then count, with `in_flight` bytes in flight, `rtt` the path's estimate and `probe_period_ns` its
+    // Application probe timeout.
     void on_sent(QuicSpace space, const QuicSentPacket& packet, bool controlled, u64 in_flight, const QuicRtt& rtt,
-                 u64 now_ns) noexcept;
+                 u64 probe_period_ns, u64 now_ns) noexcept;
     // The PMTU probe due now (0 for none; `busy`: data waits) and the one that left.
     [[nodiscard]] u32 probe(u64 now_ns, bool busy) noexcept { return m_pmtu.probe(now_ns, busy); }
     void on_probe_sent(u32 bytes) noexcept { m_pmtu.on_probe_sent(bytes); }
