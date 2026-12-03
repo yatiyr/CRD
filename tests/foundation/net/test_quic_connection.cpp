@@ -3528,10 +3528,9 @@ public:
             }
         }
         CHECK(m_to.datagrams().counters().dropped == 0U);
-        // Each datagram went out, but for those a fall to 1200 bytes left too large: only a black hole drops one.
-        const QuicDatagramCounters& counters = m_from.datagrams().counters();
-        CHECK(counters.sent + counters.oversized == kCount);
-        CHECK((counters.oversized == 0U || m_from.path_mtu().counters().black_holes != 0U));
+        // Each datagram went out: no path's losses passed for a black hole, whose fall would leave some too large.
+        CHECK(m_from.path_mtu().counters().black_holes == 0U);
+        CHECK(m_from.datagrams().counters().sent == kCount);
     }
 
     [[nodiscard]] usize lost() const { return m_lost; }
@@ -3564,6 +3563,55 @@ private:
     usize m_lost = 0U;
     usize m_acked = 0U;
 };
+
+// Datagrams of seeded sizes both ways beside an echoed stream, over paths losing 10%, duplicating 5% and reordering
+// by 20 ms of jitter: the datagrams' and the stream's checks, adding what was lost and acknowledged.
+void hostile_datagrams(QuicVersion version, u64 seed, usize& lost, usize& acked)
+{
+    Identity identity;
+    CountingAllocator allocator;
+    QuicConnection client(allocator, datagram_config(QuicSide::Client, identity, version, seed, true));
+    QuicConnection server(allocator, datagram_config(QuicSide::Server, identity, version, seed + 1U, true));
+    REQUIRE(server.ready());
+    const usize allocations = allocator.calls();
+    u64 id = 0U;
+    CHECK(client.datagrams().queue(ConstSpan<u8>(), kStartNs, id) == QuicDatagramError::NotReady);
+    connect(client);
+    auto net = std::make_unique<Net>(client, server);
+    net->rng.state = seed;
+    for (Path& path : net->path)
+    {
+        path.loss = 100U;
+        path.duplicate = 50U;
+        path.delay_ns = 15U * kMs;
+        path.jitter_ns = 20U * kMs;
+    }
+    INFO("version " << static_cast<u32>(version) << " seed " << seed);
+    REQUIRE(net->run_until([&] { return both_confirmed(client, server); }));
+    CHECK(client.peer_parameters().max_datagram_frame_size == 1200U);
+    CHECK(server.peer_parameters().max_datagram_frame_size == 1200U);
+    Echo echo(client, server, seed);
+    DatagramFlow up(client, server, seed, false);
+    DatagramFlow down(server, client, seed + 100U, false);
+    REQUIRE(net->run_until(
+        [&]
+        {
+            const bool streams = echo.step();
+            const bool sent_up = up.step(net->now);
+            const bool sent_down = down.step(net->now);
+            return streams && sent_up && sent_down;
+        },
+        600000U * kMs));
+    up.check();
+    down.check();
+    lost += up.lost() + down.lost();
+    acked += up.acked() + down.acked();
+    CHECK(client.state() == QuicConnectionState::Established);
+    CHECK(server.state() == QuicConnectionState::Established);
+    CHECK(client.streams().connection_sent() == echo.total());
+    // Nothing allocates after construction but the stream and CRYPTO buffers, as their data needs them.
+    CHECK(allocator.calls() == allocations + client.buffer_allocations() + server.buffer_allocations());
+}
 } // namespace
 
 TEST_CASE("QUIC connection: datagrams cross both ways beside streams over hostile paths, each reported once",
@@ -3575,53 +3623,24 @@ TEST_CASE("QUIC connection: datagrams cross both ways beside streams over hostil
     {
         for (u64 seed = 1U; seed <= 6U; ++seed)
         {
-            Identity identity;
-            CountingAllocator allocator;
-            QuicConnection client(allocator, datagram_config(QuicSide::Client, identity, version, seed, true));
-            QuicConnection server(allocator, datagram_config(QuicSide::Server, identity, version, seed + 1U, true));
-            REQUIRE(server.ready());
-            const usize allocations = allocator.calls();
-            u64 id = 0U;
-            CHECK(client.datagrams().queue(ConstSpan<u8>(), kStartNs, id) == QuicDatagramError::NotReady);
-            connect(client);
-            auto net = std::make_unique<Net>(client, server);
-            net->rng.state = seed;
-            for (Path& path : net->path)
-            {
-                path.loss = 100U;
-                path.duplicate = 50U;
-                path.delay_ns = 15U * kMs;
-                path.jitter_ns = 20U * kMs;
-            }
-            INFO("version " << static_cast<u32>(version) << " seed " << seed);
-            REQUIRE(net->run_until([&] { return both_confirmed(client, server); }));
-            CHECK(client.peer_parameters().max_datagram_frame_size == 1200U);
-            CHECK(server.peer_parameters().max_datagram_frame_size == 1200U);
-            Echo echo(client, server, seed);
-            DatagramFlow up(client, server, seed, false);
-            DatagramFlow down(server, client, seed + 100U, false);
-            REQUIRE(net->run_until(
-                [&]
-                {
-                    const bool streams = echo.step();
-                    const bool sent_up = up.step(net->now);
-                    const bool sent_down = down.step(net->now);
-                    return streams && sent_up && sent_down;
-                },
-                600000U * kMs));
-            up.check();
-            down.check();
-            lost += up.lost() + down.lost();
-            acked += up.acked() + down.acked();
-            CHECK(client.state() == QuicConnectionState::Established);
-            CHECK(server.state() == QuicConnectionState::Established);
-            CHECK(client.streams().connection_sent() == echo.total());
-            // Nothing allocates after construction but the stream and CRYPTO buffers, as their data needs them.
-            CHECK(allocator.calls() ==
-                  allocations + client.buffer_allocations() + server.buffer_allocations());
+            hostile_datagrams(version, seed, lost, acked);
         }
     }
     CHECK(lost != 0U); // the paths' losses were reported, and reordering before the thresholds rose
+    CHECK(acked != 0U);
+}
+
+// Hidden (400 runs); run it with `crd-net-tests "[.datagram-sweep]"`: the hostile case over 400 seeds, where random
+// loss taking sparse large datagrams one at a time once passed for a black hole in 15.
+TEST_CASE("QUIC connection: datagrams over hostile paths, 400 seeds", "[.datagram-sweep]")
+{
+    usize lost = 0U;
+    usize acked = 0U;
+    for (u64 seed = 1U; seed <= 400U; ++seed)
+    {
+        hostile_datagrams(QuicVersion::V1, seed, lost, acked);
+    }
+    CHECK(lost != 0U);
     CHECK(acked != 0U);
 }
 

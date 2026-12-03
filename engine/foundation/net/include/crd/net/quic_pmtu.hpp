@@ -19,8 +19,11 @@
 //              small ones arrive. A loss detection whose lost packets all exceed 1200 bytes is suspect unless the
 //              newest packet acknowledged over 1200 bytes left after them and is at least as large as the smallest;
 //              kQuicPmtuBlackHoleDetections suspect detections that no such acknowledgement cleared, whose lost
-//              packets left at least a round trip apart, fall back to 1200 bytes and search again below the size
-//              that failed. Congestion loses large packets too, but its acknowledgements of later ones as large clear
+//              packets left at least a round trip apart and number kQuicPmtuBlackHoleLosses or more, fall back to 1200
+//              bytes and search again below the size that failed. Random loss takes large packets one at a time
+//              where large ones are sparse (a datagram here and there): three in a row are a black hole's evidence
+//              once in a thousand at 10% loss, six once in a million, while a fall loses whole flights at once.
+//              Congestion loses large packets too, but its acknowledgements of later ones as large clear
 //              the suspicion; a smaller one (a path fallen to 1300 bytes still carries 1250) proves nothing about
 //              them. A reordering lets a small packet overtake large ones (a delay spike's end, a LEO handover's),
 //              and RFC 9002's time threshold may declare them lost a detection each: those left within the delay the
@@ -50,6 +53,7 @@ inline constexpr u32 kQuicPmtuFloor = static_cast<u32>(kQuicMinInitialDatagram);
 inline constexpr u32 kQuicPmtuMaxProbes = 3U;                   // RFC 8899 section 5.1.2's MAX_PROBES
 inline constexpr u64 kQuicPmtuRaiseNs = 600U * kNanosPerSecond; // section 5.1.1's PMTU_RAISE_TIMER
 inline constexpr u32 kQuicPmtuBlackHoleDetections = 3U;
+inline constexpr u32 kQuicPmtuBlackHoleLosses = 6U; // the large packets those detections lost together, at least
 // The large datagrams before each canary while a suspicion is held: RFC 9002's packet threshold, so the canary's
 // acknowledgement declares the oldest of them lost at once and the time threshold the rest.
 inline constexpr u32 kQuicPmtuCanaryAfter = 3U;
@@ -132,9 +136,12 @@ private:
     u8 m_large_run = 0U;        // ack-eliciting packets over 1200 bytes sent since the last one of 1200 or less
     // Black hole detection, by size (a datagram's bytes, which fit 16 bits): the newest acknowledged packet over 1200
     // bytes; each suspect detection's smallest lost packet; this detection's smallest large lost one (0xFFFF: none).
+    // Then by count (saturating): each suspect detection's large lost packets, and this detection's.
     u16 m_large_after_bytes = 0U;
     u16 m_suspect_bytes[kQuicPmtuBlackHoleDetections] = {};
     u16 m_burst_bytes = 0xFFFFU;
+    u16 m_suspect_losses[kQuicPmtuBlackHoleDetections] = {};
+    u16 m_burst_losses = 0U;
     u32 m_size = kQuicPmtuFloor;
     u32 m_base = kQuicPmtuFloor;
     u32 m_ceiling = kQuicPmtuFloor;

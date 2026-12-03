@@ -2,7 +2,8 @@
 // without discovery or above the floor, the ceiling probed first, a search to the exact byte for every link MTU, random
 // probe losses that fail no size, an IPv6 path's base probed first and its failure, the raise timer that waits for
 // data, a lowered ceiling and stale probes, a spurious loss that proves its size, and black hole detection against
-// congestion's look-alikes and a reordered train's losses declared a packet at a time, and Packet Too Big hints used,
+// congestion's look-alikes, sparse large packets random loss takes one at a time and a reordered train's losses
+// declared a packet at a time, and Packet Too Big hints used,
 // ignored and shrinking the path. Then connections over paths
 // of a fixed MTU: both ends finding it exactly while a transfer runs, the peer's max_udp_payload_size as the ceiling,
 // probe losses that reduce no window, a path whose MTU falls mid-transfer found again below it, loss and reordering on
@@ -368,7 +369,10 @@ TEST_CASE("QUIC PMTU: black holes are found, and congestion's losses are not tak
     // Small packets acknowledged clear nothing; detections that lost nothing count nothing.
     congested.on_acked(at(next + 40U), 1200U);
     CHECK_FALSE(congested.end_detection(0U, kMs));
-    CHECK(detect(congested, next + 20U, 1U));
+    // Three suspect detections a round trip apart, but five large packets lost in them: random loss's look-alike.
+    CHECK_FALSE(detect(congested, next + 20U, 1U));
+    CHECK(congested.counters().black_holes == 0U);
+    CHECK(detect(congested, next + 21U, 1U));
     CHECK(congested.counters().black_holes == 1U);
 
     // At the floor there is nothing to fall back from.
@@ -384,9 +388,9 @@ TEST_CASE("QUIC PMTU: black holes are found, and congestion's losses are not tak
     v6.limit(1500U);
     REQUIRE(v6.probe(kQuicPmtuRaiseNs, true) == 1500U);
     v6.on_probe_sent(1500U);
-    CHECK_FALSE(detect(v6, 0U, 1U, 1452U));
-    CHECK_FALSE(detect(v6, 1U, 1U, 1452U));
-    CHECK(detect(v6, 2U, 1U, 1452U));
+    CHECK_FALSE(detect(v6, 0U, 2U, 1452U));
+    CHECK_FALSE(detect(v6, 2U, 2U, 1452U));
+    CHECK(detect(v6, 4U, 2U, 1452U));
     CHECK(v6.state() == QuicPmtuState::Base);
     CHECK(v6.size() == kQuicPmtuFloor);
     v6.on_probe_lost(1500U, 0U); // the stale probe
@@ -433,12 +437,12 @@ TEST_CASE("QUIC PMTU: a train a small packet overtook, declared lost a packet at
     // A spurious loss of the oldest suspect starts the span at the next one kept.
     QuicPathMtu later = started(1200U, 1500U);
     search(later, 1500U);
-    CHECK_FALSE(detect_at(later, 0U, 1U, rtt, 40U * kMs));
-    CHECK_FALSE(detect_at(later, 20U * kMs, 1U, rtt, 60U * kMs));
+    CHECK_FALSE(detect_at(later, 0U, 2U, rtt, 40U * kMs));
+    CHECK_FALSE(detect_at(later, 20U * kMs, 2U, rtt, 60U * kMs));
     later.on_acked(0U, 1500U);
-    CHECK_FALSE(detect_at(later, 50U * kMs, 1U, rtt, 90U * kMs));
-    CHECK_FALSE(detect_at(later, 69U * kMs, 1U, rtt, 109U * kMs));
-    CHECK(detect_at(later, 70U * kMs, 1U, rtt, 110U * kMs));
+    CHECK_FALSE(detect_at(later, 50U * kMs, 2U, rtt, 90U * kMs));
+    CHECK_FALSE(detect_at(later, 69U * kMs, 2U, rtt, 109U * kMs)); // six losses held, within a round trip
+    CHECK(detect_at(later, 70U * kMs, 2U, rtt, 110U * kMs));
 }
 
 TEST_CASE("QUIC PMTU: only an acknowledgement as large as a suspicion's losses clears it", "[net][net-path][quic-pmtu]")
@@ -453,7 +457,7 @@ TEST_CASE("QUIC PMTU: only an acknowledgement as large as a suspicion's losses c
     fallen.on_acked(at(12U), 1250U);
     fallen.on_acked(at(30U), 1250U);
     CHECK_FALSE(detect_at(fallen, at(25U), 2U, rtt, at(71U)));
-    CHECK(detect_at(fallen, at(50U), 1U, rtt, at(96U)));
+    CHECK(detect_at(fallen, at(50U), 2U, rtt, at(96U)));
     CHECK(fallen.counters().black_holes == 1U);
 
     // Losses of 1300 bytes, cleared by a packet as large: the two suspicions left are no black hole. One of 1250 then
@@ -462,11 +466,40 @@ TEST_CASE("QUIC PMTU: only an acknowledgement as large as a suspicion's losses c
     search(mixed, 1500U);
     CHECK_FALSE(detect_at(mixed, at(0U), 1U, rtt, at(45U), 1300U));
     mixed.on_acked(at(1U), 1300U);
-    CHECK_FALSE(detect_at(mixed, at(30U), 1U, rtt, at(75U), 1300U));
-    CHECK_FALSE(detect_at(mixed, at(50U), 1U, rtt, at(95U), 1300U));
-    mixed.on_acked(at(51U), 1250U);
+    CHECK_FALSE(detect_at(mixed, at(30U), 2U, rtt, at(75U), 1300U));
+    CHECK_FALSE(detect_at(mixed, at(50U), 2U, rtt, at(95U), 1300U));
+    mixed.on_acked(at(52U), 1250U);
     CHECK(mixed.size() == 1500U);
-    CHECK(detect_at(mixed, at(75U), 1U, rtt, at(120U), 1300U));
+    CHECK(detect_at(mixed, at(75U), 2U, rtt, at(120U), 1300U));
+}
+
+TEST_CASE("QUIC PMTU: sparse large packets lost one a detection pass for a black hole only once six are lost",
+          "[net][net-path][quic-pmtu]")
+{
+    // Datagrams of seeded sizes over a path losing 10%: the large ones go 30 ms apart, each declared lost alone 80 ms
+    // after it left (the hostile datagram case's seed 6 lost three in a row, which once passed for a black hole).
+    constexpr u64 rtt = 41U * kMs;
+    for (const bool clear : {false, true})
+    {
+        INFO((clear ? "cleared" : "held"));
+        QuicPathMtu pmtu = started(1200U, 1472U);
+        search(pmtu, 1472U);
+        pmtu.on_acked(at(0U), 1472U);
+        for (u32 index = 1U; index < kQuicPmtuBlackHoleLosses; ++index)
+        {
+            CHECK_FALSE(detect_at(pmtu, at(30U * index), 1U, rtt, at(30U * index + 80U), 1472U));
+        }
+        CHECK(pmtu.size() == 1472U);
+        if (clear)
+        {
+            // One as large, sent after them, arrived: the five were random loss, and the count starts again.
+            pmtu.on_acked(at(30U * kQuicPmtuBlackHoleLosses - 10U), 1472U);
+        }
+        const u64 last = 30U * kQuicPmtuBlackHoleLosses;
+        CHECK(detect_at(pmtu, at(last), 1U, rtt, at(last + 80U), 1472U) == !clear);
+        CHECK(pmtu.size() == (clear ? 1472U : kQuicPmtuFloor));
+        CHECK(pmtu.counters().black_holes == (clear ? 0U : 1U));
+    }
 }
 
 TEST_CASE("QUIC PMTU: a held suspicion asks for a datagram of the floor after each three larger ones",
@@ -501,10 +534,10 @@ TEST_CASE("QUIC PMTU: a held suspicion asks for a datagram of the floor after ea
     CHECK_FALSE(pmtu.canary());
 
     // So do a black hole, and a ceiling under the size in use.
-    CHECK_FALSE(detect_at(pmtu, at(30U), 1U, rtt, at(75U)));
-    CHECK_FALSE(detect_at(pmtu, at(50U), 1U, rtt, at(95U)));
+    CHECK_FALSE(detect_at(pmtu, at(30U), 2U, rtt, at(75U)));
+    CHECK_FALSE(detect_at(pmtu, at(50U), 2U, rtt, at(95U)));
     REQUIRE(pmtu.canary());
-    CHECK(detect_at(pmtu, at(70U), 1U, rtt, at(115U)));
+    CHECK(detect_at(pmtu, at(70U), 2U, rtt, at(115U)));
     CHECK_FALSE(pmtu.canary());
     QuicPathMtu lowered = started(1200U, 1500U);
     search(lowered, 1500U);

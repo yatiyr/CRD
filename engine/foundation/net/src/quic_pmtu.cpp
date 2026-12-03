@@ -24,6 +24,11 @@ namespace
 {
     return static_cast<u16>(min_u32(bytes, 0xFFFFU));
 }
+
+[[nodiscard]] constexpr u16 add16(u16 a, u16 b) noexcept
+{
+    return size16(u32{a} + u32{b});
+}
 } // namespace
 
 void QuicPathMtu::start(u32 base, u32 ceiling, bool discovery) noexcept
@@ -209,6 +214,7 @@ void QuicPathMtu::on_acked(u64 sent_ns, u32 bytes) noexcept
         {
             m_suspect_sent_ns[kept] = m_suspect_sent_ns[index];
             m_suspect_bytes[kept] = m_suspect_bytes[index];
+            m_suspect_losses[kept] = m_suspect_losses[index];
             ++kept;
         }
     }
@@ -230,6 +236,7 @@ void QuicPathMtu::on_lost(u64 sent_ns, u32 bytes) noexcept
     }
     m_burst_sent_ns = (sent_ns < m_burst_sent_ns) ? sent_ns : m_burst_sent_ns;
     m_burst_bytes = (size16(bytes) < m_burst_bytes) ? size16(bytes) : m_burst_bytes;
+    m_burst_losses = add16(m_burst_losses, 1U);
 }
 
 bool QuicPathMtu::end_detection(u64 now_ns, u64 rtt_ns) noexcept
@@ -237,27 +244,34 @@ bool QuicPathMtu::end_detection(u64 now_ns, u64 rtt_ns) noexcept
     const u64 sent_ns = m_burst_sent_ns;
     const u16 bytes = m_burst_bytes;
     const bool small = m_burst_small;
+    const u16 losses = m_burst_losses;
     m_burst_sent_ns = kNeverNs;
     m_burst_bytes = 0xFFFFU;
     m_burst_small = false;
+    m_burst_losses = 0U;
     const bool raised = m_state == QuicPmtuState::Searching || m_state == QuicPmtuState::SearchComplete;
     const bool carried = sent_ns < m_large_after_ns && bytes <= m_large_after_bytes;
     if (sent_ns == kNeverNs || small || !raised || m_size == kQuicPmtuFloor || carried)
     {
         return false;
     }
-    // Held full, the newest replaces the newest: the oldest kept begin the span.
-    const u32 slot = (m_suspect_count < kQuicPmtuBlackHoleDetections) ? m_suspect_count++ : m_suspect_count - 1U;
+    // Held full, the newest replaces the newest and adds its losses to them: the oldest kept begin the span.
+    const bool full = m_suspect_count == kQuicPmtuBlackHoleDetections;
+    const u32 slot = full ? m_suspect_count - 1U : m_suspect_count++;
     m_suspect_sent_ns[slot] = sent_ns;
     m_suspect_bytes[slot] = bytes;
+    m_suspect_losses[slot] = full ? add16(m_suspect_losses[slot], losses) : losses;
     u64 first_ns = sent_ns;
+    u32 held = 0U;
     for (u32 index = 0U; index < m_suspect_count; ++index)
     {
         first_ns = (m_suspect_sent_ns[index] < first_ns) ? m_suspect_sent_ns[index] : first_ns;
+        held += m_suspect_losses[index];
     }
     // A reordering overtakes only what left within the delay it shed, which the round trip they had includes; a path
-    // that stopped carrying large packets loses them for longer than that.
-    if (m_suspect_count < kQuicPmtuBlackHoleDetections || sent_ns - first_ns < rtt_ns)
+    // that stopped carrying large packets loses them for longer than that, and more of them than random loss takes.
+    if (m_suspect_count < kQuicPmtuBlackHoleDetections || sent_ns - first_ns < rtt_ns ||
+        held < kQuicPmtuBlackHoleLosses)
     {
         return false;
     }
