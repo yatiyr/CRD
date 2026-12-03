@@ -30,8 +30,9 @@ WITHOUT ANY DEFERS!" Ran on this PC (WSL2 linux-gcc-release, -debug, linux-clang
   no-room call that returns before the sweep fails the round case.
 - Wire unchanged: the `[.grid]` output is identical to HEAD's but for line numbers and the seed; 1,251 of 1,263 cases
   match HEAD to the assertion, the rest the 4 HEAD-variable cases and 8 Windows skips.
-- crd-net-tests debug 1,265 cases, 1,257 pass, 8 skips; replays of both corpora clean; libFuzzer congestion and
-  stream set 180 s each (558,436 and 359,186 runs), no artifact.
+- crd-net-tests debug 1,265 cases, 1,257 pass, 8 skips; the 19 `crd-check`/`crd-no-` guards pass; replays of both
+  corpora clean; libFuzzer 180 s each, congestion 374,389 runs and stream set 549,823, no artifact; LLVM 22 tidy
+  clean on the three changed sources.
 - Board, interleaved with HEAD's binary (5 rounds): 1 MiB windows, client 1,071 against 1,027 MiB per CPU-second, both
   ends 627 against 621, wall 1,069 against 1,027 MiB/s (server 1,512 against 1,570); fixed 64 KiB, client 787 against
   742, both ends 445 against 428, wall 695 against 672. One run: the client's 4 to 6% and the server's move are within
