@@ -22,15 +22,17 @@ this PC (WSL2 linux-gcc-release, -debug and linux-clang-fuzz); no cloud machine.
 
 ## Measured, not landed
 
-- Board at HEAD (5 rounds, MiB per CPU-second both ends): 64 KiB windows 606 against msquic's 819 (client 1,005
-  against 1,507); 1 MiB 626 against 805. Per GiB at 64 KiB: client 0.79 s user and 0.25 s system against 0.56 and
-  0.14; server 0.50 and 0.19 against 0.50 and 0.12. About 40% of the gap is system time; strace and syscall tracepoints
-  need root here, so syscalls are not counted by type yet.
+- Board at HEAD (3 rounds, MiB per CPU-second both ends): 64 KiB windows 611 against msquic's 823 (client 1,001
+  against 1,518); 1 MiB 626 against 805. The committed build against HEAD's (5 interleaved rounds, 64 KiB): 614
+  against 606, medians 596 both; `crd-net-quic-board-check`, the 19 guard CTests and LLVM 22 tidy pass. Per GiB at
+  64 KiB: client 0.79 s user and 0.25 s system against 0.56 and 0.14; server 0.50 and 0.19 against 0.50 and 0.12.
+  About 40% of the gap is system time; strace and syscall tracepoints need root here, so syscalls are not counted yet.
 - One `pacing()` call for the pacer's rate, burst and release quantum (one division where five ran each packet):
   400 grid rows identical, but client 1,005 against 1,015 MiB per CPU-second. Not landed.
 - ACK rate: Cerid sends 17 to 18 ACK datagrams a MiB, msquic 8 to 9 (it asks for its send batch plus one with
   ACK_FREQUENCY when its send is scheduling-limited, src/core/send.c). A scratch threshold of 64 packets gave 12 a MiB:
-  both ends' CPU +1.7% (612 against 602) and wall rate +16% (1,251 against 1,077 MiB/s). Kept as named Remaining work.
+  both ends' CPU +1.7% (612 against 602) and wall rate +16% (1,251 against 1,077 MiB/s), one 5-round run. Kept as
+  named Remaining work.
 
 ## Next
 
