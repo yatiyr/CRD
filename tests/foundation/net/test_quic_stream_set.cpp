@@ -2132,10 +2132,10 @@ TEST_CASE("QUIC stream set: the call that finds its packet full writes nothing a
     // A's 96 bytes fill a 100-byte packet exactly (the type, its ID and a 2-byte Length), and drain it.
     static_cast<void>(write_pattern(c, a, written_a, 96U, a, false));
     static_cast<void>(write_pattern(c, b, written_b, 3000U, b, false));
-    constexpr usize kFull = 100U;
-    const Packet first = pair.take(0U, kFull);
+    constexpr usize full_size = 100U;
+    const Packet first = pair.take(0U, full_size);
     REQUIRE(first.count == 1U);
-    REQUIRE(first.size == kFull);
+    REQUIRE(first.size == full_size);
     CHECK(carries(first, a));
 
     // With no room nothing is written: the frame and record keep what they held.
@@ -2148,12 +2148,12 @@ TEST_CASE("QUIC stream set: the call that finds its packet full writes nothing a
     CHECK(record.kind == QuicFrameKind::Ping);
 
     // The full packet's last call took A, drained, off the round: written again, it waits behind B, which waited.
-    CHECK(carries(pair.take(0U, kFull), b));
+    CHECK(carries(pair.take(0U, full_size), b));
     static_cast<void>(write_pattern(c, a, written_a, 192U, a, false));
-    const Packet third = pair.take(0U, kFull);
+    const Packet third = pair.take(0U, full_size);
     CHECK(carries(third, b));
     CHECK_FALSE(carries(third, a));
-    CHECK(carries(pair.take(0U, kFull), a));
+    CHECK(carries(pair.take(0U, full_size), a));
 }
 
 TEST_CASE("QUIC stream set: STOP_SENDING gives up a reliable reset's bytes", "[net][4.2a][quic-stream-set]")

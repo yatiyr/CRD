@@ -265,11 +265,11 @@ TEST_CASE("congestion: the pacing rate is the gain times the window per smoothed
 TEST_CASE("congestion: pace() is the pacing rate, burst and release quantum of one RTT, for every controller",
           "[net][net-path][congestion]")
 {
-    constexpr CongestionAlgorithm kAlgorithms[] = {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic,
-                                                   CongestionAlgorithm::Bbr,     CongestionAlgorithm::Prague,
-                                                   CongestionAlgorithm::Scream,  CongestionAlgorithm::Gcc};
-    constexpr u64 kSmoothed[] = {0U, kMs / 4U, kMs, 20U * kMs, 250U * kMs};
-    for (const CongestionAlgorithm algorithm : kAlgorithms)
+    constexpr CongestionAlgorithm algorithms[] = {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic,
+                                                  CongestionAlgorithm::Bbr,     CongestionAlgorithm::Prague,
+                                                  CongestionAlgorithm::Scream,  CongestionAlgorithm::Gcc};
+    constexpr u64 smoothed_rtts[] = {0U, kMs / 4U, kMs, 20U * kMs, 250U * kMs};
+    for (const CongestionAlgorithm algorithm : algorithms)
     {
         INFO("algorithm " << static_cast<int>(algorithm));
         const CongestionPolicy policy = policy_of(algorithm);
@@ -288,7 +288,7 @@ TEST_CASE("congestion: pace() is the pacing rate, burst and release quantum of o
             {
                 trains.round(((step < 32U) ? step + 1U : 32U) * kMss);
             }
-            for (const u64 smoothed : kSmoothed)
+            for (const u64 smoothed : smoothed_rtts)
             {
                 const QuicRtt rtt = rtt_of(smoothed, smoothed);
                 const CongestionPace pace = c->pace(rtt);
