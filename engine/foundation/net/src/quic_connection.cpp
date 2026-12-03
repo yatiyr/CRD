@@ -44,8 +44,7 @@ constexpr usize kMinUsefulPacket = 64U; // a server with less credit than this w
 
 constexpr usize kPullChunk = 512U;
 constexpr usize kKeyedHelloPrefix = 2U; // a keyed connection's parameters follow their two-byte length
-constexpr u64 kSkipMask = 63U;   // one 1-RTT packet number in 64 is skipped (section 21.4)
-constexpr u32 kSkipShift = 1U;   // a packet's draw: bit 0 greases its QUIC bit, the six above it choose a skip
+constexpr u32 kSkipShift = 1U;   // a packet's draw: bit 0 greases its QUIC bit, the bits above it draw a skip distance
 constexpr u32 kAckOnlyRun = 16U; // ACK-only packets in a row before one carries a PING
 constexpr u8 kRefreshPackets = 2U;           // the PINGs, each in a packet of its own, that measure an idle path's RTT
 // The PATH_ACKs move to a shorter path only once its smoothed RTT is this fraction (a right shift) below the current
@@ -492,6 +491,12 @@ void QuicConnection::release_crypto(Level& level, bool discarded) noexcept
         memory::deallocate_array(m_allocator, level.out_store.block);
         level.out_store = {};
     }
+}
+
+u64 quic_skip_distance(u64 window_packets, u64 draw) noexcept
+{
+    const u64 window = min_u64(window_packets, kQuicSkipWindowPackets);
+    return kQuicSkipFloorPackets + window / 2U + draw % (window * 3U / 2U + 1U);
 }
 
 u64 QuicConnection::entropy() noexcept
@@ -3412,11 +3417,24 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
     u64 number = numbers.next;
     bool skip = false;
     const u64 draw = entropy(); // one PRF output a packet, its bits disjoint (kSkipShift)
-    if (space == QuicSpace::Application && !closing && ((draw >> kSkipShift) & kSkipMask) == 0U &&
-        number < kQuicMaxVarint)
+    u64 skip_in = numbers.skip_in; // kept once the packet is sealed
+    if (space == QuicSpace::Application && !closing && number < kQuicMaxVarint)
     {
-        skip = true;
-        ++number;
+        // The packet that ends a distance skips a number and draws the next distance from its path's window, as does
+        // a space's first packet.
+        skip = skip_in == 1U;
+        number += skip ? 1U : 0U;
+        if (skip_in > 1U)
+        {
+            --skip_in;
+        }
+        else
+        {
+            const QuicPathControl* const control = m_controls[slot];
+            const u64 window =
+                (control == nullptr) ? 0U : control->congestion().window() / max_u64(control->datagram_bytes(), 1U);
+            skip_in = quic_skip_distance(window, draw >> kSkipShift);
+        }
     }
     QuicPacketSpec spec;
     spec.type = closing ? packet_type(space) : send_type(space);
@@ -3504,6 +3522,7 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
         return 0U;
     }
     numbers.skipped = skip ? number - 1U : numbers.skipped;
+    numbers.skip_in = skip_in;
     numbers.next = number + 1U;
     if (written.path_challenge)
     {

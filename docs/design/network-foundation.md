@@ -620,9 +620,14 @@ sans-I/O (`receive`, `send` until 0, `next_timer_ns`, `on_timeout`), so NET-SIM 
   client's address is proven (a token at accept, or its first Handshake packet) a server sends at most three times
   every byte it received, and with less than one useful packet of credit it tells recovery it is blocked, which
   disarms its timer until a datagram arrives. The QUIC bit is cleared per packet from entropy toward a peer that sent
-  grease_quic_bit, and one 1-RTT packet number in 64 is skipped, so an ACK naming it closes with PROTOCOL_VIOLATION
-  (section 21.4). Both come from one draw a packet, bit 0 for the QUIC bit and the six above it for the skip, so
-  neither tells of the other (the packet in a skipped number's place clears its bit as often as any other). The
+  grease_quic_bit, and 1-RTT packet numbers are skipped, so an ACK naming one closes with PROTOCOL_VIOLATION
+  (section 21.4). A peer can move the rate once a round, so a skip is checked about once a window, as quiche spaces
+  them: the next skip is 20 packets plus a uniform draw from half to twice the path's window in packets on, the window
+  term at most 1,024 (`quic_skip_distance`), so an inflated window still meets one every 2,068 packets. One in 64 had
+  cost a gap each: an ACK at once from a receiver asked for a reordering threshold (draft-ietf-quic-ack-frequency-14
+  section 6.2), 6.5 thousand of 17 thousand a GiB, and a range in every ACK frame. Both come from one draw a packet,
+  bit 0 for the QUIC bit and the bits above it for the next distance, so neither tells of the other (the packet in a
+  skipped number's place clears its bit as often as any other). The
   entropy is SipHash-2-4 over a counter under a key from the provider, or a configured seed for a deterministic run.
 - **The frame ledger.** CRYPTO ranges, HANDSHAKE_DONE and RETIRE_CONNECTION_ID frames of each sent packet are records
   in a bounded ring that `QuicSentPacket::token` points into; recovery's events settle them (acknowledged, lost:

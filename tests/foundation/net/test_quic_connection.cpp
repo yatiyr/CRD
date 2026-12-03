@@ -3006,6 +3006,30 @@ TEST_CASE("QUIC connection: an acknowledgement of a skipped or unsent packet num
     }
 }
 
+TEST_CASE("QUIC connection: the next skipped packet number is half to twice a window on, past a floor",
+          "[net][4.2a][quic-connection]")
+{
+    // RFC 9000 section 21.4, spaced as quiche spaces it: kQuicSkipFloorPackets, then half to twice the window.
+    CHECK(quic_skip_distance(0U, 0U) == kQuicSkipFloorPackets);
+    CHECK(quic_skip_distance(0U, ~u64{0}) == kQuicSkipFloorPackets);
+    CHECK(quic_skip_distance(1U, 0U) == kQuicSkipFloorPackets);
+    CHECK(quic_skip_distance(1U, 1U) == kQuicSkipFloorPackets + 1U);
+    CHECK(quic_skip_distance(1U, 2U) == kQuicSkipFloorPackets);
+    CHECK(quic_skip_distance(10U, 0U) == kQuicSkipFloorPackets + 5U);
+    CHECK(quic_skip_distance(10U, 15U) == kQuicSkipFloorPackets + 20U);
+    CHECK(quic_skip_distance(10U, 16U) == kQuicSkipFloorPackets + 5U);
+    // The window term stops at kQuicSkipWindowPackets: an inflated window still meets a skip every 2,068 packets.
+    constexpr u64 most = kQuicSkipWindowPackets * 3U / 2U;
+    CHECK(quic_skip_distance(kQuicSkipWindowPackets, 0U) == kQuicSkipFloorPackets + kQuicSkipWindowPackets / 2U);
+    CHECK(quic_skip_distance(kQuicSkipWindowPackets, most) == kQuicSkipFloorPackets + 2U * kQuicSkipWindowPackets);
+    for (const u64 window : {kQuicSkipWindowPackets + 1U, u64{1} << 32U, ~u64{0}})
+    {
+        CHECK(quic_skip_distance(window, 0U) == quic_skip_distance(kQuicSkipWindowPackets, 0U));
+        CHECK(quic_skip_distance(window, most) == quic_skip_distance(kQuicSkipWindowPackets, most));
+        CHECK(quic_skip_distance(window, ~u64{0} >> 1U) == quic_skip_distance(kQuicSkipWindowPackets, ~u64{0} >> 1U));
+    }
+}
+
 TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are drawn independently",
           "[net][4.2a][quic-connection]")
 {
@@ -3018,7 +3042,7 @@ TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are d
     run.handshake();
     QuicFrame ping;
     ping.kind = QuicFrameKind::Ping;
-    constexpr u64 wanted_packets = 3072U; // about 48 skips
+    constexpr u64 wanted_packets = 3072U; // about 90 skips at the initial window's distances
     for (usize round = 0U; round < 3U * wanted_packets && run.raw.largest[2] < wanted_packets; ++round)
     {
         run.send(QuicPacketType::OneRtt, [&](Span<u8> out) { return write_quic_frame(ping, out); });
@@ -3028,6 +3052,13 @@ TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are d
     usize cleared = 0U;
     usize skips = 0U;
     usize skips_cleared = 0U; // the packets in a skipped number's place sent with the QUIC bit 0
+    // The server sends only ACKs, so its window stays the initial one: each skip is the distance drawn there packets
+    // after the last, the number skipped one more on.
+    const u64 window = run.server.congestion().window() / run.server.path_control().datagram_bytes();
+    const u64 nearest = quic_skip_distance(window, 0U) + 1U;
+    const u64 bounded = (window < kQuicSkipWindowPackets) ? window : kQuicSkipWindowPackets;
+    const u64 farthest = quic_skip_distance(window, bounded * 3U / 2U) + 1U;
+    u64 last_skip = kQuicNoPacket;
     for (u64 number = 1U; number < run.raw.largest[2]; ++number)
     {
         packets += run.raw.seen[number] ? 1U : 0U;
@@ -3036,10 +3067,12 @@ TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are d
         {
             ++skips;
             skips_cleared += run.raw.bit_clear[number + 1U] ? 1U : 0U;
+            CHECK((last_skip == kQuicNoPacket || (number - last_skip >= nearest && number - last_skip <= farthest)));
+            last_skip = number;
         }
     }
     INFO(packets << " packets, " << cleared << " cleared; " << skips << " skips, " << skips_cleared << " cleared");
-    CHECK(skips * 100U >= packets);      // about one in 64
+    CHECK((skips + 1U) * farthest >= packets);
     CHECK(cleared * 5U >= packets * 2U); // about half
     CHECK(cleared * 5U <= packets * 3U);
     CHECK(skips_cleared * 5U >= skips);
@@ -3495,7 +3528,10 @@ public:
             }
         }
         CHECK(m_to.datagrams().counters().dropped == 0U);
-        CHECK(m_from.datagrams().counters().sent == kCount);
+        // Each datagram went out, but for those a fall to 1200 bytes left too large: only a black hole drops one.
+        const QuicDatagramCounters& counters = m_from.datagrams().counters();
+        CHECK(counters.sent + counters.oversized == kCount);
+        CHECK((counters.oversized == 0U || m_from.path_mtu().counters().black_holes != 0U));
     }
 
     [[nodiscard]] usize lost() const { return m_lost; }
@@ -7830,9 +7866,15 @@ TEST_CASE("QUIC connection: by the lowest RTT an end's PATH_ACKs for a slower pa
         CHECK(smoothed <= (shortest ? 75U : 105U) * kMs);
         CHECK((pair.server.next_packet_number(QuicSpace::Application, 1U) == server_sent) == shortest);
         // Acknowledged on path ID 0, the PATH_ACKs retire path ID 1's ranges (RFC 9000 section 13.2.4).
+        // What is left spans the last few packets, its gaps single numbers the client skipped (section 21.4).
         const ConstSpan<QuicAckRange> ranges = pair.server.recovery().received(QuicSpace::Application, 1U).ranges();
-        REQUIRE(ranges.size() == 1U);
-        CHECK(ranges[0].smallest + 32U >= ranges[0].largest);
+        REQUIRE_FALSE(ranges.empty());
+        CHECK(ranges[ranges.size() - 1U].smallest + 32U >= ranges[0].largest);
+        for (usize index = 1U; index < ranges.size(); ++index)
+        {
+            CHECK(ranges[index].largest + 2U == ranges[index - 1U].smallest);
+        }
+        CHECK((ranges.size() == 1U || pair.client.skipped(QuicSpace::Application, ranges[0].smallest - 1U, 1U)));
         CHECK(pair.server.counters().ack_path_moves == 0U);
         if (shortest)
         {

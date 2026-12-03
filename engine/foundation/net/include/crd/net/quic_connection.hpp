@@ -234,6 +234,19 @@ inline constexpr u64 kQuicPathRefreshNs = 1000000000U;
 // timer granularity, the shortest wait every host's loop keeps.
 inline constexpr u64 kQuicMinAckDelayUs = kQuicGranularityNs / 1000U;
 
+// Skipped 1-RTT packet numbers against optimistic acknowledgement (RFC 9000 section 21.4). A peer can move the sending
+// rate once a round, so a skip is checked about once a congestion window, as quiche does: the next skip is the packet
+// at kQuicSkipFloorPackets plus a uniform draw from half to twice the window in packets after the last. The window term
+// stops at kQuicSkipWindowPackets, so a window an optimistic peer inflated, or a large path's, still meets a skip every
+// few thousand packets. Each skip is a gap a receiver may acknowledge at once (draft-ietf-quic-ack-frequency-14 section
+// 6.2) and a range the ACK frames carry until one of them is acknowledged: one in 64 cost the loopback board 1 to 5%.
+inline constexpr u64 kQuicSkipFloorPackets = 20U;    // twice RFC 9002 section 7.2's ten initial packets
+inline constexpr u64 kQuicSkipWindowPackets = 1024U; // the window term's bound, in full-sized packets
+
+// The packets from one skip to the next (the next is that many packets on): kQuicSkipFloorPackets + window / 2 + `draw`
+// modulo (window * 3 / 2 + 1), with the window `window_packets` bounded by kQuicSkipWindowPackets.
+[[nodiscard]] u64 quic_skip_distance(u64 window_packets, u64 draw) noexcept;
+
 struct QuicConnectionConfig
 {
     crypto::QuicSide side = crypto::QuicSide::Client;
@@ -822,6 +835,7 @@ private:
     {
         u64 next = 0U;
         u64 skipped = kQuicNoPacket; // the latest number skipped
+        u64 skip_in = 0U;            // 1-RTT packets until the next skip (quic_skip_distance); 0: drawn at the next
         u8 probes = 0U;              // probe packets the space owes
         u8 refresh = 0U;             // PINGs a path slot's space owes to measure its RTT (owe_refreshes())
         u32 ack_only = 0U;           // ACK-only packets sent since the last ack-eliciting one
