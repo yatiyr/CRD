@@ -466,7 +466,7 @@ QuicSendChunk QuicSendBuffer::next(usize max_bytes, u64 fresh_limit) const noexc
         // walks the bits it found clear again.
         const u64 low   = max_u64(m_lost_low, m_acked);
         const u64 start = low + run(ring, m_lost_bits, low, m_sent - low, false);
-        m_lost_low      = start;
+        m_lost_low = start;
         const u64 most  = min_u64(min_u64(max_bytes, m_sent - start), capacity() - ring.at(start));
         chunk.offset    = start;
         chunk.length    = static_cast<usize>(run(ring, m_lost_bits, start, most, true));

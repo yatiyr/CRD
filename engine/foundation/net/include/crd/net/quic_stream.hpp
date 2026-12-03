@@ -185,7 +185,7 @@ private:
     u64             m_acked      = 0U;
     u64             m_acked_marked = 0U; // no acknowledged bit is set at or above it: in-order acks set none
     u64             m_lost_bytes = 0U;
-    mutable u64     m_lost_low   = 0U; // no lost byte lies below it: next() and a resend move it up to what remains
+    mutable u64 m_lost_low = 0U; // no lost byte lies below it: next() and a resend move it up to what remains
     bool            m_finished   = false;
     bool            m_fin_sent   = false;
     bool            m_fin_lost   = false;
