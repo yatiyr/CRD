@@ -136,6 +136,21 @@ struct QuicAckRule
     u64 idle_ns = kNeverNs;
 };
 
+// The most packets a data sender asks its peer to take for one ACK (draft-ietf-quic-ack-frequency-14 section 8.1).
+inline constexpr u64 kQuicAckRequestPackets = 32U;
+
+// What a data sender asks of a peer that sent min_ack_delay (draft-ietf-quic-ack-frequency-14 sections 8.1 and 9,
+// design S79), from its tightest sending path: one ACK for a quarter of the congestion window in full-sized packets
+// (`window_packets`), as a power of two from 2 to kQuicAckRequestPackets (a threshold one below it), so a window that
+// wavers changes nothing; a quarter of the smoothed RTT, at least the peer's `min_ack_delay_us` and at most
+// kQuicDefaultMaxAckDelay; and the loss detection's packet threshold as the reordering threshold.
+[[nodiscard]] QuicAckFrequency quic_ack_request(u64 window_packets, u64 smoothed_rtt_ns, u64 packet_threshold,
+                                                u64 min_ack_delay_us) noexcept;
+
+// Whether `wanted` differs from what was `sent` enough to ask again (section 8.1: only a relevant change): another
+// threshold or reordering threshold, or a delay outside half to twice the one sent.
+[[nodiscard]] bool quic_ack_request_changed(const QuicAckFrequency& sent, const QuicAckFrequency& wanted) noexcept;
+
 // One space's received packet numbers and the ACK they owe.
 class QuicAckTracker
 {

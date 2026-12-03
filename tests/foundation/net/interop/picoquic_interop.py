@@ -71,7 +71,7 @@ WANTS = ('receive', 'both')
 
 class Case:
     def __init__(self, cerid, picoquic, cerid_is_client, version=1, streams=4, size=256 << 10, path=None,
-                 peer_cc='prague', discovery=None, multipath=None, steps=()):
+                 peer_cc='prague', discovery=None, multipath=None, steps=(), ack_frequency=False):
         self.cerid = cerid
         self.picoquic = picoquic
         self.cerid_is_client = cerid_is_client
@@ -83,6 +83,7 @@ class Case:
         self.discovery = discovery  # (Cerid's, picoquic's) address discovery offers; None: neither sends one
         self.multipath = multipath  # (Cerid offers, picoquic offers); None: neither
         self.steps = steps  # the client's steps on path ID 1: 'backup', 'abandon'
+        self.ack_frequency = ack_frequency  # Cerid sends min_ack_delay (draft-ietf-quic-ack-frequency-14)
 
     def command(self, program, role, port):
         common = ['--role', role, '--port', str(port), '--seed', SEED, '--version', str(self.version), '--streams',
@@ -96,7 +97,8 @@ class Case:
                 common += [argument for step in self.steps for argument in (f'--{step}-added', '1')]
         if program == self.cerid:
             return [program] + common + ['--group', 'x25519', '--cipher', 'aes128', '--closer', 'client',
-                                         '--max-streams', '16', '--congestion', 'prague']
+                                         '--max-streams', '16', '--congestion', 'prague'] + \
+                (['--ack-frequency', '1'] if self.ack_frequency else [])
         return [program] + common + ['--cc', self.peer_cc]
 
     def describe(self):
@@ -108,8 +110,10 @@ class Case:
         offers = {(True, True): 'both', (True, False): 'cerid', (False, True): 'picoquic'}
         multipath = '' if self.multipath is None else f' multipath {offers[self.multipath]}'
         multipath += ''.join(f' {step}' for step in self.steps)
+        frequency = ' ack-frequency' if self.ack_frequency else ''
         return ('cerid client' if self.cerid_is_client else 'picoquic client') + \
-            f' v{self.version} {self.streams}x{self.size} picoquic {self.peer_cc} {path}{discovery}{multipath}'
+            f' v{self.version} {self.streams}x{self.size} picoquic {self.peer_cc} {path}{discovery}{multipath}' \
+            f'{frequency}'
 
     def run(self):
         server_program, client_program = self.picoquic, self.cerid
@@ -272,6 +276,10 @@ class Case:
             expect(relay.marked[toward_peer] > 0 and ce > 0, f'no CE reached Cerid\'s ACK frames: {state}')
         expect(relay.tail_drops[toward_peer] <= 0.01 * max(1, relay.entered[toward_peer]),
                f'Prague overflowed the buffer: {state}')
+        if self.ack_frequency and self.cerid_is_client:
+            # picoquic sends min_ack_delay, and once negotiated acknowledges every second packet until asked
+            # (its quicctx.c and frames.c): a Cerid client driving its direction asks it (design S79).
+            expect(int(cerid.get('ack_requests', '0')) > 0, f'Cerid asked picoquic for nothing: {state}')
         alpha, classic = int(cerid.get('alpha', '0')), int(cerid.get('classic', '-1'))
         if self.path.get('classic') is not None:
             # Alone in its direction, Prague may hold the classic queue too shallow and steady for the detector, which
@@ -298,7 +306,9 @@ class Case:
             expect(used[toward_peer] >= busy_floor(relay, used, toward_peer, toward_cerid),
                    f'Prague left the link idle: {state}')
         print(f'  {self.describe()}: alpha {alpha} classic {classic} ce {ce}/{read}/{relay.marked[toward_peer]} '
-              f'reported {reported}/{relay.marked[toward_cerid]} queue {mean} used {used}', flush=True)
+              f'reported {reported}/{relay.marked[toward_cerid]} queue {mean} used {used} '
+              f'acks {cerid.get("acks_received")} taken/{cerid.get("acks_sent")} sent, '
+              f'{cerid.get("ack_requests")} asks', flush=True)
 
 
 def busy_floor(relay, used, toward_peer, toward_cerid):
@@ -311,10 +321,10 @@ def busy_floor(relay, used, toward_peer, toward_cerid):
     return 0.8
 
 
-def cases(cerid, picoquic):
+def cases(cerid, picoquic, ack_frequency):
     for cerid_is_client in (True, False):
         def case(**settings):
-            return Case(cerid, picoquic, cerid_is_client, **settings)
+            return Case(cerid, picoquic, cerid_is_client, ack_frequency=ack_frequency, **settings)
 
         for version in (1, 2):
             yield case(version=version)
@@ -342,8 +352,10 @@ def main():
     parser.add_argument('--cerid', required=True)
     parser.add_argument('--picoquic', required=True)
     parser.add_argument('--only', default='', help='run only the cases whose description contains this text')
+    parser.add_argument('--ack-frequency', action='store_true', help='Cerid sends min_ack_delay in every case')
     arguments = parser.parse_args()
-    all_cases = [case for case in cases(arguments.cerid, arguments.picoquic) if arguments.only in case.describe()]
+    all_cases = [case for case in cases(arguments.cerid, arguments.picoquic, arguments.ack_frequency)
+                 if arguments.only in case.describe()]
     failures = 0
     for index, case in enumerate(all_cases):
         try:

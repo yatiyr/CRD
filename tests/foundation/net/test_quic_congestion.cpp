@@ -39,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <ostream>
+#include <utility>
 
 namespace
 {
@@ -178,13 +179,14 @@ struct Pair
     }
     std::unique_ptr<Net> net;
 
-    // `client_times` and `server_times`: the receive timestamps each end asks for (0: none).
+    // `client_times` and `server_times`: the receive timestamps each end asks for (0: none). `ack_frequency`: which
+    // ends send min_ack_delay (draft-ietf-quic-ack-frequency-14), a bit each, the client's first.
     explicit Pair(const CongestionPolicy& policy, usize seed = 0U, bool ecn = true, u64 client_times = 0U,
-                  u64 server_times = 0U, Storage storage = {}, Windows windows = {})
-        : client(allocator,
-                 with(bulk_config(QuicSide::Client, identity, seed, storage, windows), policy, ecn, client_times)),
-          server(allocator,
-                 with(bulk_config(QuicSide::Server, identity, seed + 1U, storage, windows), policy, ecn, server_times))
+                  u64 server_times = 0U, Storage storage = {}, Windows windows = {}, u32 ack_frequency = 0U)
+        : client(allocator, with(bulk_config(QuicSide::Client, identity, seed, storage, windows), policy, ecn,
+                                 client_times, (ack_frequency & 1U) != 0U)),
+          server(allocator, with(bulk_config(QuicSide::Server, identity, seed + 1U, storage, windows), policy, ecn,
+                                 server_times, (ack_frequency & 2U) != 0U))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -197,11 +199,13 @@ struct Pair
         }
     }
 
-    static QuicConnectionConfig with(QuicConnectionConfig config, const CongestionPolicy& policy, bool ecn, u64 times)
+    static QuicConnectionConfig with(QuicConnectionConfig config, const CongestionPolicy& policy, bool ecn, u64 times,
+                                     bool ack_frequency)
     {
         config.congestion = policy;
         config.ecn = ecn;
         config.parameters.max_receive_timestamps_per_ack = times;
+        config.ack_frequency = ack_frequency;
         return config;
     }
 
@@ -1471,6 +1475,172 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
     CHECK(cubic.marks == 0U); // ECT(0) is classic traffic: the drop-tail queue, unmarked
     CHECK(cubic.goodput >= kRate * 90U / 100U);
     CHECK(cubic.max_queued >= 20U * prague.max_queued);
+}
+
+namespace
+{
+// Watches the client's datagrams once confirmed, numbered from 0 (draft-ietf-quic-ack-frequency-14 section 7, design
+// S79): the probe timeout never assumes a shorter max_ack_delay than the server takes; the first that carried an
+// ACK_FREQUENCY frame is `first_ask`, and the one numbered `drop_at` is lost.
+class AskWatch final : public Filter
+{
+public:
+    AskWatch(const QuicConnection& client, const QuicConnection& server, u64 drop_at)
+        : m_client(client), m_server(server), m_drop_at(drop_at)
+    {
+    }
+
+    void sent(usize from, ConstSpan<u8> /*datagram*/) override
+    {
+        if (from != 0U || !m_client.confirmed())
+        {
+            return;
+        }
+        ++m_number;
+        first_ask = (first_ask == kNone && m_client.counters().ack_requests != 0U) ? m_number - 1U : first_ask;
+        covered = covered && pto_delay(m_client) >= m_server.recovery().ack_rule().max_ack_delay_ns;
+    }
+
+    bool drop(usize from, ConstSpan<u8> /*datagram*/) override
+    {
+        const bool lose = from == 0U && m_client.confirmed() && m_number == m_drop_at + 1U;
+        dropped += lose ? 1U : 0U;
+        return lose;
+    }
+
+    // The max_ack_delay in the client's probe timeout now: its period less the RTT's part, without the backoff.
+    static u64 pto_delay(const QuicConnection& client)
+    {
+        const QuicRecovery& recovery = client.recovery();
+        return (recovery.probe_period_ns(QuicSpace::Application) >> recovery.pto_count()) -
+               recovery.rtt().probe_base_ns();
+    }
+
+    static constexpr u64 kNone = ~u64{0};
+    bool covered = true;
+    u64 dropped = 0U;
+    u64 first_ask = kNone;
+
+private:
+    const QuicConnection& m_client;
+    const QuicConnection& m_server;
+    u64 m_drop_at = kNone;
+    u64 m_number = 0U; // the client's datagrams since confirmation
+};
+
+// One transfer's acknowledgements, with and without asking.
+struct AskRun
+{
+    u64 goodput = 0U; // bytes per second
+    u64 server_acks = 0U;
+    u64 server_datagrams = 0U;
+    u64 asks = 0U;
+    u64 taken = 0U;
+    u64 immediates = 0U;
+    u64 dropped = 0U;
+    u64 first_ask = AskWatch::kNone;
+    bool covered = false;
+    u64 settled_delay_ns = 0U; // the client's probe timeout's max_ack_delay once nothing is in flight
+    QuicAckRule rule;          // the server's
+    CongestionState state;
+};
+
+std::ostream& operator<<(std::ostream& out, const AskRun& run)
+{
+    return out << "goodput " << run.goodput << " server ACKs " << run.server_acks << " of " << run.server_datagrams
+               << " datagrams, asks " << run.asks << " taken " << run.taken << " immediates " << run.immediates
+               << " threshold " << run.rule.threshold << " delay " << run.rule.max_ack_delay_ns << " reordering "
+               << run.rule.reordering << " settled " << run.settled_delay_ns << " reductions " << run.state.reductions;
+}
+} // namespace
+
+TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter window, its probe timeout never assumes "
+          "less delay than its peer takes, a lost ask goes again, and the transfer keeps its rate",
+          "[net][net-path][quic-connection][ack-frequency]")
+{
+    static constexpr u64 kRate = 2500000U;             // 20 Mbit/s
+    static constexpr usize kBdp = kRate / 1000U * 50U; // the Pair's 50 ms round trip: 125 KB
+    const auto run = [](u32 ack_frequency, u64 drop_at)
+    {
+        Pair pair(CongestionPolicy{}, 5U, true, 0U, 0U, {}, {}, ack_frequency);
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = 2U * kBdp;
+        AskWatch watch(pair.client, pair.server, drop_at);
+        pair.net->filter = &watch;
+        pair.confirm();
+        const u64 start_ns = pair.net->now;
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        AskRun out;
+        out.goodput = bulk.read * 1000U * kMs / (pair.net->now - start_ns);
+        REQUIRE(pair.net->run_until([&] { return pair.client.recovery().bytes_in_flight() == 0U; }));
+        out.server_acks = pair.server.counters().acks_sent;
+        out.server_datagrams = pair.server.counters().datagrams_received;
+        out.asks = pair.client.counters().ack_requests;
+        out.taken = pair.server.counters().ack_frequencies;
+        out.immediates = pair.client.counters().immediate_acks;
+        out.dropped = watch.dropped;
+        out.first_ask = watch.first_ask;
+        out.covered = watch.covered;
+        out.settled_delay_ns = AskWatch::pto_delay(pair.client);
+        out.rule = pair.server.recovery().ack_rule();
+        out.state = pair.client.congestion().state();
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        CHECK(pair.server.state() == QuicConnectionState::Established);
+        return out;
+    };
+    // Each run with the extension against one without, the second pair losing the datagram that carried the first ask
+    // in the run with it (the same datagram in both: the runs are the same until then).
+    const AskRun off = run(0U, AskWatch::kNone);
+    const AskRun on = run(3U, AskWatch::kNone);
+    REQUIRE(on.first_ask != AskWatch::kNone);
+    const AskRun off_lost = run(0U, on.first_ask);
+    const AskRun lost = run(3U, on.first_ask);
+    INFO("off: " << off << "\non: " << on << "\noff, lost: " << off_lost << "\nlost: " << lost);
+
+    // Without the extension nothing is asked and the server keeps RFC 9000's rule: an ACK every second packet.
+    for (const AskRun* plain : {&off, &off_lost})
+    {
+        CHECK(plain->asks == 0U);
+        CHECK(plain->immediates == 0U);
+        CHECK(plain->rule.threshold == 1U);
+        CHECK(plain->server_acks * 3U >= plain->server_datagrams);
+    }
+    for (const auto& [asked, plain] : {std::pair{&on, &off}, std::pair{&lost, &off_lost}})
+    {
+        CHECK(asked->covered);
+        CHECK(asked->asks >= 1U);
+        CHECK(asked->immediates >= 1U);
+        // The newest ask is the server's rule, and once it is acknowledged the probe timeout takes its delay alone.
+        CHECK(asked->rule.threshold >= 7U);
+        CHECK(asked->rule.reordering == kQuicPacketThreshold);
+        CHECK(asked->rule.max_ack_delay_ns < kQuicDefaultMaxAckDelay * kMs);
+        CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
+        // A fourth of the ACKs or fewer.
+        CHECK(asked->server_acks * 4U <= plain->server_acks);
+    }
+    // At the rate without the extension. After the early loss CUBIC's window stays below the path's 125 KB, so a
+    // packet holds it until the ACK of its group of eight: a byte's round trip reads 58.8 against 54.6 ms (the mean
+    // peak queue each 10 ms 10.1 against 4.8 kB, with similar windows), and that pair moves 7.4% less (1.35 against
+    // 1.46 MB/s); NET-PATH holds the default off for it.
+    CHECK(on.goodput * 100U >= off.goodput * 98U);
+    CHECK(lost.goodput * 100U >= off_lost.goodput * 90U);
+    CHECK(on.rule.threshold == kQuicAckRequestPackets - 1U);
+    CHECK(on.dropped == 0U);
+    CHECK(on.taken <= on.asks);
+    CHECK(off_lost.dropped == 1U);
+    CHECK(lost.dropped == 1U);
+    CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
+
+    // A side that did not send min_ack_delay is asked nothing; a side with the extension off asks nothing.
+    for (const u32 ends : {1U, 2U})
+    {
+        INFO("ends " << ends);
+        const AskRun one = run(ends, AskWatch::kNone);
+        CHECK(one.asks == 0U);
+        CHECK(one.immediates == 0U);
+        CHECK(one.rule.threshold == 1U);
+    }
 }
 
 TEST_CASE("QUIC SCReAM: a deep drop-tail queue held near the delay target at a full link, where CUBIC fills it",

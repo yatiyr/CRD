@@ -26,6 +26,7 @@ constexpr u8 kRecordPathAbandon = 11U;     // a PATH_ABANDON frame: stream_id is
 constexpr u8 kRecordMaxPathId = 12U;       // a MAX_PATH_ID frame: value is its Maximum Path Identifier
 constexpr u8 kRecordPathStatus = 13U;      // a PATH_STATUS frame: value is its sequence, stream_id its path ID
 constexpr u8 kRecordPathAck = 14U;         // another slot's ACK frame: value is its largest, stream_id its path ID
+constexpr u8 kRecordAckFrequency = 15U;    // an ACK_FREQUENCY frame: value is its sequence, stream_id its delay in us
 constexpr u32 kNoRecord = ~u32{0};
 constexpr u64 kNsPerMs = 1000000U;
 constexpr u64 kCryptoFrameType = 0x06U;
@@ -1491,6 +1492,113 @@ bool QuicConnection::ack_frequency_frame(const QuicFrame& frame, u64 now_ns) noe
     return true;
 }
 
+bool QuicConnection::asks_acks() const noexcept
+{
+    return m_config.ack_frequency && m_peer_known && m_peer.has_min_ack_delay;
+}
+
+QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
+{
+    // One rule covers every path ID (section 4), so the tightest sending path sets it: its window, smoothed RTT and
+    // packet threshold.
+    u64 window_packets = kNeverNs;
+    u64 rtt_ns = kNeverNs;
+    u64 threshold = kQuicMaxPacketThreshold;
+    for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)
+    {
+        if (!m_recovery->path_sending(slot) || stopped(slot))
+        {
+            continue;
+        }
+        const QuicPathControl& path = *m_controls[slot];
+        window_packets = min_u64(window_packets, path.congestion().window() / max_u64(path.datagram_bytes(), 1U));
+        rtt_ns = min_u64(rtt_ns, m_recovery->rtt(slot).smoothed_ns);
+        threshold = min_u64(threshold, m_recovery->packet_threshold(slot));
+    }
+    return quic_ack_request(window_packets, rtt_ns, threshold, m_peer.min_ack_delay);
+}
+
+u64 QuicConnection::peer_ack_delay_ns() const noexcept
+{
+    return (m_ack_ask.next == 0U) ? m_peer.max_ack_delay * kNsPerMs
+                                  : max_u64(m_ack_ask.acked_delay_ns, m_ack_ask.flight_delay_ns);
+}
+
+void QuicConnection::apply_peer_ack_delay(u64 now_ns) noexcept
+{
+    m_recovery->set_peer_parameters(peer_ack_delay_ns(), m_peer.ack_delay_exponent, now_ns);
+}
+
+bool QuicConnection::put_immediate_ack(cont::Span<u8> frames, usize& used, Written& written) noexcept
+{
+    QuicFrame immediate;
+    immediate.kind = QuicFrameKind::ImmediateAck;
+    const usize bytes = written.immediate ? 0U : write_quic_frame(immediate, frames.subspan(used));
+    used += bytes;
+    written.immediate = written.immediate || bytes != 0U;
+    written.eliciting = written.eliciting || bytes != 0U;
+    written.steers = written.steers || bytes != 0U;
+    m_counters.immediate_acks += (bytes != 0U) ? 1U : 0U;
+    return bytes != 0U;
+}
+
+usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 packet, u64 now_ns,
+                                     Written& written) noexcept
+{
+    // Neither frame draws a packet of its own: each rides one that carries data or is a probe.
+    const usize slot = send_slot();
+    const bool probe = m_numbers[number_space(QuicSpace::Application, slot)].probes > 0U;
+    if (!asks_acks() || !(probe || written.eliciting || m_streams.has_frame(stream_route(m_data_open))))
+    {
+        return used;
+    }
+    // Section 8.1: asked again only for a relevant change, at most once a smoothed RTT; at once when the newest went
+    // missing or a migration was confirmed.
+    if (m_ack_ask.next == 0U)
+    {
+        // Nothing asked yet: the peer acknowledges by its own transport parameters and RFC 9000's rule.
+        m_ack_ask.sent = {.threshold = 1U, .max_ack_delay_us = m_peer.max_ack_delay * 1000U, .reordering = 1U};
+        m_ack_ask.acked_delay_ns = m_peer.max_ack_delay * kNsPerMs;
+    }
+    const QuicAckFrequency wanted = wanted_ack_request();
+    const bool due = m_ack_ask.owed || (quic_ack_request_changed(m_ack_ask.sent, wanted) &&
+                                        add_saturating(m_ack_ask.sent_ns, m_recovery->rtt(slot).smoothed_ns) <= now_ns);
+    if (due && m_frame_count < m_sent_limits.frames)
+    {
+        QuicFrame frame;
+        frame.kind = QuicFrameKind::AckFrequency;
+        frame.sequence = m_ack_ask.next;
+        frame.frequency = wanted;
+        const usize bytes = write_quic_frame(frame, frames.subspan(used));
+        if (bytes != 0U)
+        {
+            used += bytes;
+            written.eliciting = true;
+            written.steers = true;
+            QuicStreamRecord asked;
+            asked.value = frame.sequence;
+            asked.stream_id = wanted.max_ack_delay_us;
+            static_cast<void>(record(QuicSpace::Application, packet, kRecordAckFrequency, asked, written));
+            m_ack_ask.sent = wanted;
+            m_ack_ask.sent_ns = now_ns;
+            m_ack_ask.owed = false;
+            ++m_ack_ask.next;
+            ++m_counters.ack_requests;
+            // Section 7: until it is acknowledged, the probe timeout takes the larger of it and what came before.
+            m_ack_ask.flight_delay_ns = max_u64(m_ack_ask.flight_delay_ns, wanted.max_ack_delay_us * 1000U);
+            apply_peer_ack_delay(now_ns);
+        }
+    }
+    // Once asked: a probe's acknowledgement waits no delay (section 7), nor the first after nothing was in flight
+    // (8.1.1) or a move to another path (8.4).
+    if (m_ack_ask.next != 0U && (probe || m_ack_ask.immediate || m_recovery->bytes_in_flight(slot) == 0U) &&
+        put_immediate_ack(frames, used, written))
+    {
+        m_ack_ask.immediate = false;
+    }
+    return used;
+}
+
 bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_ns) noexcept
 {
     if (frame.ack.timestamps)
@@ -1541,6 +1649,7 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
     acknowledged.on_ack_begin();
     const QuicAckOutcome outcome = m_recovery->on_ack(space, frame.ack, now_ns, m_events, slot, via);
     m_peer_times.clear();
+    ++m_counters.acks_received;
     if (outcome.error == QuicRecoveryError::AckOfUnsent)
     {
         fail(QuicTransportError::ProtocolViolation, 0U, now_ns);
@@ -2671,6 +2780,20 @@ void QuicConnection::settle_frame(SentFrame& frame, Settle how) noexcept
             m_new_token_owed = !m_new_token_acked && (m_new_token_owed || how == Settle::Lost);
         }
     }
+    else if (frame.kind == kRecordAckFrequency)
+    {
+        // Section 7: the newest acknowledged frame's delay, and the largest of every newer one's until the newest is
+        // acknowledged; a lost newest is asked again with a new Sequence Number.
+        const u64 sequence = frame.frame.value;
+        if (how == Settle::Acked && sequence >= m_ack_ask.acked_next)
+        {
+            m_ack_ask.acked_next = sequence + 1U;
+            m_ack_ask.acked_delay_ns = frame.frame.stream_id * 1000U;
+            m_ack_ask.flight_delay_ns = (m_ack_ask.acked_next == m_ack_ask.next) ? 0U : m_ack_ask.flight_delay_ns;
+            apply_peer_ack_delay(m_event_ns);
+        }
+        m_ack_ask.owed = m_ack_ask.owed || (how == Settle::Lost && sequence + 1U == m_ack_ask.next);
+    }
     else if (frame.kind == kRecordMaxPathId)
     {
         // Sent again when lost unless a larger limit went since (RFC 10069 section 4.6).
@@ -3084,7 +3207,17 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         {
             put_ack();
         }
+        if (!early)
+        {
+            used = write_ack_asks(frames, used, packet, now_ns, written);
+        }
         used = write_streams(frames, used, packet, now_ns, written);
+        // Section 8.1.1: the last data queued is acknowledged without the delay asked for, when it leaves room.
+        if (!early && written.data && m_ack_ask.next != 0U && asks_acks() &&
+            !m_streams.has_frame(stream_route(m_data_open)) && !datagram_ready(now_ns, datagram_paths(false)))
+        {
+            static_cast<void>(put_immediate_ack(frames, used, written));
+        }
     }
     put_answer(true);
     if (space == QuicSpace::Application && (m_ping_owed || m_probe_fill))
@@ -3316,9 +3449,13 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
     usize used = 0U;
     if (carry == Carry::Probe)
     {
+        // Once this side asked for its acknowledgements, an IMMEDIATE_ACK in place of the PING (section 8.3).
         QuicFrame ping;
         ping.kind = QuicFrameKind::Ping;
-        used = write_quic_frame(ping, writer.frames());
+        if (m_ack_ask.next == 0U || !asks_acks() || !put_immediate_ack(writer.frames(), used, written))
+        {
+            used = write_quic_frame(ping, writer.frames());
+        }
         written.eliciting = true;
     }
     else if (carry == Carry::Path)
@@ -4440,6 +4577,7 @@ void QuicConnection::move_to(usize slot, usize index, u64 now_ns) noexcept
     }
     m_cids.set_current(m_protection.path_id(slot), paths.peer_sequence(index));
     ++m_counters.migrations;
+    m_ack_ask.immediate = m_ack_ask.next != 0U; // section 8.4
     m_tuples[slot]->peer_followed = false;
     follow_congestion(slot, now_ns);
     m_recovery->set_amplification_blocked(!handshake_validated() && amplification_credit() < kMinUsefulPacket,
@@ -4567,6 +4705,7 @@ void QuicConnection::on_validated(usize slot, usize index, u64 now_ns) noexcept
         }
         follow_congestion(slot, now_ns);
         leave_fallback(slot, now_ns);
+        m_ack_ask.owed = m_ack_ask.owed || m_ack_ask.next != 0U; // section 8.4: the reset controller's request
     }
     address_paths(slot, now_ns); // a path whose check ended may now give its ID to one that waits
 }
@@ -4712,7 +4851,7 @@ u64 QuicConnection::validation_timeout_ns() const noexcept
     // Three times the larger of the leading path's probe period and a new path's, from the initial RTT (8.2.4):
     // smoothed plus four variances is three initial RTTs, then the peer's max_ack_delay.
     const u64 fresh = add_saturating(m_config.initial_rtt_ns > kNeverNs / 3U ? kNeverNs : 3U * m_config.initial_rtt_ns,
-                                     m_peer.max_ack_delay * kNsPerMs);
+                                     peer_ack_delay_ns());
     const u64 period = max_u64(m_recovery->probe_period_ns(QuicSpace::Application, lead_slot()), fresh);
     return (period > kNeverNs / 3U) ? kNeverNs : 3U * period;
 }

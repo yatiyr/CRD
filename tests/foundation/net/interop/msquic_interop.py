@@ -14,7 +14,8 @@ jitter that reorders datagrams, each way, so each end's loss recovery and reasse
 
 Acknowledgement frequency (draft-ietf-quic-ack-frequency-14): Cerid sends min_ack_delay, and an msquic client sending
 bulk on the loopback asks it, in an ACK_FREQUENCY frame, to acknowledge once per send batch; Cerid's server reports
-taking it.
+taking it. msquic sends min_ack_delay too, so a Cerid client sending bulk asks msquic in turn (design S79) and reports
+the frames it sent.
 """
 import argparse
 import subprocess
@@ -113,6 +114,9 @@ class Case:
         if not self.cerid_is_client and self.path is None and self.size >= 65536:
             expect(int(cerid.get('ack_frequencies', '0')) > 0 and int(cerid.get('ack_threshold', '0')) > 1,
                    f'msquic asked Cerid for no acknowledgement frequency: {detail}')
+        if self.cerid_is_client and self.size >= 65536:
+            expect(int(cerid.get('ack_requests', '0')) > 0, f'Cerid asked msquic for no acknowledgement frequency: '
+                                                            f'{detail}')
         if not self.cerid_is_client:
             expect(client.get('pin') == '1', f'msquic read another certificate key: {detail}')
 

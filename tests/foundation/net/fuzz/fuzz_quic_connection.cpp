@@ -18,7 +18,8 @@
 // (draft-ietf-quic-receive-ts-03), so the pair reports them and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read,
 // and offers and asks for address reports (draft-ietf-quic-address-discovery-01), so a raw peer's OBSERVED_ADDRESS
 // frames are taken; in modes 1 to 3 it also sends min_ack_delay (draft-ietf-quic-ack-frequency-14), so a raw peer's
-// ACK_FREQUENCY and IMMEDIATE_ACK frames are followed. With bit 7 mode 0 runs over paths (S75): each
+// ACK_FREQUENCY and IMMEDIATE_ACK frames are followed, and so does each end of a script opening with 0xEE, so each asks
+// the other (design S79). With bit 7 mode 0 runs over paths (S75): each
 // client datagram reaches the server from the client's address when it left, a server datagram reaches the client
 // only when sent to its address now, a script byte 0xFC moves the client to the next of four addresses (a NAT
 // rebinding, an address change, an IPv6 address, back) and 0xFB delivers a copy of the first client datagram in
@@ -330,7 +331,7 @@ bool& extensions()
 }
 
 // Whether its server sends min_ack_delay (draft-ietf-quic-ack-frequency-14): byte 0's bit 6 in the raw-frame modes,
-// so the scripted pairs keep the handshake bytes the adopted findings pin.
+// and in a script opening with 0xEE, so the other scripted pairs keep the handshake bytes the adopted findings pin.
 bool& ack_frequency()
 {
     static bool on = false;
@@ -2204,12 +2205,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const QuicVersion version = ((data[0] & 4U) != 0U) ? QuicVersion::V2 : QuicVersion::V1;
     const bool keyed = (data[0] & 32U) != 0U;
     extensions() = (data[0] & 64U) != 0U;
-    ack_frequency() = extensions() && (data[0] & 3U) != 0U;
+    const bool asking = extensions() && (data[0] & 3U) == 0U && size > 1U && data[1] == 0xEEU;
+    ack_frequency() = extensions() && ((data[0] & 3U) != 0U || asking);
     over_paths() = (data[0] & 128U) != 0U;
     const bool four = over_paths() && (data[0] & 3U) == 0U && size > 1U && data[1] == 0xF3U;
     server_ids() = four ? 4U : 2U;
     defaulted_limits() = (data[0] & 3U) == 0U && size > 1U && data[1] == 0xF1U;
-    const usize skip = four ? 2U : 1U;
+    const usize skip = (four || asking) ? 2U : 1U;
     const ConstSpan<u8> rest(data + skip, size - skip);
     switch (data[0] & 3U)
     {
@@ -2296,6 +2298,10 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
                             0x01U, 0x01U, 0x01U, 0x1FU, 0x09U, 0x40U, 0xAFU, 0x00U, 0x01U, 0x80U, 0x00U,
                             0x9CU, 0x40U, 0x01U, 0x07U, 0x40U, 0xAFU, 0x02U, 0x01U, 0x43U, 0xE7U, 0x01U};
     sink.add("frames-ack-frequency", frequency, sizeof(frequency));
+    // Both ends asking each other (design S79) on a script that loses, duplicates and reorders.
+    const u8 asking[] = {0x40U, 0xEEU, 0x00U, 0x00U, 0x00U, 0x07U, 0x02U, 0x00U, 0x03U, 0x07U, 0x00U,
+                         0x02U, 0x07U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U};
+    sink.add("script-ack-frequency", asking, sizeof(asking));
     // Path statuses with multipath: one refused before the handshake, then the client's backup for path ID 1 lost,
     // the server's under the Turns choice, a path ID above both limits and a choice that is none, then path ID 0's.
     const u8 statuses[] = {0x40U, 0xF4U, 0x06U, 0x00U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x00U,

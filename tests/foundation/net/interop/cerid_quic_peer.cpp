@@ -560,14 +560,18 @@ void report(EchoPeer& peer, QuicHandle handle, const QuicConnection& connection)
                 g_add_path != nullptr ? g_add_path : "none", static_cast<unsigned long long>(g_added_path_id));
     std::printf("pinned=%d\npin_kept=%d\n", echo->pinned() ? 1 : 0, echo->pin_kept() ? 1 : 0);
     // draft-ietf-quic-ack-frequency-14: the peer's ACK_FREQUENCY frames taken, the rule they left, and the ACK frames
-    // this side sent.
+    // this side sent and took, and the ACK_FREQUENCY and IMMEDIATE_ACK frames it sent.
     const QuicAckRule& rule = connection.recovery().ack_rule();
-    std::printf("ack_frequencies=%llu\nack_threshold=%llu\nack_delay_us=%llu\nack_reordering=%llu\nacks_sent=%llu\n",
+    std::printf("ack_frequencies=%llu\nack_threshold=%llu\nack_delay_us=%llu\nack_reordering=%llu\nacks_sent=%llu\n"
+                "acks_received=%llu\nack_requests=%llu\nimmediate_acks=%llu\n",
                 static_cast<unsigned long long>(connection.counters().ack_frequencies),
                 static_cast<unsigned long long>(rule.threshold),
                 static_cast<unsigned long long>(rule.max_ack_delay_ns / 1000U),
                 static_cast<unsigned long long>(rule.reordering),
-                static_cast<unsigned long long>(connection.counters().acks_sent));
+                static_cast<unsigned long long>(connection.counters().acks_sent),
+                static_cast<unsigned long long>(connection.counters().acks_received),
+                static_cast<unsigned long long>(connection.counters().ack_requests),
+                static_cast<unsigned long long>(connection.counters().immediate_acks));
     std::printf("backup=%s\nabandon=%s\npeer_backup=%llu\nabandon_answered=%llu\npaths_abandoned=%llu\n"
                 "paths_closed=%llu\n",
                 g_backup != nullptr ? g_backup : "none", g_abandon != nullptr ? g_abandon : "none",

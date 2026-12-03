@@ -4,7 +4,7 @@
 //
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
-//                       [--sent-packets N] [--tune 0|1]
+//                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -28,6 +28,8 @@
 //                stream as it comes and needs no switch)
 //   sent-packets each connection's sent-packet storage (QuicConnectionConfig::sent_packets, its frame ledger eight
 //                records a packet): 0, the default, keeps the engine's for the controller (quic_sent_limits())
+//   ack-frequency  1: each end sends min_ack_delay, so each asks the other for its acknowledgement frequency
+//                (QuicConnectionConfig::ack_frequency, draft-ietf-quic-ack-frequency-14); 0, the default, neither
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -104,6 +106,7 @@ struct Options
     u64 gap_ns = 0U;
     u64 sent_packets = 0U; // 0: QuicConnectionConfig's
     bool tune = true;
+    bool ack_frequency = false;
 };
 
 // One live connection's place in the work, by its slot.
@@ -405,6 +408,7 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
         config.sent_packets = static_cast<u32>(options.sent_packets);
         config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
     }
+    config.ack_frequency = options.ack_frequency;
     return config;
 }
 
@@ -590,7 +594,7 @@ int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
-               "[--sent-packets N]\n",
+               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1]\n",
                stderr);
     return 2;
 }
@@ -647,6 +651,10 @@ bool parse(int argc, char** argv, Options& options)
         else if (std::strcmp(name, "--offload") == 0)
         {
             options.offload = number != 0U;
+        }
+        else if (std::strcmp(name, "--ack-frequency") == 0)
+        {
+            options.ack_frequency = number != 0U;
         }
         else if (std::strcmp(name, "--tune") == 0)
         {

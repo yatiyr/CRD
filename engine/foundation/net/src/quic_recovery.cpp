@@ -86,6 +86,30 @@ void settle_acked(QuicSentEntry& slot) noexcept
 }
 } // namespace
 
+// ---- Asking for acknowledgements (draft-ietf-quic-ack-frequency-14 sections 8 and 9) ----
+
+QuicAckFrequency quic_ack_request(u64 window_packets, u64 smoothed_rtt_ns, u64 packet_threshold,
+                                  u64 min_ack_delay_us) noexcept
+{
+    u64 packets = 2U;
+    while (packets < kQuicAckRequestPackets && packets * 2U <= window_packets / 4U)
+    {
+        packets *= 2U;
+    }
+    const u64 delay_us = smoothed_rtt_ns / 4U / kNanosPerMicro;
+    return QuicAckFrequency{
+        .threshold = packets - 1U,
+        .max_ack_delay_us = max_u64(min_u64(delay_us, kQuicDefaultMaxAckDelay * 1000U), max_u64(min_ack_delay_us, 1U)),
+        .reordering = packet_threshold,
+    };
+}
+
+bool quic_ack_request_changed(const QuicAckFrequency& sent, const QuicAckFrequency& wanted) noexcept
+{
+    return sent.threshold != wanted.threshold || sent.reordering != wanted.reordering ||
+           wanted.max_ack_delay_us * 2U < sent.max_ack_delay_us || wanted.max_ack_delay_us > sent.max_ack_delay_us * 2U;
+}
+
 // ---- QuicReceiveTimestampLog ----
 
 void QuicReceiveTimestampLog::configure(u64 per_ack, u64 exponent) noexcept

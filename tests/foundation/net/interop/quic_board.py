@@ -42,9 +42,10 @@ size: the host turn it measured and the train cap it learned. `--netem` shapes t
 (rate, delay, loss) in a network namespace of the board's own, a real kernel path of that rate and round trip.
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default). `--baseline` adds another build's crd-quic-board as
-its own offload arm, for a before and after on one host; `--workload` runs one workload alone. The arms run
-interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must report every
-connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
+its own offload arm, for a before and after on one host; `--ack-frequency` adds an offload arm whose ends ask each
+other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--workload` runs one workload alone.
+The arms run interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must
+report every connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
 also reports its group (msquic's handshake information leaves the group out; its OpenSSL list puts secp256r1 first).
 """
 WORKLOADS = ('handshakes', 'bytes', 'memory', 'bursts')
@@ -69,7 +70,8 @@ NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the 
 
 
 class Arm:
-    def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False):
+    def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
+                 ack_frequency=False):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -77,6 +79,7 @@ class Arm:
         self.trims = trims      # built from this tree: its idle connection gives back what it grew
         self.sent_packets = sent_packets  # crd-net's sent-packet storage, 0 for the engine's
         self.fixed = fixed      # crd-net's stream window and send buffer stay at --window
+        self.ack_frequency = ack_frequency  # crd-net's ends ask each other (draft-ietf-quic-ack-frequency-14)
 
     def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0):
         command = [self.program, '--role', role, '--port', str(port), '--seed', SEED, '--connections',
@@ -92,6 +95,8 @@ class Arm:
             command += ['--sent-packets', str(self.sent_packets)]
         if self.fixed:
             command += ['--tune', '0']
+        if self.ack_frequency:
+            command += ['--ack-frequency', '1']
         return command
 
 
@@ -385,6 +390,8 @@ def main():
                         help="a stream's first receive window (and crd-net's send buffer)")
     parser.add_argument('--sent-packets', type=int, default=0,
                         help="crd-net's sent-packet storage on its arms (0: the engine's)")
+    parser.add_argument('--ack-frequency', action='store_true',
+                        help="an arm whose crd-net ends ask each other for their acknowledgement frequency")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning")
     parser.add_argument('--netem', help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay 10ms': the "
@@ -408,6 +415,9 @@ def main():
             Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent, fixed=fixed)]
     if arguments.baseline:
         arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent, fixed=fixed))
+    if arguments.ack_frequency:
+        arms.insert(1, Arm('crd-net, asking', arguments.cerid, offload=True, trims=True, sent_packets=sent,
+                           fixed=fixed, ack_frequency=True))
     if arguments.msquic:
         arms.append(Arm('msquic', arguments.msquic, group=False))
     sizes = {workload: getattr(arguments, workload) for workload in WORKLOADS
