@@ -42,8 +42,9 @@ constexpr u64 kSecond = 1000U * kMs;
 // Datagrams alone every 30 ms with no pause: a silence a probe timeout (125 ms) after the first that nothing
 // acknowledged asks for a canary, and suspicions follow its acknowledgement (369 ms; none in 2 s without the silence).
 // A 1400-byte stream write every 30 ms instead: where the server's own probe timeout fires after the fall (71 ms, on
-// two of the four entropy seeds), the client's reply to its probes finds the fall (174 ms); elsewhere the silence's
-// canary does (234 ms; none in 2 s without the silence).
+// two of the four entropy seeds), the acknowledgement it draws restarts the silence's clock and the client's reply to
+// its probes finds the fall (174 ms, no silence); elsewhere the silence's canary does (234 ms; none in 2 s without
+// the silence).
 constexpr u64 kFallFoundNs = 110U * kMs;
 // A fall toward one end of a two-way transfer: that end's acknowledgements are lost with its data, so its first
 // suspicion waits for the acknowledgement of the first small packet it sent after the fall (a flight's tail: 57 or
@@ -55,6 +56,7 @@ constexpr u64 kIdleFallFoundNs = 250U * kMs;
 constexpr u64 kCanaryFallFoundNs = 240U * kMs;
 constexpr u64 kSilenceFallFoundNs = 380U * kMs;
 constexpr u64 kStreamSilenceFallFoundNs = 240U * kMs;
+constexpr u64 kServerProbeFallFoundNs = 180U * kMs;
 
 // Runs the search against a path that carries `carries` bytes: each probe is acknowledged or lost by its size.
 // Returns the probes sent.
@@ -1195,7 +1197,8 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
     // The path falls to 1300 bytes under a datagram every 30 ms and nothing else: nothing is acknowledged, and each
     // datagram arms the probe timeout again before it fires, so no loss is ever declared. The silence past a probe
     // timeout asks for a canary instead, and no probe timeout fires. A 1400-byte stream write every 30 ms is found
-    // sooner, by the silence or by the server's own probe timeout, whichever comes first (kStreamSilenceFallFoundNs).
+    // sooner, by the server's own probe timeout where one fires, else by the silence (kServerProbeFallFoundNs).
+    usize probed_streams = 0U;
     for (usize seed = 0U; seed < 4U; ++seed)
     {
         for (const bool stream : {false, true})
@@ -1226,6 +1229,7 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             const u64 fell = pair.net->now;
             usize held_most = 0U;
             u32 probe_timeouts = 0U;
+            bool server_probed = false;
             for (u64 at = fell; pair.client.path_mtu().counters().black_holes == 0U && at - fell < 2U * kSecond;
                  at += kMs)
             {
@@ -1239,13 +1243,19 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
                 held_most = (queued > held_most) ? queued : held_most;
                 const u32 count = pair.client.recovery().pto_count();
                 probe_timeouts = (count > probe_timeouts) ? count : probe_timeouts;
+                server_probed = server_probed || pair.server.recovery().pto_count() != 0U;
             }
             INFO("found " << (pair.net->now - fell) / kMs << " ms after the fall");
             CHECK(pair.client.path_mtu().counters().black_holes == 1U);
-            CHECK(pair.net->now - fell <= (stream ? kStreamSilenceFallFoundNs : kSilenceFallFoundNs));
-            const u64 silences = pair.client.path_mtu().counters().silences;
-            CHECK(silences <= 1U); // stream writes: none where the server's probe timeout finds the fall first
-            CHECK((stream || silences == 1U));
+            INFO("the server " << (server_probed ? "probed" : "did not probe"));
+            u64 bound = kSilenceFallFoundNs;
+            if (stream)
+            {
+                bound = server_probed ? kServerProbeFallFoundNs : kStreamSilenceFallFoundNs;
+            }
+            CHECK(pair.net->now - fell <= bound);
+            probed_streams += (stream && server_probed) ? 1U : 0U;
+            CHECK(pair.client.path_mtu().counters().silences == (server_probed ? 0U : 1U));
             CHECK(probe_timeouts == 0U);
             CHECK(held_most <= 1U);
             CHECK(pair.client.path_mtu().size() == kQuicPmtuFloor);
@@ -1253,6 +1263,9 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             CHECK(pair.client.state() == QuicConnectionState::Established);
         }
     }
+    // The seeds take both ways to the fall (the server probes on two of the four).
+    CHECK(probed_streams > 0U);
+    CHECK(probed_streams < 4U);
 }
 
 TEST_CASE("QUIC PMTU: large packets that arrive while their acknowledgements come late are no black hole",
