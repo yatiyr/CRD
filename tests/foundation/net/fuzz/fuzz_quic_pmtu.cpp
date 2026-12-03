@@ -328,6 +328,28 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     put(canary, 0x04U, 0x08U);
     put(canary, 0x2DU, 0x00U); // a detection on a 5 ms round trip: the black hole
     sink.add("canary", canary, at);
+    // Silences: large packets alone past a 1 ms probe timeout, canaries held until one of the floor leaves; a second
+    // silence ended by an acknowledgement; then large packets within a 25 ms timeout, which start none.
+    u8 silence[2U * 16U];
+    at = 0U;
+    put(silence, 0xA7U, 0x08U); // start: base 1200, ceiling 1496, discovery
+    put(silence, 0x10U, 0x00U);
+    put(silence, 0x09U, 0x00U); // the ceiling
+    put(silence, 0x20U, 0x08U); // a 1496-byte packet, the first unheard
+    put(silence, 0x07U, 0x02U); // 2 ms on
+    for (u8 i = 0U; i < 3U; ++i)
+    {
+        put(silence, 0x20U, 0x08U); // the silence, then the canary asked for
+    }
+    put(silence, 0x20U, 0x01U); // the canary, 1200 bytes
+    put(silence, 0x20U, 0x08U);
+    put(silence, 0x07U, 0x02U);
+    put(silence, 0x20U, 0x08U); // a second silence
+    put(silence, 0x03U, 0x08U); // a 1496-byte packet acknowledged: it ends
+    put(silence, 0x38U, 0x08U); // probe timeout 25 ms
+    put(silence, 0x07U, 0x02U);
+    put(silence, 0x38U, 0x08U); // 2 ms on: no silence
+    sink.add("silence", silence, at);
     // No discovery: nothing probes, nothing finds a black hole.
     u8 off[2U * 6U];
     at = 0U;
