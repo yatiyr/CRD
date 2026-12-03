@@ -3,6 +3,8 @@
 // on Linux a router's Packet Too Big reports (#pmtu) and the host refusing trains through private network namespaces
 // ([.netns], router_namespace_fixture.hpp).
 
+#include "fine_wait_fixture.hpp"
+
 #include <crd/net/udp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -521,8 +523,9 @@ TEST_CASE("a UDP socket waits until a datagram arrives or its time passes", "[ne
 TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer time", "[net][udp]")
 {
     // Linux waits in ppoll() and Windows on the thread's high-resolution timer; a wait rounded up to whole
-    // milliseconds, or one ended on Windows' timer tick, takes a millisecond at least. The shortest of 16 waits each
-    // holds on a busy host.
+    // milliseconds, or one ended on Windows' timer tick, takes a millisecond at least. The shortest of 64 waits each
+    // ends within the host timer's own shortest of 64 interleaved waits and the wait's work, and within a millisecond
+    // unless the host's timer took one (busy host).
     constexpr u64 fine_ns = 300'000U;
     // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
     constexpr auto clock_floor = std::chrono::microseconds(250);
@@ -532,21 +535,29 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     const crd::net::SocketSet set(ConstSpan<crd::net::DatagramSocket*>(both, 2U));
     auto one = std::chrono::steady_clock::duration::max();
     auto two = one;
-    for (usize round = 0U; round < 16U; ++round)
+    crd::net::testing::HostTimer timer;
+    auto host = one;
+    for (usize round = 0U; round < 64U; ++round)
     {
+        // The host's timer waits beside the two waits, before them in even rounds and after them in odd ones.
+        const bool host_first = (round & 1U) == 0U;
+        const auto host_before = host_first ? timer.wait(fine_ns) : host;
         const auto start = std::chrono::steady_clock::now();
         CHECK_FALSE(a.wait_readable(fine_ns));
         const auto middle = std::chrono::steady_clock::now();
         CHECK_FALSE(set.wait_readable(fine_ns));
         const auto end = std::chrono::steady_clock::now();
+        const auto host_span = host_first ? host_before : timer.wait(fine_ns);
+        host = (host_span < host) ? host_span : host;
         one = (middle - start < one) ? middle - start : one;
         two = (end - middle < two) ? end - middle : two;
     }
     CHECK(one >= clock_floor);
     CHECK(two >= clock_floor);
 #if CRD_OS_LINUX || CRD_OS_WINDOWS
-    CHECK(one < std::chrono::milliseconds(1));
-    CHECK(two < std::chrono::milliseconds(1));
+    INFO("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns");
+    CHECK(one < crd::net::testing::fine_wait_bound(host, fine_ns));
+    CHECK(two < crd::net::testing::fine_wait_bound(host, fine_ns));
 #endif
 }
 

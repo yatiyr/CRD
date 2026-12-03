@@ -1,6 +1,7 @@
 // crd-net -- the host's TCP behind StreamPoller, on the loopback (4.2a; docs/design/network-foundation.md#stream-host),
 // and the deadline heap every host's turn asks.
 
+#include "fine_wait_fixture.hpp"
 #include "ingress_fixture.hpp"
 
 #include <crd/containers/array.hpp>
@@ -17,11 +18,6 @@
 
 #if CRD_OS_WINDOWS
 #include <crd/core/environment.hpp>
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 #endif
 
 namespace
@@ -169,24 +165,35 @@ TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux a
 {
     // epoll_wait() and WSAPoll() wait whole milliseconds (WSAPoll to the timer tick, ending some waits early): Linux
     // waits for the set's own descriptor in ppoll(), Windows for the set's event on the thread's high-resolution timer.
-    // No wait ends early, and the fourth shortest of 16 ends within a millisecond on a busy host.
+    // No wait ends early, and the 16th shortest of 64 ends within the host timer's own 16th shortest of 64 interleaved
+    // waits and the wait's work, and within a millisecond unless the host's timer took one (busy host).
     constexpr u64 fine_ns = 300'000U;
     // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
     constexpr auto clock_floor = std::chrono::microseconds(250);
     Listening net;
     TcpPoller poller(net.allocator, kSlots, &net.listener);
     REQUIRE(poller.ready());
-    std::chrono::steady_clock::duration spans[16] = {};
-    for (auto& span : spans)
+    crd::net::testing::HostTimer timer;
+    constexpr usize rounds = 64U;
+    constexpr usize quarter = rounds / 4U - 1U; // the 16th shortest's place
+    crd::net::testing::FineSpan spans[rounds] = {};
+    crd::net::testing::FineSpan host[rounds] = {};
+    for (usize round = 0U; round < rounds; ++round)
     {
+        // The host's timer waits beside the poller's wait, before it in even rounds and after it in odd ones.
+        const bool host_first = (round & 1U) == 0U;
+        host[round] = host_first ? timer.wait(fine_ns) : crd::net::testing::FineSpan::zero();
         StreamReady reports[kReports];
         const auto start = std::chrono::steady_clock::now();
         CHECK(poller.wait(Span<StreamReady>(reports, kReports), fine_ns) == 0U);
-        span = std::chrono::steady_clock::now() - start;
-        CHECK(span >= clock_floor);
+        spans[round] = std::chrono::steady_clock::now() - start;
+        CHECK(spans[round] >= clock_floor);
+        host[round] = host_first ? host[round] : timer.wait(fine_ns);
     }
-    std::nth_element(spans, spans + 3, spans + 16);
-    CHECK(spans[3] < std::chrono::milliseconds(1));
+    std::nth_element(spans, spans + quarter, spans + rounds);
+    std::nth_element(host, host + quarter, host + rounds);
+    INFO("the host timer's 16th shortest " << std::chrono::nanoseconds(host[quarter]).count() << " ns");
+    CHECK(spans[quarter] < crd::net::testing::fine_wait_bound(host[quarter], fine_ns));
 }
 #endif
 
