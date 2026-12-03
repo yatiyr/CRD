@@ -502,6 +502,30 @@ TEST_CASE("QUIC PMTU: sparse large packets lost one a detection pass for a black
     }
 }
 
+TEST_CASE("QUIC PMTU: a late acknowledgement clears the detection a full suspicion joined to the newest",
+          "[net][net-path][quic-pmtu]")
+{
+    constexpr u64 rtt = 41U * kMs;
+    QuicPathMtu pmtu = started(1200U, 1472U);
+    search(pmtu, 1472U);
+    pmtu.on_acked(at(0U), 1472U);
+    for (u64 index = 1U; index <= 4U; ++index)
+    {
+        CHECK_FALSE(detect_at(pmtu, at(30U * index), 1U, rtt, at(30U * index + 80U), 1472U));
+    }
+    // The packet the third detection lost arrives after all: it and the fourth, joined to it, leave no count behind,
+    // and six more losses are a black hole's evidence again.
+    pmtu.on_acked(at(90U), 1472U);
+    for (u64 index = 5U; index < 5U + kQuicPmtuBlackHoleLosses - 1U; ++index)
+    {
+        CHECK_FALSE(detect_at(pmtu, at(30U * index), 1U, rtt, at(30U * index + 80U), 1472U));
+    }
+    CHECK(pmtu.size() == 1472U);
+    const u64 last = 30U * (5U + kQuicPmtuBlackHoleLosses - 1U);
+    CHECK(detect_at(pmtu, at(last), 1U, rtt, at(last + 80U), 1472U));
+    CHECK(pmtu.counters().black_holes == 1U);
+}
+
 TEST_CASE("QUIC PMTU: a held suspicion asks for a datagram of the floor after each three larger ones",
           "[net][net-path][quic-pmtu]")
 {

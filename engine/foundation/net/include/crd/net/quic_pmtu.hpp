@@ -22,7 +22,8 @@
 //              packets left at least a round trip apart and number kQuicPmtuBlackHoleLosses or more, fall back to 1200
 //              bytes and search again below the size that failed. Random loss takes large packets one at a time
 //              where large ones are sparse (a datagram here and there): three in a row are a black hole's evidence
-//              once in a thousand at 10% loss, six once in a million, while a fall loses whole flights at once.
+//              once in a thousand at 10% loss, six once in a million, while a fall under bulk data loses whole
+//              flights at once.
 //              Congestion loses large packets too, but its acknowledgements of later ones as large clear
 //              the suspicion; a smaller one (a path fallen to 1300 bytes still carries 1250) proves nothing about
 //              them. A reordering lets a small packet overtake large ones (a delay spike's end, a LEO handover's),

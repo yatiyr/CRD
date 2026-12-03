@@ -255,11 +255,13 @@ bool QuicPathMtu::end_detection(u64 now_ns, u64 rtt_ns) noexcept
     {
         return false;
     }
-    // Held full, the newest replaces the newest and adds its losses to them: the oldest kept begin the span.
+    // Held full, the newest joins the newest: the oldest kept begin the span, and the joined pair is cleared as its
+    // older losses are, so a late acknowledgement of those (a spurious loss) leaves none of its count behind.
     const bool full = m_suspect_count == kQuicPmtuBlackHoleDetections;
     const u32 slot = full ? m_suspect_count - 1U : m_suspect_count++;
-    m_suspect_sent_ns[slot] = sent_ns;
-    m_suspect_bytes[slot] = bytes;
+    const bool join = full && m_suspect_sent_ns[slot] < sent_ns;
+    m_suspect_sent_ns[slot] = join ? m_suspect_sent_ns[slot] : sent_ns;
+    m_suspect_bytes[slot] = (full && m_suspect_bytes[slot] < bytes) ? m_suspect_bytes[slot] : bytes;
     m_suspect_losses[slot] = full ? add16(m_suspect_losses[slot], losses) : losses;
     u64 first_ns = sent_ns;
     u32 held = 0U;
