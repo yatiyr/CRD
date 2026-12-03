@@ -44,7 +44,9 @@ constexpr usize kMinUsefulPacket = 64U; // a server with less credit than this w
 
 constexpr usize kPullChunk = 512U;
 constexpr usize kKeyedHelloPrefix = 2U; // a keyed connection's parameters follow their two-byte length
-constexpr u32 kSkipShift = 1U;   // a packet's draw: bit 0 greases its QUIC bit, the bits above it draw a skip distance
+// A packet's skip distance takes its draw's bits above bit 0, as it always has: a seeded run skips the same numbers.
+constexpr u32 kSkipShift = 1U;
+constexpr u64 kGreaseInputs = u64{1} << 63U; // the grease stream's PRF inputs, apart from every counter value
 constexpr u32 kAckOnlyRun = 16U; // ACK-only packets in a row before one carries a PING
 constexpr u8 kRefreshPackets = 2U;           // the PINGs, each in a packet of its own, that measure an idle path's RTT
 // The PATH_ACKs move to a shorter path only once its smoothed RTT is this fraction (a right shift) below the current
@@ -501,15 +503,30 @@ u64 quic_skip_distance(u64 window_packets, u64 draw) noexcept
 
 u64 QuicConnection::entropy() noexcept
 {
-    u8 counter[8];
-    for (usize index = 0U; index < sizeof(counter); ++index)
+    return entropy_at(m_entropy_counter++);
+}
+
+u64 QuicConnection::entropy_at(u64 input) const noexcept
+{
+    u8 bytes[8];
+    for (usize index = 0U; index < sizeof(bytes); ++index)
     {
-        counter[index] = static_cast<u8>(m_entropy_counter >> (8U * index));
+        bytes[index] = static_cast<u8>(input >> (8U * index));
     }
-    ++m_entropy_counter;
     u64 out = 0U;
-    static_cast<void>(m_entropy.hash(cont::ConstSpan<u8>(counter, sizeof(counter)), out)); // the key is ready
+    static_cast<void>(m_entropy.hash(cont::ConstSpan<u8>(bytes, sizeof(bytes)), out)); // the key is ready
     return out;
+}
+
+u64 QuicConnection::grease_draw() noexcept
+{
+    const u64 bit = m_grease_draws % 64U;
+    if (bit == 0U)
+    {
+        m_grease_bits = entropy_at(kGreaseInputs | (m_grease_draws / 64U));
+    }
+    ++m_grease_draws;
+    return (m_grease_bits >> bit) & 1U;
 }
 
 bool QuicConnection::connect(cont::ConstSpan<u8> local_cid, cont::ConstSpan<u8> initial_dcid, u64 now_ns) noexcept
@@ -3418,7 +3435,7 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
     Numbering& numbers = m_numbers[number_space(space, slot)];
     u64 number = numbers.next;
     bool skip = false;
-    const u64 draw = entropy(); // one PRF output a packet, its bits disjoint (kSkipShift)
+    const u64 draw_input = m_entropy_counter++; // the packet's own PRF input, hashed only for a skip distance
     u64 skip_in = numbers.skip_in; // kept once the packet is sealed
     if (space == QuicSpace::Application && !closing && number < kQuicMaxVarint)
     {
@@ -3435,7 +3452,7 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
             const QuicPathControl* const control = m_controls[slot];
             const u64 window =
                 (control == nullptr) ? 0U : control->congestion().window() / max_u64(control->datagram_bytes(), 1U);
-            skip_in = quic_skip_distance(window, draw >> kSkipShift);
+            skip_in = quic_skip_distance(window, entropy_at(draw_input) >> kSkipShift);
         }
     }
     QuicPacketSpec spec;
@@ -3459,7 +3476,7 @@ usize QuicConnection::write_packet(QuicSpace space, cont::Span<u8> room, usize d
     const u64 largest = m_recovery->largest_acked(space, slot);
     spec.acknowledged = largest != kQuicNoPacket;
     spec.largest_acked = spec.acknowledged ? largest : 0U;
-    spec.clear_quic_bit = quic_grease_bit_clear(m_peer_greases, draw);
+    spec.clear_quic_bit = m_peer_greases && quic_grease_bit_clear(true, grease_draw());
     QuicPacketWriter writer;
     if (!writer.begin(spec, room))
     {

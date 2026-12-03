@@ -885,6 +885,11 @@ private:
     // Whether a long header's version is one this connection reads now (RFC 9369 section 4.1).
     [[nodiscard]] bool version_routed(const QuicHeader& header) const noexcept;
     [[nodiscard]] u64 entropy() noexcept;
+    // The connection's PRF at one input: entropy() takes the next counter value, a packet keeps its own.
+    [[nodiscard]] u64 entropy_at(u64 input) const noexcept;
+    // The next bit for a packet's QUIC bit (RFC 9287 section 3.1), in bit 0, from a stream of PRF outputs of its own
+    // (inputs with the top bit set), each spent a bit a packet.
+    [[nodiscard]] u64 grease_draw() noexcept;
 
     // Receiving.
     // Whether the packet opened.
@@ -1347,6 +1352,8 @@ private:
     QuicPacketProtection m_protection;
     crypto::PrfKey m_entropy;
     u64 m_entropy_counter = 0U;
+    u64 m_grease_bits = 0U;  // the grease stream's current output
+    u64 m_grease_draws = 0U; // the bits taken from that stream
     u32 m_versions[kQuicMaxAvailableVersions] = {};
     usize m_version_count = 0U;
     u8* m_token = nullptr; // a client's Initial token (its configuration's, then a Retry's) until Initial is gone

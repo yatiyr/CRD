@@ -3059,8 +3059,13 @@ TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are d
     const u64 bounded = (window < kQuicSkipWindowPackets) ? window : kQuicSkipWindowPackets;
     const u64 farthest = quic_skip_distance(window, bounded * 3U / 2U) + 1U;
     u64 last_skip = kQuicNoPacket;
+    bool bits[4096] = {}; // the QUIC bits cleared, in the order the packets left
     for (u64 number = 1U; number < run.raw.largest[2]; ++number)
     {
+        if (run.raw.seen[number])
+        {
+            bits[packets] = run.raw.bit_clear[number];
+        }
         packets += run.raw.seen[number] ? 1U : 0U;
         cleared += run.raw.bit_clear[number] ? 1U : 0U;
         if (!run.raw.seen[number] && run.raw.seen[number - 1U] && run.raw.seen[number + 1U]) // the raw run loses none
@@ -3077,6 +3082,16 @@ TEST_CASE("QUIC connection: a skipped packet number and a greased QUIC bit are d
     CHECK(cleared * 5U <= packets * 3U);
     CHECK(skips_cleared * 5U >= skips);
     CHECK(skips_cleared * 5U <= skips * 4U);
+    // Each bit is a fresh one: a packet's matches the one 64 packets back (a grease output's width) about half the
+    // time, where a reused output would match every time.
+    usize same = 0U;
+    for (usize at = 64U; at < packets; ++at)
+    {
+        same += (bits[at] == bits[at - 64U]) ? 1U : 0U;
+    }
+    INFO(same << " of " << packets - 64U << " bits repeat the one 64 packets back");
+    CHECK(same * 5U >= (packets - 64U) * 2U);
+    CHECK(same * 5U <= (packets - 64U) * 3U);
 }
 
 namespace
