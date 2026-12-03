@@ -16,14 +16,15 @@ Ran on this PC (WSL2 linux-gcc-release, -debug, -public-checks); no cloud machin
 - One binary with a temporary switch (not committed): an environment variable passed a constant instead of
   `probe_period_ns`, so the A/B had no layout floor. The two arms were interleaved within each round, 5 rounds, and
   the second run swapped the arms' order.
-- MiB per CPU-second, both ends (with the period against without):
+- MiB per CPU-second, both ends (with the period against without), mean and median of the 5 rounds:
 
-| window | run 1 | run 2 |
-|---|---|---|
-| 1 MiB, tuned | 653 against 664 (-1.7%) | 646 against 648 (-0.3%) |
-| fixed 64 KiB | 432 against 431 (+0.2%) | 422 against 420 (+0.5%) |
+| window | run 1 mean | run 1 median | run 2 mean | run 2 median |
+|---|---|---|---|---|
+| 1 MiB, tuned | 653 against 664 (-1.7%) | 643 against 648 | 646 against 648 (-0.3%) | 613 against 641 (-4.4%) |
+| fixed 64 KiB | 432 against 431 (+0.2%) | 415 against 416 | 422 against 420 (+0.5%) | 408 against 418 |
 
-  Both runs are within the 2% rule at both windows, so the period stays computed per packet.
+  Both runs' means are within the 2% rule at both windows, so the period stays computed per packet. Run 2's 1 MiB
+  median is 4.4% lower; run 1's is 0.8% lower, so the rule's two runs do not repeat it.
 
 ## Landed: the silence seed
 
