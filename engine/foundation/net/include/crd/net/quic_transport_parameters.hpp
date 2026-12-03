@@ -4,7 +4,8 @@
 // docs/design/network-foundation.md#quic-transport-parameters). Sources: RFC 9000 sections 7.3, 7.4 and 18, RFC 9221
 // section 3 (max_datagram_frame_size), RFC 9287 section 3 (grease_quic_bit), RFC 9368 sections 2 to 4 and 8
 // (version_information), draft-ietf-quic-receive-ts-03 section 6 (receive timestamps),
-// draft-ietf-quic-address-discovery-01 section 3 (address_discovery) and RFC 10069 section 2.1 (initial_max_path_id).
+// draft-ietf-quic-address-discovery-01 section 3 (address_discovery), RFC 10069 section 2.1 (initial_max_path_id) and
+// draft-ietf-quic-ack-frequency-14 section 3 (min_ack_delay).
 // The bytes travel in the TLS handshake's
 // quic_transport_parameters extension (crypto::QuicHandshake), authenticated; their encoding and every check is here.
 //
@@ -61,6 +62,13 @@ inline constexpr u64   kQuicMaxAckDelayLimit          = u64{1} << 14U;    // max
 inline constexpr u64   kQuicDefaultActiveIdLimit      = 2U;
 inline constexpr usize kQuicMaxAvailableVersions      = 16U; // version_information's list this module keeps
 inline constexpr usize kQuicMaxGreaseParameterBytes   = 8U;
+
+// Whether `min_ack_delay_us` is at most `max_ack_delay_ms` (draft-ietf-quic-ack-frequency-14 section 3: the units
+// differ, microseconds against milliseconds).
+[[nodiscard]] constexpr bool quic_min_ack_delay_valid(u64 min_ack_delay_us, u64 max_ack_delay_ms) noexcept
+{
+    return max_ack_delay_ms < kQuicMaxAckDelayLimit && min_ack_delay_us <= max_ack_delay_ms * 1000U;
+}
 
 // What an end offers of draft-ietf-quic-address-discovery-01 (section 3): Off sends no address_discovery parameter;
 // the others send theirs, Provide 0 (it reports the addresses it sees, wanting none), Receive 1 (it wants reports,
@@ -157,6 +165,11 @@ struct QuicTransportParameters
     // when it offers multipath. Never remembered for a later connection's 0-RTT (section 2.1).
     bool has_initial_max_path_id = false;
     u64 initial_max_path_id = 0U;
+    // draft-ietf-quic-ack-frequency-14 section 3: the shortest delay, in microseconds, the sender takes in an
+    // ACK_FREQUENCY frame, present exactly when it follows ACK_FREQUENCY and IMMEDIATE_ACK frames; at most
+    // max_ack_delay (quic_min_ack_delay_valid). Never remembered for a later connection.
+    bool has_min_ack_delay = false;
+    u64 min_ack_delay = 0U;
     bool                   has_version_information                = false; // RFC 9368
     QuicVersionInformation version_information;
 };

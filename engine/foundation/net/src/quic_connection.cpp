@@ -649,6 +649,9 @@ void QuicConnection::fill_local_parameters() noexcept
         }
     }
     m_config.parameters.grease_quic_bit = m_config.grease_quic_bit;
+    m_config.parameters.has_min_ack_delay = m_config.ack_frequency;
+    m_config.parameters.min_ack_delay =
+        m_config.ack_frequency ? min_u64(kQuicMinAckDelayUs, m_config.parameters.max_ack_delay * 1000U) : 0U;
     m_config.parameters.has_version_information = true;
     m_config.parameters.version_information.chosen = static_cast<u32>(m_config.version);
     m_config.parameters.version_information.available_count = m_version_count;
@@ -1303,6 +1306,7 @@ bool QuicConnection::receive_packet(const QuicHeader& header, cont::Span<u8> pac
     bool eliciting = false;
     bool beyond_ping = false; // an ack-eliciting frame other than PING
     bool probing = true; // only PATH_CHALLENGE, PATH_RESPONSE, NEW_CONNECTION_ID and PADDING (section 9.1)
+    bool immediate = false; // an IMMEDIATE_ACK frame
     while (!in.done())
     {
         QuicFrame read;
@@ -1320,6 +1324,7 @@ bool QuicConnection::receive_packet(const QuicHeader& header, cont::Span<u8> pac
         eliciting = eliciting || quic_frame_ack_eliciting(read.kind);
         beyond_ping = beyond_ping || (read.kind != QuicFrameKind::Ping && quic_frame_ack_eliciting(read.kind));
         probing = probing && quic_frame_probing(read.kind);
+        immediate = immediate || read.kind == QuicFrameKind::ImmediateAck;
         if (!on_frame(read, space, now_ns))
         {
             return true;
@@ -1332,8 +1337,11 @@ bool QuicConnection::receive_packet(const QuicHeader& header, cont::Span<u8> pac
     decided(now_ns);
     if (!m_space_gone[quic_space_index(space)])
     {
-        static_cast<void>(
-            m_recovery->on_received(space, opened.number, eliciting, ecn, now_ns, m_receive_slot, beyond_ping));
+        if (m_recovery->on_received(space, opened.number, eliciting, ecn, now_ns, m_receive_slot, beyond_ping) &&
+            immediate)
+        {
+            m_recovery->expedite_ack(space, now_ns, m_receive_slot);
+        }
         m_received_eliciting_ns = eliciting ? now_ns : m_received_eliciting_ns;
         const bool wanted = space == QuicSpace::Application && beyond_ping && m_receive_slot < kQuicMaxPaths;
         m_beyond_ping |= wanted ? static_cast<u8>(1U << m_receive_slot) : u8{0};
@@ -1444,6 +1452,41 @@ bool QuicConnection::on_frame(const QuicFrame& frame, QuicSpace space, u64 now_n
         case QuicFrameKind::PathsBlocked:
         case QuicFrameKind::PathCidsBlocked:
             return multipath_frame(frame, space, now_ns);
+        case QuicFrameKind::AckFrequency:
+        case QuicFrameKind::ImmediateAck:
+            return ack_frequency_frame(frame, now_ns);
+    }
+    return true;
+}
+
+bool QuicConnection::ack_frequency_frame(const QuicFrame& frame, u64 now_ns) noexcept
+{
+    // Only a side that sent min_ack_delay knows these frames (section 3; RFC 9000 section 12.4 reads an unnegotiated
+    // extension's frame as of no known type). An IMMEDIATE_ACK's packet is acknowledged once it is recorded.
+    const QuicTransportParameters& local = m_config.parameters;
+    if (!local.has_min_ack_delay)
+    {
+        fail(QuicTransportError::FrameEncodingError, 0U, now_ns);
+        return false;
+    }
+    if (frame.kind == QuicFrameKind::ImmediateAck)
+    {
+        return true;
+    }
+    // Section 4: a Requested Max Ack Delay below this side's min_ack_delay, or one max_ack_delay may not take (2^14 ms
+    // or more), is PROTOCOL_VIOLATION, also in a frame that is otherwise ignored; a Sequence Number not above the
+    // largest processed changes nothing (a late or repeated frame).
+    const u64 delay_us = frame.frequency.max_ack_delay_us;
+    if (delay_us < local.min_ack_delay || delay_us >= kQuicMaxAckDelayLimit * 1000U)
+    {
+        fail(QuicTransportError::ProtocolViolation, 0U, now_ns);
+        return false;
+    }
+    if (frame.sequence >= m_ack_frequency_next)
+    {
+        m_ack_frequency_next = frame.sequence + 1U;
+        ++m_counters.ack_frequencies;
+        m_recovery->set_ack_rule(frame.frequency.threshold, delay_us * (kNsPerMs / 1000U), frame.frequency.reordering);
     }
     return true;
 }

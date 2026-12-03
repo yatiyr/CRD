@@ -58,7 +58,8 @@ enum class QuicTransportError : u64
 
 // The kinds of frame this module reads and writes; a kind covers every wire type of its family (the eight STREAM
 // types, both ACK and both ACK_RECEIVE_TIMESTAMPS, MAX_STREAMS, STREAMS_BLOCKED, CONNECTION_CLOSE, DATAGRAM,
-// OBSERVED_ADDRESS, PATH_ACK and PATH_STATUS types). The kinds from PathAck on are RFC 10069's.
+// OBSERVED_ADDRESS, PATH_ACK and PATH_STATUS types). The kinds from PathAck to PathCidsBlocked are RFC 10069's, the two
+// after them draft-ietf-quic-ack-frequency-14's.
 enum class QuicFrameKind : u8
 {
     Padding,
@@ -92,6 +93,8 @@ enum class QuicFrameKind : u8
     MaxPathId,
     PathsBlocked,
     PathCidsBlocked,
+    AckFrequency,
+    ImmediateAck,
 };
 
 inline constexpr u64   kQuicMaxStreams         = u64{1} << 60U; // MAX_STREAMS and STREAMS_BLOCKED (section 19.11)
@@ -115,13 +118,18 @@ inline constexpr u8    kQuicStreamBitOffset    = 0x04U;
 [[nodiscard]] bool quic_frame_probing(QuicFrameKind kind) noexcept;
 // Whether `kind` is one of RFC 10069's frames, which only a connection that negotiated multipath reads.
 [[nodiscard]] bool quic_frame_multipath(QuicFrameKind kind) noexcept;
+// Whether `kind` is ACK_FREQUENCY or IMMEDIATE_ACK, which only a connection that sent min_ack_delay reads
+// (draft-ietf-quic-ack-frequency-14 section 3). Both are ack-eliciting, congestion controlled and not probing.
+[[nodiscard]] bool quic_frame_ack_frequency(QuicFrameKind kind) noexcept;
 
 // Whether `kind` (with `application_close` for CONNECTION_CLOSE's type 0x1d) may arrive in a packet of `packet` from
 // a server (`from_server`) or a client (section 12.4 table 3 and sections 19.7 and 19.20: only a server sends
 // NEW_TOKEN and HANDSHAKE_DONE; RFC 9221: DATAGRAM, and the address discovery draft: OBSERVED_ADDRESS, in 0-RTT and
-// 1-RTT; RFC 10069 section 4: its frames in 1-RTT packets alone). Initial and Handshake packets carry PADDING, PING,
+// 1-RTT; RFC 10069 section 4: its frames in 1-RTT packets alone; draft-ietf-quic-ack-frequency-14 section 3: its two
+// in 1-RTT packets alone, as no 0-RTT packet may carry them). Initial and Handshake packets carry PADDING, PING,
 // ACK, CRYPTO and the transport CONNECTION_CLOSE; 0-RTT packets carry neither ACK, CRYPTO, NEW_TOKEN, PATH_RESPONSE,
-// HANDSHAKE_DONE nor a multipath frame (and only clients send them); 1-RTT packets carry every frame. Version
+// HANDSHAKE_DONE, a multipath frame nor ACK_FREQUENCY or IMMEDIATE_ACK (and only clients send them); 1-RTT packets
+// carry every frame. Version
 // Negotiation, Retry and other versions carry none.
 [[nodiscard]] bool quic_frame_allowed(QuicFrameKind kind, bool application_close, QuicPacketType packet,
                                       bool from_server) noexcept;
@@ -166,6 +174,17 @@ struct QuicAck
     cont::ConstSpan<u8> timestamp_ranges;
 };
 
+// An ACK_FREQUENCY frame's requests (draft-ietf-quic-ack-frequency-14 section 4), its Sequence Number in
+// QuicFrame::sequence: the ack-eliciting packets its receiver takes without acknowledging (one more makes an ACK owed),
+// the max_ack_delay it asks for in microseconds (below 2^14 ms, kQuicMaxAckDelayLimit, else the frame is malformed for
+// the connection: PROTOCOL_VIOLATION) and the reordering that makes an acknowledgement immediate (0: none, 1: any).
+struct QuicAckFrequency
+{
+    u64 threshold = 0U;
+    u64 max_ack_delay_us = 0U;
+    u64 reordering = 0U;
+};
+
 // One frame. Which fields a kind uses:
 //   Padding            data: the run of zero bytes (read: consecutive PADDING bytes are one frame)
 //   Ack                ack (read only: write_quic_ack writes ACK frames)
@@ -199,6 +218,9 @@ struct QuicAck
 //   MaxPathId          value (the Maximum Path Identifier, at most kQuicMaxPathId)
 //   PathsBlocked       value (the Maximum Path Identifier, at most kQuicMaxPathId)
 //   PathCidsBlocked    path_id, sequence (the Next Sequence Number)
+// and draft-ietf-quic-ack-frequency-14's:
+//   AckFrequency       sequence, frequency
+//   ImmediateAck       nothing
 // `to_end` is a STREAM or DATAGRAM frame without its Length field, whose data runs to the end of the packet: what
 // read_quic_frame reports, and what a writer chooses for a packet's last frame.
 struct QuicFrame
@@ -215,6 +237,7 @@ struct QuicFrame
     cont::ConstSpan<u8> data;
     cont::ConstSpan<u8> reset_token;
     QuicAck             ack;
+    QuicAckFrequency    frequency;
     bool                fin           = false;
     bool                to_end        = false;
     bool                bidirectional = false;

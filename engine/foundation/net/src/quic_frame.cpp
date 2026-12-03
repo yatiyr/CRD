@@ -50,6 +50,8 @@ constexpr u64 kTypePathRetireConnectionId = iana::kQuicFramePathRetireConnection
 constexpr u64 kTypeMaxPathId = iana::kQuicFrameMaxPathId;
 constexpr u64 kTypePathsBlocked = iana::kQuicFramePathsBlocked;
 constexpr u64 kTypePathCidsBlocked = iana::kQuicFramePathCidsBlocked;
+constexpr u64 kTypeAckFrequency = iana::kQuicFrameAckFrequency; // draft-ietf-quic-ack-frequency-14 sections 4 and 5
+constexpr u64 kTypeImmediateAck = iana::kQuicFrameImmediateAck;
 
 static_assert(static_cast<u64>(QuicTransportError::ApplicationAbandonPath) == iana::kQuicErrorApplicationAbandonPath &&
               static_cast<u64>(QuicTransportError::PathResourceLimitReached) ==
@@ -397,6 +399,16 @@ QuicTransportError read_body(cont::WireReader& in, u64 type, QuicFrame& frame) n
     case kTypeHandshakeDone:
         frame.kind = QuicFrameKind::HandshakeDone;
         return QuicTransportError::NoError;
+    case kTypeAckFrequency:
+        frame.kind = QuicFrameKind::AckFrequency;
+        return (take_quic_varint(in, frame.sequence) && take_quic_varint(in, frame.frequency.threshold) &&
+                take_quic_varint(in, frame.frequency.max_ack_delay_us) &&
+                take_quic_varint(in, frame.frequency.reordering))
+                   ? QuicTransportError::NoError
+                   : QuicTransportError::FrameEncodingError;
+    case kTypeImmediateAck:
+        frame.kind = QuicFrameKind::ImmediateAck;
+        return QuicTransportError::NoError;
     case kTypeDatagram:
         frame.kind = QuicFrameKind::Datagram;
         frame.to_end = true;
@@ -491,6 +503,10 @@ u64 wire_type(const QuicFrame& frame) noexcept
         return kTypePathsBlocked;
     case QuicFrameKind::PathCidsBlocked:
         return kTypePathCidsBlocked;
+    case QuicFrameKind::AckFrequency:
+        return kTypeAckFrequency;
+    case QuicFrameKind::ImmediateAck:
+        return kTypeImmediateAck;
     }
     return kTypePadding;
 }
@@ -508,7 +524,11 @@ bool add_body(const QuicFrame& frame, usize& total) noexcept
                       // frames write_quic_path_ack's
     case QuicFrameKind::Ping:
     case QuicFrameKind::HandshakeDone:
+    case QuicFrameKind::ImmediateAck:
         return true;
+    case QuicFrameKind::AckFrequency:
+        return add_varint(total, frame.sequence) && add_varint(total, frame.frequency.threshold) &&
+               add_varint(total, frame.frequency.max_ack_delay_us) && add_varint(total, frame.frequency.reordering);
     case QuicFrameKind::ResetStream:
         return add_varint(total, frame.stream_id) && add_varint(total, frame.error_code) &&
                add_varint(total, frame.value);
@@ -585,6 +605,13 @@ void write_body(const QuicFrame& frame, cont::WireWriter& out) noexcept
     case QuicFrameKind::PathAck:
     case QuicFrameKind::Ping:
     case QuicFrameKind::HandshakeDone:
+    case QuicFrameKind::ImmediateAck:
+        break;
+    case QuicFrameKind::AckFrequency:
+        put_quic_varint(out, frame.sequence);
+        put_quic_varint(out, frame.frequency.threshold);
+        put_quic_varint(out, frame.frequency.max_ack_delay_us);
+        put_quic_varint(out, frame.frequency.reordering);
         break;
     case QuicFrameKind::ResetStream:
         put_quic_varint(out, frame.stream_id);
@@ -891,7 +918,12 @@ bool quic_frame_probing(QuicFrameKind kind) noexcept
 
 bool quic_frame_multipath(QuicFrameKind kind) noexcept
 {
-    return kind >= QuicFrameKind::PathAck;
+    return kind >= QuicFrameKind::PathAck && kind <= QuicFrameKind::PathCidsBlocked;
+}
+
+bool quic_frame_ack_frequency(QuicFrameKind kind) noexcept
+{
+    return kind == QuicFrameKind::AckFrequency || kind == QuicFrameKind::ImmediateAck;
 }
 
 bool quic_frame_allowed(QuicFrameKind kind, bool application_close, QuicPacketType packet, bool from_server) noexcept
@@ -905,7 +937,8 @@ bool quic_frame_allowed(QuicFrameKind kind, bool application_close, QuicPacketTy
     case QuicPacketType::ZeroRtt:
         return !from_server && kind != QuicFrameKind::Ack && kind != QuicFrameKind::Crypto &&
                kind != QuicFrameKind::NewToken && kind != QuicFrameKind::PathResponse &&
-               kind != QuicFrameKind::HandshakeDone && !quic_frame_multipath(kind);
+               kind != QuicFrameKind::HandshakeDone && !quic_frame_multipath(kind) &&
+               !quic_frame_ack_frequency(kind);
     case QuicPacketType::OneRtt:
         return from_server || (kind != QuicFrameKind::NewToken && kind != QuicFrameKind::HandshakeDone);
     case QuicPacketType::Retry:

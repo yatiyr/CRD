@@ -56,7 +56,10 @@ bool same_frame(const QuicFrame& a, const QuicFrame& b)
            a.error_code == b.error_code && a.frame_type == b.frame_type && a.sequence == b.sequence &&
            a.retire_prior_to == b.retire_prior_to && same(a.data, b.data) && same(a.reset_token, b.reset_token) &&
            a.fin == b.fin && a.to_end == b.to_end && a.bidirectional == b.bidirectional &&
-           a.application == b.application && a.path_id == b.path_id && a.backup == b.backup;
+           a.application == b.application && a.path_id == b.path_id && a.backup == b.backup &&
+           a.frequency.threshold == b.frequency.threshold &&
+           a.frequency.max_ack_delay_us == b.frequency.max_ack_delay_us &&
+           a.frequency.reordering == b.frequency.reordering;
 }
 
 // Walks `ack`'s timestamps into `stamps`; whether every one lies in `ranges`.
@@ -164,6 +167,13 @@ void check_frames(ConstSpan<u8> payload, u8 control)
         if (quic_frame_multipath(frame.kind))
         {
             CRD_FUZZ_REQUIRE(frame.path_id <= kQuicMaxPathId && frame.value <= kQuicMaxPathId);
+            CRD_FUZZ_REQUIRE(quic_frame_allowed(frame.kind, false, packet, from_server) ==
+                             (packet == QuicPacketType::OneRtt));
+        }
+        // draft-ietf-quic-ack-frequency-14: ACK_FREQUENCY and IMMEDIATE_ACK in 1-RTT packets alone, both eliciting.
+        if (quic_frame_ack_frequency(frame.kind))
+        {
+            CRD_FUZZ_REQUIRE(!quic_frame_multipath(frame.kind) && quic_frame_ack_eliciting(frame.kind));
             CRD_FUZZ_REQUIRE(quic_frame_allowed(frame.kind, false, packet, from_server) ==
                              (packet == QuicPacketType::OneRtt));
         }
@@ -455,6 +465,15 @@ usize frames_payload(u8* out, usize capacity)
     frame.kind = QuicFrameKind::PathCidsBlocked;
     frame.path_id = 1U;
     frame.sequence = 2U;
+    put(frame);
+    // draft-ietf-quic-ack-frequency-14's two frames.
+    frame = QuicFrame{};
+    frame.kind = QuicFrameKind::AckFrequency;
+    frame.sequence = 300U;
+    frame.frequency = {.threshold = 10U, .max_ack_delay_us = 25000U, .reordering = 3U};
+    put(frame);
+    frame = QuicFrame{};
+    frame.kind = QuicFrameKind::ImmediateAck;
     put(frame);
     frame = QuicFrame{};
     frame.kind = QuicFrameKind::Datagram;

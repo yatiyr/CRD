@@ -7,6 +7,7 @@
 //                      [--connections 2 [--early 1] [--reject-early 1]] [--only-version 1] [--progress-at N]
 //                      [--receive-bytes N] [--congestion newreno|cubic|bbr|prague] [--migrate-at N]
 //                      [--preferred 1] [--follow-preferred 0] [--disable-migration 1] [--multipath N]
+//                      [--ack-frequency 1]
 //                      [--add-path-at N [--pin-added 1 [--abandon-added 1]] [--backup-added 1]]
 //                      [--http3 1 ...] [--webtransport legacy|h3 ...] [--transport h3 --alpn NAME ...]
 //
@@ -38,6 +39,8 @@
 //   follow-preferred  0: a client stays on the server's handshake address (follow_preferred_address off)
 //   disable-migration  a server sends disable_active_migration (section 18.2)
 //   multipath    this end offers RFC 10069 with initial_max_path_id N (1 to 3: kQuicMaxPaths - 1)
+//   ack-frequency  1: this end sends min_ack_delay and acknowledges as the peer's ACK_FREQUENCY frames ask
+//                (draft-ietf-quic-ack-frequency-14; off by default, as QuicConnectionConfig's)
 //   add-path-at  a client opens a further path from a second socket of its own once it has read this many stream
 //                bytes (RFC 10069 section 3.1), asking again while the connection answers NotConfirmed or
 //                NoConnectionId
@@ -156,6 +159,7 @@ struct Options : QmuxOptions
     bool follow_preferred = true;
     bool disable_migration = false;
     u64 multipath = 0U; // initial_max_path_id, 0 for none
+    bool ack_frequency = false;
     u64 add_path_at = 0U;
     bool backup_added = false;
     bool abandon_added = false;
@@ -555,6 +559,15 @@ void report(EchoPeer& peer, QuicHandle handle, const QuicConnection& connection)
                 static_cast<unsigned long long>(connection.counters().paths_opened),
                 g_add_path != nullptr ? g_add_path : "none", static_cast<unsigned long long>(g_added_path_id));
     std::printf("pinned=%d\npin_kept=%d\n", echo->pinned() ? 1 : 0, echo->pin_kept() ? 1 : 0);
+    // draft-ietf-quic-ack-frequency-14: the peer's ACK_FREQUENCY frames taken, the rule they left, and the ACK frames
+    // this side sent.
+    const QuicAckRule& rule = connection.recovery().ack_rule();
+    std::printf("ack_frequencies=%llu\nack_threshold=%llu\nack_delay_us=%llu\nack_reordering=%llu\nacks_sent=%llu\n",
+                static_cast<unsigned long long>(connection.counters().ack_frequencies),
+                static_cast<unsigned long long>(rule.threshold),
+                static_cast<unsigned long long>(rule.max_ack_delay_ns / 1000U),
+                static_cast<unsigned long long>(rule.reordering),
+                static_cast<unsigned long long>(connection.counters().acks_sent));
     std::printf("backup=%s\nabandon=%s\npeer_backup=%llu\nabandon_answered=%llu\npaths_abandoned=%llu\n"
                 "paths_closed=%llu\n",
                 g_backup != nullptr ? g_backup : "none", g_abandon != nullptr ? g_abandon : "none",
@@ -669,6 +682,7 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     config.parameters.address_discovery = options.discovery;
     config.parameters.has_initial_max_path_id = options.multipath != 0U;
     config.parameters.initial_max_path_id = options.multipath;
+    config.ack_frequency = options.ack_frequency;
     return config;
 }
 
@@ -884,7 +898,7 @@ int usage()
                "[--retry 1] [--key-update N] [--datagrams N --datagram-bytes N [--datagram-limit N] "
                "[--datagram-probe 1]] [--connections 2 [--early 1] [--reject-early 1]] [--only-version 1] "
                "[--progress-at N] [--receive-bytes N] [--congestion newreno|cubic|bbr|prague] [--migrate-at N] "
-               "[--preferred 1] [--follow-preferred 0] [--disable-migration 1] [--multipath N] "
+               "[--preferred 1] [--follow-preferred 0] [--disable-migration 1] [--multipath N] [--ack-frequency 1] "
                "[--add-path-at N [--pin-added 1 [--abandon-added 1]] [--backup-added 1]] "
                "[--address-discovery off|provide|receive|both] [--http3 1 ...] "
                "[--webtransport legacy|h3 ...] "
@@ -959,6 +973,10 @@ int main(int argc, char** argv)
         else if (std::strcmp(name, "--multipath") == 0)
         {
             options.multipath = std::strtoull(value, nullptr, 10);
+        }
+        else if (std::strcmp(name, "--ack-frequency") == 0)
+        {
+            options.ack_frequency = std::strcmp(value, "0") != 0;
         }
         else if (std::strcmp(name, "--add-path-at") == 0)
         {

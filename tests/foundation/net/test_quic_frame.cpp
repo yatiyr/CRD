@@ -45,7 +45,10 @@ bool same_frame(const QuicFrame& a, const QuicFrame& b)
            a.error_code == b.error_code && a.frame_type == b.frame_type && a.sequence == b.sequence &&
            a.retire_prior_to == b.retire_prior_to && same(a.data, b.data) && same(a.reset_token, b.reset_token) &&
            a.fin == b.fin && a.to_end == b.to_end && a.bidirectional == b.bidirectional &&
-           a.application == b.application && a.path_id == b.path_id && a.backup == b.backup;
+           a.application == b.application && a.path_id == b.path_id && a.backup == b.backup &&
+           a.frequency.threshold == b.frequency.threshold &&
+           a.frequency.max_ack_delay_us == b.frequency.max_ack_delay_us &&
+           a.frequency.reordering == b.frequency.reordering;
 }
 
 // One frame of every kind write_quic_frame writes, each with its fields away from zero.
@@ -177,6 +180,12 @@ crd::containers::Array<QuicFrame> every_frame()
         f.path_id = 2U;
         f.sequence = 3U;
     }
+    {
+        QuicFrame& f = add(QuicFrameKind::AckFrequency);
+        f.sequence = 70000U;
+        f.frequency = {.threshold = 9U, .max_ack_delay_us = 40000U, .reordering = 3U};
+    }
+    add(QuicFrameKind::ImmediateAck);
     return frames;
 }
 
@@ -317,8 +326,7 @@ TEST_CASE("QUIC frames: unknown and longer-encoded types and section 19's bounds
         QuicTransportError error;
     };
     const Case cases[] = {
-        {"1f", QuicTransportError::FrameEncodingError},             // past HANDSHAKE_DONE
-        {"20", QuicTransportError::FrameEncodingError},
+        {"20", QuicTransportError::FrameEncodingError},             // past IMMEDIATE_ACK (0x1f)
         {"2f", QuicTransportError::FrameEncodingError},
         {"32", QuicTransportError::FrameEncodingError},             // past RFC 9221's DATAGRAM
         {"4001", QuicTransportError::ProtocolViolation},            // PING in two bytes
@@ -738,6 +746,8 @@ TEST_CASE("QUIC frames: placement follows RFC 9000's table 3, RFC 9221 and the s
         {QuicFrameKind::MaxPathId, false, "___1", false},
         {QuicFrameKind::PathsBlocked, false, "___1", false},
         {QuicFrameKind::PathCidsBlocked, false, "___1", false},
+        {QuicFrameKind::AckFrequency, false, "___1", false}, // draft-ietf-quic-ack-frequency-14 section 3: not 0-RTT
+        {QuicFrameKind::ImmediateAck, false, "___1", false},
     };
     const QuicPacketType packets[4] = {QuicPacketType::Initial, QuicPacketType::Handshake, QuicPacketType::ZeroRtt,
                                        QuicPacketType::OneRtt};
@@ -777,8 +787,18 @@ TEST_CASE("QUIC frames: placement follows RFC 9000's table 3, RFC 9221 and the s
     for (const Row& row : rows)
     {
         // RFC 10069's frames, and nothing else, are its; every one but PATH_ACK elicits an acknowledgement.
-        const bool multipath = row.kind >= QuicFrameKind::PathAck;
+        const bool multipath = row.kind >= QuicFrameKind::PathAck && row.kind <= QuicFrameKind::PathCidsBlocked;
         CHECK(quic_frame_multipath(row.kind) == multipath);
+        // draft-ietf-quic-ack-frequency-14 sections 4 and 5: both of its frames elicit an acknowledgement, are
+        // congestion controlled and are not probing.
+        const bool frequency = row.kind == QuicFrameKind::AckFrequency || row.kind == QuicFrameKind::ImmediateAck;
+        CHECK(quic_frame_ack_frequency(row.kind) == frequency);
+        if (frequency)
+        {
+            CHECK(quic_frame_ack_eliciting(row.kind));
+            CHECK(quic_frame_congestion_controlled(row.kind));
+            CHECK_FALSE(quic_frame_probing(row.kind));
+        }
         if (multipath)
         {
             CHECK(quic_frame_ack_eliciting(row.kind) == (row.kind != QuicFrameKind::PathAck));
@@ -825,6 +845,51 @@ TEST_CASE("QUIC frames: OBSERVED_ADDRESS reads and writes both families byte for
     bad = six;
     bad.sequence = crd::net::kQuicMaxVarint + 1U;
     CHECK(quic_frame_bytes(bad) == 0U);
+}
+
+TEST_CASE("QUIC frames: ACK_FREQUENCY and IMMEDIATE_ACK read and write byte for byte", "[net][quic-frame]")
+{
+    // draft-ietf-quic-ack-frequency-14 sections 4 and 5: type 0xaf (a two-byte varint), Sequence Number, Ack-Eliciting
+    // Threshold, Requested Max Ack Delay and Reordering Threshold, each a varint; type 0x1f alone.
+    const u8 wire[] = {0x40U, 0xAFU, 0x05U, 0x0AU, 0x80U, 0x00U, 0x9CU, 0x40U, 0x00U, 0x1FU};
+    WireReader in(ConstSpan<u8>(wire, sizeof(wire)));
+    QuicFrame frame;
+    REQUIRE(read_quic_frame(in, frame) == QuicTransportError::NoError);
+    CHECK(frame.kind == QuicFrameKind::AckFrequency);
+    CHECK(frame.sequence == 5U);
+    CHECK(frame.frequency.threshold == 10U);
+    CHECK(frame.frequency.max_ack_delay_us == 40000U);
+    CHECK(frame.frequency.reordering == 0U);
+    u8 out[16] = {};
+    REQUIRE(write_quic_frame(frame, Span<u8>(out, sizeof(out))) == 9U);
+    CHECK(std::memcmp(out, wire, 9U) == 0);
+    QuicFrame immediate;
+    REQUIRE(read_quic_frame(in, immediate) == QuicTransportError::NoError);
+    CHECK(in.done());
+    CHECK(immediate.kind == QuicFrameKind::ImmediateAck);
+    REQUIRE(write_quic_frame(immediate, Span<u8>(out, sizeof(out))) == 1U);
+    CHECK(out[0] == 0x1FU);
+
+    // Every truncation of ACK_FREQUENCY is FRAME_ENCODING_ERROR and consumes nothing; a field past 2^62 - 1 is never
+    // written.
+    for (usize size = 2U; size < 9U; ++size)
+    {
+        INFO(size);
+        QuicFrame cut;
+        usize consumed = 0U;
+        CHECK(read_one(ConstSpan<u8>(wire, size), cut, consumed) == QuicTransportError::FrameEncodingError);
+        CHECK(consumed == 0U);
+    }
+    for (u64* field :
+         {&frame.sequence, &frame.frequency.threshold, &frame.frequency.max_ack_delay_us, &frame.frequency.reordering})
+    {
+        const u64 kept = *field;
+        *field = crd::net::kQuicMaxVarint + 1U;
+        CHECK(quic_frame_bytes(frame) == 0U);
+        *field = crd::net::kQuicMaxVarint;
+        CHECK(quic_frame_bytes(frame) != 0U);
+        *field = kept;
+    }
 }
 
 TEST_CASE("QUIC frames: RFC 10069's multipath frames read and write byte for byte", "[net][quic-frame][multipath]")

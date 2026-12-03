@@ -24,6 +24,7 @@ constexpr u32 kSeenReceiveTimes = 21U;
 constexpr u32 kSeenReceiveExponent = 22U;
 constexpr u32 kSeenAddressDiscovery = 23U;
 constexpr u32 kSeenInitialMaxPathId = 24U;
+constexpr u32 kSeenMinAckDelay = 25U;
 constexpr u32 kNotRead = 64U;
 
 bool equal_bytes(cont::ConstSpan<u8> a, cont::ConstSpan<u8> b) noexcept
@@ -196,7 +197,8 @@ bool writable(const QuicTransportParameters& p, crypto::QuicSide side) noexcept
         p.receive_timestamps_exponent > kQuicMaxReceiveTimestampsExponent ||
         p.address_discovery > QuicAddressDiscovery::Both || p.active_connection_id_limit < kQuicDefaultActiveIdLimit ||
         p.initial_max_streams_bidi > kQuicMaxStreams || p.initial_max_streams_uni > kQuicMaxStreams ||
-        (p.has_initial_max_path_id && p.initial_max_path_id > kQuicMaxPathId))
+        (p.has_initial_max_path_id && p.initial_max_path_id > kQuicMaxPathId) ||
+        (p.has_min_ack_delay && !quic_min_ack_delay_valid(p.min_ack_delay, p.max_ack_delay)))
     {
         return false;
     }
@@ -314,6 +316,10 @@ void emit(const QuicTransportParameters& p, QuicTransportParameterGrease grease,
     if (p.address_discovery != QuicAddressDiscovery::Off)
     {
         out.varint(iana::kQuicTpAddressDiscovery, static_cast<u64>(p.address_discovery) - 1U);
+    }
+    if (p.has_min_ack_delay)
+    {
+        out.varint(iana::kQuicTpMinAckDelay, p.min_ack_delay);
     }
 
     // The reserved parameter: N below (2^62 - 1 - 27) / 31, so the identifier is a varint; its value is up to eight
@@ -439,6 +445,10 @@ u32 seen_bit(u64 id) noexcept
     {
         return kSeenInitialMaxPathId;
     }
+    if (id == iana::kQuicTpMinAckDelay)
+    {
+        return kSeenMinAckDelay;
+    }
     if (id == iana::kQuicTpVersionInformation)
     {
         return kSeenVersionInfo;
@@ -494,6 +504,11 @@ bool read_known(u64 id, cont::ConstSpan<u8> value, crypto::QuicSide side, QuicTr
         // RFC 10069 section 2.1: above 2^32 - 1 is TRANSPORT_PARAMETER_ERROR.
         p.has_initial_max_path_id = true;
         return read_exact_varint(value, p.initial_max_path_id) && p.initial_max_path_id <= kQuicMaxPathId;
+    }
+    if (id == iana::kQuicTpMinAckDelay)
+    {
+        p.has_min_ack_delay = true; // checked against max_ack_delay once every parameter is read
+        return read_exact_varint(value, p.min_ack_delay);
     }
     if (id == iana::kQuicTpVersionInformation)
     {
@@ -631,6 +646,11 @@ QuicTransportError read_quic_transport_parameters(cont::ConstSpan<u8> bytes, cry
         parameters.receive_timestamps_exponent = 0U;
     }
     else if (parameters.receive_timestamps_exponent > kQuicMaxReceiveTimestampsExponent)
+    {
+        return QuicTransportError::TransportParameterError;
+    }
+    // draft-ietf-quic-ack-frequency-14 section 3: a min_ack_delay above max_ack_delay.
+    if (parameters.has_min_ack_delay && !quic_min_ack_delay_valid(parameters.min_ack_delay, parameters.max_ack_delay))
     {
         return QuicTransportError::TransportParameterError;
     }

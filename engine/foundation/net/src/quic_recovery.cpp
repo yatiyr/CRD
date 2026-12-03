@@ -159,7 +159,7 @@ void QuicAckTracker::reset(QuicSpace space) noexcept
     m_space = space;
 }
 
-void QuicAckTracker::insert(u64 number) noexcept
+bool QuicAckTracker::insert(u64 number) noexcept
 {
     usize at = m_count;
     for (usize i = 0U; i < m_count; ++i)
@@ -177,7 +177,7 @@ void QuicAckTracker::insert(u64 number) noexcept
                 }
                 --m_count;
             }
-            return;
+            return false;
         }
         if (number + 1U == range.smallest)
         {
@@ -191,7 +191,7 @@ void QuicAckTracker::insert(u64 number) noexcept
                 }
                 --m_count;
             }
-            return;
+            return false;
         }
         if (number > range.largest)
         {
@@ -203,9 +203,11 @@ void QuicAckTracker::insert(u64 number) noexcept
     {
         if (at == m_count)
         {
-            return; // older than every range held: left out, as the smallest range is when the ranges are full
+            m_floor = max_u64(m_floor, number + 1U);
+            return false; // older than every range held: left out, as the smallest range is when the ranges are full
         }
         --m_count;
+        m_floor = max_u64(m_floor, m_ranges[m_count].largest + 1U);
     }
     for (usize j = m_count; j > at; --j)
     {
@@ -213,9 +215,10 @@ void QuicAckTracker::insert(u64 number) noexcept
     }
     m_ranges[at] = QuicAckRange{number, number};
     ++m_count;
+    return true;
 }
 
-bool QuicAckTracker::on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, u64 max_ack_delay_ns,
+bool QuicAckTracker::on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, const QuicAckRule& rule,
                                  bool awaited) noexcept
 {
     for (usize i = 0U; i < m_count; ++i)
@@ -229,7 +232,7 @@ bool QuicAckTracker::on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 re
     {
         m_largest_ns = received_ns;
     }
-    insert(number);
+    const bool opened = insert(number);
 
     if (ecn != Ecn::NotEct)
     {
@@ -247,39 +250,86 @@ bool QuicAckTracker::on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 re
             ++m_ecn.ce;
         }
     }
+    const bool ce = ecn == Ecn::Ce;
+    const bool ce_began = ce && !m_previous_ce;
+    m_previous_ce = ce;
     if (!ack_eliciting)
     {
         return true;
     }
 
-    bool immediate = m_space != QuicSpace::Application || ecn == Ecn::Ce;
+    // RFC 9000 acknowledges every CE mark at once; past a threshold of 1 only a run's first (section 6.3).
+    bool immediate = m_space != QuicSpace::Application || (ce && (rule.threshold <= 1U || ce_began));
     m_awaited_unreported = m_awaited_unreported || awaited;
-    if (m_largest_eliciting != kQuicNoPacket && number < m_largest_eliciting)
+    bool reordered = m_largest_eliciting != kQuicNoPacket && number < m_largest_eliciting; // out of order
+    if (!reordered)
     {
-        immediate = true; // out of order
-    }
-    else
-    {
-        // A gap between the largest ack-eliciting packet and this one: the range holding it starts above the floor
-        // (or it was left out of full ranges).
-        const u64 floor = (m_largest_eliciting == kQuicNoPacket) ? 0U : m_largest_eliciting + 1U;
-        bool      gap   = true;
-        for (usize i = 0U; i < m_count; ++i)
+        if (rule.reordering == 1U)
         {
-            if (number >= m_ranges[i].smallest && number <= m_ranges[i].largest)
+            // A gap between the largest ack-eliciting packet and this one: the range holding it starts above the
+            // floor (or it was left out of full ranges).
+            const u64 floor = (m_largest_eliciting == kQuicNoPacket) ? 0U : m_largest_eliciting + 1U;
+            reordered = true;
+            for (usize i = 0U; i < m_count; ++i)
             {
-                gap = m_ranges[i].smallest > floor;
-                break;
+                if (number >= m_ranges[i].smallest && number <= m_ranges[i].largest)
+                {
+                    reordered = m_ranges[i].smallest > floor;
+                    break;
+                }
             }
         }
-        immediate = immediate || gap;
         m_largest_eliciting = number;
     }
+    if (rule.reordering != 1U)
+    {
+        reordered = rule.reordering != 0U && past_reordering(number, rule.reordering);
+    }
     ++m_unacked_eliciting;
-    immediate = immediate || m_unacked_eliciting >= kQuicAckElicitingThreshold;
-    const u64 due = immediate ? received_ns : add_sat(received_ns, max_ack_delay_ns);
+    const bool idle =
+        m_written_ns != kNeverNs && received_ns > m_written_ns && received_ns - m_written_ns > rule.idle_ns;
+    // Every packet is acknowledged at least once (section 6): with the ranges full, the next range opened drops the
+    // smallest, so one that fills them owes the ACK at once. RFC 9000's rule owes it at once for any new range already.
+    const bool full = opened && m_count == kQuicAckRanges;
+    immediate = immediate || reordered || idle || full || m_unacked_eliciting > rule.threshold;
+    const u64 due = immediate ? received_ns : add_sat(received_ns, rule.max_ack_delay_ns);
     m_deadline_ns = min_u64(m_deadline_ns, due);
     return true;
+}
+
+bool QuicAckTracker::past_reordering(u64 number, u64 threshold) const noexcept
+{
+    // Largest Reported Missing is the last frame's Largest Acknowledged less the threshold: a packet at or below it may
+    // be declared lost already, and only a packet missing above it is unreported.
+    u64 missing = m_floor;
+    if (m_largest_reported != kQuicNoPacket && m_largest_reported >= threshold)
+    {
+        const u64 reported_missing = m_largest_reported - threshold;
+        if (number <= reported_missing)
+        {
+            return true;
+        }
+        missing = max_u64(missing, reported_missing + 1U);
+    }
+    // The smallest unreported missing packet: the first number from there up that no range holds.
+    for (usize i = m_count; i > 0U; --i)
+    {
+        const QuicAckRange& range = m_ranges[i - 1U];
+        if (missing < range.smallest)
+        {
+            break;
+        }
+        missing = max_u64(missing, range.largest + 1U);
+    }
+    return missing < m_largest_eliciting && m_largest_eliciting - missing >= threshold;
+}
+
+void QuicAckTracker::expedite(u64 now_ns) noexcept
+{
+    if (m_unacked_eliciting != 0U)
+    {
+        m_deadline_ns = min_u64(m_deadline_ns, now_ns);
+    }
 }
 
 QuicAckWrite QuicAckTracker::write(cont::Span<u8> out, u64 now_ns, u64 exponent, QuicReceiveTimestampLog* log,
@@ -321,6 +371,8 @@ QuicAckWrite QuicAckTracker::write(cont::Span<u8> out, u64 now_ns, u64 exponent,
             }
             m_unacked_eliciting = 0U;
             m_deadline_ns       = kNeverNs;
+            m_largest_reported = m_ranges[0].largest;
+            m_written_ns = now_ns;
             return QuicAckWrite{bytes, m_ranges[0].largest};
         }
     }
@@ -344,6 +396,7 @@ void QuicAckTracker::on_ack_acknowledged(u64 largest) noexcept
     {
         m_ranges[m_count - 1U].smallest = cut + 1U;
     }
+    m_floor = max_u64(m_floor, cut + 1U);
 }
 
 // ---- QuicRtt ----
@@ -394,7 +447,7 @@ static_assert(sizeof(QuicSentPacket) == (6U * sizeof(u64)) + sizeof(DeliveryStam
 QuicRecovery::QuicRecovery(const QuicRecoveryConfig& config, cont::Span<QuicSentEntry> initial,
                            cont::Span<QuicSentEntry> handshake, cont::Span<QuicSentEntry> application) noexcept
     : m_side(config.side),
-      m_local_max_ack_delay_ns(config.local_max_ack_delay_ns),
+      m_ack_rule{.max_ack_delay_ns = config.local_max_ack_delay_ns},
       m_local_ack_delay_exponent(min_u64(config.local_ack_delay_exponent, kQuicMaxAckDelayExponent)),
       m_initial_rtt_ns(min_u64(config.initial_rtt_ns, kMaxRttNs)),
       m_reserved_entries(config.reserved_entries)
@@ -1107,8 +1160,9 @@ bool QuicRecovery::on_received(QuicSpace id, u64 number, bool ack_eliciting, Ecn
     {
         return false;
     }
-    const u64 max_delay = (id == QuicSpace::Application) ? m_local_max_ack_delay_ns : 0U;
-    if (!space.received.on_received(number, ack_eliciting, ecn, received_ns, max_delay, awaited))
+    QuicAckRule rule = m_ack_rule;
+    rule.idle_ns = m_ack_asked ? owner(id, path).rtt.smoothed_ns : kNeverNs; // section 6.1, once a peer asked
+    if (!space.received.on_received(number, ack_eliciting, ecn, received_ns, rule, awaited))
     {
         return false;
     }
@@ -1547,6 +1601,22 @@ u64 QuicRecovery::unacknowledged_sent_ns(QuicSpace space, u64 number, usize path
     const QuicSentEntry& slot = entry(held, at);
     return (slot.packet.number == number && (slot.state == kOutstanding || lost(slot.state))) ? slot.packet.sent_ns
                                                                                               : kNeverNs;
+}
+
+void QuicRecovery::set_ack_rule(u64 threshold, u64 max_ack_delay_ns, u64 reordering) noexcept
+{
+    m_ack_rule.threshold = threshold;
+    m_ack_rule.max_ack_delay_ns = max_ack_delay_ns;
+    m_ack_rule.reordering = reordering;
+    m_ack_asked = true;
+}
+
+void QuicRecovery::expedite_ack(QuicSpace space, u64 now_ns, usize path) noexcept
+{
+    if (usable(space, path))
+    {
+        space_of(space, path).received.expedite(now_ns);
+    }
 }
 
 u64 QuicRecovery::ack_deadline_ns(QuicSpace space, usize path) const noexcept

@@ -1453,9 +1453,10 @@ QuicPacketType type_of(QuicLevel level)
 // path's acknowledgements go on that path (QuicPathChoice::Turns), which RawClient's reader holds it to.
 QuicConnectionConfig server_config(const Identity& identity, crd::u32 sent_packets, const QuicDatagramLimits& datagrams,
                                    QuicConnectionIds* ids, ConstSpan<u32> versions, u64 receive_timestamps,
-                                   QuicAddressDiscovery discovery, bool multipath, u64 max_path_id)
+                                   QuicAddressDiscovery discovery, bool multipath, u64 max_path_id, bool ack_frequency)
 {
     QuicConnectionConfig config = config_for(QuicSide::Server, identity, QuicVersion::V1, 2U);
+    config.ack_frequency = ack_frequency;
     config.parameters.max_receive_timestamps_per_ack = receive_timestamps;
     config.parameters.address_discovery = discovery;
     config.parameters.has_initial_max_path_id = multipath;
@@ -1570,9 +1571,10 @@ public:
     explicit RawRun(const Identity& identity, crd::u32 sent_packets = 2048U, const QuicDatagramLimits& datagrams = {},
                     QuicConnectionIds* ids = nullptr, ConstSpan<u32> versions = {}, u64 receive_timestamps = 0U,
                     QuicAddressDiscovery server_discovery = QuicAddressDiscovery::Off, bool server_multipath = false,
-                    u64 server_max_path_id = 0U)
-        : server(allocator, server_config(identity, sent_packets, datagrams, ids, versions, receive_timestamps,
-                                          server_discovery, server_multipath, server_max_path_id)),
+                    u64 server_max_path_id = 0U, bool server_ack_frequency = false)
+        : server(allocator,
+                 server_config(identity, sent_packets, datagrams, ids, versions, receive_timestamps, server_discovery,
+                               server_multipath, server_max_path_id, server_ack_frequency)),
           m_identity(identity)
     {
     }
@@ -2233,6 +2235,138 @@ QuicFrame path_frame(QuicFrameKind kind, u64 path_id = 0U, u64 sequence = 0U, u6
 constexpr u8 kPathCid[8] = {0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7}; // not kClientCid
 constexpr u8 kPathToken[kQuicResetTokenBytes] = {1U};
 } // namespace
+
+TEST_CASE("QUIC connection: min_ack_delay sent, and ACK_FREQUENCY and IMMEDIATE_ACK followed "
+          "(draft-ietf-quic-ack-frequency-14)",
+          "[net][net-path][quic-connection][ack-frequency]")
+{
+    Identity identity;
+    RawRun run(identity, 2048U, {}, nullptr, {}, 0U, QuicAddressDiscovery::Off, false, 0U, true);
+    run.handshake();
+    run.drain();
+    QuicTransportParameters offered;
+    REQUIRE(read_quic_transport_parameters(run.raw.handshake.peer_transport_parameters(), QuicSide::Server, offered) ==
+            QuicTransportError::NoError);
+    CHECK(offered.has_min_ack_delay);
+    CHECK(offered.min_ack_delay == kQuicMinAckDelayUs);
+    const QuicRecovery& recovery = run.server.recovery();
+    const QuicSpace app = QuicSpace::Application;
+    REQUIRE(recovery.ack_deadline_ns(app) == kNeverNs);
+    QuicFrame ping;
+    ping.kind = QuicFrameKind::Ping;
+    QuicFrame immediate;
+    immediate.kind = QuicFrameKind::ImmediateAck;
+
+    // RFC 9000's rule until a frame asks: one PING waits max_ack_delay; an IMMEDIATE_ACK is answered at once.
+    send_frame(run, ping);
+    CHECK(recovery.ack_deadline_ns(app) == run.now + kQuicDefaultMaxAckDelay * 1000000U);
+    send_frame(run, immediate);
+    CHECK(recovery.ack_deadline_ns(app) == kNeverNs);
+
+    // Threshold 3, 40 ms, reordering 0: the frame's own packet and two more wait 40 ms, the fourth is answered.
+    QuicFrame frequency;
+    frequency.kind = QuicFrameKind::AckFrequency;
+    frequency.frequency = {.threshold = 3U, .max_ack_delay_us = 40000U, .reordering = 0U};
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().threshold == 3U);
+    CHECK(recovery.ack_rule().max_ack_delay_ns == 40000000U);
+    CHECK(recovery.ack_rule().reordering == 0U);
+    const u64 due = run.now + 40000000U;
+    CHECK(recovery.ack_deadline_ns(app) == due);
+    send_frame(run, ping);
+    send_frame(run, ping);
+    CHECK(recovery.ack_deadline_ns(app) == due);
+    send_frame(run, ping);
+    CHECK(recovery.ack_deadline_ns(app) == kNeverNs);
+    // A gap no longer hastens the ACK; IMMEDIATE_ACK still does.
+    run.raw.next[static_cast<usize>(QuicSpace::Application)] += 2U;
+    send_frame(run, ping);
+    CHECK(recovery.ack_deadline_ns(app) == due);
+    send_frame(run, immediate);
+    CHECK(recovery.ack_deadline_ns(app) == kNeverNs);
+
+    // A Sequence Number not above the largest processed changes nothing; a larger one replaces the rule, and the
+    // shortest delay this side takes is its own min_ack_delay.
+    frequency.frequency.threshold = 9U;
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().threshold == 3U);
+    frequency.sequence = 4U;
+    frequency.frequency.threshold = 7U;
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().threshold == 7U);
+    frequency.sequence = 2U;
+    frequency.frequency.threshold = 1U;
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().threshold == 7U);
+    frequency.sequence = 5U;
+    frequency.frequency.max_ack_delay_us = kQuicMinAckDelayUs;
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().max_ack_delay_ns == kQuicMinAckDelayUs * 1000U);
+    frequency.sequence = 6U;
+    frequency.frequency.max_ack_delay_us = (kQuicMaxAckDelayLimit * 1000U) - 1U;
+    send_frame(run, frequency);
+    CHECK(recovery.ack_rule().max_ack_delay_ns == ((kQuicMaxAckDelayLimit * 1000U) - 1U) * 1000U);
+    CHECK(run.server.state() == QuicConnectionState::Established);
+}
+
+TEST_CASE("QUIC connection: ACK_FREQUENCY's refusals, and both frames unknown to a side without min_ack_delay",
+          "[net][net-path][quic-connection][ack-frequency]")
+{
+    Identity identity;
+    const auto frequency_frame = [](u64 sequence, u64 delay_us)
+    {
+        QuicFrame frame;
+        frame.kind = QuicFrameKind::AckFrequency;
+        frame.sequence = sequence;
+        frame.frequency = {.threshold = 2U, .max_ack_delay_us = delay_us, .reordering = 1U};
+        return frame;
+    };
+    // Section 4: a Requested Max Ack Delay below this side's min_ack_delay or at 2^14 ms, also in a frame whose
+    // Sequence Number is obsolete, is PROTOCOL_VIOLATION.
+    for (const u64 delay_us : {kQuicMinAckDelayUs - 1U, kQuicMaxAckDelayLimit * 1000U, crd::net::kQuicMaxVarint})
+    {
+        INFO(delay_us);
+        for (const bool obsolete : {false, true})
+        {
+            RawRun run(identity, 2048U, {}, nullptr, {}, 0U, QuicAddressDiscovery::Off, false, 0U, true);
+            run.handshake();
+            run.drain();
+            if (obsolete)
+            {
+                send_frame(run, frequency_frame(3U, 20000U));
+                REQUIRE(run.server.state() == QuicConnectionState::Established);
+            }
+            send_frame(run, frequency_frame(obsolete ? 1U : 0U, delay_us));
+            REQUIRE(run.server.state() == QuicConnectionState::Closing);
+            CHECK(run.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
+            CHECK(run.raw.close_code == run.server.close_info().error_code);
+        }
+    }
+    QuicFrame immediate;
+    immediate.kind = QuicFrameKind::ImmediateAck;
+    for (const QuicFrame& frame : {frequency_frame(0U, 20000U), immediate})
+    {
+        INFO(static_cast<int>(frame.kind));
+        // Section 3: a side that sent no min_ack_delay, as a connection is by default, knows neither frame (RFC 9000
+        // section 12.4).
+        RawRun off(identity);
+        off.handshake();
+        off.drain();
+        QuicTransportParameters offered;
+        REQUIRE(read_quic_transport_parameters(off.raw.handshake.peer_transport_parameters(), QuicSide::Server,
+                                               offered) == QuicTransportError::NoError);
+        CHECK_FALSE(offered.has_min_ack_delay);
+        send_frame(off, frame);
+        REQUIRE(off.server.state() == QuicConnectionState::Closing);
+        CHECK(off.server.close_info().error_code == code(QuicTransportError::FrameEncodingError));
+        // Outside a 1-RTT packet either is PROTOCOL_VIOLATION (no 0-RTT packet may carry one either).
+        RawRun early(identity, 2048U, {}, nullptr, {}, 0U, QuicAddressDiscovery::Off, false, 0U, true);
+        early.handshake(
+            [&] { early.send(QuicPacketType::Handshake, [&](Span<u8> out) { return write_quic_frame(frame, out); }); });
+        REQUIRE(early.server.state() == QuicConnectionState::Closing);
+        CHECK(early.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
+    }
+}
 
 TEST_CASE("QUIC connection: multipath negotiated for path ID 0 reads RFC 10069's frames under this side's limit",
           "[net][net-path][quic-connection][multipath]")

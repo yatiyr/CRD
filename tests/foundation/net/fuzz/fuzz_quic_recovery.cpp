@@ -45,6 +45,10 @@
 // stamped and counted on their slot's, the events of packets on their path, each ACK frame's end and each timeout's
 // detection reach that slot's alone, so the isolation above holds for every slot's window, delivery, losses, ECN state,
 // path MTU and pacer too; the window stays above its floor and the datagram size is the search's after every operation.
+// A peer's ACK_FREQUENCY rule (draft-ietf-quic-ack-frequency-14, a state operation's parameter with bits 4 and 5 at
+// 2): every ack-eliciting packet recorded owes its ACK within the rule's delay, at once outside the Application space,
+// with a threshold of 0 or when its own range fills the ranges, and nothing else moves the deadline; an
+// IMMEDIATE_ACK (bits 4 and 5 at 3) brings an owed ACK to now and leaves a space owing none as it was.
 #include <crd/core/platform.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/memory/allocator.hpp>
@@ -767,9 +771,32 @@ void op_receive(World& w, QuicSpace id, usize path, u8 p, u8 q)
     const auto  ecn    = static_cast<Ecn>(q & 3U);
     const bool eliciting = (q & 4U) != 0U;
     const bool awaited = (q & 8U) == 0U; // more than PING
+    const u64 owed_before = w.recovery.ack_deadline_ns(id, path);
     const bool added = w.recovery.on_received(id, number, eliciting, ecn, w.now, path, awaited);
     CRD_FUZZ_REQUIRE(added == (w.usable(id, path) && !space.discarded && !held));
     CRD_FUZZ_REQUIRE(!added || !space.received[number]);
+    // The ACK an ack-eliciting packet owes is due within the rule's delay (draft-ietf-quic-ack-frequency-14 section
+    // 6), at once outside the Application space or with a threshold of 0; anything else leaves the deadline alone.
+    const u64 owed = w.recovery.ack_deadline_ns(id, path);
+    const QuicAckRule& rule = w.recovery.ack_rule();
+    if (added && eliciting && !space.discarded)
+    {
+        // A packet whose own range fills the storage owes its ACK at once too, before another range could drop one
+        // never reported (section 6).
+        const ConstSpan<QuicAckRange> ranges = w.recovery.received(id, path).ranges();
+        bool alone = false; // the packet opened a range of its own
+        for (const QuicAckRange& range : ranges)
+        {
+            alone = alone || (range.smallest == number && range.largest == number);
+        }
+        const bool filled = alone && ranges.size() == kQuicAckRanges;
+        const bool at_once = id != QuicSpace::Application || rule.threshold == 0U || filled;
+        CRD_FUZZ_REQUIRE(owed <= (at_once ? w.now : w.now + rule.max_ack_delay_ns) && owed <= owed_before);
+    }
+    else
+    {
+        CRD_FUZZ_REQUIRE(owed == owed_before);
+    }
     if (added)
     {
         space.received[number] = true;
@@ -1049,7 +1076,27 @@ void op_state(World& w, QuicSpace id, usize path, u8 p)
         w.recovery.set_amplification_blocked(w.blocked, w.now);
         break;
     default:
-        w.recovery.set_peer_parameters(static_cast<u64>(p >> 2U) * 1000000U, (p >> 2U) % 21U, w.now);
+        if ((p & 0x30U) == 0x20U)
+        {
+            // A peer's ACK_FREQUENCY frame: a threshold and a reordering threshold of 0 to 3, a delay of 0 to 21 ms.
+            const u64 threshold = static_cast<u64>((p >> 2U) & 3U);
+            const u64 reordering = static_cast<u64>(p >> 6U);
+            w.recovery.set_ack_rule(threshold, threshold * 7000000U, reordering);
+            const QuicAckRule& rule = w.recovery.ack_rule();
+            CRD_FUZZ_REQUIRE(rule.threshold == threshold && rule.reordering == reordering);
+        }
+        else if ((p & 0x30U) == 0x30U)
+        {
+            // An IMMEDIATE_ACK frame: an owed ACK is due now, nothing else changes.
+            const u64 before = w.recovery.ack_deadline_ns(id, path);
+            w.recovery.expedite_ack(id, w.now, path);
+            const u64 after = w.recovery.ack_deadline_ns(id, path);
+            CRD_FUZZ_REQUIRE(before == kNeverNs ? after == kNeverNs : after == (before < w.now ? before : w.now));
+        }
+        else
+        {
+            w.recovery.set_peer_parameters(static_cast<u64>(p >> 2U) * 1000000U, (p >> 2U) % 21U, w.now);
+        }
         break;
     }
     if (id != QuicSpace::Application && (p & 0x40U) != 0U)

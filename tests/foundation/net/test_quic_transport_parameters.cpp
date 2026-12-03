@@ -135,6 +135,8 @@ QuicTransportParameters full_server()
     p.address_discovery = QuicAddressDiscovery::Both;
     p.has_initial_max_path_id = true;
     p.initial_max_path_id = kQuicMaxPathId;
+    p.has_min_ack_delay = true;
+    p.min_ack_delay = p.max_ack_delay * 1000U; // draft-ietf-quic-ack-frequency-14 section 3: at most max_ack_delay
     p.has_version_information = true;
     p.version_information.chosen = kV2;
     p.version_information.available[0] = kV2;
@@ -190,6 +192,8 @@ void check_equal(const QuicTransportParameters& a, const QuicTransportParameters
     CHECK(a.address_discovery == b.address_discovery);
     CHECK(a.has_initial_max_path_id == b.has_initial_max_path_id);
     CHECK(a.initial_max_path_id == b.initial_max_path_id);
+    CHECK(a.has_min_ack_delay == b.has_min_ack_delay);
+    CHECK(a.min_ack_delay == b.min_ack_delay);
     CHECK(a.has_version_information == b.has_version_information);
     if (a.has_version_information)
     {
@@ -387,6 +391,25 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
         e.add_varint(iana::kQuicTpInitialMaxPathId, 1U);
         e.add_varint(iana::kQuicTpInitialMaxPathId, 1U);
     }
+    // draft-ietf-quic-ack-frequency-14 section 3: a min_ack_delay above max_ack_delay (25 ms by default, or the one
+    // sent, before or after it), a malformed value or a repeat.
+    add("min_ack_delay above the default max_ack_delay", QuicSide::Client).add_varint(iana::kQuicTpMinAckDelay, 25001U);
+    {
+        Encoded& e = add("min_ack_delay above a max_ack_delay sent after it", QuicSide::Server);
+        e.add_varint(iana::kQuicTpMinAckDelay, 2001U);
+        e.add_varint(id(QuicTransportParameterId::MaxAckDelay), 2U);
+    }
+    {
+        Encoded& e = add("min_ack_delay above a max_ack_delay of 0", QuicSide::Client);
+        e.add_varint(id(QuicTransportParameterId::MaxAckDelay), 0U);
+        e.add_varint(iana::kQuicTpMinAckDelay, 1U);
+    }
+    add("min_ack_delay empty", QuicSide::Client).add(iana::kQuicTpMinAckDelay, ConstSpan<u8>{});
+    {
+        Encoded& e = add("min_ack_delay repeated", QuicSide::Server);
+        e.add_varint(iana::kQuicTpMinAckDelay, 1000U);
+        e.add_varint(iana::kQuicTpMinAckDelay, 1000U);
+    }
     {
         Encoded& e = add("address_discovery repeated", QuicSide::Server);
         e.add_varint(iana::kQuicTpAddressDiscovery, 1U);
@@ -543,6 +566,13 @@ TEST_CASE("QUIC transport parameters: writers refuse what readers refuse", "[net
         {
             c.has_initial_max_path_id = false; // absent, its value is not written
             c.initial_max_path_id = kQuicMaxPathId + 1U;
+        }));
+    CHECK(changed([](QuicTransportParameters& c) { c.min_ack_delay = c.max_ack_delay * 1000U + 1U; }));
+    CHECK_FALSE(changed(
+        [](QuicTransportParameters& c)
+        {
+            c.has_min_ack_delay = false; // absent, its value is not written
+            c.min_ack_delay = c.max_ack_delay * 1000U + 1U;
         }));
     CHECK(changed([](QuicTransportParameters& c) { c.initial_max_streams_uni = kQuicMaxStreams + 1U; }));
     CHECK(changed([](QuicTransportParameters& c) { c.initial_max_data = crd::net::kQuicMaxVarint + 1U; }));
@@ -816,6 +846,58 @@ TEST_CASE("QUIC transport parameters: a server's 0-RTT part of its early data co
     CHECK(std::memcmp(encoded, again, sizeof(encoded)) == 0);
     CHECK(quic_check_remembered_parameters(multipath, server) == QuicTransportError::NoError);
     CHECK(quic_check_remembered_parameters(server, multipath) == QuicTransportError::NoError);
+}
+
+TEST_CASE("QUIC transport parameters: draft-ietf-quic-ack-frequency-14's min_ack_delay", "[net][quic-tp]")
+{
+    // Section 3: identifier 0xff04de1b (an eight-byte varint), a varint in microseconds, written only when sent, at
+    // most max_ack_delay in either order; never one of the reserved identifiers the writer's GREASE takes.
+    CHECK((iana::kQuicTpMinAckDelay - 27U) % 31U != 0U);
+    QuicTransportParameters sent;
+    sent.has_min_ack_delay = true;
+    for (const u64 max_ack_delay : {u64{0U}, u64{1U}, u64{25U}, kQuicMaxAckDelayLimit - 1U})
+    {
+        for (const u64 value : {u64{0U}, u64{1U}, u64{999U}, max_ack_delay * 1000U})
+        {
+            if (value > max_ack_delay * 1000U)
+            {
+                continue;
+            }
+            INFO(max_ack_delay << " ms, " << value << " us");
+            sent.max_ack_delay = max_ack_delay;
+            sent.min_ack_delay = value;
+            CHECK(quic_min_ack_delay_valid(value, max_ack_delay));
+            CHECK_FALSE(quic_min_ack_delay_valid((max_ack_delay * 1000U) + 1U, max_ack_delay));
+            u8 out[64] = {};
+            const usize bytes = write_quic_transport_parameters(sent, QuicSide::Client, {}, Span<u8>(out, sizeof(out)));
+            REQUIRE(bytes != 0U);
+            QuicTransportParameters read;
+            REQUIRE(read_quic_transport_parameters(ConstSpan<u8>(out, bytes), QuicSide::Client, read) ==
+                    QuicTransportError::NoError);
+            CHECK(read.has_min_ack_delay);
+            CHECK(read.min_ack_delay == value);
+            CHECK(read.max_ack_delay == max_ack_delay);
+        }
+    }
+    CHECK_FALSE(quic_min_ack_delay_valid(0U, kQuicMaxAckDelayLimit)); // max_ack_delay itself out of range
+
+    // Byte for byte: the identifier's eight bytes, the length and 1000 in two bytes.
+    QuicTransportParameters one_ms;
+    one_ms.has_min_ack_delay = true;
+    one_ms.min_ack_delay = 1000U;
+    u8 out[64] = {};
+    const usize bytes = write_quic_transport_parameters(one_ms, QuicSide::Server, {}, Span<u8>(out, sizeof(out)));
+    const u8 expected[] = {0xC0U, 0x00U, 0x00U, 0x00U, 0xFFU, 0x04U, 0xDEU, 0x1BU, 0x02U, 0x43U, 0xE8U};
+    REQUIRE(bytes > sizeof(expected));
+    CHECK(std::memcmp(out, expected, sizeof(expected)) == 0);
+
+    QuicTransportParameters none;
+    const usize plain = write_quic_transport_parameters(none, QuicSide::Server, {}, Span<u8>(out, sizeof(out)));
+    QuicTransportParameters read;
+    REQUIRE(read_quic_transport_parameters(ConstSpan<u8>(out, plain), QuicSide::Server, read) ==
+            QuicTransportError::NoError);
+    CHECK_FALSE(read.has_min_ack_delay);
+    CHECK(read.min_ack_delay == 0U);
 }
 
 TEST_CASE("QUIC transport parameters: RFC 10069's initial_max_path_id and its negotiation", "[net][quic-tp][multipath]")

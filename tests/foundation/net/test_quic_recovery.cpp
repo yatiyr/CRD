@@ -31,6 +31,7 @@ using namespace crd::net;
 
 constexpr u64 kMs = 1000000U;
 constexpr u64 kMaxAckDelay = 25U * kMs;
+constexpr QuicAckRule kRfcRule{.max_ack_delay_ns = kMaxAckDelay}; // RFC 9000 section 13.2's
 
 // An ACK frame as read_quic_frame hands it over: written from ranges (largest first), then read.
 struct AckFrame
@@ -178,13 +179,13 @@ TEST_CASE("quic recovery: received numbers merge into ranges, largest first", "[
     tracker.reset(QuicSpace::Application);
     for (const u64 number : {0U, 1U, 2U, 5U, 4U, 9U, 7U})
     {
-        CHECK(tracker.on_received(number, false, Ecn::NotEct, 0U, kMaxAckDelay));
+        CHECK(tracker.on_received(number, false, Ecn::NotEct, 0U, kRfcRule));
     }
     CHECK(same_ranges(tracker.ranges(), {{9U, 9U}, {7U, 7U}, {4U, 5U}, {0U, 2U}}));
-    CHECK(tracker.on_received(3U, false, Ecn::NotEct, 0U, kMaxAckDelay)); // joins two ranges
-    CHECK(tracker.on_received(8U, false, Ecn::NotEct, 0U, kMaxAckDelay));
+    CHECK(tracker.on_received(3U, false, Ecn::NotEct, 0U, kRfcRule)); // joins two ranges
+    CHECK(tracker.on_received(8U, false, Ecn::NotEct, 0U, kRfcRule));
     CHECK(same_ranges(tracker.ranges(), {{7U, 9U}, {0U, 5U}}));
-    CHECK_FALSE(tracker.on_received(4U, true, Ecn::Ce, 0U, kMaxAckDelay)); // a duplicate changes nothing
+    CHECK_FALSE(tracker.on_received(4U, true, Ecn::Ce, 0U, kRfcRule)); // a duplicate changes nothing
     CHECK(tracker.ack_deadline_ns() == kNeverNs);
     CHECK(tracker.ecn().ce == 0U);
     CHECK(same_ranges(tracker.ranges(), {{7U, 9U}, {0U, 5U}}));
@@ -196,12 +197,12 @@ TEST_CASE("quic recovery: full ranges drop the smallest and leave out anything o
     tracker.reset(QuicSpace::Application);
     for (u64 i = 0U; i < kQuicAckRanges; ++i)
     {
-        CHECK(tracker.on_received(10U + 2U * i, false, Ecn::NotEct, 0U, kMaxAckDelay));
+        CHECK(tracker.on_received(10U + 2U * i, false, Ecn::NotEct, 0U, kRfcRule));
     }
     REQUIRE(tracker.ranges().size() == kQuicAckRanges);
-    CHECK(tracker.on_received(1U, false, Ecn::NotEct, 0U, kMaxAckDelay)); // older than all: left out
+    CHECK(tracker.on_received(1U, false, Ecn::NotEct, 0U, kRfcRule)); // older than all: left out
     CHECK(tracker.ranges()[kQuicAckRanges - 1U].smallest == 10U);
-    CHECK(tracker.on_received(500U, false, Ecn::NotEct, 0U, kMaxAckDelay)); // the smallest range makes room
+    CHECK(tracker.on_received(500U, false, Ecn::NotEct, 0U, kRfcRule)); // the smallest range makes room
     CHECK(tracker.ranges().size() == kQuicAckRanges);
     CHECK(tracker.ranges()[0].largest == 500U);
     CHECK(tracker.ranges()[kQuicAckRanges - 1U].smallest == 12U);
@@ -211,35 +212,246 @@ TEST_CASE("quic recovery: when an ACK is owed (RFC 9000 13.2.1 and 13.2.2)", "[n
 {
     QuicAckTracker app;
     app.reset(QuicSpace::Application);
-    CHECK(app.on_received(0U, false, Ecn::NotEct, 100U, kMaxAckDelay));
+    CHECK(app.on_received(0U, false, Ecn::NotEct, 100U, kRfcRule));
     CHECK(app.ack_deadline_ns() == kNeverNs); // non-ack-eliciting packets owe nothing
-    CHECK(app.on_received(1U, true, Ecn::NotEct, 200U, kMaxAckDelay));
+    CHECK(app.on_received(1U, true, Ecn::NotEct, 200U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 200U + kMaxAckDelay);
-    CHECK(app.on_received(2U, true, Ecn::NotEct, 300U, kMaxAckDelay));
+    CHECK(app.on_received(2U, true, Ecn::NotEct, 300U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 300U); // the second ack-eliciting packet
 
     u8 room[64];
     REQUIRE(app.write(Span<u8>(room, sizeof(room)), 400U, 3U).bytes != 0U);
     CHECK(app.ack_deadline_ns() == kNeverNs);
-    CHECK(app.on_received(4U, true, Ecn::NotEct, 500U, kMaxAckDelay));
+    CHECK(app.on_received(4U, true, Ecn::NotEct, 500U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 500U); // a gap before it
     REQUIRE(app.write(Span<u8>(room, sizeof(room)), 500U, 3U).bytes != 0U);
-    CHECK(app.on_received(3U, true, Ecn::NotEct, 600U, kMaxAckDelay));
+    CHECK(app.on_received(3U, true, Ecn::NotEct, 600U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 600U); // out of order
     REQUIRE(app.write(Span<u8>(room, sizeof(room)), 600U, 3U).bytes != 0U);
-    CHECK(app.on_received(5U, true, Ecn::Ce, 700U, kMaxAckDelay));
+    CHECK(app.on_received(5U, true, Ecn::Ce, 700U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 700U); // congestion experienced
     REQUIRE(app.write(Span<u8>(room, sizeof(room)), 700U, 3U).bytes != 0U);
-    CHECK(app.on_received(6U, true, Ecn::Ect0, 800U, kMaxAckDelay));
+    CHECK(app.on_received(6U, true, Ecn::Ect0, 800U, kRfcRule));
     CHECK(app.ack_deadline_ns() == 800U + kMaxAckDelay); // in order, the first since the last ACK
 
     for (const QuicSpace space : {QuicSpace::Initial, QuicSpace::Handshake})
     {
         QuicAckTracker tracker;
         tracker.reset(space);
-        CHECK(tracker.on_received(0U, true, Ecn::NotEct, 50U, kMaxAckDelay));
+        CHECK(tracker.on_received(0U, true, Ecn::NotEct, 50U, kRfcRule));
         CHECK(tracker.ack_deadline_ns() == 50U); // Initial and Handshake: at once
     }
+}
+
+TEST_CASE("quic recovery: a peer's ACK_FREQUENCY threshold and delay (draft-ietf-quic-ack-frequency-14 section 6)",
+          "[net][quic][recovery][ack-frequency]")
+{
+    u8 room[64];
+    QuicAckTracker app;
+    app.reset(QuicSpace::Application);
+    const QuicAckRule three{.max_ack_delay_ns = 5U * kMs, .threshold = 3U, .reordering = 0U};
+    // Three ack-eliciting packets wait the requested delay from the first; the fourth is more than the threshold.
+    for (u64 number = 0U; number < 3U; ++number)
+    {
+        CHECK(app.on_received(number, true, Ecn::NotEct, (number + 1U) * kMs, three));
+        CHECK(app.ack_deadline_ns() == 6U * kMs);
+    }
+    CHECK(app.on_received(3U, false, Ecn::NotEct, 4U * kMs, three)); // not ack-eliciting: not counted
+    CHECK(app.ack_deadline_ns() == 6U * kMs);
+    CHECK(app.on_received(4U, true, Ecn::NotEct, 5U * kMs, three));
+    CHECK(app.ack_deadline_ns() == 5U * kMs);
+    REQUIRE(app.write(Span<u8>(room, sizeof(room)), 5U * kMs, 3U).bytes != 0U);
+    // The count starts again at the frame written.
+    CHECK(app.on_received(5U, true, Ecn::NotEct, 7U * kMs, three));
+    CHECK(app.ack_deadline_ns() == 12U * kMs);
+
+    // A threshold of 0 acknowledges every ack-eliciting packet at once (the RFC's 1 every second one).
+    QuicAckTracker zero;
+    zero.reset(QuicSpace::Application);
+    const QuicAckRule each{.max_ack_delay_ns = 5U * kMs, .threshold = 0U, .reordering = 1U};
+    CHECK(zero.on_received(0U, true, Ecn::NotEct, kMs, each));
+    CHECK(zero.ack_deadline_ns() == kMs);
+    // A delay of 0 owes the ACK as the packet arrives (a peer may ask it of a side whose min_ack_delay is 0).
+    QuicAckTracker prompt;
+    prompt.reset(QuicSpace::Application);
+    const QuicAckRule no_delay{.max_ack_delay_ns = 0U, .threshold = 9U, .reordering = 1U};
+    CHECK(prompt.on_received(0U, true, Ecn::NotEct, 2U * kMs, no_delay));
+    CHECK(prompt.ack_deadline_ns() == 2U * kMs);
+
+    // Initial and Handshake packets owe theirs at once whatever the rule.
+    QuicAckTracker initial;
+    initial.reset(QuicSpace::Initial);
+    CHECK(initial.on_received(0U, true, Ecn::NotEct, 3U * kMs, three));
+    CHECK(initial.ack_deadline_ns() == 3U * kMs);
+}
+
+TEST_CASE("quic recovery: a Reordering Threshold above 1 follows the draft's tables 1 and 2 (section 6.2.1)",
+          "[net][quic][recovery][ack-frequency]")
+{
+    // Acknowledgements sent only for reordering: a threshold and a delay no packet here reaches.
+    struct Step
+    {
+        u64 number;
+        bool sends;
+    };
+    const auto run = [](u64 reordering, std::initializer_list<Step> steps)
+    {
+        const QuicAckRule rule{.max_ack_delay_ns = 1000U * kMs, .threshold = 1000U, .reordering = reordering};
+        QuicAckTracker tracker;
+        tracker.reset(QuicSpace::Application);
+        for (const Step& step : steps)
+        {
+            INFO("reordering " << reordering << ", packet " << step.number);
+            const u64 at = (step.number + 1U) * kMs;
+            REQUIRE(tracker.on_received(step.number, true, Ecn::NotEct, at, rule));
+            CHECK((tracker.ack_deadline_ns() == at) == step.sends);
+            if (step.sends)
+            {
+                u8 room[64];
+                REQUIRE(tracker.write(Span<u8>(room, sizeof(room)), at, 3U).bytes != 0U);
+            }
+        }
+    };
+    run(3U, {{0U, false}, {1U, false}, {3U, false}, {4U, false}, {5U, true}, {8U, false}, {9U, true}, {10U, true}});
+    run(5U, {{0U, false}, {1U, false}, {3U, false}, {5U, false}, {6U, false}, {7U, true}, {8U, false}, {9U, true}});
+    // The second condition: a packet at or below Largest Acked less the threshold (one the sender may have declared
+    // lost) is acknowledged at once; a reordered one inside the window waits.
+    run(3U, {{0U, false}, {1U, false}, {3U, false}, {4U, false}, {5U, true}, {2U, true}});
+    run(3U, {{0U, false}, {1U, false}, {2U, false}, {4U, false}, {3U, false}});
+    // 0: reordering hastens nothing; 1: any out-of-order or gapped packet does, RFC 9000's rule.
+    run(0U, {{0U, false}, {5U, false}, {1U, false}, {9U, false}});
+    run(1U, {{0U, false}, {2U, true}, {1U, true}, {3U, false}});
+}
+
+TEST_CASE("quic recovery: packets the tracker forgot are not missing for the reordering test",
+          "[net][quic][recovery][ack-frequency]")
+{
+    // 0 to 9 but 2, reported; the peer acknowledged that ACK frame (RFC 9000 13.2.4), so 0 to 8 are forgotten. With a
+    // Reordering Threshold of 5, Largest Reported Missing is 4: 5 to 8 were received, not missing, and 10 waits.
+    const QuicAckRule wide{.max_ack_delay_ns = 1000U * kMs, .threshold = 1000U, .reordering = 1000U};
+    QuicAckTracker tracker;
+    tracker.reset(QuicSpace::Application);
+    for (const u64 number : {0U, 1U, 3U, 4U, 5U, 6U, 7U, 8U, 9U})
+    {
+        REQUIRE(tracker.on_received(number, true, Ecn::NotEct, kMs, wide));
+    }
+    u8 room[64];
+    REQUIRE(tracker.write(Span<u8>(room, sizeof(room)), kMs, 3U).largest == 9U);
+    tracker.on_ack_acknowledged(9U);
+    const QuicAckRule five{.max_ack_delay_ns = 1000U * kMs, .threshold = 1000U, .reordering = 5U};
+    REQUIRE(tracker.on_received(10U, true, Ecn::NotEct, 2U * kMs, five));
+    CHECK(tracker.ack_deadline_ns() == 1002U * kMs);
+    // 11 is missing once 12 arrives; 16 is the threshold past it.
+    REQUIRE(tracker.on_received(12U, true, Ecn::NotEct, 3U * kMs, five));
+    CHECK(tracker.ack_deadline_ns() == 1002U * kMs);
+    REQUIRE(tracker.on_received(16U, true, Ecn::NotEct, 4U * kMs, five));
+    CHECK(tracker.ack_deadline_ns() == 4U * kMs);
+}
+
+TEST_CASE("quic recovery: a range that fills the storage owes its ACK at once under a peer's rule (section 6)",
+          "[net][quic][recovery][ack-frequency]")
+{
+    // Every packet is acknowledged at least once: with no reordering response and a threshold no gap reaches, the
+    // range that fills the storage is acknowledged before the next one could drop the smallest unreported.
+    const QuicAckRule rule{.max_ack_delay_ns = 1000U * kMs, .threshold = 1000U, .reordering = 0U};
+    QuicAckTracker tracker;
+    tracker.reset(QuicSpace::Application);
+    for (u64 index = 0U; index < kQuicAckRanges; ++index)
+    {
+        INFO(index);
+        REQUIRE(tracker.on_received(2U * index, true, Ecn::NotEct, (index + 1U) * kMs, rule));
+        CHECK((tracker.ack_deadline_ns() == (index + 1U) * kMs) == (index + 1U == kQuicAckRanges));
+    }
+    u8 room[kQuicAckRanges * 4U + 32U];
+    const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 40U * kMs, 3U);
+    REQUIRE(written.bytes != 0U);
+    WireReader in(ConstSpan<u8>(room, written.bytes));
+    QuicFrame frame;
+    REQUIRE(read_quic_frame(in, frame) == QuicTransportError::NoError);
+    CHECK(frame.ack.range_count + 1U == kQuicAckRanges); // every range reported
+    // A packet joining a range opens none: it waits.
+    REQUIRE(tracker.on_received(1U, true, Ecn::NotEct, 41U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 1041U * kMs);
+}
+
+TEST_CASE("quic recovery: CE marks, an idle period and IMMEDIATE_ACK under a peer's rule (sections 5, 6.1 and 6.3)",
+          "[net][quic][recovery][ack-frequency]")
+{
+    u8 room[64];
+    const QuicAckRule rule{.max_ack_delay_ns = 20U * kMs, .threshold = 10U, .reordering = 0U, .idle_ns = 50U * kMs};
+    QuicAckTracker tracker;
+    tracker.reset(QuicSpace::Application);
+    // Past a threshold of 1 only the first CE of a run hastens the ACK; a run's later marks wait.
+    REQUIRE(tracker.on_received(0U, true, Ecn::Ce, kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == kMs);
+    REQUIRE(tracker.write(Span<u8>(room, sizeof(room)), kMs, 3U).bytes != 0U);
+    REQUIRE(tracker.on_received(1U, true, Ecn::Ce, 2U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 22U * kMs);
+    REQUIRE(tracker.on_received(2U, false, Ecn::Ect0, 3U * kMs, rule)); // any packet ends the run
+    REQUIRE(tracker.on_received(3U, true, Ecn::Ce, 4U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 4U * kMs);
+    REQUIRE(tracker.write(Span<u8>(room, sizeof(room)), 4U * kMs, 3U).bytes != 0U);
+
+    // An ack-eliciting packet more than idle_ns after the last ACK frame written owes its ACK at once.
+    REQUIRE(tracker.on_received(4U, true, Ecn::Ect0, 54U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 74U * kMs);
+    REQUIRE(tracker.on_received(5U, true, Ecn::Ect0, 55U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 55U * kMs);
+
+    // IMMEDIATE_ACK: an owed ACK is due now; with none owed nothing changes.
+    REQUIRE(tracker.write(Span<u8>(room, sizeof(room)), 56U * kMs, 3U).bytes != 0U);
+    tracker.expedite(57U * kMs);
+    CHECK(tracker.ack_deadline_ns() == kNeverNs);
+    REQUIRE(tracker.on_received(6U, true, Ecn::Ect0, 58U * kMs, rule));
+    CHECK(tracker.ack_deadline_ns() == 78U * kMs);
+    tracker.expedite(59U * kMs);
+    CHECK(tracker.ack_deadline_ns() == 59U * kMs);
+
+    // With the RFC's threshold of 1 every CE mark is acknowledged at once, and no idle period counts before an ACK
+    // frame was written.
+    QuicAckTracker rfc;
+    rfc.reset(QuicSpace::Application);
+    const QuicAckRule idle_at_once{.max_ack_delay_ns = 20U * kMs, .idle_ns = 0U};
+    REQUIRE(rfc.on_received(0U, true, Ecn::Ect0, 100U * kMs, idle_at_once));
+    CHECK(rfc.ack_deadline_ns() == 120U * kMs);
+    REQUIRE(rfc.write(Span<u8>(room, sizeof(room)), 100U * kMs, 3U).bytes != 0U);
+    REQUIRE(rfc.on_received(1U, true, Ecn::Ce, 101U * kMs, kRfcRule));
+    CHECK(rfc.ack_deadline_ns() == 101U * kMs);
+    REQUIRE(rfc.write(Span<u8>(room, sizeof(room)), 101U * kMs, 3U).bytes != 0U);
+    REQUIRE(rfc.on_received(2U, true, Ecn::Ce, 102U * kMs, kRfcRule));
+    CHECK(rfc.ack_deadline_ns() == 102U * kMs);
+}
+
+TEST_CASE("quic recovery: ACK_FREQUENCY's rule reaches every Application space; IMMEDIATE_ACK its own",
+          "[net][quic][recovery][ack-frequency]")
+{
+    Fixture f;
+    const QuicSpace app = QuicSpace::Application;
+    CHECK(f.recovery.ack_rule().threshold == 1U);
+    CHECK(f.recovery.ack_rule().reordering == 1U);
+    CHECK(f.recovery.ack_rule().max_ack_delay_ns == kMaxAckDelay);
+    CHECK(f.recovery.on_received(app, 0U, true, Ecn::NotEct, kMs));
+    CHECK(f.recovery.ack_deadline_ns(app) == kMs + kMaxAckDelay);
+    f.recovery.set_ack_rule(4U, 2U * kMs, 0U);
+    CHECK(f.recovery.ack_rule().threshold == 4U);
+    CHECK(f.recovery.ack_rule().max_ack_delay_ns == 2U * kMs);
+    CHECK(f.recovery.ack_rule().reordering == 0U);
+    CHECK(f.recovery.on_received(app, 5U, true, Ecn::NotEct, 2U * kMs)); // after a gap, which no longer hastens it
+    CHECK(f.recovery.ack_deadline_ns(app) == 4U * kMs);
+    f.recovery.expedite_ack(app, 3U * kMs);
+    CHECK(f.recovery.ack_deadline_ns(app) == 3U * kMs);
+    f.recovery.expedite_ack(app, 3U * kMs, 2U); // a slot not open: nothing
+    CHECK(f.recovery.ack_deadline_ns(app) == 3U * kMs);
+
+    // Once a peer asked, an ack-eliciting packet a smoothed RTT (the initial 333 ms here) after the last ACK frame
+    // written is acknowledged at once (section 6.1).
+    u8 room[64];
+    REQUIRE(f.recovery.write_ack(app, Span<u8>(room, sizeof(room)), 3U * kMs).bytes != 0U);
+    CHECK(f.recovery.on_received(app, 6U, true, Ecn::NotEct, 3U * kMs + kQuicInitialRttNs));
+    CHECK(f.recovery.ack_deadline_ns(app) == 5U * kMs + kQuicInitialRttNs);
+    REQUIRE(f.recovery.write_ack(app, Span<u8>(room, sizeof(room)), 4U * kMs + kQuicInitialRttNs).bytes != 0U);
+    CHECK(f.recovery.on_received(app, 7U, true, Ecn::NotEct, 5U * kMs + 2U * kQuicInitialRttNs));
+    CHECK(f.recovery.ack_deadline_ns(app) == 5U * kMs + 2U * kQuicInitialRttNs);
 }
 
 TEST_CASE("quic recovery: ACK frames carry the ranges, the delay and the ECN counts", "[net][quic][recovery]")
@@ -248,7 +460,7 @@ TEST_CASE("quic recovery: ACK frames carry the ranges, the delay and the ECN cou
     tracker.reset(QuicSpace::Application);
     for (const u64 number : {0U, 1U, 4U, 5U, 9U})
     {
-        CHECK(tracker.on_received(number, true, Ecn::NotEct, number * kMs, kMaxAckDelay));
+        CHECK(tracker.on_received(number, true, Ecn::NotEct, number * kMs, kRfcRule));
     }
     u8                 room[64];
     const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 9U * kMs + 800000U, 3U);
@@ -270,8 +482,8 @@ TEST_CASE("quic recovery: ACK frames carry the ranges, the delay and the ECN cou
     CHECK(same_ranges(ConstSpan<QuicAckRange>(seen, count), {{9U, 9U}, {4U, 5U}, {0U, 1U}}));
 
     // Short room: the largest ranges that fit; no room for even one: nothing, and the ACK stays owed.
-    CHECK(tracker.on_received(11U, true, Ecn::Ect1, 11U * kMs, kMaxAckDelay));
-    CHECK(tracker.on_received(12U, true, Ecn::Ce, 12U * kMs, kMaxAckDelay));
+    CHECK(tracker.on_received(11U, true, Ecn::Ect1, 11U * kMs, kRfcRule));
+    CHECK(tracker.on_received(12U, true, Ecn::Ce, 12U * kMs, kRfcRule));
     CHECK(tracker.write(Span<u8>(room, 3U), 12U * kMs, 3U).bytes == 0U);
     CHECK(tracker.ack_deadline_ns() == 11U * kMs); // owed at once since 11: 10 is missing
     const usize one = quic_ack_bytes(ConstSpan<QuicAckRange>(tracker.ranges().data(), 1U), 0U,
@@ -299,7 +511,7 @@ TEST_CASE("quic recovery: PATH_ACK frames carry one path ID's ranges and ECN cou
     log.configure(4U, 0U);
     for (const u64 number : {0U, 1U, 4U})
     {
-        CHECK(tracker.on_received(number, true, (number == 4U) ? Ecn::Ce : Ecn::NotEct, number * kMs, kMaxAckDelay));
+        CHECK(tracker.on_received(number, true, (number == 4U) ? Ecn::Ce : Ecn::NotEct, number * kMs, kRfcRule));
         log.record(number, (number + 1U) * kMs);
     }
     u8 room[64];
@@ -337,7 +549,7 @@ TEST_CASE("quic recovery: an acknowledged ACK frame retires its ranges (RFC 9000
     tracker.reset(QuicSpace::Application);
     for (const u64 number : {0U, 1U, 2U, 5U, 6U, 7U, 9U})
     {
-        CHECK(tracker.on_received(number, false, Ecn::NotEct, 0U, kMaxAckDelay));
+        CHECK(tracker.on_received(number, false, Ecn::NotEct, 0U, kRfcRule));
     }
     tracker.on_ack_acknowledged(5U);
     CHECK(same_ranges(tracker.ranges(), {{9U, 9U}, {6U, 7U}}));
@@ -352,21 +564,21 @@ TEST_CASE("quic recovery: an awaited packet stays unreported until an acknowledg
     QuicAckTracker tracker;
     tracker.reset(QuicSpace::Application);
     CHECK_FALSE(tracker.awaited_unreported());
-    CHECK(tracker.on_received(0U, false, Ecn::NotEct, 0U, kMaxAckDelay));       // ACK-only: awaits nothing
-    CHECK(tracker.on_received(1U, true, Ecn::NotEct, 0U, kMaxAckDelay, false)); // a PING alone: neither
+    CHECK(tracker.on_received(0U, false, Ecn::NotEct, 0U, kRfcRule));       // ACK-only: awaits nothing
+    CHECK(tracker.on_received(1U, true, Ecn::NotEct, 0U, kRfcRule, false)); // a PING alone: neither
     CHECK_FALSE(tracker.awaited_unreported());
     tracker.on_ack_acknowledged(1U);
-    CHECK(tracker.on_received(2U, true, Ecn::NotEct, 0U, kMaxAckDelay)); // data
+    CHECK(tracker.on_received(2U, true, Ecn::NotEct, 0U, kRfcRule)); // data
     CHECK(tracker.awaited_unreported());
-    CHECK(tracker.on_received(3U, true, Ecn::NotEct, 0U, kMaxAckDelay, false)); // a PING after it
-    CHECK(tracker.on_received(4U, false, Ecn::NotEct, 0U, kMaxAckDelay));
+    CHECK(tracker.on_received(3U, true, Ecn::NotEct, 0U, kRfcRule, false)); // a PING after it
+    CHECK(tracker.on_received(4U, false, Ecn::NotEct, 0U, kRfcRule));
     tracker.on_ack_acknowledged(2U); // short of the PING, the largest ack-eliciting number
     CHECK(tracker.awaited_unreported());
     tracker.on_ack_acknowledged(3U);
     CHECK_FALSE(tracker.awaited_unreported());
-    CHECK_FALSE(tracker.on_received(4U, true, Ecn::NotEct, 0U, kMaxAckDelay)); // a copy changes nothing
+    CHECK_FALSE(tracker.on_received(4U, true, Ecn::NotEct, 0U, kRfcRule)); // a copy changes nothing
     CHECK_FALSE(tracker.awaited_unreported());
-    CHECK(tracker.on_received(6U, true, Ecn::NotEct, 0U, kMaxAckDelay));
+    CHECK(tracker.on_received(6U, true, Ecn::NotEct, 0U, kRfcRule));
     CHECK(tracker.awaited_unreported());
     tracker.reset(QuicSpace::Application);
     CHECK_FALSE(tracker.awaited_unreported());
@@ -1461,7 +1673,7 @@ TEST_CASE("quic recovery: an ACK_RECEIVE_TIMESTAMPS frame carries receive times 
     for (usize index = 0U; index < 10U; ++index)
     {
         const u64 at = (100U + index) * kMs;
-        REQUIRE(tracker.on_received(order[index], true, Ecn::NotEct, at, kMaxAckDelay));
+        REQUIRE(tracker.on_received(order[index], true, Ecn::NotEct, at, kRfcRule));
         log.record(order[index], at);
     }
     u8 room[256];
@@ -1533,7 +1745,7 @@ TEST_CASE("quic recovery: receive timestamps take the room the ranges leave, the
     {
         for (u64 number = from; number < to; ++number)
         {
-            REQUIRE(tracker.on_received(number, true, Ecn::NotEct, (1000U + number) * kMs, kMaxAckDelay));
+            REQUIRE(tracker.on_received(number, true, Ecn::NotEct, (1000U + number) * kMs, kRfcRule));
             log.record(number, (1000U + number) * kMs);
         }
     };

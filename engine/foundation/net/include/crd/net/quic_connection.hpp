@@ -106,6 +106,12 @@
 //              close); the peer's PATH_ABANDON of the last path still sending closes the connection, and a last path
 //              whose validation fails ends it silently. Without negotiation every one is an unknown frame:
 //              FRAME_ENCODING_ERROR.
+//   acks       draft-ietf-quic-ack-frequency-14 behind ack_frequency (off by default; design S79): this side sends
+//              min_ack_delay and acknowledges as the peer's newest ACK_FREQUENCY frame asks (its threshold, delay and
+//              reordering; QuicAckRule), and at once for a packet with an IMMEDIATE_ACK frame. A Requested Max Ack
+//              Delay below this side's min_ack_delay or at 2^14 ms is PROTOCOL_VIOLATION; either frame in a 0-RTT
+//              packet is too, and without ack_frequency either is an unknown frame: FRAME_ENCODING_ERROR. This side
+//              asks for nothing yet.
 //   IDs        both ends' IDs are held in QuicCids (quic_connection_ids.hpp), one sequence space per path ID; this
 //              side's come from the host (QuicConnectionIds), which routes them and derives their stateless reset
 //              tokens from its QuicResetKey: after confirmation the peer is kept at its
@@ -218,6 +224,10 @@ enum class QuicPathChoice : u8
 // what they are now.
 inline constexpr u64 kQuicPathRefreshNs = 1000000000U;
 
+// The min_ack_delay a connection sends, in microseconds (draft-ietf-quic-ack-frequency-14 section 3): RFC 9002's
+// timer granularity, the shortest wait every host's loop keeps.
+inline constexpr u64 kQuicMinAckDelayUs = kQuicGranularityNs / 1000U;
+
 struct QuicConnectionConfig
 {
     crypto::QuicSide side = crypto::QuicSide::Client;
@@ -259,6 +269,12 @@ struct QuicConnectionConfig
     // max_datagram_bytes; at most kQuicMaxHeldPackets, 0 for none.
     u32 held_packets = 8U;
     bool grease_quic_bit = true; // send grease_quic_bit and accept a cleared QUIC bit (RFC 9287)
+    // Send min_ack_delay (kQuicMinAckDelayUs, or max_ack_delay when that is shorter) and acknowledge as the peer's
+    // ACK_FREQUENCY and IMMEDIATE_ACK frames ask (draft-ietf-quic-ack-frequency-14, design S79); without it those
+    // frames are of no known type (FRAME_ENCODING_ERROR). Off by default: with the parameter sent, Cerid's Prague
+    // client took picoquic's L4S step for a classic AQM in 4 of 6 relay runs, none without it (2026-12-03; design S79).
+    // picoquic spaces its own acknowledgements only while the extension is not negotiated (its frames.c).
+    bool ack_frequency = false;
     // Per packet number space: the packets the connection holds in flight at most, 0 for the controller's default
     // (quic_sent_limits()). The storage grows with the flight and shrinks once idle, so the ceiling costs only what a
     // flight uses. The default is 65536 packets (about 93 MB of full datagrams), so the congestion window and the
@@ -476,6 +492,7 @@ struct QuicConnectionCounters
     u64 handover_locks = 0U;     // learned schedules put in force where none was
     u64 address_observations = 0U; // OBSERVED_ADDRESS reports taken (each newer than its path's last)
     u64 acks_sent = 0U;            // ACK and PATH_ACK frames sent
+    u64 ack_frequencies = 0U;      // ACK_FREQUENCY frames taken, each newer than the last (S79)
 };
 
 // (MSVC C4324 as for QuicPacketProtection, which it holds inline.)
@@ -1021,6 +1038,8 @@ private:
     [[nodiscard]] bool ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_ns) noexcept;
     // One of RFC 10069's frames (section 4).
     [[nodiscard]] bool multipath_frame(const QuicFrame& frame, QuicSpace space, u64 now_ns) noexcept;
+    // An ACK_FREQUENCY or IMMEDIATE_ACK frame (draft-ietf-quic-ack-frequency-14 sections 3 to 5).
+    [[nodiscard]] bool ack_frequency_frame(const QuicFrame& frame, u64 now_ns) noexcept;
     // Issues IDs until the peer holds its active_connection_id_limit of this side's (after confirmation).
     void issue_local_ids() noexcept;
     // Hands every ID held back to the host and closes the connection.
@@ -1248,6 +1267,7 @@ private:
     u32 m_frame_count = 0U;
     bool m_tables_grown = false;   // a storage or the ledger grew since the last trim
     u64 m_received_eliciting_ns = 0U; // when the last ack-eliciting packet arrived
+    u64 m_ack_frequency_next = 0U;    // the least ACK_FREQUENCY Sequence Number not yet processed
     bool m_ledger_refused = false; // a record was refused the ledger's growth: write_packet closes
     QuicRecovery* m_recovery = nullptr;
     // Each open path slot's sending state: slot 0's is m_first_control (path ID 0's, then a reclaimed slot's), the

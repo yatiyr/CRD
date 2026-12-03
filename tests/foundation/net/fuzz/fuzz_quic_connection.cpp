@@ -17,7 +17,8 @@
 // bit 6 every connection runs the NET-STD drafts: it asks for four receive timestamps an ACK frame
 // (draft-ietf-quic-receive-ts-03), so the pair reports them and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read,
 // and offers and asks for address reports (draft-ietf-quic-address-discovery-01), so a raw peer's OBSERVED_ADDRESS
-// frames are taken. With bit 7 mode 0 runs over paths (S75): each
+// frames are taken; in modes 1 to 3 it also sends min_ack_delay (draft-ietf-quic-ack-frequency-14), so a raw peer's
+// ACK_FREQUENCY and IMMEDIATE_ACK frames are followed. With bit 7 mode 0 runs over paths (S75): each
 // client datagram reaches the server from the client's address when it left, a server datagram reaches the client
 // only when sent to its address now, a script byte 0xFC moves the client to the next of four addresses (a NAT
 // rebinding, an address change, an IPv6 address, back) and 0xFB delivers a copy of the first client datagram in
@@ -328,6 +329,14 @@ bool& extensions()
     return on;
 }
 
+// Whether its server sends min_ack_delay (draft-ietf-quic-ack-frequency-14): byte 0's bit 6 in the raw-frame modes,
+// so the scripted pairs keep the handshake bytes the adopted findings pin.
+bool& ack_frequency()
+{
+    static bool on = false;
+    return on;
+}
+
 // Whether this input's script runs over paths (byte 0's bit 7).
 bool& over_paths()
 {
@@ -374,6 +383,7 @@ QuicConnectionConfig config_for(QuicSide side, QuicVersion version, QuicConnecti
     config.parameters.active_connection_id_limit = id_limit(side);
     config.parameters.max_receive_timestamps_per_ack = extensions() ? 4U : 0U;
     config.parameters.address_discovery = extensions() ? QuicAddressDiscovery::Both : QuicAddressDiscovery::Off;
+    config.ack_frequency = ack_frequency();
     // RFC 10069 (design S78): ID spaces for path IDs 1 and 2, whose frames the peer may name, and a server's path
     // slots for them.
     config.parameters.has_initial_max_path_id = extensions();
@@ -2194,6 +2204,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const QuicVersion version = ((data[0] & 4U) != 0U) ? QuicVersion::V2 : QuicVersion::V1;
     const bool keyed = (data[0] & 32U) != 0U;
     extensions() = (data[0] & 64U) != 0U;
+    ack_frequency() = extensions() && (data[0] & 3U) != 0U;
     over_paths() = (data[0] & 128U) != 0U;
     const bool four = over_paths() && (data[0] & 3U) == 0U && size > 1U && data[1] == 0xF3U;
     server_ids() = four ? 4U : 2U;
@@ -2278,6 +2289,13 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
                             0x7EU, 0x7BU, 0x00U, 0x04U, 0x7EU, 0x7CU, 0x00U, 0x01U, 0x06U, 0x3EU, 0x00U,
                             0x00U, 0x00U, 0x00U, 0x00U, 0x04U, 0x7EU, 0x75U, 0x00U, 0x00U};
     sink.add("frames-multipath", multipath, sizeof(multipath));
+    // draft-ietf-quic-ack-frequency-14 to a server that sent min_ack_delay (byte 0's bit 6): ACK_FREQUENCY (sequence
+    // 1, threshold 3, 40 ms, reordering 2), a PING, IMMEDIATE_ACK, an obsolete ACK_FREQUENCY (sequence 0), then one
+    // asking 999 us, below the server's min_ack_delay: PROTOCOL_VIOLATION.
+    const u8 frequency[] = {0x41U, 0x09U, 0x40U, 0xAFU, 0x01U, 0x03U, 0x80U, 0x00U, 0x9CU, 0x40U, 0x02U,
+                            0x01U, 0x01U, 0x01U, 0x1FU, 0x09U, 0x40U, 0xAFU, 0x00U, 0x01U, 0x80U, 0x00U,
+                            0x9CU, 0x40U, 0x01U, 0x07U, 0x40U, 0xAFU, 0x02U, 0x01U, 0x43U, 0xE7U, 0x01U};
+    sink.add("frames-ack-frequency", frequency, sizeof(frequency));
     // Path statuses with multipath: one refused before the handshake, then the client's backup for path ID 1 lost,
     // the server's under the Turns choice, a path ID above both limits and a choice that is none, then path ID 0's.
     const u8 statuses[] = {0x40U, 0xF4U, 0x06U, 0x00U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x00U,

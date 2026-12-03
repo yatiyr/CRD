@@ -11,6 +11,10 @@ and the client's application close to both reports. A Cerid client checks the se
 
 The hostile cases run the same exchange through interop_common.Relay: random loss, duplication, and a delay with
 jitter that reorders datagrams, each way, so each end's loss recovery and reassembly meet the other's retransmissions.
+
+Acknowledgement frequency (draft-ietf-quic-ack-frequency-14): Cerid sends min_ack_delay, and an msquic client sending
+bulk on the loopback asks it, in an ACK_FREQUENCY frame, to acknowledge once per send batch; Cerid's server reports
+taking it.
 """
 import argparse
 import subprocess
@@ -40,7 +44,7 @@ class Case:
                   str(self.streams), '--bytes', str(self.size), '--code', str(CODE)]
         if program == self.cerid:
             return [program] + common + ['--group', 'x25519', '--cipher', 'aes128', '--closer', 'client',
-                                         '--max-streams', str(max(16, self.streams))]
+                                         '--max-streams', str(max(16, self.streams)), '--ack-frequency', '1']
         return [program] + common
 
     def describe(self):
@@ -102,6 +106,13 @@ class Case:
                f'the server read another close: {detail}')
         msquic = server if self.cerid_is_client else client
         expect(msquic.get('alpn') == 'cerid-interop', f'msquic negotiated another protocol: {detail}')
+        # Cerid sends min_ack_delay (draft-ietf-quic-ack-frequency-14); an msquic client whose bulk sends on the
+        # loopback are limited by its scheduling asks for its send batch plus one, and Cerid acknowledges by that.
+        cerid = client if self.cerid_is_client else server
+        expect(int(cerid.get('ack_delay_us', '0')) >= 1000, f'Cerid took a delay below its min_ack_delay: {detail}')
+        if not self.cerid_is_client and self.path is None and self.size >= 65536:
+            expect(int(cerid.get('ack_frequencies', '0')) > 0 and int(cerid.get('ack_threshold', '0')) > 1,
+                   f'msquic asked Cerid for no acknowledgement frequency: {detail}')
         if not self.cerid_is_client:
             expect(client.get('pin') == '1', f'msquic read another certificate key: {detail}')
 

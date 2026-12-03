@@ -168,6 +168,12 @@ inline constexpr u64 kQuicTpAddressDiscovery = 0x9F81A176ULL;
 inline constexpr u64 kQuicFrameObservedAddressV4 = 0x9F81A6ULL;
 // quic.address-discovery: QUIC Frame Types, observed_address_v6
 inline constexpr u64 kQuicFrameObservedAddressV6 = 0x9F81A7ULL;
+// quic.ack-frequency: QUIC Transport Parameters, min_ack_delay
+inline constexpr u64 kQuicTpMinAckDelay = 0xFF04DE1BULL;
+// quic.ack-frequency: QUIC Frame Types, ack_frequency
+inline constexpr u64 kQuicFrameAckFrequency = 0x00AFULL;
+// quic.ack-frequency: QUIC Frame Types, immediate_ack
+inline constexpr u64 kQuicFrameImmediateAck = 0x001FULL;
 // quic.receive-timestamps: QUIC Transport Parameters, max_receive_timestamps_per_ack
 inline constexpr u64 kQuicTpMaxReceiveTimestampsPerAck = 0x4AC07ULL;
 // quic.receive-timestamps: QUIC Transport Parameters, receive_timestamps_exponent

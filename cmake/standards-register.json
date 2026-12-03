@@ -1806,15 +1806,40 @@
         "posted": "2026-02-05"
       },
       "cryptography": [],
+      "codepoints": [
+        {
+          "registry": "QUIC Transport Parameters",
+          "name": "min_ack_delay",
+          "value": "0xff04de1b"
+        },
+        {
+          "registry": "QUIC Frame Types",
+          "name": "ack_frequency",
+          "value": "0xaf"
+        },
+        {
+          "registry": "QUIC Frame Types",
+          "name": "immediate_ack",
+          "value": "0x1f"
+        }
+      ],
       "source": {
         "ref": "docs/research/2026-10-27-networking-and-crash-pipeline-2026-comparison.md#area-1-transport",
         "read": "2026-10-27",
         "verified": true
       },
       "review": "2026-12-15",
-      "evidence": [],
+      "evidence": [
+        "engine/foundation/net/src/quic_recovery.cpp",
+        "engine/foundation/net/src/quic_connection.cpp",
+        "tests/foundation/net/test_quic_frame.cpp",
+        "tests/foundation/net/test_quic_transport_parameters.cpp",
+        "tests/foundation/net/test_quic_recovery.cpp",
+        "tests/foundation/net/test_quic_connection.cpp",
+        "tests/foundation/net/fuzz/fuzz_quic_recovery.cpp"
+      ],
       "deprecation": null,
-      "note": "Consensus reached; expired waiting for write-up (October 2026)."
+      "note": "Design S79 (docs/design/network-foundation.md#ack-frequency). Draft -14 read in full on 2026-12-03 (45,428 bytes, SHA-256 aed59e2a6fd2355473851564a9ad70df0ebf945721e8692294534661b81b7dc6); its three provisional codepoints checked against the IANA QUIC registries the same day. The receiving half is in: a connection advertises min_ack_delay and follows ACK_FREQUENCY and IMMEDIATE_ACK, behind QuicConnectionConfig::ack_frequency, off by default until picoquic's L4S relay rows pass with it on (design S79). The asking half (when a sender requests a threshold and delay, and its PTO while one is in flight, section 7) is the next slice. msquic 2.6.4 and picoquic 2026.11.08 use these codepoints; ngtcp2 1.26.0 implements none. Consensus reached; -14 expired on 2026-08-09 waiting for its write-up (datatracker, 2026-12-03), so the entry is watched as cc.prague and cc.gcc are, and pinned once a successor or the RFC is in the snapshot."
     },
     {
       "id": "quic.receive-timestamps",

@@ -6,8 +6,10 @@
 //   receiving   QuicAckTracker holds one space's received packet numbers as at most kQuicAckRanges merged ranges and
 //               owes an ACK (section 13.2.1 and 13.2.2): at once for an ack-eliciting Initial or Handshake packet, a
 //               packet out of order or after a gap and a CE-marked packet, after two ack-eliciting packets, otherwise
-//               within max_ack_delay. It writes the ACK frame (the smallest ranges left out when the room is short,
-//               the delay measured from the largest's arrival) and forgets what an acknowledged ACK covered (13.2.4).
+//               within max_ack_delay; or as a peer's ACK_FREQUENCY frame asks (QuicAckRule;
+//               draft-ietf-quic-ack-frequency-14 section 6, design S79). It writes the ACK frame (the smallest ranges
+//               left out when the room is short, the delay measured from the largest's arrival) and forgets what an
+//               acknowledged ACK covered (13.2.4).
 //               Dropping ranges is legal because QuicPacketProtection's window of the space (each path's own, with
 //               multipath) refuses a number already opened and every number below its span, so a forgotten packet
 //               is never accepted twice (13.2.3).
@@ -70,7 +72,6 @@ inline constexpr u64   kQuicTimeThresholdDivisor   = 8U;
 inline constexpr u64   kQuicGranularityNs          = 1000000U;    // 1 ms, section 6.1.2
 inline constexpr u64   kQuicInitialRttNs           = 333000000U;  // 333 ms, section 6.2.2
 inline constexpr u64   kQuicPersistentCongestionThreshold = 3U;   // section 7.6.1
-inline constexpr u32   kQuicAckElicitingThreshold  = 2U;          // RFC 9000 section 13.2.2
 inline constexpr usize kQuicAckRanges              = 32U;         // the ranges one space remembers
 // The receive timestamps one ACK frame carries at most, either way: what a connection asks for and reports at most.
 inline constexpr usize kQuicMaxReceiveTimestamps = 32U;
@@ -119,6 +120,22 @@ private:
     u64 m_basis_ns = kNeverNs;
 };
 
+// When received packets owe an ACK. The defaults are RFC 9000 section 13.2's; a peer's ACK_FREQUENCY frame sets the
+// first three (draft-ietf-quic-ack-frequency-14 section 6) for every Application space.
+struct QuicAckRule
+{
+    u64 max_ack_delay_ns = kQuicDefaultMaxAckDelay * 1000000U; // the longest an owed ACK waits
+    // The ack-eliciting packets received without an ACK: one more makes the ACK owed at once.
+    u64 threshold = 1U;
+    // 1: an ack-eliciting packet out of order or after a gap is acknowledged at once (RFC 9000); 0: reordering hastens
+    // nothing; above 1: section 6.2's test (a missing packet that far below the largest, or a packet that far below
+    // what the last ACK frame reported).
+    u64 reordering = 1U;
+    // An ack-eliciting packet after this long without an ACK frame written is acknowledged at once (section 6.1, set
+    // to the smoothed RTT once a peer asked); kNeverNs for never.
+    u64 idle_ns = kNeverNs;
+};
+
 // One space's received packet numbers and the ACK they owe.
 class QuicAckTracker
 {
@@ -130,11 +147,17 @@ public:
     // `received_ns` (its datagram's arrival, so a packet buffered for its keys keeps its time). False for a number
     // already recorded, which changes nothing. `max_ack_delay_ns` is this side's advertised max_ack_delay. A number
     // comes here once: duplicate suppression is the protection's replay window (RFC 9000 section 12.3), and the
-    // ranges forget what an acknowledged ACK frame or full storage retires.
+    // ranges forget what an acknowledged ACK frame or full storage retires. `rule` says when the ACK is owed; with a
+    // threshold above 1 a CE mark hastens it only when the packet received before was not marked CE (section 6.3),
+    // and an ack-eliciting packet whose new range fills the storage owes it at once, before a further range could
+    // drop one never reported (section 6).
     // `awaited`: an ack-eliciting packet whose sender waits on its acknowledgement, one carrying more than PING
     // (awaited_unreported).
-    bool on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, u64 max_ack_delay_ns,
+    bool on_received(u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, const QuicAckRule& rule,
                      bool awaited = true) noexcept;
+
+    // An IMMEDIATE_ACK frame arrived (draft-ietf-quic-ack-frequency-14 section 5): an owed ACK is due at `now_ns`.
+    void expedite(u64 now_ns) noexcept;
 
     // When the owed ACK must be sent: kNeverNs when none is owed. An ACK may still ride along in any packet while
     // ranges() is not empty; only ack-eliciting packets make one owed (section 13.2.1).
@@ -166,7 +189,10 @@ public:
     [[nodiscard]] bool awaited_unreported() const noexcept { return m_awaited_unreported; }
 
 private:
-    void insert(u64 number) noexcept;
+    // Records `number`; whether it opened a range of its own.
+    [[nodiscard]] bool insert(u64 number) noexcept;
+    // Section 6.2's test for a Reordering Threshold above 1, after ack-eliciting packet `number` was recorded.
+    [[nodiscard]] bool past_reordering(u64 number, u64 threshold) const noexcept;
 
     QuicAckRange  m_ranges[kQuicAckRanges] = {};
     usize         m_count = 0U;
@@ -175,9 +201,13 @@ private:
     u64           m_largest_eliciting = kQuicNoPacket; // the largest ack-eliciting number received
     u32           m_unacked_eliciting = 0U;           // ack-eliciting packets since the last ACK written
     u64           m_deadline_ns = kNeverNs;
+    u64           m_floor = 0U;                       // the numbers below it are no longer tracked (retired, left out)
+    u64           m_largest_reported = kQuicNoPacket; // the Largest Acknowledged of the last ACK frame written
+    u64           m_written_ns = kNeverNs;            // when it was written
     EcnCounts m_ecn;
     bool          m_ecn_seen = false;
     bool m_awaited_unreported = false;
+    bool m_previous_ce = false; // the packet received last was marked CE
 };
 
 // One sent packet as the sender records it. `token` is the caller's handle on what the packet carried (its frames to
@@ -509,6 +539,14 @@ public:
     // number still recorded, a discarded space or a slot not open.
     bool on_received(QuicSpace space, u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, usize path = 0U,
                      bool awaited = true) noexcept;
+    // The peer's latest ACK_FREQUENCY frame, checked (draft-ietf-quic-ack-frequency-14 section 4): every Application
+    // space owes its ACK by `threshold`, `max_ack_delay_ns` and `reordering` (QuicAckRule), and one an ack-eliciting
+    // packet after a smoothed RTT without an ACK frame at once (section 6.1).
+    void set_ack_rule(u64 threshold, u64 max_ack_delay_ns, u64 reordering) noexcept;
+    [[nodiscard]] const QuicAckRule& ack_rule() const noexcept { return m_ack_rule; }
+    // An IMMEDIATE_ACK frame arrived in a packet of `space` and slot `path`, recorded: the ACK it owes is due at
+    // `now_ns` (section 5). Nothing for a slot not open or a discarded space.
+    void expedite_ack(QuicSpace space, u64 now_ns, usize path = 0U) noexcept;
     // An ACK frame of `space` (appendix A.7) acknowledging slot `path`'s packets (an ACK frame's are slot 0's, a
     // PATH_ACK's its path ID's), received in a packet of slot `via`. NoPath for either slot not open or `path`
     // stopped (stop_path: its packets are lost already); an error changes nothing.
@@ -626,7 +664,8 @@ private:
     Path*            m_paths[kQuicMaxPaths] = {}; // each open slot's; null for a slot not open
     QuicReceiveTimestampLog m_receive_log;
     crypto::QuicSide m_side;
-    u64              m_local_max_ack_delay_ns;
+    QuicAckRule      m_ack_rule; // what this side's received packets owe, for every Application space
+    bool             m_ack_asked = false; // a peer's ACK_FREQUENCY frame set m_ack_rule
     u64              m_local_ack_delay_exponent;
     u64              m_peer_max_ack_delay_ns = kQuicDefaultMaxAckDelay * 1000000U;
     u64              m_peer_ack_delay_exponent = kQuicDefaultAckDelayExponent;
