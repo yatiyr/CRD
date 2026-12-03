@@ -1070,14 +1070,14 @@ TEST_CASE("quic recovery: the probe timeout, its backoff and its reset", "[net][
     CHECK(first.probes == 2U);
     CHECK(first.lost.packets == 0U); // a timeout declares nothing lost
     CHECK(f.recovery.pto_count() == 1U);
-    CHECK(f.recovery.loss_timer_ns() == 500U * kMs + 3U * period); // doubled, from the timeout, as its probes leave
+    CHECK(f.recovery.loss_timer_ns() == 500U * kMs + 2U * period); // doubled, still from the last sent
     f.send(QuicSpace::Application, 2U, 900U * kMs);
     CHECK(f.recovery.loss_timer_ns() == 900U * kMs + 2U * period);
     CHECK(f.ack(QuicSpace::Application, 2U, 2U, 1000U * kMs).acked_packets == 1U);
     CHECK(f.recovery.pto_count() == 0U);
 }
 
-TEST_CASE("quic recovery: a probe timeout that fires late probes once, its backoff from when it fired",
+TEST_CASE("quic recovery: a probe timeout served late probes once, as if it had fired on time",
           "[net][quic][recovery][net-path]")
 {
     for (const QuicSpace space : {QuicSpace::Handshake, QuicSpace::Application})
@@ -1090,13 +1090,14 @@ TEST_CASE("quic recovery: a probe timeout that fires late probes once, its backo
         f.send(space, 1U, 500U * kMs);
         const u64 period = f.recovery.probe_period_ns(space);
         // A host that served the timer 5 s late (a suspended process, a stalled loop) gets one timeout, the next a
-        // doubled period on, where counting from the packet would fire four more at once.
+        // period on (the doubled period less the one it waited), where counting from the packet would fire four more
+        // at once.
         const u64 late = 500U * kMs + period + 5000U * kMs;
         const QuicTimeout first = f.recovery.on_timeout(late, f.events);
         CHECK(first.kind == QuicTimeoutKind::Probe);
         CHECK(first.space == space);
         CHECK(f.recovery.pto_count() == 1U);
-        CHECK(f.recovery.loss_timer_ns() == late + 2U * period);
+        CHECK(f.recovery.loss_timer_ns() == late + period);
         CHECK(f.recovery.on_timeout(late, f.events).kind == QuicTimeoutKind::None);
         CHECK(f.recovery.pto_count() == 1U);
     }
@@ -2103,12 +2104,11 @@ TEST_CASE("quic recovery: one timer serves every path's probe timeout, and a pro
     constexpr u64 sent = 200U * kMs;
     f.send(app, 1U, sent);
     f.send_on(1U, 1U, sent);
-    // Slot 0's shorter period fires until its backoff passes slot 1's period, each from its own last timeout.
+    // Slot 0's shorter period fires until its backoff passes slot 1's period.
     usize first_path_probes = 0U;
-    u64 from_zero = sent;
     for (;;)
     {
-        const u64 zero = from_zero + f.recovery.probe_period_ns(app, 0U);
+        const u64 zero = sent + f.recovery.probe_period_ns(app, 0U);
         const u64 one = sent + f.recovery.probe_period_ns(app, 1U);
         REQUIRE(f.recovery.loss_timer_ns() == ((zero < one) ? zero : one));
         const u32 before_zero = f.recovery.pto_count(0U);
@@ -2125,15 +2125,13 @@ TEST_CASE("quic recovery: one timer serves every path's probe timeout, and a pro
         CHECK(timeout.path == 0U);
         CHECK(f.recovery.pto_count(0U) == before_zero + 1U);
         CHECK(f.recovery.pto_count(1U) == before_one);
-        from_zero = zero;
         ++first_path_probes;
     }
-    // Slot 0's timeouts come 55 and 165 ms after the send; its third, 385 ms after, would follow slot 1's at 325.
-    CHECK(first_path_probes == 2U);
+    CHECK(first_path_probes == 3U); // slot 0's 55 ms period doubled three times passes slot 1's 325 ms
     // An acknowledgement resets its own path's backoff.
     REQUIRE(f.ack_on(1U, 1U, 1U, 900U * kMs, 1U).acked_packets == 1U);
     CHECK(f.recovery.pto_count(1U) == 0U);
-    CHECK(f.recovery.pto_count(0U) == 2U);
+    CHECK(f.recovery.pto_count(0U) == 3U);
 }
 
 TEST_CASE("quic recovery: a path's minimum RTT starts again when its acknowledgements come through another path",

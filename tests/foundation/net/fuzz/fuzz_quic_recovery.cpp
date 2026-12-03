@@ -216,7 +216,6 @@ struct World
     QuicSentEntry other_handshake[8];
     QuicSentEntry other_application[kQuicMaxPaths][32];
     bool          moved[kModelSpaces] = {};
-    u64 probed_ns[kModelSpaces] = {};       // each space's latest probe timeout, plus one (0: none)
     QuicPathRecovery states[kQuicMaxPaths]; // each slot's, slot 0's once it reopens
     QuicPathControl controls[kQuicMaxPaths]; // each open slot's, started when it opens
     QuicRecovery  recovery;
@@ -237,6 +236,7 @@ struct World
     u64 basis_ns = kNeverNs;
     bool          confirmed = false;
     bool          blocked = false;
+    usize probed = kModelSpaces; // the space whose probe timeout the last operation fired (kModelSpaces: none)
 
     explicit World(QuicSide s)
         : recovery(QuicRecoveryConfig{s}, Span<QuicSentEntry>(initial, 8U), Span<QuicSentEntry>(handshake, 8U),
@@ -872,6 +872,8 @@ void op_write(World& w, QuicSpace id, usize path, u8 p)
 // Returns the slot whose timer fired, kQuicMaxPaths for none.
 usize op_timeout(World& w)
 {
+    const usize previous = w.probed;
+    w.probed = kModelSpaces;
     const u64         due  = w.recovery.loss_timer_ns();
     u32               pto[kQuicMaxPaths] = {};
     u64               threshold[kQuicMaxPaths] = {};
@@ -932,10 +934,10 @@ usize op_timeout(World& w)
     CRD_FUZZ_REQUIRE(out.kind != QuicTimeoutKind::AntiDeadlock || w.side == QuicSide::Client);
     if (out.kind == QuicTimeoutKind::Probe)
     {
-        // A probe timeout counts as its space's last ack-eliciting packet (quic_recovery.hpp): however late, it probes
-        // once, not in a burst.
-        CRD_FUZZ_REQUIRE(w.probed_ns[index] != w.now + 1U);
-        w.probed_ns[index] = w.now + 1U;
+        // A probe timeout served late counts as on time (quic_recovery.hpp): served again at once, it fires
+        // elsewhere or not at all, never in a burst.
+        CRD_FUZZ_REQUIRE(previous != index);
+        w.probed = index;
     }
     return out.path;
 }
@@ -997,7 +999,6 @@ void op_toggle(World& w, usize path, u8 p)
         w.moved[2U + path] = false;
         CRD_FUZZ_REQUIRE(w.controls[path].start(QuicPathControlConfig{}, QuicPath{}, path + 1U));
         w.spaces[2U + path] = ModelSpace{};
-        w.probed_ns[2U + path] = 0U; // a new path ID's space
         w.open[path] = true;
         w.last_via[path] = kQuicNoPath;
         w.restarted[path] = false;
@@ -1188,6 +1189,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             op_state(w, id, path, p);
             break;
         }
+        w.probed = ((op & 7U) == 6U) ? w.probed : kModelSpaces;
         PathState after[kQuicMaxPaths];
         snapshot(w.recovery, w.controls, after);
         for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)

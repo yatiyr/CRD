@@ -968,8 +968,6 @@ private:
     // or the connection closes (sections 8.2.4, 9.3.2); any other slot's forgotten, and its active one's failure
     // abandons its path ID (RFC 10069 section 3.1: "the endpoint MUST explicitly close the path").
     void expire_paths(u64 now_ns) noexcept;
-    // One recovery timeout due at `now_ns`: its losses, or its probes owed.
-    void on_recovery_timeout(u64 now_ns) noexcept;
     // Abandoning a path ID (RFC 10069 section 3.4), this side's decision or its answer to the peer's (`error_code`
     // NO_ERROR then): the peer's IDs for it retired, this side's PATH_ABANDON owed, and its slot, if one holds it,
     // stopped (QuicRecovery::stop_path: its packets in flight go back to the queues, its control ends). Null for a

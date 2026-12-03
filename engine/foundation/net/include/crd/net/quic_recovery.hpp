@@ -24,8 +24,8 @@
 //               (6.1), the probe timeout with its backoff, the Application space held until confirmation, a client's
 //               anti-deadlock probe and a server blocked by the amplification limit (6.2), key discards (6.4) and
 //               persistent congestion's establishment (7.6.2), which neither PMTU probes nor packets sent in a
-//               scheduled handover (handover.hpp) start or end. A probe timeout counts as its space's last
-//               ack-eliciting packet, as the probes it asks for would, so a late one probes once, not in a burst.
+//               scheduled handover (handover.hpp) start or end. A probe timeout served late counts as on time (its
+//               space's last ack-eliciting packet a period before it), so it probes once, not in a burst.
 //   reordering  a packet declared lost stays held until a probe period passes (or its slot is needed), so a late
 //               acknowledgement shows the loss was spurious; the thresholds then rise (6.1) by RFC 8985's mechanism:
 //               the packet threshold to the reordering seen, the time threshold by a quarter of min_rtt per round

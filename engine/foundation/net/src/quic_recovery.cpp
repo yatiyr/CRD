@@ -1534,8 +1534,10 @@ QuicTimeout QuicRecovery::on_timeout(u64 now_ns, QuicRecoveryEvents& events) noe
         out.space  = id;
         out.path   = path;
         out.probes = 2U;
-        // Its probes leave now (section 6.2.4): the next timeout runs from here, however late this one fired.
-        space_of(id, path).last_eliciting_ns = now_ns;
+        // One that fired late counts as on time, so its backoff runs from now and not from a deadline long past.
+        Space&    probed = space_of(id, path);
+        const u64 period = probe_period_ns(id, path);
+        probed.last_eliciting_ns = max_u64(probed.last_eliciting_ns, (now_ns > period) ? now_ns - period : 0U);
     }
     // The probes must leave (section 6.2.4: a sender MUST send one): a storage full of packets that nothing
     // acknowledges, as behind a path that drops every one of them, would hold them back for good. Its oldest are

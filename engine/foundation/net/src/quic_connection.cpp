@@ -4152,17 +4152,10 @@ void QuicConnection::on_timeout(u64 now_ns) noexcept
         return;
     }
     close_abandoned(now_ns);
-    // Every recovery timer due fires: paths whose probe timeouts fell together each probe. A loss timeout leaves no
-    // loss due and a probe timeout restarts its space after now (quic_recovery.hpp), so each space fires at most a
-    // loss timeout and then a probe timeout here.
-    for (usize fired = 0U; fired < 2U * (2U + kQuicMaxPaths) && now_ns >= m_recovery->loss_timer_ns(); ++fired)
+    if (now_ns < m_recovery->loss_timer_ns())
     {
-        on_recovery_timeout(now_ns);
+        return;
     }
-}
-
-void QuicConnection::on_recovery_timeout(u64 now_ns) noexcept
-{
     m_event_ns = now_ns;
     const QuicTimeout timeout = m_recovery->on_timeout(now_ns, m_events);
     control(timeout.path).end_detection(timeout.lost, m_recovery->rtt(timeout.path), now_ns);
