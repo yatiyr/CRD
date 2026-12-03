@@ -313,12 +313,17 @@ Ecn QuicPathControl::marking(u64 now_ns, u64 testing_ns) noexcept
 
 u64 QuicPathControl::release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept
 {
-    return m_pacer.release_ns(now_ns, m_controller->pacing_rate(rtt), burst(rtt), m_controller->release_quantum(rtt));
+    const CongestionPace pace = m_controller->pace(rtt);
+    return m_pacer.release_ns(now_ns, pace.rate, flight_burst(pace.burst), pace.quantum);
 }
 
 u64 QuicPathControl::burst(const QuicRtt& rtt) const noexcept
 {
-    const u64 controller = m_controller->burst(rtt);
+    return flight_burst(m_controller->burst(rtt));
+}
+
+u64 QuicPathControl::flight_burst(u64 controller) const noexcept
+{
     if (m_config.congestion.version < 8U || (m_turn_half && (m_turn_coarse || !m_dry_held)))
     {
         return controller;
@@ -361,7 +366,8 @@ void QuicPathControl::on_sent(QuicSpace space, const QuicSentPacket& packet, boo
             m_held = false;
             m_dry_held = false;
         }
-        m_pacer.on_sent(packet.bytes, now_ns, m_controller->pacing_rate(rtt), burst(rtt));
+        const CongestionPace pace = m_controller->pace(rtt);
+        m_pacer.on_sent(packet.bytes, now_ns, pace.rate, flight_burst(pace.burst));
     }
 }
 

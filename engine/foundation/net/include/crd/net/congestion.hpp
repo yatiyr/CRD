@@ -234,6 +234,15 @@ enum class CongestionPhase : u8
     ProbeRtt,
 };
 
+// A controller's pacing for one RTT, what Pacer::release_ns and Pacer::on_sent take: pacing_rate(), burst() and
+// release_quantum().
+struct CongestionPace
+{
+    u64 rate = 0U;
+    u64 burst = 0U;
+    u64 quantum = 0U;
+};
+
 // What a controller holds that another may start from, and what NET-DEBUG shows.
 struct CongestionState
 {
@@ -334,6 +343,12 @@ public:
     // millisecond of the pacing rate, so the hold is short at any rate. 0 releases each datagram as its debt is paid,
     // always for every controller without a train cap (BBR, Prague, SCReAM, GCC).
     [[nodiscard]] virtual u64 release_quantum(const QuicRtt& /*rtt*/) const noexcept { return 0U; }
+    // The three above with `rtt` in one call, for a sender that takes them all a packet: a controller whose burst and
+    // quantum follow its rate divides by the RTT once (the window controllers; the three were five divisions a packet).
+    [[nodiscard]] virtual CongestionPace pace(const QuicRtt& rtt) const noexcept
+    {
+        return CongestionPace{pacing_rate(rtt), burst(rtt), release_quantum(rtt)};
+    }
     [[nodiscard]] virtual CongestionState state() const noexcept = 0;
 
 protected:

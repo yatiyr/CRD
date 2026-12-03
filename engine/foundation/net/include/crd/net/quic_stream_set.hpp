@@ -225,8 +225,9 @@ public:
     // Whether next_frame() on `route` would give a frame now: a credit or control frame owed, or data within both
     // credits.
     [[nodiscard]] bool has_frame(const QuicStreamRoute& route = QuicStreamRoute{}) const noexcept;
-    // The next frame on `route`, at most `room` bytes, and its record; false when none fits. `rtt_ns` (the smoothed
-    // RTT) tunes the windows. The frame is taken as sent: the caller writes it (it fits) and keeps the record.
+    // The next frame on `route`, at most `room` bytes, and its record; false when none fits, and with no room `frame`
+    // and `record` are left as they were. `rtt_ns` (the smoothed RTT) tunes the windows. The frame is taken as sent:
+    // the caller writes it (it fits) and keeps the record.
     [[nodiscard]] bool next_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame, QuicStreamRecord& record,
                                   const QuicStreamRoute& route = QuicStreamRoute{}) noexcept;
     // A packet carrying a recorded frame was acknowledged or declared lost.

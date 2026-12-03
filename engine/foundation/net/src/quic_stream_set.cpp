@@ -1067,10 +1067,15 @@ bool QuicStreamSet::next_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& fr
 {
     // The frame is cleared once a call, not once a candidate (a 256-byte clear, several a packet, was 6% of a bulk
     // sender's time): a candidate that does not fit leaves fields behind, and every producer sets each field its
-    // kind writes (QuicFrame's table), so none reads another's.
-    frame = QuicFrame{};
-    record = QuicStreamRecord{};
-    if (route.any && connection_frame(room, now_ns, rtt_ns, frame, record))
+    // kind writes (QuicFrame's table), so none reads another's. No frame fits in no room: the call that finds a
+    // packet full only unlists the streams that drained, clearing nothing.
+    const bool room_left = room != 0U;
+    if (room_left)
+    {
+        frame = QuicFrame{};
+        record = QuicStreamRecord{};
+    }
+    if (room_left && route.any && connection_frame(room, now_ns, rtt_ns, frame, record))
     {
         return true;
     }
@@ -1086,8 +1091,8 @@ bool QuicStreamSet::next_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& fr
             {
                 unlist(slot);
             }
-            else if ((route.any && control_frame(slot, room, now_ns, rtt_ns, frame, record)) ||
-                     (routes(slot, route) && data_frame(slot, room, frame, record)))
+            else if (room_left && ((route.any && control_frame(slot, room, now_ns, rtt_ns, frame, record)) ||
+                                   (routes(slot, route) && data_frame(slot, room, frame, record))))
             {
                 if (frame.kind == QuicFrameKind::Stream && slot.listed)
                 {
@@ -1098,8 +1103,11 @@ bool QuicStreamSet::next_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& fr
             at = (m_heads[urgency] == kNone) ? kNone : next;
         }
     }
-    frame = QuicFrame{};
-    record = QuicStreamRecord{};
+    if (room_left)
+    {
+        frame = QuicFrame{};
+        record = QuicStreamRecord{};
+    }
     return false;
 }
 

@@ -74,7 +74,8 @@ crd_fuzz_target(crd-fuzz-net-quic-pmtu
 #   crd-fuzz-net-congestion   any sends, acknowledgements with RTT samples, losses, spurious losses, marks, persistent
 #                             congestion, held sends, time, live swaps and resets on one controller, and the pacer:
 #                             the window within its bounds and raised only by acknowledgements, undos and resets, never
-#                             grown unheld, swaps keeping the window, the pacer's credit bounded and released on time.
+#                             grown unheld, swaps keeping the window, the pacer's credit bounded and released on time,
+#                             and pace() the rate, burst and release quantum each call gives.
 crd_fuzz_target(crd-fuzz-net-congestion
     SOURCES fuzz_congestion.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-congestion")
 

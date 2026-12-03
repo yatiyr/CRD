@@ -262,6 +262,49 @@ TEST_CASE("congestion: the pacing rate is the gain times the window per smoothed
     CHECK(big->pacing_rate(rtt_of(1U, 1U)) == kCongestionMaxWindow * 4U * 1000000000U);
 }
 
+TEST_CASE("congestion: pace() is the pacing rate, burst and release quantum of one RTT, for every controller",
+          "[net][net-path][congestion]")
+{
+    constexpr CongestionAlgorithm kAlgorithms[] = {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic,
+                                                   CongestionAlgorithm::Bbr,     CongestionAlgorithm::Prague,
+                                                   CongestionAlgorithm::Scream,  CongestionAlgorithm::Gcc};
+    constexpr u64 kSmoothed[] = {0U, kMs / 4U, kMs, 20U * kMs, 250U * kMs};
+    for (const CongestionAlgorithm algorithm : kAlgorithms)
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const CongestionPolicy policy = policy_of(algorithm);
+        const Controller c(policy);
+        Trains trains{c};
+        bool held = false; // a burst past the initial window, which a held flight's quantum gives
+        // Growing trains, a loss in one (a proven train length: a release quantum) and the rounds after it.
+        for (u64 step = 0U; step < 40U; ++step)
+        {
+            if (step == 12U)
+            {
+                trains.lose(trains.train(24U * kMss) + 20U);
+                trains.ack_all();
+            }
+            else
+            {
+                trains.round(((step < 32U) ? step + 1U : 32U) * kMss);
+            }
+            for (const u64 smoothed : kSmoothed)
+            {
+                const QuicRtt rtt = rtt_of(smoothed, smoothed);
+                const CongestionPace pace = c->pace(rtt);
+                CHECK(pace.rate == c->pacing_rate(rtt));
+                CHECK(pace.burst == c->burst(rtt));
+                CHECK(pace.quantum == c->release_quantum(rtt));
+                held = held || pace.burst > congestion_initial_window(policy, kMss);
+            }
+        }
+        if (algorithm == CongestionAlgorithm::NewReno || algorithm == CongestionAlgorithm::Cubic)
+        {
+            CHECK(held);
+        }
+    }
+}
+
 TEST_CASE("congestion: a held flight's burst is a millisecond of its pacing rate, from the initial window to the train "
           "cap, and a restarted or application-limited one bursts the initial window",
           "[net][net-path][congestion]")

@@ -590,6 +590,8 @@ void run(World& w, u8 op, u8 parameter)
             const u64 rate = w.ctl->pacing_rate(rtt);
             const u64 burst = w.ctl->burst(rtt);
             const u64 quantum = w.ctl->release_quantum(rtt);
+            const CongestionPace pace = w.ctl->pace(rtt); // the three in one call, the same
+            CRD_FUZZ_REQUIRE(pace.rate == rate && pace.burst == burst && pace.quantum == quantum);
             const u64 release = w.pacer.release_ns(w.now, rate, burst, quantum);
             CRD_FUZZ_REQUIRE(release >= w.now);
             // Debt is bounded by the burst of the send that ran it up: BBR's send quantum moves with its rate.

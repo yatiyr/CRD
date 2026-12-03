@@ -399,8 +399,8 @@ private:
             ctl->on_limited(CongestionHold::Storage, now); // the fixture's record of the flight is full
             return kNeverNs;
         }
-        const u64 release =
-            m_pacer.release_ns(now, ctl->pacing_rate(rtt), ctl->burst(rtt), ctl->release_quantum(rtt));
+        const CongestionPace pace = ctl->pace(rtt);
+        const u64 release = m_pacer.release_ns(now, pace.rate, pace.burst, pace.quantum);
         if (release > now)
         {
             ctl->on_limited(CongestionHold::Pacer, now);
@@ -431,7 +431,8 @@ private:
         padding_bytes += data ? 0U : kBottleneckMss;
         f.packet.delivery = delivery.on_sent(kBottleneckMss, in_flight, now);
         ctl->on_sent(f.packet, in_flight, now);
-        m_pacer.on_sent(kBottleneckMss, now, ctl->pacing_rate(rtt), ctl->burst(rtt));
+        const CongestionPace pace = ctl->pace(rtt);
+        m_pacer.on_sent(kBottleneckMss, now, pace.rate, pace.burst);
         const u64 queue = queue_bytes();
         max_queue = (queue > max_queue) ? queue : max_queue;
         m_seed = m_seed * 6364136223846793005U + 1442695040888963407U;

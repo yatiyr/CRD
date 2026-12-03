@@ -437,18 +437,7 @@ public:
     // a queue the reduction left full, and the initial window alone held a coarse host's sends for the period to a
     // fraction of a deep queue's link. A host whose turn's rate passes a train (HostTurn) bursts that turn's whole
     // datagrams instead, as many trains as the host segments (SendQueue::send_through), within the same train cap.
-    [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept override
-    {
-        if (m_policy.version < 8U || m_restarted || !(m_limited || m_limited_before))
-        {
-            return m_initial;
-        }
-        const u64 rate = pacing_rate(rtt);
-        const u64 most = turn_most(rate);
-        const u64 quantum = (most > m_quantum_max) ? most : quantum_bytes(rate);
-        const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
-        return max_u64(min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most), m_initial);
-    }
+    [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept override { return burst_at(pacing_rate(rtt)); }
 
     // The length past the initial window that the path's losses have proven a train takes (teach_train, grow_train):
     // an exact-timer host's single datagrams prove none, so its sends stay as smooth as before version 9, and a
@@ -456,11 +445,14 @@ public:
     // send quantum (a millisecond of the rate): a cap proven at a higher rate holds no slow sender's packet for long.
     [[nodiscard]] u64 release_quantum(const QuicRtt& rtt) const noexcept override
     {
-        if (m_policy.version < 9U || !m_trains || m_train_proven <= m_initial)
-        {
-            return 0U;
-        }
-        return min_u64(m_train_proven - m_initial, quantum_bytes(pacing_rate(rtt)));
+        return quantum_at(pacing_rate(rtt));
+    }
+
+    // The rate once for all three (Prague, whose burst is its own, overrides this too).
+    [[nodiscard]] CongestionPace pace(const QuicRtt& rtt) const noexcept override
+    {
+        const u64 rate = pacing_rate(rtt);
+        return CongestionPace{rate, burst_at(rate), quantum_at(rate)};
     }
 
     [[nodiscard]] CongestionState state() const noexcept override
@@ -515,6 +507,16 @@ protected:
 
     void no_undo() noexcept { m_undoable = false; }
 
+    // release_quantum() at `rate`.
+    [[nodiscard]] u64 quantum_at(u64 rate) const noexcept
+    {
+        if (m_policy.version < 9U || !m_trains || m_train_proven <= m_initial)
+        {
+            return 0U;
+        }
+        return min_u64(m_train_proven - m_initial, quantum_bytes(rate));
+    }
+
     CongestionPolicy m_policy;
     u64 m_datagram = 0U;
     u64 m_quantum_max = 0U; // quantum_max(m_datagram): one train, the burst's and the cap's most on a timely host
@@ -542,6 +544,19 @@ private:
         }
         const u64 bytes = min_u64(multiply_divide(rate, turn_ns, kNanosPerSecond), kCongestionMaxWindow);
         return max_u64(bytes / m_datagram * m_datagram, m_quantum_max);
+    }
+
+    // burst() at `rate`.
+    [[nodiscard]] u64 burst_at(u64 rate) const noexcept
+    {
+        if (m_policy.version < 8U || m_restarted || !(m_limited || m_limited_before))
+        {
+            return m_initial;
+        }
+        const u64 most = turn_most(rate);
+        const u64 quantum = (most > m_quantum_max) ? most : quantum_bytes(rate);
+        const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
+        return max_u64(min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most), m_initial);
     }
 
     [[nodiscard]] CongestionPhase grown_phase() const noexcept
@@ -2174,6 +2189,12 @@ public:
             return congestion_initial_window(m_policy, m_datagram);
         }
         return max_u64(multiply_divide(rate(m_srtt_ns), kPragueBurstNs, kNanosPerSecond), m_datagram);
+    }
+
+    [[nodiscard]] CongestionPace pace(const QuicRtt& rtt) const noexcept override
+    {
+        const u64 pacing = pacing_rate(rtt);
+        return CongestionPace{pacing, burst(rtt), quantum_at(pacing)};
     }
 
     [[nodiscard]] CongestionState state() const noexcept override

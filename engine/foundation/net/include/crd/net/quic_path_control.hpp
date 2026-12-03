@@ -200,6 +200,8 @@ public:
     void end_detection(const QuicLoss& lost, const QuicRtt& rtt, u64 now_ns) noexcept;
 
 private:
+    // burst() from the controller's `controller` bytes.
+    [[nodiscard]] u64 flight_burst(u64 controller) const noexcept;
     // Storage of `bytes` for a controller: null on a refusal.
     [[nodiscard]] u8* take_storage(usize bytes) noexcept;
     void free_storage(u8*& storage, usize& bytes) noexcept;
