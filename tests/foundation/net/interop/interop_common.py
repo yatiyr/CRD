@@ -206,6 +206,11 @@ class Relay:
         last = full[-1][1]
         return carried / (self.rate * (last - begin)) if last > begin else 0.0
 
+    @staticmethod
+    def form(datagram):
+        """0 for a short-header datagram, 1 for a long-header or empty one."""
+        return datagram[0] >> 7 if datagram else 1
+
     def marks_read(self, toward, counted):
         """The CE marks toward `toward` that its end had read once its ACK frames counted `counted` Application-space
         packets (ECT(0), ECT(1) and CE together): each short-header datagram is one 1-RTT packet and a long-header one
@@ -263,13 +268,13 @@ class Relay:
             if self.keep and self.congested(codepoint, start - leaves):
                 codepoint = self.CE
                 self.marked[toward] += 1
-                self.mark_places[toward].append(None if datagram[0] & 0x80 else self.forwarded[toward][0] + 1)
+                self.mark_places[toward].append(self.forwarded[toward][0] + 1 if self.form(datagram) == 0 else None)
             self.queued[toward] += start - leaves
             self.entered[toward] += 1
             leaves = self.link_free[toward] = start + len(datagram) / self.rate
             if len(datagram) >= self.FULL:
                 self.full[toward].append((start, leaves, len(datagram)))
-        self.forwarded[toward][datagram[0] >> 7] += 1
+        self.forwarded[toward][self.form(datagram)] += 1
         copies = 2 if self.random.random() < self.duplicate else 1
         for _ in range(copies):
             due = leaves + self.delay + (self.random.random() * self.jitter)

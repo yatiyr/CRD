@@ -27,7 +27,9 @@ at least twice three probe timeouts: its last ack-eliciting packet follows that 
 and a round trip, which the probe timeout holds) and `missed` (due but untrimmed, held at 0 in every run); the short
 gap holds both ends untrimmed; the long gap needs a due burst at each end within three runs and an allocation per
 trimmed burst. Contended: 80 rows, 0 missed, 8 with a server burst not due (trimmed anyway). Tooth: the trim disabled
-fails "the client began 2 of the 2 bursts its idle trim was due for untrimmed". `crd-net-quic-board-check` passes.
+fails "the client began 2 of the 2 bursts its idle trim was due for untrimmed". After both: every relay user's
+interop CTest (picoquic, msquic, HTTP/3, QMux, WebTransport), the board check and the `crd-check*`/`crd-no-*`
+guards pass (27 of 27); LLVM 22 tidy is clean on the board program.
 
 ## Next
 

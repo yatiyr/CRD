@@ -241,7 +241,7 @@ def check_allocations(arm, gap, gaps, counts):
             raise AssertionError(f'{arm.name}: the {role} began {trimmed:.2f} of the bursts {gap} ms apart trimmed')
         if gap == gaps[0] and taken >= 1:
             raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart')
-        if gap == gaps[1] and arm.trims and not measured(arm, gap, gaps, counts):
+        if gap == gaps[1] and arm.trims and counts[(role, 'due')] <= 0:
             raise AssertionError(f'{arm.name}: in {MEASURES} runs the {role} began no burst {gap} ms apart with its '
                                  'trim due')
         if gap == gaps[1] and arm.trims and taken < trimmed:
