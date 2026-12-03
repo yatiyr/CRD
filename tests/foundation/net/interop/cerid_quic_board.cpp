@@ -35,8 +35,9 @@
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
 // read, a server's streams answered), the `allocations` the closed connections took once their second exchange had
 // ended (QuicConnection::buffer_allocations: a buffer or table retaken after an idle trim counts; the first exchange's
-// turn may still write the server's session ticket, which takes its CRYPTO buffer once), the exchanges a client began
-// `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), the congestion
+// turn may still write the server's session ticket, which takes its CRYPTO buffer once), the exchanges after the second
+// an end began `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), those it
+// began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), the congestion
 // controller's `host_turn_ns` and `train_cap` as the connections closed (the largest; 0 where it measures none), what
 // every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the
 // most connections live at once (a client's started, a server's accepted, and not yet closed), a server's Initials it
@@ -58,6 +59,7 @@
 #include <crd/net/ingress.hpp>
 #include <crd/net/io_loop.hpp>
 #include <crd/net/quic_client.hpp>
+#include <crd/net/quic_recovery.hpp>
 #include <crd/net/quic_server.hpp>
 #include <crd/net/udp.hpp>
 
@@ -123,6 +125,8 @@ struct Work
     u64 exchanges = 0U;
     u64 due_ns = 0U;      // a client opens the next exchange's stream from then on
     u32 allocations = 0U; // the connection's buffer_allocations() when its second exchange ended
+    u64 ended_ns = 0U;    // when the last exchange ended
+    bool bare = false;    // a server's streams held no buffer in a turn since then
 };
 
 class Board final : public QuicServerEvents, public QuicClientEvents
@@ -147,11 +151,15 @@ public:
             // one stream at a time, a closed stream's slot holds no buffer only once the idle trim gave it back.
             const bool kept = set.buffer_bytes() != 0U;
             work.opened = set.open(true, work.stream) == QuicStreamError::None;
-            m_trimmed += work.opened && work.exchanges != 0U && !kept ? 1U : 0U;
+            begin_burst(work, connection, !kept, now_ns);
         }
-        else if (!m_options.client)
+        else if (!m_options.client && !work.opened)
         {
-            work.opened = work.opened || set.recv_state(work.stream) != QuicRecvState::None;
+            // The trim runs in a service of its own (its timer's), so an idle turn sees what it gave back; the turn
+            // the next stream arrives in has taken that stream's buffer already.
+            work.opened = set.recv_state(work.stream) != QuicRecvState::None;
+            begin_burst(work, connection, work.bare, now_ns);
+            work.bare = work.bare || (!work.opened && set.buffer_bytes() == 0U);
         }
         if (work.opened)
         {
@@ -241,8 +249,10 @@ public:
         std::printf("group=%s\ncipher=%s\nversion=%s\npeak_live=%llu\n", m_mixed ? "mixed" : group_name(m_group),
                     m_mixed ? "mixed" : cipher_name(m_cipher), m_mixed ? "mixed" : version,
                     static_cast<unsigned long long>(m_peak_live));
-        std::printf("exchanges=%llu\nallocations=%llu\ntrimmed=%llu\n", static_cast<unsigned long long>(m_exchanges),
-                    static_cast<unsigned long long>(m_allocations), static_cast<unsigned long long>(m_trimmed));
+        std::printf("exchanges=%llu\nallocations=%llu\ntrimmed=%llu\ndue=%llu\nmissed=%llu\n",
+                    static_cast<unsigned long long>(m_exchanges), static_cast<unsigned long long>(m_allocations),
+                    static_cast<unsigned long long>(m_trimmed), static_cast<unsigned long long>(m_trim_due),
+                    static_cast<unsigned long long>(m_trim_missed));
         std::printf("host_turn_ns=%llu\ntrain_cap=%llu\n", static_cast<unsigned long long>(m_host_turn_ns),
                     static_cast<unsigned long long>(m_train_cap));
         std::fflush(stdout);
@@ -289,6 +299,23 @@ private:
         m_peak_live = live > m_peak_live ? live : m_peak_live;
     }
 
+    // A burst after the second (as `allocations` counts) began at this end, `trimmed` when its streams held no buffer
+    // as it began. The trim was due once the end had been idle, since its exchange ended, twice its horizon (three
+    // probe timeouts, which no packet moves while it is idle): its last ack-eliciting packet follows that end by at
+    // most the peer's delayed acknowledgement and a round trip, which the probe timeout holds (max_ack_delay, and a
+    // late one's RTT sample).
+    void begin_burst(const Work& work, const QuicConnection& connection, bool trimmed, u64 now_ns) noexcept
+    {
+        if (!work.opened || work.exchanges < 2U)
+        {
+            return;
+        }
+        const bool due = connection.recovery().largest_probe_period_ns() <= (now_ns - work.ended_ns) / 6U;
+        m_trimmed += trimmed ? 1U : 0U;
+        m_trim_due += due ? 1U : 0U;
+        m_trim_missed += due && !trimmed ? 1U : 0U;
+    }
+
     // Its place among the `parallel` under way is free.
     void finish(Work& work) noexcept
     {
@@ -310,6 +337,8 @@ private:
         }
         work.stream += 4U; // the next client-initiated bidirectional stream (RFC 9000 section 2.1)
         work.opened = false;
+        work.bare = false;
+        work.ended_ns = now_ns;
         work.fin_read = false;
         work.fin_sent = false;
         work.sent = 0U;
@@ -370,6 +399,8 @@ private:
     u64 m_exchanges = 0U;
     u64 m_allocations = 0U;
     u64 m_trimmed = 0U;
+    u64 m_trim_due = 0U;     // bursts that began once the idle trim was due (begin_burst)
+    u64 m_trim_missed = 0U;  // among them, those that began untrimmed
     u64 m_host_turn_ns = 0U; // the largest among the closed connections'
     u64 m_train_cap = 0U;
     u64 m_due_ns = kNeverNs;

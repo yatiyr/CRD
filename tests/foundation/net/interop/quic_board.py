@@ -20,13 +20,14 @@ stream). Three workloads every arm runs, and a fourth only crd-net's program has
   bursts      one connection, the client writes `burst_bytes` and a FIN on a new stream `bursts` times, `gap` apart
               (from the answer's FIN to the next stream), and the server answers each with its FIN: at a gap past three
               PTOs an idle connection gives back what it grew (its closed streams' buffers, its sent-packet tables) and
-              takes it again for the next burst; at a gap below, it keeps them. The client reports the bursts it began
-              with its stream buffers given back (`trimmed`) and each end the `allocations` its connection took after
-              the second burst: at the short gap no burst may begin trimmed, and the allocations stay below one per
-              burst (a kept buffer may still grow to its high-water mark late); at the long one every burst after the
-              first begins trimmed and each end retakes at least one allocation per burst, for the arms built from this
-              tree. The retake's cost is the long gap's CPU per burst over the short's, each round, and with --baseline
-              (a build without the trim) that difference over the baseline's
+              takes it again for the next burst; at a gap below, it keeps them. Each end reports, after the second
+              burst, the bursts it began with its stream buffers given back (`trimmed`) and the `allocations` its
+              connection took: at the short gap no burst may begin trimmed, and the allocations stay below one per
+              burst (a kept buffer may still grow to its high-water mark late); at the long one each end begins every
+              burst trimmed that it began idle past twice three probe timeouts (`due`; none `missed`), in one of three
+              runs at least one, and retakes at least one allocation per burst it began trimmed, for the arms built
+              from this tree. The retake's cost is the long gap's CPU per burst over the short's, each round, and
+              with --baseline (a build without the trim) that difference over the baseline's
 
 The driver measures from outside: each process's user and system CPU time (os.wait4) and the client's wall time. Each
 workload runs at two sizes, and the cost is the slope between them, (cost at the larger minus cost at the smaller) over
@@ -65,6 +66,8 @@ MIB = 1 << 20
 COUNTS = ('datagrams_sent', 'send_messages', 'datagrams_received', 'receive_messages')
 WAITS = ('waits', 'wait_timeouts', 'wait_asked_ns', 'wait_ns')  # crd-net's loop only
 OWN = WAITS + ('exchanges', 'allocations', 'trimmed')  # crd-net's program only
+TRIMS = ('due', 'missed')  # crd-net's program from this tree (Arm.trims)
+MEASURES = 3  # runs a bursts row may take for each end to begin a burst with its trim due
 LEVELS = ('host_turn_ns', 'train_cap')  # crd-net's controller as it closed: read at the larger size, not a slope
 NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
@@ -142,7 +145,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0):
         reports = (report_of(client_out), report_of(server_out))
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
-                  for key in COUNTS + OWN + LEVELS}
+                  for key in COUNTS + OWN + TRIMS + LEVELS}
         counts[('client', 'peak_kib')] = client_usage.ru_maxrss  # KiB on Linux
         counts[('server', 'peak_kib')] = server_usage.ru_maxrss
         return cpu_of(client_usage), cpu_of(server_usage), wall, counts
@@ -159,9 +162,12 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
         for key, want in (('cipher', 'aes128'), ('version', '1'), ('group', GROUP if arm.group else 'unreported')):
             if report.get(key) != want:
                 raise AssertionError(f'{arm.name}: the {name} negotiated {key}={report.get(key)}, not {want}')
-        for key in COUNTS + (OWN + LEVELS if arm.offload is not None else ()):
+        for key in COUNTS + (OWN + LEVELS if arm.offload is not None else ()) + (TRIMS if arm.trims else ()):
             if not report.get(key, '').isdigit():
                 raise AssertionError(f'{arm.name}: the {name} reported {key}={report.get(key)}')
+        if arm.trims and report['missed'] != '0':
+            raise AssertionError(f'{arm.name}: the {name} began {report["missed"]} of the {report["due"]} bursts its '
+                                 'idle trim was due for untrimmed')
         if arm.offload is not None and report.get('exchanges') != str(connections * bursts):
             raise AssertionError(f'{arm.name}: the {name} did {report.get("exchanges")} exchanges, not '
                                  f'{connections * bursts}')
@@ -207,6 +213,10 @@ def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps):
                     if workload == 'bursts' and arm.offload is None:
                         continue
                     row = slope(arm, small, large, parallel, window, workload, burst_bytes, gap)
+                    for _ in range(MEASURES - 1 if workload == 'bursts' else 0):
+                        if measured(arm, gap, gaps, row[4]):
+                            break
+                        row = slope(arm, small, large, parallel, window, workload, burst_bytes, gap)
                     if workload == 'bursts':
                         check_allocations(arm, gap, gaps, row[4])
                     results.setdefault((arm.name, key), []).append(row)
@@ -214,22 +224,29 @@ def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps):
     return results
 
 
+def measured(arm, gap, gaps, counts):
+    """Whether the long gap's row measured the trim at both ends: each began a burst with its trim due. A host that
+    delays an end's round trips (a late delayed acknowledgement's sample) raises its probe timeout past the gap."""
+    return gap != gaps[1] or not arm.trims or all(counts[(role, 'due')] > 0 for role in ('server', 'client'))
+
+
 def check_allocations(arm, gap, gaps, counts):
     """The short gap keeps what each end grew (no burst begins trimmed, under one allocation per burst), and the long
-    gap's trim gave it back (every burst trimmed, at least one allocation per end per burst) where the arm is built
-    from this tree: the two gaps measure what they claim."""
-    trimmed = counts[('client', 'trimmed')]
-    if gap == gaps[0] and trimmed != 0:
-        raise AssertionError(f'{arm.name}: {trimmed:.2f} of the bursts {gap} ms apart began trimmed')
-    if gap == gaps[1] and arm.trims and trimmed != 1:
-        raise AssertionError(f'{arm.name}: {trimmed:.2f} of the bursts {gap} ms apart began trimmed, not all')
+    gap's trim gave it back where the arm is built from this tree: each end began a burst with its trim due in one of
+    MEASURES runs, began every such burst trimmed (run() holds `missed` at 0), and retook at least one allocation per
+    burst it began trimmed: the two gaps measure what they claim."""
     for role in ('server', 'client'):
-        taken = counts[(role, 'allocations')]
+        trimmed, taken = counts[(role, 'trimmed')], counts[(role, 'allocations')]
+        if gap == gaps[0] and trimmed != 0:
+            raise AssertionError(f'{arm.name}: the {role} began {trimmed:.2f} of the bursts {gap} ms apart trimmed')
         if gap == gaps[0] and taken >= 1:
             raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart')
-        if gap == gaps[1] and arm.trims and taken < 1:
-            raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart: '
-                                 'nothing was retaken')
+        if gap == gaps[1] and arm.trims and not measured(arm, gap, gaps, counts):
+            raise AssertionError(f'{arm.name}: in {MEASURES} runs the {role} began no burst {gap} ms apart with its '
+                                 'trim due')
+        if gap == gaps[1] and arm.trims and taken < trimmed:
+            raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart, '
+                                 f'{trimmed:.2f} of them begun trimmed: nothing was retaken')
 
 
 def rate(seconds, scale=1):
