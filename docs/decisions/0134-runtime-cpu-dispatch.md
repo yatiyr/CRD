@@ -136,6 +136,10 @@ asm because a call per microkernel lost about 2% to the inlined intrinsic.
    column assigns to that archive (amended 2026-11-02: it had judged it as another library's against the reviewed
    exceptions, and AWS-LC's MULX Montgomery multiplication failed the first link-time-IL Windows images) and an ELF
    image leaves out every function the archive defines (`nm`), so Cerid's own code in the same image is still judged.
+   Amended 2026-12-03: the third-party code an image links beside Cerid's (a board's peer targets, imported static
+   libraries, ExternalProject and Cargo archives, walked from its link closure) is listed for that image alone, and an
+   ELF image leaves out only the functions of what it links itself (the crypto, erasure, RaptorQ and msquic boards had
+   failed on their peers' dispatched code).
 7. **Determinism.** A kernel declared bit-exact (ADR-0063) produces the same bits on every level: the same operation
    order, and single-rounded FMA only where every level computes it single-rounded. The others declare tolerances
    against the portable reference. Each kernel's differential test runs every level the host executes, in one process.

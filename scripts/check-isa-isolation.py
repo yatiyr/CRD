@@ -21,7 +21,9 @@ through their symbol tables, while the symbols of GCC's IL objects come from gcc
 the reviewed exceptions, each naming the runtime check that guards it. A provider (CRD_ISA_ROLE provider: a vetted
 third-party library with its own CPU dispatch, AWS-LC behind crd-crypto) is not Cerid code: its objects are not judged,
 a map image leaves out the code its object column assigns to the provider's archive, and an ELF image leaves out the
-functions its archive defines (read with nm). Contract: docs/decisions/0134-runtime-cpu-dispatch.md §6.
+functions its archive defines (read with nm). The third-party code an image links beside Cerid's (a board's peers, an
+interoperability program's library: the manifest's peer lines) is left out of that image alone, the same way.
+Contract: docs/decisions/0134-runtime-cpu-dispatch.md §6.
 
     python scripts/check-isa-isolation.py --arch x64 --os windows
         --manifest build/win-debug/isa-isolation/Debug.manifest
@@ -683,7 +685,7 @@ class Exceptions:
 
 
 def read_manifest(path):
-    kernels, generals, images, providers = {}, {}, {}, {}
+    kernels, generals, images, providers, peers = {}, {}, {}, {}, {}
     text = Path(path).read_text(encoding='utf-8')
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -700,29 +702,46 @@ def read_manifest(path):
             images[os.path.normpath(fields[2])] = fields[1]
         elif fields[0] == 'provider' and len(fields) == 3:
             providers[os.path.normpath(fields[2])] = fields[1]
+        elif fields[0] == 'peer' and len(fields) == 3 and fields[2]:
+            peers.setdefault(fields[1], set()).add(os.path.normpath(fields[2]))
         else:
             raise GuardError(f'{path}:{number}: malformed line')
     for kernel in kernels:
         generals.pop(kernel, None)
     if not kernels or not generals:
         raise GuardError(f'{path}: the manifest lists no kernel or no general object')
-    return kernels, generals, images, providers
+    return kernels, generals, images, providers, peers
+
+
+def archive_functions(tools, archives):
+    """{archive: the functions it defines} for each built archive or object (local ones included: an assembly routine's
+    labels are local symbols): an ELF image's code under these names is that third party's, not Cerid's."""
+    functions = {}
+    for archive in sorted(set(archives)):
+        if not os.path.exists(archive):
+            continue
+        names = set()
+        for line in _run([tools['nm'], '-C', '--defined-only', archive], empty_ok=True).splitlines():
+            match = re.match(r'^[0-9a-fA-F]* +([A-Za-z?]) (.+)$', line)
+            if match and match.group(1) in 'TtWw':
+                names.add(match.group(2))
+        functions[archive] = frozenset(names)
+    return functions
 
 
 def provider_functions(tools, archives):
-    """The functions the providers' built archives define (local ones included: an assembly routine's labels are local
-    symbols): an ELF image's code under these names is the provider's, not Cerid's."""
-    built = [archive for archive in archives if os.path.exists(archive)]
-    if not built:
-        return frozenset()
-    names = set()
-    for line in _run([tools['nm'], '-C', '--defined-only'] + built, empty_ok=True).splitlines():
-        match = re.match(r'^[0-9a-fA-F]* +([A-Za-z?]) (.+)$', line)
-        if match and match.group(1) in 'TtWw':
-            names.add(match.group(2))
-    if not names:
-        raise GuardError(f'{Path(tools["nm"]).name} listed no function of the providers {built}')
-    return frozenset(names)
+    """The functions the providers' built archives define, left out of every ELF image."""
+    functions = archive_functions(tools, archives)
+    names = frozenset().union(*functions.values())
+    if functions and not names:
+        raise GuardError(f'{Path(tools["nm"]).name} listed no function of the providers {sorted(functions)}')
+    return names
+
+
+def left_out(provided, functions, code):
+    """The functions an ELF image leaves out: the providers' and those of the peer code it links (`code`, its archives
+    and objects; `functions`, what each defines). A map image needs none: it names each function's archive."""
+    return provided.union(*(functions.get(path, frozenset()) for path in code))
 
 
 def _stem(name):
@@ -1011,7 +1030,7 @@ def _vswhere_dumpbin():
 
 def run(args):
     exceptions = Exceptions(args.exceptions)
-    kernels, generals, images, providers = read_manifest(args.manifest)
+    kernels, generals, images, providers, peers = read_manifest(args.manifest)
     failures, unbuilt = [], []
     present = {}
     # An object is judged when it exists; a built archive or program whose object is missing is a stale tree.
@@ -1076,6 +1095,7 @@ def run(args):
                 failures.append(f'{len(il)} objects hold link-time IL and no image was built to judge their code')
             owners = Owners(kernels, generals, providers) if coff else None
             provided = frozenset() if coff else provider_functions(tools, providers)
+            peer_functions = {} if coff else archive_functions(tools, set().union(*peers.values()))
             futures = []
             for image in linked:
                 if coff:
@@ -1085,8 +1105,8 @@ def run(args):
                         continue
                     futures.append(pool.submit(judge_map_image, tools, image, map_path, owners, exceptions))
                 else:
-                    futures.append(pool.submit(judge_elf_image, tools, image, args.arch, exceptions, provided,
-                                               floor))
+                    own = left_out(provided, peer_functions, peers.get(images[image], ()))
+                    futures.append(pool.submit(judge_elf_image, tools, image, args.arch, exceptions, own, floor))
             for future in futures:
                 counts['images'] += 1
                 failures += future.result()

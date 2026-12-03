@@ -57,6 +57,13 @@
       "reason": "CPU detection reads the OS-enabled register state (ADR-0134 §2)"
     },
     {
+      "id": "toolchain-cpu-model-xgetbv",
+      "allows": ["xgetbv"],
+      "symbol": "^__cpu_indicator_init$",
+      "guard": "libgcc's and compiler-rt's CPU model (cpuinfo) reads XCR0 only when CPUID.1:ECX.OSXSAVE is set",
+      "reason": "the toolchain runtime's CPU detection behind __builtin_cpu_supports, linked from libgcc into an image whose code calls it (nanorq's own dispatch in the RaptorQ board and peer tests)"
+    },
+    {
       "id": "zstd-dynamic-bmi2",
       "allows": ["VEX", "lzcnt"],
       "symbol": "_bmi2(\\.\\w+(\\.\\d+)?)*(\\(|$)",

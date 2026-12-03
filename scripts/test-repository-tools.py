@@ -7235,6 +7235,40 @@ class IsaIsolation(unittest.TestCase):
             providers = isa_isolation.read_manifest(str(manifest))[3]
         self.assertEqual({os.path.normpath('/b/libcrypto.a'): 'crypto'}, providers)
 
+    def test_peer_code_is_left_out_of_its_own_image_alone(self):
+        # The manifest pairs each image with the third-party code it links; a line without a path is malformed.
+        head = 'kernel\tavx2\t\tx.a\tk.o\ngeneral\tcrd-x\tx.a\tg.o\n'
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'm.manifest'
+            manifest.write_text(head + 'image\tcrd-board\t/b/board\nimage\tcrd-tests\t/b/tests\n'
+                                'peer\tcrd-board\t/b/libpeer.a\npeer\tcrd-board\t/b/peer.o\n', encoding='utf-8')
+            peers = isa_isolation.read_manifest(str(manifest))[4]
+            manifest.write_text(head + 'peer\tcrd-board\t\n', encoding='utf-8')
+            with self.assertRaisesRegex(isa_isolation.GuardError, 'malformed'):
+                isa_isolation.read_manifest(str(manifest))
+        self.assertEqual({'crd-board': {os.path.normpath('/b/libpeer.a'), os.path.normpath('/b/peer.o')}}, peers)
+        # nm runs once per archive, an unbuilt one is skipped, and one defining no function adds nothing.
+        listings = {'/b/libpeer.a': '\npeer.o:\n0000000000000000 T peer_avx2\n', '/b/data.a': '\nd.o:\n0 D table\n'}
+        with patch.object(isa_isolation, '_run', side_effect=lambda command, empty_ok: listings[command[-1]]), \
+                patch.object(isa_isolation.os.path, 'exists', side_effect=lambda path: path in listings):
+            functions = isa_isolation.archive_functions({'nm': 'nm'}, ['/b/libpeer.a', '/b/data.a', '/b/gone.a'])
+        self.assertEqual({'/b/libpeer.a': frozenset({'peer_avx2'}), '/b/data.a': frozenset()}, functions)
+        provided = frozenset({'aes_hw_encrypt'})
+        board = isa_isolation.left_out(provided, functions, ['/b/libpeer.a', '/b/gone.a'])
+        tests = isa_isolation.left_out(provided, functions, ())
+        self.assertEqual(frozenset({'aes_hw_encrypt', 'peer_avx2'}), board)
+        self.assertEqual(provided, tests)
+        # The peer's routine passes in the board that links it and still fails in an image that does not.
+        elf = ('0000000000000000 <peer_avx2>:\n   0:\tc5 fc 58 c1          \tvaddps ymm0,ymm0,ymm1\n'
+               '0000000000000010 <crd::g()>:\n  10:\tc5 fc 58 c1          \tvaddps ymm0,ymm0,ymm1\n')
+        exceptions = isa_isolation.Exceptions()
+        with patch.object(isa_isolation, '_stream', return_value=[elf]):
+            in_board = isa_isolation.judge_elf_image({'objdump': 'objdump'}, 'b', 'x64', exceptions, board)
+            in_tests = isa_isolation.judge_elf_image({'objdump': 'objdump'}, 't', 'x64', exceptions, tests)
+        self.assertEqual(1, len(in_board))
+        self.assertIn('crd::g()', in_board[0])
+        self.assertEqual(2, len(in_tests))
+
     def test_general_symbols_hold_no_level(self):
         judge = isa_isolation.judge_general_symbols
         self.assertEqual([], judge([('crd::math::general::Vec4f::load(float const*)', True), ('?f@@YAXXZ', True)]))
