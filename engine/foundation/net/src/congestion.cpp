@@ -534,8 +534,8 @@ private:
     // (quantum_max), or on a host whose turn is a send quantum's millisecond or longer the whole datagrams of that turn
     // at that rate when more. A finer host is one the quantum covers: the loopback board's, its turn the
     // acknowledgements that wake it. Two trains a turn there halve the receiver's wakes once the host's send queue
-    // holds both (64 slots cut the second into messages of 26 to 29 datagrams), but a host polled at half the minimum
-    // RTT or more then sends twice what its link drains a turn (2026-12-04).
+    // holds both (64 slots cut the second into messages of 26 to 29 datagrams), but on a link that drains one train a
+    // turn (500 us turns at 1 Gbit/s) they send twice that and overrun a queue the flight outgrows (2026-12-04).
     [[nodiscard]] u64 turn_most(u64 rate) const noexcept
     {
         const u64 turn_ns = m_turn.ns();

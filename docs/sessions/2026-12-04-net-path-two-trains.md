@@ -24,8 +24,9 @@ win-asan among them); 47250751268 (a431b572) was cancelled and 47252401857 (b5e4
   drops 600 to 626 and 882 to 899, shares equal). The polled-host case failed: 500 us turns over 100 us with 1 MiB
   windows fell from 96% to 43% of 1 Gbit/s (2 reductions, 169 drops, then held to the initial window by the flight
   bound), and the 50 us host's second write to 285 MB/s (smoothed RTT 408 us against 148, over the 400 us idle).
-  With a window the path holds (536 KB) the 500 us host passes. The board's client turns at 23 to 38 us over a 25 to
-  27 us minimum RTT (75 to 86 us with two trains), so no gate on half the minimum RTT separates it from those hosts.
+  With a window the path holds (536 KB) the 500 us host passes. The board's client turned at 5.6 to 38.5 us over
+  21 to 27 us minimum RTTs (3 of 4 runs at half of it or more; 4 of 4 at 75 to 86 us with two trains), so no gate on
+  half the minimum RTT separates it from those hosts: the link that drains one train a turn does.
 
 ## Not landed
 
