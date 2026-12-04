@@ -140,13 +140,15 @@ private:
     u64 m_path_id = 0U;
     bool m_open = false;
     bool m_abandoned = false; // abandon(): the peer's IDs retired, this side's routed until close()
+    // Entries of m_retired Retirement::Owed: a bulk sender asks every packet, and none is owed.
+    u8 m_owed = 0U;
     QuicPeerCid m_peer[kQuicMaxPeerConnectionIds];
     usize m_peer_count = 0U;
     u64 m_current = kQuicNoSequence; // the peer ID this path sends to
     u64 m_peer_next = 0U;            // one past the largest sequence of the peer's held so far
     u64 m_retire_prior_to = 0U;      // the peer's
     Retired m_retired[2U * kQuicMaxPeerConnectionIds];
-    usize m_owed = 0U; // entries of m_retired Retirement::Owed: a bulk sender asks every packet, and none is owed
+    static_assert(2U * kQuicMaxPeerConnectionIds <= 0xFFU, "m_owed counts m_retired's entries");
     QuicLocalCid m_local[2U * kQuicMaxLocalConnectionIds]; // the active ones and those a rotation retires
     usize m_local_count = 0U;
     u64 m_local_next = 0U;

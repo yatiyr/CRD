@@ -564,7 +564,10 @@ void QuicCids::retirement_settled(u64 path_id, u64 sequence, bool acked) noexcep
     if (entry != nullptr && entry->state == QuicCidSpace::Retirement::InFlight)
     {
         entry->state = acked ? QuicCidSpace::Retirement::Done : QuicCidSpace::Retirement::Owed;
-        target->m_owed += acked ? 0U : 1U;
+        if (!acked)
+        {
+            ++target->m_owed;
+        }
     }
 }
 
