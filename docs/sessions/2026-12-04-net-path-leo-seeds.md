@@ -3,8 +3,7 @@
 <!-- doc-role: evidence -->
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
-Row: [NET-PATH](../ROADMAP.md#slice-net-path). Follow-up of the
-[seed sweep](2026-12-04-net-path-seed-sweep.md): the two comparisons that failed on seeds they never ran.
+Row: [NET-PATH](../ROADMAP.md#slice-net-path). Follow-up of the [seed sweep](2026-12-04-net-path-seed-sweep.md).
 
 **CI first:** nothing to read yet. Run 47228154795 (389d2147, after 5948b4bf) is still running with no failed job; its
 win-asan shards have not finished. No other completed run on main has a failed job.
@@ -38,11 +37,10 @@ win-asan shards have not finished. No other completed run on main has a failed j
 - win-release and win-debug: all 14 `[handover]` cases pass. In debug, the SCReAM case takes 100 s and the learned case
   168 s; the host was busy, since the 2 s case took 73 s against 42.9 s before. LLVM 22.1.8 tidy is clean, and
   clang-format and the Allman check pass on the changed lines.
-- Teeth, each restored and rebuilt:
-  - A covered loss still reaches congestion control (no return after `handover_loss`): `fewer_cuts_after` fails 11 of
-    12 runs, the mean check 1 of 2, and the SCReAM and GCC after-bytes floor 4 of 8 runs.
-  - A learned schedule covers no sends: the kept check fails 8 of 8 runs and the mean check 2 of 2.
-  - Learned guards before the event cut to a quarter: the coverage check fails 2 of 8 runs.
+- Teeth, each restored and rebuilt: a covered loss still reaching congestion control fails `fewer_cuts_after` in 11
+  of 12 runs and the mean check in 1 of 2; a learned schedule that covers no sends fails the kept check 8 of 8 and the
+  mean 2 of 2; learned guards before the event cut to a quarter fail the coverage check 2 of 8; no schedule covering
+  anything fails both summed end checks (SCReAM and GCC) and every per-run check.
 
 ## Next
 
