@@ -22,12 +22,15 @@ millisecond moved 105.3 and 119.7. A 750 us host moved 83.5 the same way, and a 
   bursts as the path's bound for good, 82.6 MB/s, until the path read the turn as the controller does (123.1).
 - Tests: the predicate's edges (versions 10 and 11, whole datagrams, 64-bit overflow, 1472-byte trains); jittered 1 ms
   rows for NewReno and CUBIC with both windows and a version 10 arm; 500 us (also jittered) and 750 us polled rows with
-  a version 10 arm; the 64 KiB held row (version 10 keeps the bound, 27.0 MB/s; 11 lifts it, 32.8); the 250 us host
+  a version 10 arm; the 64 KiB held row (version 10 keeps the bound, 27.0 MB/s; 11 lifts it, 32.8) and a 200 us host
+  with 32 KiB that keeps it under 11 (14,720 against 24,000 bytes a burst); the 250 us host
   at 10 Gbit/s (version 10 20.5%, 11 96%, 3,012 drops and 14 reductions through 2 MiB). The fuzz oracle reads v11.
 
 ## Evidence (WSL2: linux-gcc-release, -debug, -public-checks, linux-clang-fuzz)
 
 - Jittered 1 ms: 100.6 (774 KB, 0 drops) and 118.8 MB/s (1 MiB, 53 drops against the exact host's 128).
+- Polled over 100 us, 1 MiB, version 10 against 11: 500 us 120.4 MB/s, 32 drops against 123.1, 309; 750 us 83.5, 0
+  against 120.0, 544 (first slow start; the second write loses none); a 50 us host there 120.2, 344 (Next 1).
 - Grid (400 rows, version 10 tree against 11): 2 rows differ, 1 Gbit/s, 100 us, 250 us turns, 512 KiB: same share,
   drops 600 to 625 (NewReno) and 882 to 899 (CUBIC).
 - Loopback board, 5 rounds interleaved against e749377c: 64 KiB fixed 447 against 450 MiB per CPU-second (the bound
@@ -41,14 +44,17 @@ millisecond moved 105.3 and 119.7. A 750 us host moved 83.5 the same way, and a 
 
 - Cause (traced): NewReno, unpaced. A send past the window set the round's hold; a Retry reset the window to 44,160
   but kept the rounds, holds and dry phase, so a 3 KB flight's first acknowledgement grew it to 45,668.
-- Fix: `WindowController::restart` (construction and a Retry) clears the rounds, holds, dry phase, restart flags and
-  last acknowledgement. A case per window controller; without the clear 15 checks fail. The input joins the corpus.
+- Fix: `WindowController::restart` (construction and a Retry) clears the rounds, holds, dry phase, restart flags,
+  last acknowledgement and the host turn's pacer hold (the first packet after it restarts its pacing). A case per
+  window controller; without the clear 15 checks fail, without the pacer hold's 2. The input joins the corpus.
 - Debug: 1,288 cases (1,280 pass, 8 skipped) and 20 guards. Fuzz: the corpus replays clean; seed 5 1,055,164 runs
-  (600 s) and seed 7 570,554 (300 s) clean.
+  (600 s), seed 7 570,554 and seed 11 534,178 (300 s each) clean; `crd-fuzz-net-quic-connection` 12,443 runs (300 s,
+  seed 4) clean; release `[congestion],[net-path]` and `picoquic_interop.py` 50 of 50 pass again.
 
 ## Next
 
-1. Prague on a jittered 1 ms host (967 us: its train cap still reads a quantum, 77.2 MB/s with a 1 MiB window).
-2. NewReno's and CUBIC's 105.3 MB/s on the fixed 774 KB window (Prague 111.0): count the turns at the burst floor.
-3. Carried: the lossless gap (103 against 112 MiB/s) and its window cuts; the slow-start window under a pacing-limited
+1. The 750 us host's first slow start drops 544 against the 50 us host's 344 (version 10: none at 66%): cut it.
+2. Prague on a jittered 1 ms host (967 us: its train cap still reads a quantum, 77.2 MB/s with a 1 MiB window).
+3. NewReno's and CUBIC's 105.3 MB/s on the fixed 774 KB window (Prague 111.0): count the turns at the burst floor.
+4. Carried: the lossless gap (103 against 112 MiB/s) and its window cuts; the slow-start window under a pacing-limited
    flight with data waiting; the dry reading, the two-trains change (now version 12) and the drain trace; CI reads.
