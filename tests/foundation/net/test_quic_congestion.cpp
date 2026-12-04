@@ -2900,7 +2900,8 @@ public:
 
     u64 drop_at = kNeverNs; // the first client datagram sent from then is lost too
     u64 stop_at = kNeverNs; // the link hands over no more from then
-    // The client's schedule, and of the client datagrams it covers, those the queue dropped and the handovers took.
+    // The client's schedule (a learned one while it is in force), and of the client datagrams it covers as they are
+    // sent, those the queue dropped and the handovers took.
     HandoverSchedule watched;
     u64 covered_dropped = 0U;
     u64 covered_taken = 0U;
@@ -2958,6 +2959,9 @@ struct LeoRun
     u64 handover_losses = 0U; // the client's losses it kept from congestion control
     u64 covered_dropped = 0U; // datagrams its schedule covered that the queue dropped
     u64 covered_taken = 0U;   // and those the handovers took
+    u64 after_kept = 0U;      // the losses kept from `measure_from_ns` on
+    u64 after_taken = 0U;     // the client datagrams the handovers took from then
+    u64 after_covered = 0U;   // ... of them, those its schedule covered
     CongestionState state;
     u64 min_window = kNeverNs;      // the window's least from the first handover on
     u64 min_target_rate = kNeverNs; // a real-time controller's least target rate then
@@ -2979,10 +2983,11 @@ std::ostream& operator<<(std::ostream& out, const LeoRun& run)
                << ", least window " << run.min_window << "; least target " << run.min_target_rate << ", least MTU "
                << run.min_mtu << ", taken " << run.handovers_lost << ", kept " << run.handover_losses
                << " (covered: " << run.covered_dropped << " queue drops, " << run.covered_taken << " taken)"
-               << "; after: reductions " << run.after_reductions << ", undone " << run.after_undone << ", bytes "
-               << run.after_bytes << " over " << run.measured << "; locks " << run.locks << ", learned " << run.learned
-               << ", phase offset " << run.phase_offset_ns / 1000 << " us, locked at " << run.lock_ns / kMs
-               << " ms, released at " << run.release_ns / kMs << " ms";
+               << "; from measuring: kept " << run.after_kept << ", client datagrams taken " << run.after_taken
+               << ", covered " << run.after_covered << "; after: reductions " << run.after_reductions << ", undone "
+               << run.after_undone << ", bytes " << run.after_bytes << " over " << run.measured << "; locks "
+               << run.locks << ", learned " << run.learned << ", phase offset " << run.phase_offset_ns / 1000
+               << " us, locked at " << run.lock_ns / kMs << " ms, released at " << run.release_ns / kMs << " ms";
 }
 
 // Whether `a` read more than `b` in the span after a measured handover, on average: two transfers whose lengths differ
@@ -3030,6 +3035,10 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     CongestionState at_event;
     u64 read_at = 0U;
     bool was_in_force = false;
+    bool measuring = false;
+    u64 kept_from = 0U;
+    u64 taken_from = 0U;
+    u64 covered_from = 0U;
     REQUIRE(pair.net->run_until(
         [&]
         {
@@ -3044,6 +3053,18 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
                 run.release_ns = pair.net->now - start;
             }
             was_in_force = in_force;
+            if (aware == Aware::Learned)
+            {
+                handovers.watched = in_force ? pair.client.handover() : HandoverSchedule{};
+            }
+            if (!measuring && pair.net->now >= start + link.measure_from_ns)
+            {
+                handovers.settle();
+                kept_from = pair.client.counters().handover_losses;
+                taken_from = pair.net->outaged[0];
+                covered_from = handovers.covered_taken;
+                measuring = true;
+            }
             const CongestionState state = pair.client.congestion().state();
             if (pair.net->now >= next_event)
             {
@@ -3078,6 +3099,9 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     handovers.settle();
     run.covered_dropped = handovers.covered_dropped;
     run.covered_taken = handovers.covered_taken;
+    run.after_kept = run.handover_losses - kept_from;
+    run.after_taken = pair.net->outaged[0] - taken_from;
+    run.after_covered = run.covered_taken - covered_from;
     run.locks = pair.client.counters().handover_locks;
     run.learned = pair.client.handover_learned();
     if (run.learned)
@@ -3151,6 +3175,14 @@ LeoLink leo_every_2s(usize seed, u64 first_ms)
 i64 net_cuts(const LeoRun& run)
 {
     return static_cast<i64>(run.after_reductions) - static_cast<i64>(run.after_undone);
+}
+
+// Whether `a` was cut less often than `b` per measured handover: two transfers whose lengths differ measure different
+// numbers of them.
+bool fewer_cuts_after(const LeoRun& a, const LeoRun& b)
+{
+    return a.measured != 0U && b.measured != 0U &&
+           net_cuts(a) * static_cast<i64>(b.measured) < net_cuts(b) * static_cast<i64>(a.measured);
 }
 } // namespace
 
@@ -3263,6 +3295,14 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
           "queue without the schedule",
           "[net][net-path][quic-connection][handover]")
 {
+    // On every seed, one handover 3 s in: 40 ms down, then 80 ms more delay for 100 ms. Each run with the schedule
+    // holds the target rate higher through it and reads at least 25 ms of the link more in the 2 s after (SCReAM
+    // 48 to 52 KB, GCC 0.48 to 0.91 MB); GCC, which answers the spike as a queue for seconds, also ends sooner (0.65 to
+    // 2.3 s). SCReAM's lead stays about 40 ms of the link until its drift rule (section 4.5.1: a queue that stays
+    // above a quarter of its 60 ms target, as the 40 ms buffer's does here, resets the base delay and halves the rate
+    // for 0.2 s) fires a second time, in each aware run within 0.7 s of the end: where it falls moves a run's end by
+    // tens of ms (seed 0 ends 5 ms later with the schedule, seeds 1 to 3 38 to 46 ms sooner), so SCReAM's end is held
+    // over the four seeds.
     constexpr u64 total = 16U << 20U;
     LeoLink spike;
     spike.outage_ns = 40U * kMs;
@@ -3274,14 +3314,30 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
         CongestionPolicy policy;
         policy.algorithm = algorithm;
         policy.target_rate_max = 2U * kLeoRate;
-        const LeoRun blind = leo_transfer(policy, total, spike, Aware::None);
-        const LeoRun aware = leo_transfer(policy, total, spike, Aware::True);
-        INFO("blind: " << blind);
-        INFO("aware: " << aware);
-        CHECK(aware.handover_losses != 0U);
-        CHECK(aware.min_target_rate > blind.min_target_rate);
-        CHECK(reads_more_after(aware, blind));
-        CHECK(aware.elapsed_ns <= blind.elapsed_ns);
+        u64 blind_ns = 0U;
+        u64 aware_ns = 0U;
+        for (usize seed = 0U; seed < 4U; ++seed)
+        {
+            INFO("seed " << seed);
+            spike.seed = seed;
+            const LeoRun blind = leo_transfer(policy, total, spike, Aware::None);
+            const LeoRun aware = leo_transfer(policy, total, spike, Aware::True);
+            INFO("blind: " << blind);
+            INFO("aware: " << aware);
+            CHECK(aware.handover_losses != 0U);
+            CHECK(aware.min_target_rate > blind.min_target_rate);
+            REQUIRE(blind.measured == 1U);
+            REQUIRE(aware.measured == 1U);
+            CHECK(aware.after_bytes >= blind.after_bytes + kLeoRate / 40U);
+            if (algorithm == CongestionAlgorithm::Gcc)
+            {
+                CHECK(aware.elapsed_ns < blind.elapsed_ns);
+            }
+            blind_ns += blind.elapsed_ns;
+            aware_ns += aware.elapsed_ns;
+        }
+        INFO("over the seeds: " << blind_ns / kMs << " ms blind, " << aware_ns / kMs << " ms aware");
+        CHECK(aware_ns < blind_ns);
     }
     // GCC on the peer's receive times, through a 25 ms step alone: those of covered packets are no queue either.
     CongestionPolicy gcc;
@@ -3291,55 +3347,90 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
     step.outage_ns = 0U;
     step.spike_ns = 25U * kMs;
     step.spike_for_ns = 100U * kMs;
-    const LeoRun blind = leo_transfer(gcc, total, step, Aware::None, kQuicMaxReceiveTimestamps);
-    const LeoRun aware = leo_transfer(gcc, total, step, Aware::True, kQuicMaxReceiveTimestamps);
-    INFO("timestamps, blind: " << blind);
-    INFO("timestamps, aware: " << aware);
-    CHECK(aware.min_target_rate > blind.min_target_rate);
-    CHECK(blind.after_reductions != 0U);
-    CHECK(aware.after_reductions == 0U);
-    CHECK(aware.elapsed_ns < blind.elapsed_ns);
+    for (usize seed = 0U; seed < 4U; ++seed)
+    {
+        INFO("seed " << seed);
+        step.seed = seed;
+        const LeoRun blind = leo_transfer(gcc, total, step, Aware::None, kQuicMaxReceiveTimestamps);
+        const LeoRun aware = leo_transfer(gcc, total, step, Aware::True, kQuicMaxReceiveTimestamps);
+        INFO("timestamps, blind: " << blind);
+        INFO("timestamps, aware: " << aware);
+        CHECK(aware.min_target_rate > blind.min_target_rate);
+        CHECK(blind.after_reductions != 0U);
+        CHECK(aware.after_reductions == 0U);
+        CHECK(aware.elapsed_ns < blind.elapsed_ns);
+    }
 }
 
 TEST_CASE("QUIC handover: a schedule learned without a clock reading answers the handovers as the authored one does, "
           "on a skewed clock too",
           "[net][net-path][quic-connection][handover]")
 {
-    // A handover every 2 s from 3 s under BBR's own losses: the learner locks within eight of them (by 21 s), and from
-    // then each is measured for 1.5 s after it.
+    // A handover every 2 s from 3 s under BBR's own losses, on every seed: the learner locks within eight of them (by
+    // 21 s), and from then each is measured for 1.5 s after it. From then a learned schedule covers every client
+    // datagram the handovers take, as the authored one does, and keeps each from congestion control. What still cuts is
+    // the queue's overflow and BBR's probing, chance in a run (cuts a measured handover: authored 1.0 to 2.0, blind 2.3
+    // to 3.1, learned 1.1 to 2.3): each learned run is cut less often than the blind one, and over the four seeds at
+    // a rate nearer the authored schedule's than the blind one's (1.8 learned, 1.7 skewed, 1.4 authored, 2.75 blind).
     constexpr u64 total = 40U << 20U;
     constexpr u64 locked_by = 21000U * kMs;
-    LeoLink link;
-    link.period_ns = 2000U * kMs;
-    link.measure_from_ns = locked_by;
-    link.after_ns = 1500U * kMs;
     CongestionPolicy policy;
     policy.algorithm = CongestionAlgorithm::Bbr;
-    const LeoRun blind = leo_transfer(policy, total, link, Aware::None);
-    const LeoRun aware = leo_transfer(policy, total, link, Aware::True);
-    const LeoRun learned = leo_transfer(policy, total, link, Aware::Learned);
-    // The link's period 1000 ppm longer than the learner is told: 2 ms a period, 36 ms over the run.
-    LeoLink skewed = link;
-    skewed.period_ns = 2002U * kMs;
-    skewed.learn_period_ns = 2000U * kMs;
-    const LeoRun drifting = leo_transfer(policy, total, skewed, Aware::Learned);
-    INFO("blind: " << blind);
-    INFO("aware: " << aware);
-    INFO("learned: " << learned);
-    INFO("skewed: " << drifting);
-    REQUIRE(learned.measured >= 6U);
-    CHECK(blind.locks == 0U);
-    CHECK(aware.after_reductions < blind.after_reductions);
-    for (const LeoRun* run : {&learned, &drifting})
+    // Net cuts and measured handovers over the seeds: blind, authored, learned and skewed.
+    i64 cuts[4] = {};
+    i64 measured[4] = {};
+    for (usize seed = 0U; seed < 4U; ++seed)
     {
-        CHECK(run->locks == 1U);
-        CHECK(run->lock_ns <= locked_by);
-        CHECK(run->learned);
-        CHECK(run->phase_offset_ns >= -15 * static_cast<i64>(kMs));
-        CHECK(run->phase_offset_ns <= 15 * static_cast<i64>(kMs));
-        CHECK(run->handover_losses >= 40U);
-        // Nearer the authored schedule's reductions than the blind ones (measured: 13 and 16 against 10 and 28).
-        CHECK(2U * run->after_reductions <= aware.after_reductions + blind.after_reductions);
+        INFO("seed " << seed);
+        LeoLink link;
+        link.period_ns = 2000U * kMs;
+        link.measure_from_ns = locked_by;
+        link.after_ns = 1500U * kMs;
+        link.seed = seed;
+        const LeoRun blind = leo_transfer(policy, total, link, Aware::None);
+        const LeoRun aware = leo_transfer(policy, total, link, Aware::True);
+        const LeoRun learned = leo_transfer(policy, total, link, Aware::Learned);
+        // The link's period 1000 ppm longer than the learner is told: 2 ms a period, 36 ms over the run.
+        LeoLink skewed = link;
+        skewed.period_ns = 2002U * kMs;
+        skewed.learn_period_ns = 2000U * kMs;
+        const LeoRun drifting = leo_transfer(policy, total, skewed, Aware::Learned);
+        INFO("blind: " << blind);
+        INFO("aware: " << aware);
+        INFO("learned: " << learned);
+        INFO("skewed: " << drifting);
+        REQUIRE(learned.measured >= 6U);
+        CHECK(blind.locks == 0U);
+        CHECK(aware.after_taken != 0U);
+        CHECK(aware.after_covered == aware.after_taken);
+        CHECK(fewer_cuts_after(aware, blind));
+        for (const LeoRun* run : {&learned, &drifting})
+        {
+            CHECK(run->locks == 1U);
+            CHECK(run->lock_ns <= locked_by);
+            CHECK(run->learned);
+            CHECK(run->phase_offset_ns >= -15 * static_cast<i64>(kMs));
+            CHECK(run->phase_offset_ns <= 15 * static_cast<i64>(kMs));
+            CHECK(run->handover_losses >= 40U);
+            CHECK(run->after_taken != 0U);
+            CHECK(run->after_covered == run->after_taken);
+            CHECK(run->after_kept >= run->after_covered);
+            CHECK(fewer_cuts_after(*run, blind));
+        }
+        const LeoRun* runs[] = {&blind, &aware, &learned, &drifting};
+        for (usize i = 0U; i < 4U; ++i)
+        {
+            cuts[i] += net_cuts(*runs[i]);
+            measured[i] += static_cast<i64>(runs[i]->measured);
+        }
+    }
+    INFO("cuts over measured handovers: blind " << cuts[0] << " over " << measured[0] << ", authored " << cuts[1]
+                                                << " over " << measured[1] << ", learned " << cuts[2] << " over "
+                                                << measured[2] << ", skewed " << cuts[3] << " over " << measured[3]);
+    for (usize i = 2U; i < 4U; ++i)
+    {
+        // Its rate at most the mean of the authored and the blind rates, cross-multiplied.
+        CHECK(2 * cuts[i] * measured[0] * measured[1] <= (cuts[1] * measured[0] + cuts[0] * measured[1]) * measured[i]);
     }
 }
 
