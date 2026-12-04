@@ -104,14 +104,20 @@ public:
         return result;
     }
 
-    // A segmenting host's trains of what the call took are counted (offers.segmented_send).
+    // A segmenting host's trains of what the call took are counted (offers.segmented_send), and the gather vectors
+    // a UdpSocket hands the host for them.
     [[nodiscard]] BatchResult send(cont::ConstSpan<OutgoingDatagram> datagrams) noexcept override
     {
         ++send_calls;
         const BatchResult result = take(datagrams);
         for (usize at = 0U; offers.segmented_send && at < result.count; ++trains)
         {
-            at += segment_train(datagrams.subspan(at, result.count - at));
+            const usize train = segment_train(datagrams.subspan(at, result.count - at));
+            for (usize run = 0U; run < train; ++vectors)
+            {
+                static_cast<void>(gather_run(datagrams.subspan(at, train), run));
+            }
+            at += train;
         }
         return result;
     }
@@ -169,6 +175,7 @@ public:
     SocketFeatures offers;
     usize send_calls = 0U;
     usize trains = 0U; // the messages a segmenting host made of what send() took (segment_train)
+    usize vectors = 0U; // the gather vectors of those messages (gather_run)
     usize stable_calls = 0U;
     usize waits = 0U;
     u64 taken = 0U;

@@ -196,6 +196,11 @@ struct OffloadCounters
 // next is shorter goes alone, so a path MTU probe neither joins a train nor leads one.
 [[nodiscard]] usize segment_train(cont::ConstSpan<OutgoingDatagram> datagrams) noexcept;
 
+// The bytes of the datagram at `at` of `train` (below its size) and of each one after it that starts where the last
+// ends, as one gather vector, moving `at` past them: a send hands the host each such run of a train in one vector,
+// and a send queue lays its slots end to end, so a train of full datagrams goes as one.
+[[nodiscard]] cont::ConstSpan<u8> gather_run(cont::ConstSpan<OutgoingDatagram> train, usize& at) noexcept;
+
 // What one batch did: `count` datagrams in order, then the reason it stopped. A receive stops with None when the host
 // holds no more; a send stops with None only when every datagram left, and otherwise at the datagram the error names,
 // which did not leave (Busy: try it again later; any other error: that datagram alone).

@@ -987,6 +987,36 @@ TEST_CASE("A QUIC host's default send queue holds what one call of a flush carri
     CHECK(socket.trains == 2U);
 }
 
+TEST_CASE("A send queue lays its slots end to end, so a train of full datagrams is one gather vector, before and after "
+          "a flush",
+          "[net][io-loop][net-path]")
+{
+    // A bare GSO sender's system time is 13% lower with one vector a train than with one a datagram (2026-12-05).
+    constexpr usize slot_bytes = 1000U; // 64 of them fit one train's payload
+    CountingAllocator allocator;
+    SendQueue queue(allocator, kSendQueueBatch, slot_bytes);
+    REQUIRE(queue.ready());
+    VirtualSocket socket;
+    socket.offers.segmented_send = true;
+    DatagramSocket* const one[] = {&socket};
+    const SocketSet set{ConstSpan<DatagramSocket*>(one)};
+    for (const usize bytes : {slot_bytes, slot_bytes, slot_bytes - 1U})
+    {
+        INFO(bytes << " bytes a datagram");
+        socket.sent_count = 0U; // the virtual host holds kQueue sends
+        const usize trains = socket.trains;
+        const usize vectors = socket.vectors;
+        for (usize index = 0U; index < 2U * kMaxTrainDatagrams; ++index)
+        {
+            REQUIRE(queue.push(bytes, kClient, Ecn::Ect0));
+        }
+        CHECK(queue.flush(set).sent == 2U * kMaxTrainDatagrams);
+        CHECK(socket.trains - trains == 2U);
+        // A datagram short of its slot leaves a gap behind it, so each is a vector of its own.
+        CHECK(socket.vectors - vectors == (bytes == slot_bytes ? 2U : 2U * kMaxTrainDatagrams));
+    }
+}
+
 TEST_CASE("A send queue keeps every socket's order and accounts for every datagram under random busy, refusing "
           "and lending sockets",
           "[net][io-loop][net-path]")

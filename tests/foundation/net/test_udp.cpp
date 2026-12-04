@@ -35,6 +35,7 @@ using crd::net::Endpoint;
 using crd::net::IpAddress;
 using crd::net::OutgoingDatagram;
 using crd::net::ReceivedDatagram;
+using crd::net::gather_run;
 using crd::net::segment_train;
 using crd::net::SocketError;
 using crd::net::SocketFeatures;
@@ -840,6 +841,52 @@ TEST_CASE("segment_train takes exactly the longest run the rule allows, against 
         }
         INFO("round " << round);
         REQUIRE(segment_train(run) == want);
+    }
+}
+
+TEST_CASE("gather_run joins exactly the datagrams that lie end to end, from each one it is asked at",
+          "[net][udp][net-path]")
+{
+    static u8 bytes[2048];
+    constexpr usize datagram_count = 10U;
+    const Endpoint peer{IpAddress::v4_loopback(), 9U};
+    // End to end, a byte after every datagram, and a byte after every third.
+    for (const usize apart_every : {usize{0U}, usize{1U}, usize{3U}})
+    {
+        INFO("apart every " << apart_every);
+        OutgoingDatagram train[datagram_count];
+        usize offset = 0U;
+        for (usize index = 0U; index < datagram_count; ++index)
+        {
+            const usize size = (index + 1U == datagram_count) ? 37U : 100U;
+            train[index] = OutgoingDatagram{ConstSpan<u8>(bytes + offset, size), peer, Ecn::NotEct};
+            offset += size + ((apart_every != 0U && (index + 1U) % apart_every == 0U) ? 1U : 0U);
+        }
+        for (usize from = 0U; from < datagram_count; ++from)
+        {
+            INFO("from " << from);
+            usize at = from;
+            const ConstSpan<u8> run = gather_run(ConstSpan<OutgoingDatagram>(train, datagram_count), at);
+            const usize run_end = (apart_every == 0U) ? datagram_count : (from / apart_every + 1U) * apart_every;
+            CHECK(at == (run_end < datagram_count ? run_end : datagram_count));
+            usize length = 0U;
+            for (usize index = from; index < at; ++index)
+            {
+                length += train[index].bytes.size();
+            }
+            CHECK(run.data() == train[from].bytes.data());
+            CHECK(run.size() == length);
+        }
+    }
+    // A datagram lying before the last one's start, or overlapping its end, never joins it.
+    const OutgoingDatagram backwards[] = {{ConstSpan<u8>(bytes + 100U, 100U), peer, Ecn::NotEct},
+                                          {ConstSpan<u8>(bytes, 100U), peer, Ecn::NotEct},
+                                          {ConstSpan<u8>(bytes + 50U, 100U), peer, Ecn::NotEct}};
+    for (usize from = 0U; from < 3U; ++from)
+    {
+        usize at = from;
+        CHECK(gather_run(ConstSpan<OutgoingDatagram>(backwards), at).size() == 100U);
+        CHECK(at == from + 1U);
     }
 }
 
