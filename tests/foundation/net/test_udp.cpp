@@ -926,7 +926,8 @@ TEST_CASE("a coalescing socket receives a sender's trains whole and each datagra
     }
 }
 
-TEST_CASE("every train shape segment_train makes leaves in one call and arrives as the datagrams sent",
+TEST_CASE("every train shape segment_train makes leaves in one call and arrives as the datagrams sent, laid out "
+          "end to end, apart, or in runs",
           "[net][udp][net-path]")
 {
     struct Shape
@@ -946,43 +947,49 @@ TEST_CASE("every train shape segment_train makes leaves in one call and arrives 
     static u8 out[1U << 17U];
     static u8 in[1U << 17U];
     OffloadCounters planned;
-    for (u32 shape_index = 0U; shape_index < sizeof(shapes) / sizeof(shapes[0]); ++shape_index)
+    // A send gathers the datagrams that lie end to end as one vector (a send queue's slots): every datagram directly
+    // behind the last, a byte between every two, and a byte after every third, so runs end inside a train.
+    for (const usize apart_every : {usize{0U}, usize{1U}, usize{3U}})
     {
-        const Shape& shape = shapes[shape_index];
-        INFO(shape.count << " datagrams of " << shape.size << " bytes, the last " << shape.last);
-        OutgoingDatagram datagrams[kMaxTrainDatagrams];
-        ReceivedDatagram slots[kMaxTrainDatagrams];
-        usize at = 0U;
-        for (usize index = 0U; index < shape.count; ++index)
+        for (u32 shape_index = 0U; shape_index < sizeof(shapes) / sizeof(shapes[0]); ++shape_index)
         {
-            const usize size = (index + 1U == shape.count) ? shape.last : shape.size;
-            pattern(Span<u8>(out + at, size), (shape_index << 8U) | static_cast<u32>(index));
-            datagrams[index] = OutgoingDatagram{ConstSpan<u8>(out + at, size), to.local_endpoint(), Ecn::NotEct};
-            slots[index].storage = Span<u8>(in + at, size);
-            at += size;
-        }
-        const ConstSpan<OutgoingDatagram> run(datagrams, shape.count);
-        for (usize next = 0U; next < shape.count;)
-        {
-            const usize train = segment_train(run.subspan(next));
-            planned.trains_sent += (train > 1U) ? 1U : 0U;
-            planned.train_datagrams_sent += (train > 1U) ? train : 0U;
-            next += train;
-        }
-        REQUIRE(from.send(run).count == shape.count);
-        REQUIRE(receive_all(to, Span<ReceivedDatagram>(slots, shape.count), shape.count) == shape.count);
-        for (usize index = 0U; index < shape.count; ++index)
-        {
-            INFO("datagram " << index);
-            CHECK_FALSE(slots[index].truncated);
-            CHECK(slots[index].size == datagrams[index].bytes.size());
-            const bool same = std::memcmp(slots[index].storage.data(), datagrams[index].bytes.data(),
-                                          datagrams[index].bytes.size()) == 0;
-            CHECK(same);
+            const Shape& shape = shapes[shape_index];
+            INFO(shape.count << " datagrams of " << shape.size << " bytes, the last " << shape.last << ", apart every "
+                             << apart_every);
+            OutgoingDatagram datagrams[kMaxTrainDatagrams];
+            ReceivedDatagram slots[kMaxTrainDatagrams];
+            usize at = 0U;
+            for (usize index = 0U; index < shape.count; ++index)
+            {
+                const usize size = (index + 1U == shape.count) ? shape.last : shape.size;
+                pattern(Span<u8>(out + at, size), (shape_index << 8U) | static_cast<u32>(index));
+                datagrams[index] = OutgoingDatagram{ConstSpan<u8>(out + at, size), to.local_endpoint(), Ecn::NotEct};
+                slots[index].storage = Span<u8>(in + at, size);
+                at += size + ((apart_every != 0U && (index + 1U) % apart_every == 0U) ? 1U : 0U);
+            }
+            const ConstSpan<OutgoingDatagram> run(datagrams, shape.count);
+            for (usize next = 0U; next < shape.count;)
+            {
+                const usize train = segment_train(run.subspan(next));
+                planned.trains_sent += (train > 1U) ? 1U : 0U;
+                planned.train_datagrams_sent += (train > 1U) ? train : 0U;
+                next += train;
+            }
+            REQUIRE(from.send(run).count == shape.count);
+            REQUIRE(receive_all(to, Span<ReceivedDatagram>(slots, shape.count), shape.count) == shape.count);
+            for (usize index = 0U; index < shape.count; ++index)
+            {
+                INFO("datagram " << index);
+                CHECK_FALSE(slots[index].truncated);
+                CHECK(slots[index].size == datagrams[index].bytes.size());
+                const bool same = std::memcmp(slots[index].storage.data(), datagrams[index].bytes.data(),
+                                              datagrams[index].bytes.size()) == 0;
+                CHECK(same);
+            }
         }
     }
     const OffloadCounters& sent = from.offload_counters();
-    CHECK(planned.trains_sent == 9U); // 54 and 10 of the 1200-byte run, 8 and 8 of the 8000-byte one
+    CHECK(planned.trains_sent == 27U); // each layout: 54 and 10 of the 1200-byte run, 8 and 8 of the 8000-byte one
     CHECK(sent.trains_refused == 0U);
 #if CRD_OS_LINUX || CRD_OS_WINDOWS
     CHECK(from.features().segmented_send);

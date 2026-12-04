@@ -531,6 +531,22 @@ void attach(WSAMSG& message, u8 (&control)[kControlBytes], const Endpoint& peer,
 }
 #endif
 
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+// The bytes of the datagram at `at` of `train` and of each one after it that starts where the last ends, as one gather
+// vector, moving `at` past them: a send queue lays its slots end to end, so a train of full datagrams goes as one
+// vector, and the host copies it at once where it would copy each datagram on its own.
+[[nodiscard]] cont::ConstSpan<u8> next_run(cont::ConstSpan<OutgoingDatagram> train, usize& at) noexcept
+{
+    const u8* const start = train[at].bytes.data();
+    const u8* end = start + train[at].bytes.size();
+    for (++at; at < train.size() && train[at].bytes.data() == end; ++at)
+    {
+        end += train[at].bytes.size();
+    }
+    return cont::ConstSpan<u8>(start, static_cast<usize>(end - start));
+}
+#endif
+
 } // namespace
 
 usize segment_train(cont::ConstSpan<OutgoingDatagram> datagrams) noexcept
@@ -1082,19 +1098,20 @@ BatchResult UdpSocket::transmit(cont::ConstSpan<OutgoingDatagram> datagrams, [[m
                 (m_features.segmented_send && next >= plain_until) ? segment_train(datagrams.subspan(next)) : 1U;
             count = (count < kSendVectors - vector) ? count : kSendVectors - vector;
             usize message_bytes = 0U;
-            for (usize index = 0U; index < count; ++index)
+            usize gathered = 0U;
+            for (usize at = 0U; at < count;)
             {
-                const cont::ConstSpan<u8> bytes = datagrams[next + index].bytes;
+                const cont::ConstSpan<u8> bytes = next_run(datagrams.subspan(next, count), at);
                 // sendmmsg only reads the bytes; iovec has no const form.
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-                vectors[vector + index] = iovec{const_cast<u8*>(bytes.data()), bytes.size()};
+                vectors[vector + gathered++] = iovec{const_cast<u8*>(bytes.data()), bytes.size()};
                 message_bytes += bytes.size();
             }
             messages[chunk] = mmsghdr{};
             messages[chunk].msg_hdr.msg_name = &peers[chunk].storage;
             messages[chunk].msg_hdr.msg_namelen = peers[chunk].length;
             messages[chunk].msg_hdr.msg_iov = &vectors[vector];
-            messages[chunk].msg_hdr.msg_iovlen = count;
+            messages[chunk].msg_hdr.msg_iovlen = gathered;
             // Numbered as the datagrams before it in this call will be once they leave.
             first[chunk] = m_sends_taken + (next - result.count);
             const bool lend = stable && m_features.lent_send && message_bytes >= m_zero_copy_bytes &&
@@ -1105,7 +1122,7 @@ BatchResult UdpSocket::transmit(cont::ConstSpan<OutgoingDatagram> datagrams, [[m
             attach(messages[chunk].msg_hdr, controls[chunk], datagram.peer, ecn,
                    count > 1U ? static_cast<u16>(datagram.bytes.size()) : u16{0U});
             carried[chunk++] = count;
-            vector += count;
+            vector += gathered;
             next += count;
         }
         if (chunk != 0U)
@@ -1219,19 +1236,20 @@ BatchResult UdpSocket::transmit(cont::ConstSpan<OutgoingDatagram> datagrams, [[m
                                 ? segment_train(datagrams.subspan(result.count))
                                 : 1U;
         WSABUF buffers[kMaxTrainDatagrams];
-        for (usize index = 0U; index < count; ++index)
+        DWORD gathered = 0U;
+        for (usize at = 0U; at < count;)
         {
-            const cont::ConstSpan<u8> bytes = datagrams[result.count + index].bytes;
+            const cont::ConstSpan<u8> bytes = next_run(datagrams.subspan(result.count, count), at);
             // WSASendMsg only reads the bytes; WSABUF has no const form.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
             CHAR* const data = reinterpret_cast<CHAR*>(const_cast<u8*>(bytes.data()));
-            buffers[index] = WSABUF{static_cast<ULONG>(bytes.size()), data};
+            buffers[gathered++] = WSABUF{static_cast<ULONG>(bytes.size()), data};
         }
         WSAMSG message{};
         message.name = reinterpret_cast<sockaddr*>(&peer.storage);
         message.namelen = peer.length;
         message.lpBuffers = buffers;
-        message.dwBufferCount = static_cast<DWORD>(count);
+        message.dwBufferCount = gathered;
         alignas(WSACMSGHDR) u8 control[kControlBytes];
         const bool marked = !plain && datagram.ecn != Ecn::NotEct && m_features.ecn_marking;
         attach(message, control, datagram.peer, marked ? datagram.ecn : Ecn::NotEct,
