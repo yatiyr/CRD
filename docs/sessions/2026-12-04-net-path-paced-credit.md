@@ -33,19 +33,25 @@ had data waiting, so it counted as pacing limited and the window grew to 2.97 MB
   - Loopback 1 MiB, 5 rounds: 662 against 660, 1,176 against 1,150 wall; 2.27 MB and no reduction, against 4.54 MB
     and 6.
   - netem 1 Gbit/s 20 ms, 4 MiB fixed windows: 3 rounds 110 against 115 (median 107 against 112), 93 against 92 wall;
-    5 rounds 112 against 119 (median 110 against 109), 100 against 92 wall, smoothed RTT 22.5 against 30.2 ms.
+    5 rounds 112 against 119 (median 110 against 109), 100 against 92 wall, smoothed RTT 22.5 against 30.2 ms. With
+    the arms swapped (HEAD in the first slot), 5 rounds: HEAD 111 (median 110, client 324) against the fix's 113
+    (109, client 325). The second slot read higher in all three runs: the gap follows the slot, not the build.
   - Bursts, 3 rounds: 32 us a burst over HEAD, in a range of -97 to 139.
 - Debug: 1,281 cases pass, 11 `[.netns]` cases and 19 guards; both fuzz corpora replay and libFuzzer ran 90 s each
   (162,183 and 5,176 runs), clean. Interop: ngtcp2 180/180, picoquic 50/50, msquic 10/10 and the board check pass.
 - The fuzz dry bound (4 times the peak flight plus 8 datagrams) tightened to 2 times fails within 180 s on an input
   of sends, ACKs, three losses and a hold, with no late acknowledgement: the window that held a send grows two
   rounds on, as the oracle's comment derives. Packets acknowledged after their loss (operation 4) run under the
-  4-times bound, clean; that Next item is closed with no change.
+  4-times bound: the corpus holds two dry NewReno inputs with it (d53126fc, seed-3a00952), replayed clean, and
+  libFuzzer mutates from them. That Next item is closed with no change.
+- The dry reports were not counted; the rows failing on HEAD and passing with the fix stand in for that count.
 
 ## Next
 
-1. The lossless gap (103 against 112 MiB/s), then the receiver's 1 to 3 window cuts on that link.
-2. The slow-start window under a pacing-limited flight with data waiting (17.8 MB over 3.0 MB at 1 Gbit/s, 1 ms
+1. A case that fails without each untested branch of `pacer_held`: the queued-datagram term (a bulk datagram
+   sender on 1 ms turns keeps growing; a few datagrams under half the window report dry) and the yielding path's call.
+2. The lossless gap (103 against 112 MiB/s), then the receiver's 1 to 3 window cuts on that link.
+3. The slow-start window under a pacing-limited flight with data waiting (17.8 MB over 3.0 MB at 1 Gbit/s, 1 ms
    turns; the 60 Hz connection's 5 MB over 0.7 MB).
-3. Carried: the dry reading, version 10 and the drain trace. CI: 37dfde96 and eac503bd onward when a run
-   finishes; the asan shard rerun.
+4. Carried: the dry reading, version 10 and the drain trace. CI: 47265327955's win-debug, win-asan and
+   clang-cl jobs, 37dfde96 and eac503bd onward when a run finishes, and the asan shard rerun (attempt 2).
