@@ -35,12 +35,20 @@ millisecond moved 105.3 and 119.7. A 750 us host moved 83.5 the same way, and a 
 - Debug: 1,287 cases (1,279 pass, 8 skipped) and 20 guards pass. `picoquic_interop.py` 50 of 50.
 - Fuzz: `corpus-congestion` replays clean; seed 2 1,028,286 runs (600 s) clean; `crd-fuzz-net-quic-connection`
   11,531 runs (300 s, seed 3) clean. Seed 5 failed the dry-flow oracle (NewReno, unpaced; input
-  `crash-1a0abffc...`), equally on e749377c's engine: a defect of the dry rule, not of version 11 (Next 1).
+  `crash-1a0abffc...`), equally on e749377c's engine: a Retry's reset, not version 11 (below).
+
+## The seed-5 dry-flow red (fixed)
+
+- Cause (traced): NewReno, unpaced. A send past the window set the round's hold; a Retry reset the window to 44,160
+  but kept the rounds, holds and dry phase, so a 3 KB flight's first acknowledgement grew it to 45,668.
+- Fix: `WindowController::restart` (construction and a Retry) clears the rounds, holds, dry phase, restart flags and
+  last acknowledgement. A case per window controller; without the clear 15 checks fail. The input joins the corpus.
+- Debug: 1,288 cases (1,280 pass, 8 skipped) and 20 guards. Fuzz: the corpus replays clean; seed 5 1,055,164 runs
+  (600 s) and seed 7 570,554 (300 s) clean.
 
 ## Next
 
-1. The seed-5 dry-flow red: its cause, the fix, the input into `corpus-congestion`.
-2. Prague on a jittered 1 ms host (967 us: its train cap still reads a quantum, 77.2 MB/s with a 1 MiB window).
-3. NewReno's and CUBIC's 105.3 MB/s on the fixed 774 KB window (Prague 111.0): count the turns at the burst floor.
-4. Carried: the lossless gap (103 against 112 MiB/s) and its window cuts; the slow-start window under a pacing-limited
+1. Prague on a jittered 1 ms host (967 us: its train cap still reads a quantum, 77.2 MB/s with a 1 MiB window).
+2. NewReno's and CUBIC's 105.3 MB/s on the fixed 774 KB window (Prague 111.0): count the turns at the burst floor.
+3. Carried: the lossless gap (103 against 112 MiB/s) and its window cuts; the slow-start window under a pacing-limited
    flight with data waiting; the dry reading, the two-trains change (now version 12) and the drain trace; CI reads.
