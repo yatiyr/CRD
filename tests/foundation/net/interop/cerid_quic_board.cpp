@@ -38,7 +38,9 @@
 // turn may still write the server's session ticket, which takes its CRYPTO buffer once), the exchanges after the second
 // an end began `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), those it
 // began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), the congestion
-// controller's `host_turn_ns` and `train_cap` as the connections closed (the largest; 0 where it measures none), what
+// controller's `host_turn_ns`, `train_cap`, `window`, `slow_start_threshold` (kCongestionMaxWindow while slow start
+// lasts) and `reductions`, and the path's `smoothed_rtt_ns`, as the connections closed (each the largest; 0 where it
+// measures none), what
 // every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the
 // most connections live at once (a client's started, a server's accepted, and not yet closed), a server's Initials it
 // `refused`, and what the socket handed the host and took from it: `datagrams_sent` and `send_messages`,
@@ -188,6 +190,11 @@ public:
         const CongestionState congestion = connection.congestion().state();
         m_host_turn_ns = congestion.host_turn_ns > m_host_turn_ns ? congestion.host_turn_ns : m_host_turn_ns;
         m_train_cap = congestion.train_cap > m_train_cap ? congestion.train_cap : m_train_cap;
+        m_window = congestion.window > m_window ? congestion.window : m_window;
+        m_threshold = congestion.slow_start_threshold > m_threshold ? congestion.slow_start_threshold : m_threshold;
+        m_reductions = congestion.reductions > m_reductions ? congestion.reductions : m_reductions;
+        const u64 smoothed = connection.recovery().rtt().smoothed_ns;
+        m_smoothed_rtt_ns = smoothed > m_smoothed_rtt_ns ? smoothed : m_smoothed_rtt_ns;
         Work& work = m_work[handle.slot];
         m_allocations += work.exchanges >= 2U ? connection.buffer_allocations() - work.allocations : 0U;
         finish(work);
@@ -253,8 +260,11 @@ public:
                     static_cast<unsigned long long>(m_exchanges), static_cast<unsigned long long>(m_allocations),
                     static_cast<unsigned long long>(m_trimmed), static_cast<unsigned long long>(m_trim_due),
                     static_cast<unsigned long long>(m_trim_missed));
-        std::printf("host_turn_ns=%llu\ntrain_cap=%llu\n", static_cast<unsigned long long>(m_host_turn_ns),
-                    static_cast<unsigned long long>(m_train_cap));
+        std::printf("host_turn_ns=%llu\ntrain_cap=%llu\nwindow=%llu\nslow_start_threshold=%llu\nreductions=%llu\n",
+                    static_cast<unsigned long long>(m_host_turn_ns), static_cast<unsigned long long>(m_train_cap),
+                    static_cast<unsigned long long>(m_window), static_cast<unsigned long long>(m_threshold),
+                    static_cast<unsigned long long>(m_reductions));
+        std::printf("smoothed_rtt_ns=%llu\n", static_cast<unsigned long long>(m_smoothed_rtt_ns));
         std::fflush(stdout);
     }
 
@@ -403,6 +413,10 @@ private:
     u64 m_trim_missed = 0U;  // among them, those that began untrimmed
     u64 m_host_turn_ns = 0U; // the largest among the closed connections'
     u64 m_train_cap = 0U;
+    u64 m_window = 0U;
+    u64 m_threshold = 0U;
+    u64 m_reductions = 0U;
+    u64 m_smoothed_rtt_ns = 0U;
     u64 m_due_ns = kNeverNs;
     QuicHandle m_due;
     AlgorithmId m_group{};

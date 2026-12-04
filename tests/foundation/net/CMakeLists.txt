@@ -140,6 +140,11 @@ if(Python3_FOUND)
     add_test(NAME crd-net-wire-schemas-tool
              COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/scripts/test-wire-schemas.py")
     set_tests_properties(crd-net-wire-schemas-tool PROPERTIES TIMEOUT 120 ENVIRONMENT "PYTHONUTF8=1")
+    # The board's --netem link: the spec it refuses, the qdiscs it installs, and the counter check that fails a run
+    # whose trains reached netem whole or whose drops were its queue's (quic_board.py's Link; no build, no namespace).
+    add_test(NAME crd-net-quic-board-link
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/test_quic_board.py")
+    set_tests_properties(crd-net-quic-board-link PROPERTIES TIMEOUT 120 ENVIRONMENT "PYTHONUTF8=1")
 endif()
 
 # The negotiation decoder and handshake under the bounded fuzz harness, with its committed corpus.
