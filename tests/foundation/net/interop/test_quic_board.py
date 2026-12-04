@@ -2,8 +2,8 @@
 """What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
 installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
 the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
-loss's; and --cross's pairs, each end run and checked as its own program, with the sleeps column. No build, no
-namespace. Run:
+loss's; --cross's pairs, each end run and checked as its own program, with the sleeps column; and the arms'
+order reversed every other round. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quic_board  # noqa: E402
@@ -161,6 +162,22 @@ class Crossed(unittest.TestCase):
                 cells = rf'\| {6000 + index:,.1f} \| {400 + index:.1f} \|\n'
                 self.assertRegex(bulk, rf'\| {re.escape(arm.name)} \|[^\n]* ' + cells)
                 self.assertEqual(f'| {arm.name} |' in waits, arm is self.cerid)
+
+    def test_every_other_round_reversed(self):
+        arms = [self.cerid, self.msquic, self.cerid_client, self.msquic_client]
+        taken = []
+
+        def slope(arm, *_):
+            taken.append(arm.name)
+            return row(True, True, {'server': 1, 'client': 1})
+
+        with mock.patch.object(quic_board, 'slope', slope), contextlib.redirect_stderr(io.StringIO()):
+            results = quic_board.board(arms, 3, {'bytes': (1, 2)}, 1, 65536, 4096, (20, 300))
+        names = [arm.name for arm in arms]
+        self.assertEqual(taken, names + names[::-1] + names)
+        for name in names:
+            with self.subTest(arm=name):
+                self.assertEqual(len(results[(name, 'bytes')]), 3)
 
     def test_cross_needs_msquic(self):
         argv = sys.argv

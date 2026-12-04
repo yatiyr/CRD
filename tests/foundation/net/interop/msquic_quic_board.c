@@ -10,8 +10,10 @@
  *     is `unreported`. The AEAD is AES-128-GCM (QUIC_CREDENTIAL_FLAG_SET_ALLOWED_CIPHER_SUITES).
  *   - no --offload: msquic uses the host's segmentation and coalescing wherever its start-up probe finds them, with no
  *     switch to turn them off.
- *   - a stream's receive window is `window` (StreamRecvWindowDefault, which msquic rounds up to a power of two), the
- *     connection's 16 of them; msquic buffers what the application sends (SendBufferingEnabled, its default), and a
+ *   - a stream's first receive window is `window` (StreamRecvWindowDefault, which msquic rounds up to a power of
+ *     two), the connection's 16 of them; msquic doubles a stream's window while the stream drains it within a smoothed
+ *     RTT, up to the connection's (stream_recv.c), with no switch to hold it, so the board's --fixed-windows holds
+ *     crd-net's ends alone; msquic buffers what the application sends (SendBufferingEnabled, its default), and a
  *     client keeps SEND_DEPTH sends of CHUNK_BYTES each from one prefilled buffer outstanding.
  *   - the datagram counts are msquic's own process-wide counters (QUIC_PARAM_GLOBAL_PERF_COUNTERS): UDP_SEND and
  *     UDP_RECV are `datagrams_sent` and `datagrams_received`; UDP_SEND_CALLS (one per send it hands its datapath, a

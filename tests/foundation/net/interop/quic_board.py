@@ -46,14 +46,16 @@ as it closed at the larger size: the host turn it measured and the train cap it 
 with a tc netem qdisc (rate, delay, loss, limit) in a network namespace of the board's own, a real kernel path of that
 rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each run's qdisc counters prove.
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
-send buffers at `--window` (they tune by default). `--baseline` adds another build's crd-quic-board as
-its own offload arm, for a before and after on one host; `--ack-frequency` adds an offload arm whose ends ask each
-other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each
-implementation's server with the other's client, which show how a pair's summed cost moves with each end;
-`--workload` runs one workload alone.
-The arms run interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must
-report every connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
-also reports its group (msquic's handshake information leaves the group out; its OpenSSL list puts secp256r1 first).
+send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
+stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
+crd-net's ends alone. `--baseline` adds another build's crd-quic-board as its own offload arm, for a before and after on
+one host; `--ack-frequency` adds an offload arm whose ends ask each other for their acknowledgement frequency
+(draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each implementation's server with the other's
+client, which show how a pair's summed cost moves with each end; `--workload` runs one workload alone. The arms run
+interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
+median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on every
+connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL list puts
+secp256r1 first).
 """
 WORKLOADS = ('handshakes', 'bytes', 'memory', 'bursts')
 import argparse
@@ -302,7 +304,9 @@ def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps, link=None):
         for workload, (small, large) in sizes.items():
             for gap in (gaps if workload == 'bursts' else (0,)):
                 key = ('bursts', gap) if workload == 'bursts' else workload
-                for arm in arms:
+                # Every other round takes the arms in reverse, so no arm holds one place in the sequence (behind the
+                # same predecessor, the same time into the round) through every round.
+                for arm in (arms if round_index % 2 == 0 else arms[::-1]):
                     if workload == 'bursts' and not arm.own():
                         continue
                     row = slope(arm, small, large, parallel, window, workload, burst_bytes, gap, link)
@@ -516,7 +520,8 @@ def parser():
     parser.add_argument('--ack-frequency', action='store_true',
                         help="an arm whose crd-net ends ask each other for their acknowledgement frequency")
     parser.add_argument('--fixed-windows', action='store_true',
-                        help="crd-net's stream windows and send buffers stay at --window instead of tuning")
+                        help="crd-net's stream windows and send buffers stay at --window instead of tuning "
+                        "(msquic's tune regardless)")
     parser.add_argument('--netem', type=Link, help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay "
                         "10ms loss 0.1%% limit 100000' (the limit counts datagrams): the board runs in a network "
                         'namespace of its own (unshare -Urn, Linux)')
