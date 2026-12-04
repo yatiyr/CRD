@@ -224,8 +224,9 @@ byte budgets, replay semantics (idempotent or not) and padding policy. Channel c
   a shorter last (`segment_train`): at most 64 (every kernel's `UDP_MAX_SEGMENTS`) and the family's UDP payload, and a
   first datagram whose next is shorter goes alone, so a PMTU probe neither joins nor leads one (a forwarding hop
   drops a train whole when its datagram size exceeds the hop: one ICMP report, every datagram lost). On Linux
-  `send` hands each train to the host as one `sendmmsg` message with `UDP_SEGMENT`, its datagrams one iovec each
-  where they lie in the send queue (no copy, no contiguous slots); a train the host refuses for anything but
+  `send` hands each train to the host as one `sendmmsg` message with `UDP_SEGMENT`, its datagrams gathered where they
+  lie in the send queue (no copy), each run that lies end to end one iovec (2026-12-05: `SendQueue`'s slots do, so a
+  train of full datagrams is one, which cut the bare sender's system time 13%); a train the host refuses for anything but
   back-pressure goes again a datagram a message so each meets its own error, EIO (an IPsec route, or before Linux
   6.11 a device without checksum offload) also turns segmentation off for the socket, and a train lost past the
   socket (ENOBUFS) is lost whole. `UdpOptions::coalesce_receive` takes `UDP_GRO`: a slot of `kMaxTrainBytes` then
@@ -234,7 +235,7 @@ byte budgets, replay semantics (idempotent or not) and padding policy. Channel c
   datagram on in place, a datagram past `slot_bytes` or a truncated train's cut last one truncated. `segment_send = false` keeps the
   portable path; `features()` reports both offloads per socket and `offload_counters()` what they did. Windows
   (USO, URO, as msquic): a socket segments where `UDP_SEND_MSG_SIZE` reads back (never set on the socket, which
-  would segment PMTU probes too); each train is one `WSASendMsg`, one `WSABUF` per datagram in place, with a
+  would segment PMTU probes too); each train is one `WSASendMsg`, one `WSABUF` per run in place, with a
   `UDP_SEND_MSG_SIZE` control message. A refused train goes again a datagram a call (a CE train, which Windows
   refuses, then leaves unmarked); `WSAEOPNOTSUPP`, or `WSAEINVAL` for an unmarked train, turns segmentation off
   (no local send reaches that branch: Windows refuses none of the shapes `segment_train` makes).
