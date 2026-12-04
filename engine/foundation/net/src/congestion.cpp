@@ -82,9 +82,16 @@ static_assert(kMaxUdpPayloadV4 / kQuicMinInitialDatagram <= kMaxTrainDatagrams);
     return max_u64(u64{kMaxUdpPayloadV4} / datagram, 1U) * datagram;
 }
 
-// The whole datagrams of `datagram` bytes a host turn of `turn_ns` carries at `rate` bytes a second.
-[[nodiscard]] u64 turn_bytes(u64 rate, u64 turn_ns, u64 datagram) noexcept
+// The whole datagrams of `datagram` bytes a host turn of `turn_ns` carries at `rate` bytes a second, for a turn that
+// counts as a host's own: a send quantum or longer, or from version 11 any (0 for a finer turn before it). The turn is
+// coarse when this passes one train (congestion_turn_coarse), and the most it sends at once is this or a train,
+// whichever is more (turn_most): both read one division.
+[[nodiscard]] u64 turn_reach(const CongestionPolicy& policy, u64 turn_ns, u64 rate, u64 datagram) noexcept
 {
+    if (policy.version < 11U && turn_ns < kCongestionSendQuantumNs)
+    {
+        return 0U;
+    }
     return min_u64(multiply_divide(rate, turn_ns, kNanosPerSecond), kCongestionMaxWindow) / datagram * datagram;
 }
 
@@ -604,12 +611,7 @@ private:
     // train a turn, 62.4 MB/s over 1 Gbit/s where an exact millisecond moved 119.7 (2026-12-04).
     [[nodiscard]] u64 turn_most(u64 rate) const noexcept
     {
-        const u64 turn_ns = m_turn.ns();
-        if (!congestion_turn_coarse(m_policy, turn_ns, rate, m_datagram))
-        {
-            return m_quantum_max;
-        }
-        return max_u64(turn_bytes(rate, turn_ns, m_datagram), m_quantum_max);
+        return max_u64(turn_reach(m_policy, m_turn.ns(), rate, m_datagram), m_quantum_max);
     }
 
     [[nodiscard]] CongestionPhase grown_phase() const noexcept
@@ -4393,11 +4395,8 @@ static_assert(sizeof(Gcc) <= kCongestionSlotBytes && alignof(Gcc) <= kCongestion
 
 bool congestion_turn_coarse(const CongestionPolicy& policy, u64 turn_ns, u64 rate, u64 max_datagram) noexcept
 {
-    if (policy.version < 11U || turn_ns >= kCongestionSendQuantumNs)
-    {
-        return turn_ns >= kCongestionSendQuantumNs;
-    }
-    return turn_bytes(rate, turn_ns, max_datagram) > quantum_max(max_datagram);
+    return turn_ns >= kCongestionSendQuantumNs ||
+           turn_reach(policy, turn_ns, rate, max_datagram) > quantum_max(max_datagram);
 }
 
 bool congestion_policy_valid(const CongestionPolicy& policy) noexcept

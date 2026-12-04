@@ -77,6 +77,12 @@ namespace detail
     {
         return ~crd::u64{0};
     }
+    if (p.hi == 0U)
+    {
+        // A product that fits 64 bits (most rates by times): one native division, a multiply for a constant `d`,
+        // where the wide one is a helper call (__udivti3) or the restoring loop's 64 steps.
+        return p.lo / d;
+    }
 #if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
     __extension__ using u128 = unsigned __int128;
     return static_cast<crd::u64>(((static_cast<u128>(p.hi) << 64U) | p.lo) / d);

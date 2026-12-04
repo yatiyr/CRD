@@ -1140,6 +1140,8 @@ private:
     // Whether the peer marked `slot`'s path ID backup, and whether it then carries no data: another path that the
     // peer did not mark is usable, a data path with no probe timeout pending (section 3.3).
     [[nodiscard]] bool peer_backup(usize slot) const noexcept;
+    // m_peer_backups from m_peer_statuses, after each change of it.
+    void count_peer_backups() noexcept;
     [[nodiscard]] bool backup_held(usize slot) const noexcept;
     // Whether `slot` may send the PINGs that measure its RTT again (QuicConnectionConfig::path_refresh_ns): a data
     // path still sending, not backup_held(), with no probe timeout pending; and whether it owes one now.
@@ -1393,6 +1395,7 @@ private:
     [[nodiscard]] static PathStatusEntry* status_entry(PathStatusEntry (&table)[kQuicMaxPaths], u64 path_id) noexcept;
     PathStatusEntry m_peer_statuses[kQuicMaxPaths];
     PathStatusEntry m_local_statuses[kQuicMaxPaths];
+    bool m_peer_backups = false; // an entry of m_peer_statuses is Backup; without one no slot is the peer's backup
     // The path IDs being abandoned: at most one per ID space open, so kQuicMaxPaths. An entry is free unless used.
     QuicPathAbandon m_abandons[kQuicMaxPaths];
     u64 m_early_udp_payload = 0U;         // a client's 0-RTT: the max_udp_payload_size its ticket remembers

@@ -73,6 +73,8 @@ TEST_CASE("core multiply_divide: native and restoring division agree with the fl
           "[core][wide-multiply]")
 {
     u64 state = 0x9E3779B97F4A7C15U;
+    u64 narrow = 0U; // products that fit 64 bits (the native division) and wider ones (the wide division)
+    u64 wide = 0U;
     for (int i = 0; i < 20000; ++i)
     {
         const unsigned shift = static_cast<unsigned>(next(state) % 64U);
@@ -86,7 +88,11 @@ TEST_CASE("core multiply_divide: native and restoring division agree with the fl
             CHECK(q == kMax);
             continue;
         }
+        narrow += (p.hi == 0U) ? 1U : 0U;
+        wide += (p.hi != 0U) ? 1U : 0U;
         CHECK(is_floor(a, b, d, q));
         CHECK(crd::detail::divide_wide_restoring(p, d) == q);
     }
+    CHECK(narrow >= 1000U);
+    CHECK(wide >= 1000U);
 }

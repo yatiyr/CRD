@@ -1741,6 +1741,7 @@ bool QuicConnection::multipath_frame(const QuicFrame& frame, QuicSpace space, u6
             {
                 *entry = PathStatusEntry{frame.path_id, frame.sequence,
                                          frame.backup ? QuicPathStatus::Backup : QuicPathStatus::Available, false};
+                count_peer_backups();
             }
             return true;
         }
@@ -2232,7 +2233,16 @@ bool QuicConnection::fresher_path(usize slot, u32 timeouts) const noexcept
 
 bool QuicConnection::peer_backup(usize slot) const noexcept
 {
-    return peer_path_status(m_protection.path_id(slot)) == QuicPathStatus::Backup;
+    return m_peer_backups && peer_path_status(m_protection.path_id(slot)) == QuicPathStatus::Backup;
+}
+
+void QuicConnection::count_peer_backups() noexcept
+{
+    m_peer_backups = false;
+    for (const PathStatusEntry& held : m_peer_statuses)
+    {
+        m_peer_backups = m_peer_backups || held.status == QuicPathStatus::Backup;
+    }
 }
 
 bool QuicConnection::backup_held(usize slot) const noexcept
@@ -2979,12 +2989,14 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
             const u64 path_id = m_protection.path_id(of); // a reclaimed slot 0's later path ID takes PATH_ACK
             return (path_id == 0U) ? kQuicAckFrame : path_id;
         };
+        // The carrier (ack_rider(), which reads its whole state) is asked only where it decides: this slot's own
+        // frame rides unless another slot carries, and others' ride here only while this slot carries.
         const bool application = space == QuicSpace::Application;
-        const usize rider = application ? ack_rider() : kQuicNoPath;
+        const bool carrier = application && m_ack_slot == slot;
         const QuicAckTracker& received = m_recovery->received(space, slot);
         const bool owed = received.awaited_unreported() || received.ack_deadline_ns() != kNeverNs;
-        const bool rides = !application || (ack_carrier(rider, slot) == slot &&
-                                            (owed || m_numbers[number_space(space, slot)].ack_ride_ns <= now_ns));
+        const bool rides = !application || ((carrier || ack_rider() == kQuicNoPath) &&
+                                             (owed || m_numbers[number_space(space, slot)].ack_ride_ns <= now_ns));
         if (rides && !received.ranges().empty())
         {
             const QuicAckWrite ack = m_recovery->write_ack(space, frames.subspan(used), now_ns, slot, ack_form(slot));
@@ -3003,8 +3015,8 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         const bool active = m_send_path == tuples(slot).active();
         for (usize other = 0U; application && other < kQuicMaxPaths; ++other)
         {
-            if (other == slot || !(stopped(other) || (active && ack_carrier(rider, other) == slot)) ||
-                m_recovery->ack_deadline_ns(space, other) == kNeverNs)
+            if (other == slot || m_recovery->ack_deadline_ns(space, other) == kNeverNs ||
+                !(stopped(other) || (active && carrier && ack_rider() == slot)))
             {
                 continue;
             }
@@ -5385,6 +5397,7 @@ void QuicConnection::close_abandoned(u64 now_ns) noexcept
                 }
             }
         }
+        count_peer_backups();
         entry = QuicPathAbandon{};
         ++m_counters.paths_closed;
     }
@@ -5401,18 +5414,21 @@ void QuicConnection::choose_ack_slot() noexcept
     {
         return; // m_ack_slot is kept for a return to LowestRtt
     }
+    // The best of the other slots: with none that carries, the carrier keeps its place whether it carries or not (one
+    // that cannot send now keeps it too: ack_carrier() leaves each path its own meanwhile), so a single path's carrier
+    // is never asked. A carrier that ranks before the best is within the eighth below too.
+    const usize current = m_ack_slot;
     usize best = kQuicNoPath;
     for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)
     {
-        if (carries_acks(slot) && (best == kQuicNoPath || ranks_before(slot, best)))
+        if (slot != current && carries_acks(slot) && (best == kQuicNoPath || ranks_before(slot, best)))
         {
             best = slot;
         }
     }
-    const usize current = m_ack_slot;
-    if (best == current || best == kQuicNoPath)
+    if (best == kQuicNoPath)
     {
-        return; // a carrier that cannot send now keeps its place: ack_carrier() leaves each path its own meanwhile
+        return;
     }
     if (current != kQuicNoPath && carries_acks(current))
     {
