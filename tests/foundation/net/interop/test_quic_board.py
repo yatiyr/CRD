@@ -53,6 +53,12 @@ class Spec(unittest.TestCase):
         self.assertEqual(commands[2][5:7], ['parent', '1:1'])
 
 
+class Help(unittest.TestCase):
+    def test_help_formats(self):
+        # argparse substitutes %-style fields into help: an undoubled % in --netem's example broke --help.
+        self.assertIn("loss 0.1% limit 100000'", ' '.join(quic_board.parser().format_help().split()))
+
+
 class Check(unittest.TestCase):
     link = Link('delay 10ms loss 0.1% limit 100000')
     before = reading(packets=500, drops=3)

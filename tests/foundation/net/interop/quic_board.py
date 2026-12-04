@@ -472,7 +472,8 @@ def pair(text):
     return small, large
 
 
-def main():
+def parser():
+    """The board's command line (its help is formatted through %-style substitution, so a literal % is doubled)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--cerid', required=True, help='crd-quic-board')
     parser.add_argument('--msquic', help='crd-msquic-quic-board')
@@ -497,11 +498,15 @@ def main():
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning")
     parser.add_argument('--netem', type=Link, help="a tc netem qdisc for the loopback, such as 'rate 100mbit delay "
-                        "10ms loss 0.1% limit 100000' (the limit counts datagrams): the board runs in a network "
+                        "10ms loss 0.1%% limit 100000' (the limit counts datagrams): the board runs in a network "
                         'namespace of its own (unshare -Urn, Linux)')
     parser.add_argument('--check', action='store_true',
                         help='one short round: every arm completes with equal parameters (the CTest)')
-    arguments = parser.parse_args()
+    return parser
+
+
+def main():
+    arguments = parser().parse_args()
     if arguments.netem and os.environ.get(NETNS) != '1':
         # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
         environment = dict(os.environ, **{NETNS: '1'})
