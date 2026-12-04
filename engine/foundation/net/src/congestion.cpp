@@ -649,6 +649,21 @@ private:
         m_css_rounds = 0U;
         m_css_carry = 0U;
         m_undoable = false;
+        // A Retry discards every packet (RFC 9002 section 6.3): no round, hold or dry phase of theirs reaches the
+        // flight after it. A window the pacer held before a Retry grew 1.5 KB from its initial 44 KB on the first
+        // acknowledgement of a 3 KB flight that ran dry after it (the congestion fuzzer, 2026-12-04).
+        m_rounds = false;
+        m_round_ended = false;
+        m_limited = false;
+        m_limited_before = false;
+        m_stored = false;
+        m_stored_before = false;
+        m_dry = false;
+        m_dried = false;
+        m_restarted = false;
+        m_restart_round = false;
+        m_cold_round = false;
+        m_acked_ns = kNeverNs;
         forget_trains();
     }
 

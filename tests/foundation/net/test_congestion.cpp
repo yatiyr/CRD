@@ -1000,6 +1000,48 @@ TEST_CASE("congestion: a window grows no more once the data runs out under half 
     }
 }
 
+TEST_CASE("congestion: a Retry's reset starts the window controllers' rounds, holds and dry phase over",
+          "[net][net-path][congestion]")
+{
+    // RFC 9002 section 6.3: the packets before a Retry are discarded, so nothing that held them (the window, the
+    // pacer, the storage, data that ran out) holds or frees the flight after it. A window the window held before the
+    // Retry grew from its initial one on the first acknowledgement of a flight far under it (the congestion fuzzer).
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        {
+            const Controller c(policy_of(algorithm));
+            const u64 initial = c->window();
+            c.send(0U, 11U, 0U); // past the window, and the pacer holds the rest
+            c->on_limited(CongestionHold::Pacer, 0U);
+            CHECK(c->state().limited);
+            c->reset(10U * kMs);
+            CHECK(c->window() == initial);
+            CHECK_FALSE(c->state().limited);
+            // Two packets after it, far under the window, and their acknowledgements: nothing held them.
+            c.send(12U, 13U, 20U * kMs);
+            c.ack(12U, 20U * kMs, 120U * kMs, 100U * kMs);
+            c.ack(13U, 20U * kMs, 121U * kMs, 100U * kMs);
+            CHECK(c->window() == initial);
+        }
+        // The storage's hold and a dry phase end with the Retry: a flight the window holds after it grows at once.
+        const Controller c(policy_of(algorithm));
+        const u64 initial = c->window();
+        c.send(0U, 11U, 0U);
+        c->on_limited(CongestionHold::Storage, 0U);
+        c->on_app_limited(kMss);
+        CHECK(c->state().stored);
+        CHECK(c->state().dry);
+        c->reset(10U * kMs);
+        CHECK_FALSE(c->state().stored);
+        CHECK_FALSE(c->state().dry);
+        c.send(14U, 30U, 130U * kMs);
+        c.ack(14U, 130U * kMs, 230U * kMs, 100U * kMs);
+        CHECK(c->window() > initial);
+    }
+}
+
 TEST_CASE("congestion: a live swap carries the rounds the window, the pacer or the storage held as the round before "
           "the new controller's first",
           "[net][net-path][congestion]")
