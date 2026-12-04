@@ -92,8 +92,9 @@ namespace crd::net
 // v2 and the source's target rate; 5 added GCC and the peer's receive time of a packet; 6 added GCC's probing and
 // probe_bytes(); 7 added coupling (RFC 6356); 8 added the window controllers' send quantum, a held flight's burst,
 // and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt; 10 has Prague measure
-// the host's turn, which its burst covers; 11 has a window controller's turn burst cover a host turn finer than a send
-// quantum whose bytes at its rate pass a train. A policy of an earlier version still runs (a GCC of version 5 does not
+// the host's turn, which its burst covers; 11 reads a host turn finer than a send quantum whose bytes at the rate pass
+// a train as coarse (congestion_turn_coarse), for a window controller's turn burst and the path's flight-burst bound
+// under every controller. A policy of an earlier version still runs (a GCC of version 5 does not
 // probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial window and restarts at its
 // pacing gain, a window controller of version 8 has no release quantum, a Prague of version 9 bursts 250 us of its
 // rate on any host, a window controller of version 10 one train a turn on a host turning finer than a millisecond).

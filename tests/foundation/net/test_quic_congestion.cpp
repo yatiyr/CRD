@@ -769,6 +769,15 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     CHECK(lifted.turn_ns == 500000U);
     CHECK(lifted.widest == lifted.controller);
     CHECK(lifted.rate * 10U >= held.rate * 11U);
+    CHECK(lifted.controller != 0U);
+    // A finer one keeps it from version 11 too: a 200 us host whose turn at its rate stays within a train, its 32 KiB
+    // window's flight bounded to 14,720 bytes a burst where its controller's is 24,000.
+    const Transfer fine_held = transfer({200000U, kGigabit, 32768U, 50000U});
+    INFO("32 KiB at 200 us: " << fine_held.rate << " (widest " << fine_held.widest << " of " << fine_held.controller
+                              << ")");
+    CHECK(fine_held.turn_ns == 200000U);
+    CHECK(2U * fine_held.turn_ns >= fine_held.min_rtt_ns);
+    CHECK(fine_held.controller > fine_held.widest);
     // Prague from version 10 measures the turn too, so the path keeps its burst on these hosts as theirs, and on a
     // coarse one its burst is theirs. A Prague of version 9 moved 0.94 MB/s at 60 Hz (the initial window a frame) and
     // 28.6 MB/s at 500 us. Its own 250 us bursts before the turn is measured prove no train, and the probe they had

@@ -1021,6 +1021,13 @@ TEST_CASE("congestion: a Retry's reset starts the window controllers' rounds, ho
             CHECK_FALSE(c->state().limited);
             // Two packets after it, far under the window, and their acknowledgements: nothing held them.
             c.send(12U, 13U, 20U * kMs);
+            // The first packet after it restarts from nothing in flight, paced at one window per smoothed RTT (its
+            // first round's), though the pacer held the flight before the Retry.
+            if (algorithm != CongestionAlgorithm::Prague)
+            {
+                const QuicRtt rtt = rtt_of(100U * kMs, 100U * kMs);
+                CHECK(c->pacing_rate(rtt) == initial * 10U);
+            }
             c.ack(12U, 20U * kMs, 120U * kMs, 100U * kMs);
             c.ack(13U, 20U * kMs, 121U * kMs, 100U * kMs);
             CHECK(c->window() == initial);

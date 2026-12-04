@@ -144,6 +144,8 @@ public:
     // An ACK frame ended at `now_ns`.
     void on_ack(u64 now_ns) noexcept { m_acks.note(now_ns, true); }
     void seed(u64 turn_ns) noexcept { m_paced.seed(turn_ns); }
+    // The flight it held is gone (a Retry): the turn stays the host's.
+    void forget_hold() noexcept { m_held = false; }
     // The turn in nanoseconds, 0 before one is measured.
     [[nodiscard]] u64 ns() const noexcept
     {
@@ -664,6 +666,7 @@ private:
         m_restart_round = false;
         m_cold_round = false;
         m_acked_ns = kNeverNs;
+        m_turn.forget_hold();
         forget_trains();
     }
 
