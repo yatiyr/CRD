@@ -2393,21 +2393,26 @@ bool QuicConnection::has_content(QuicSpace space, u64 now_ns, bool data_waiting)
     const QuicPaths& paths = tuples(send_slot());
     const usize active = paths.active();
     const bool one_rtt = space == QuicSpace::Application && send_type(space) == QuicPacketType::OneRtt;
-    const bool validation = one_rtt && (paths.response_owed(active) || paths.challenge_due(active, now_ns));
+    const auto validation = [&]
+    {
+        return one_rtt && (paths.response_owed(active) || paths.challenge_due(active, now_ns));
+    };
     if (!m_recovery->can_send(space, slot))
     {
-        return validation && m_recovery->can_evict(space, slot);
+        return validation() && m_recovery->can_evict(space, slot);
     }
-    const bool path_owed = validation || (one_rtt && observation_due(active));
-    const u64 ack_ns =
-        (space == QuicSpace::Application) ? carried_ack_ns(slot) : m_recovery->ack_deadline_ns(space, slot);
-    if (ack_ns <= now_ns || m_numbers[number_space(space, slot)].probes > 0U || path_owed ||
-        (space == QuicSpace::Application && refresh_owed(slot)))
+    // Every term below only reads state, so only cost decides their order: data waiting with the window open, what a
+    // bulk sender's packets find, is asked first.
+    const bool waiting = (space == QuicSpace::Application) ? data_waiting : has_data(space, now_ns);
+    if (waiting && data_allowed(space))
     {
         return true;
     }
-    const bool waiting = (space == QuicSpace::Application) ? data_waiting : has_data(space, now_ns);
-    return (data_allowed(space) && waiting) || (own_allowed(space) && own_ready(now_ns));
+    const u64 ack_ns =
+        (space == QuicSpace::Application) ? carried_ack_ns(slot) : m_recovery->ack_deadline_ns(space, slot);
+    return ack_ns <= now_ns || m_numbers[number_space(space, slot)].probes > 0U || validation() ||
+           (one_rtt && observation_due(active)) || (space == QuicSpace::Application && refresh_owed(slot)) ||
+           (own_allowed(space) && own_ready(now_ns));
 }
 
 bool QuicConnection::data_allowed(QuicSpace space) const noexcept
@@ -3867,6 +3872,12 @@ usize QuicConnection::send_path_probe(cont::Span<u8> out, u64 now_ns) noexcept
     const QuicSpace application = QuicSpace::Application;
     const usize slot = send_slot();
     QuicPathControl& path = control(slot);
+    // Most datagrams find no probe due (a search settled until its raise timer, or a probe in flight). Every check
+    // below reads state without changing it, so that answer needs none of them.
+    if (!path.path_mtu().probe_due(now_ns))
+    {
+        return 0U;
+    }
     // A further slot's path is searched once its 4-tuple validates (RFC 10069 section 3.1).
     const QuicPaths& paths = tuples(slot);
     if (m_state != QuicConnectionState::Established || !m_confirmed || !m_peer_known ||

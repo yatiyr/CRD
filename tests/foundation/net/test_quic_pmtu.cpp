@@ -21,6 +21,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 
 namespace
 {
@@ -259,6 +260,94 @@ TEST_CASE("QUIC PMTU: a finished search below the ceiling probes again at its ra
     search(same, 1300U, kQuicPmtuRaiseNs);
     CHECK(same.size() == 1300U);
     CHECK(same.state() == QuicPmtuState::SearchComplete);
+}
+
+TEST_CASE("QUIC PMTU: where no probe is due, probe() names none and changes nothing, busy or not",
+          "[net][net-path][quic-pmtu]")
+{
+    // A connection asks probe_due() before the checks that lead to probe() (send_path_probe): its false must be
+    // probe()'s 0 with no state moved, for either `busy`, in every state a search reaches. Seeded walks through the
+    // whole interface, with time jumps past the raise timer, compare a byte copy before and after.
+    static_assert(std::is_trivially_copyable_v<QuicPathMtu>);
+    u64 state = 0x9E3779B97F4A7C15ULL;
+    const auto draw = [&state](u64 bound)
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33U) % bound;
+    };
+    const u32 bases[] = {1200U, 1280U, 1350U};
+    const u32 ceilings[] = {1200U, 1400U, 1500U, 9000U};
+    const u64 steps[] = {0U, kMs, 10U * kSecond, kQuicPmtuRaiseNs};
+    u32 quiet = 0U;
+    u32 due = 0U;
+    u32 named = 0U;
+    for (u32 walk = 0U; walk < 64U; ++walk)
+    {
+        QuicPathMtu pmtu = started(bases[draw(3U)], ceilings[draw(4U)], draw(8U) != 0U);
+        u64 now = kSecond; // a millisecond back is never before 0
+        u32 sent = 0U;
+        for (u32 step = 0U; step < 400U; ++step)
+        {
+            now += steps[draw(4U)];
+            if (!pmtu.probe_due(now))
+            {
+                ++quiet;
+                for (const bool busy : {false, true})
+                {
+                    QuicPathMtu copy;
+                    std::memcpy(&copy, &pmtu, sizeof(copy));
+                    CHECK(copy.probe(now, busy) == 0U);
+                    CHECK(std::memcmp(&copy, &pmtu, sizeof(copy)) == 0);
+                }
+            }
+            else
+            {
+                ++due;
+            }
+            const u32 size = pmtu.size();
+            switch (draw(8U))
+            {
+            case 0U:
+            {
+                const u32 probe = pmtu.probe(now, draw(2U) != 0U);
+                named += (probe != 0U) ? 1U : 0U;
+                if (probe != 0U && draw(4U) != 0U)
+                {
+                    pmtu.on_probe_sent(probe);
+                    sent = probe;
+                }
+                break;
+            }
+            case 1U:
+                pmtu.on_probe_acked(sent, now);
+                break;
+            case 2U:
+                pmtu.on_probe_lost(sent, now);
+                break;
+            case 3U:
+                pmtu.on_sent(size, now, 100U * kMs);
+                break;
+            case 4U:
+                pmtu.on_acked(now - kMs, (draw(2U) != 0U) ? size : kQuicPmtuFloor);
+                break;
+            case 5U:
+                pmtu.on_lost(now - kMs, size);
+                static_cast<void>(pmtu.end_detection(now, kMs));
+                break;
+            case 6U:
+                static_cast<void>(pmtu.on_too_big((sent != 0U) ? sent : size, 1200U + static_cast<u32>(draw(400U)),
+                                                  now));
+                break;
+            default:
+                pmtu.limit(1200U + static_cast<u32>(draw(400U)));
+                break;
+            }
+        }
+    }
+    // Both answers were met often, and so were named probes.
+    CHECK(quiet > 1000U);
+    CHECK(due > 1000U);
+    CHECK(named > 100U);
 }
 
 TEST_CASE("QUIC PMTU: the peer's ceiling lowers every bound, and stale probes settle nothing",

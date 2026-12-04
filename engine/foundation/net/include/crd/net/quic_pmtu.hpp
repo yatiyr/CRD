@@ -108,6 +108,12 @@ public:
     [[nodiscard]] u32 probe(u64 now_ns, bool busy) noexcept;
     // Whether probe() reads `busy` at `now_ns`: a settled or failed search whose raise timer has passed.
     [[nodiscard]] bool raise_due(u64 now_ns) const noexcept;
+    // False when probe() at `now_ns` names no size and changes nothing, whatever `busy` is: most sends ask this.
+    [[nodiscard]] bool probe_due(u64 now_ns) const noexcept
+    {
+        return raise_due(now_ns) ||
+               (m_flight == 0U && (m_state == QuicPmtuState::Base || m_state == QuicPmtuState::Searching));
+    }
     // The probe probe() named left.
     void on_probe_sent(u32 bytes) noexcept;
     // A probe of `bytes` was acknowledged (spuriously lost ones included), or declared lost.
