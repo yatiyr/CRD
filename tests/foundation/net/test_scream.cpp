@@ -368,6 +368,61 @@ TEST_CASE("SCReAM: a queue past half the delay target reduces in proportion; a s
     CHECK(kept[1] < kept[0]);
 }
 
+TEST_CASE("SCReAM: a reduction for the queue delay hides no loss or CE of a packet sent before it",
+          "[net][net-path][scream]")
+{
+    // A 40 ms queue past the 30 ms half target reduces about once a smoothed RTT, each time before the losses of the
+    // packets sent ahead of it are known: a drop-tail queue's overflow must still take 0.7 (and classic CE 0.8). Gated
+    // on those small reductions, a LEO run's overflow went unanswered for 6 s (509 datagrams dropped).
+    for (const bool ce : {false, true})
+    {
+        INFO((ce ? "CE" : "loss"));
+        Driver d;
+        d.rounds(100U, Driver::of(0U, 0U, 0U, ce));
+        d.rounds(20U, Driver::of(0U, 0U, 0U, ce, 60U * kMs));
+        REQUIRE(d.ctl->state().reductions > 0U);
+        REQUIRE(d.ctl->state().recovery_start_ns == kNeverNs); // none of them answered a loss or CE
+        CongestionPacket early;
+        early.bytes = kMss;
+        early.number = 1000000U;
+        early.sent_ns = d.now;
+        early.space = QuicSpace::Application;
+        d.ctl->on_sent(early, d.in_flight + kMss, d.now);
+        const u64 delayed = d.ctl->state().reductions;
+        d.round(Driver::of(0U, 0U, 0U, ce, 60U * kMs));
+        REQUIRE(d.ctl->state().reductions == delayed + 1U); // a queue reduction after `early` left
+        const u64 before = d.ref();
+        INFO("window " << before);
+        d.now += d.rtt.smoothed_ns;
+        if (ce)
+        {
+            d.ctl->on_ecn(1U, 1U, early.sent_ns, d.now);
+        }
+        else
+        {
+            d.ctl->on_lost(early, d.now);
+        }
+        d.ctl->on_ack_end(d.rtt, false, d.in_flight, d.now);
+        CHECK(d.ctl->state().reductions == delayed + 2U);
+        const u64 beta = ce ? 52429U : 45875U;
+        CHECK(d.ref() <= before * beta / 65536U + 2U * kMss);
+        const u64 answered = d.now;
+        CHECK(d.ctl->state().recovery_start_ns == answered);
+        // That reduction answered `early`'s round: a loss or mark of a packet sent before it starts no other.
+        d.now += d.rtt.smoothed_ns;
+        if (ce)
+        {
+            d.ctl->on_ecn(1U, 1U, early.sent_ns, d.now);
+        }
+        else
+        {
+            d.ctl->on_lost(early, d.now);
+        }
+        d.ctl->on_ack_end(d.rtt, false, d.in_flight, d.now);
+        CHECK(d.ctl->state().recovery_start_ns == answered);
+    }
+}
+
 TEST_CASE("SCReAM: tolerating link loss, a lone loss with a short queue keeps the window; a 1% rate reduces",
           "[net][net-path][scream]")
 {
@@ -542,6 +597,9 @@ TEST_CASE("SCReAM: beside CUBIC in a deep drop-tail queue the delay target's adj
     const u64 adjusted = share(true);
     const u64 fixed = share(false);
     INFO("SCReAM's share in permille: " << adjusted << " adjusting its target, " << fixed << " with it fixed");
-    CHECK(adjusted >= 150U);
+    // 10.0% adjusting, 4.4% fixed, every loss CUBIC's overflow causes answered once a recovery: 31 lost, 9
+    // reductions for them. The 16.4% this case held before 2026-12-04 hid 54 of 59 losses behind the reductions for
+    // the queue delay (3 for losses in 90 s), as the LEO case's 509 overflows did.
+    CHECK(adjusted >= 90U);
     CHECK(adjusted > 2U * fixed);
 }

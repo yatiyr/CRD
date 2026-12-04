@@ -2410,6 +2410,7 @@ public:
     {
         m_ref_wnd = min_u64(max_u64(from.window, m_floor), kCongestionMaxWindow);
         m_reaction_ns = from.recovery_start_ns;
+        m_recovery_ns = from.recovery_start_ns;
         m_reductions = from.reductions;
         m_undone = from.undone;
         update_target(0U);
@@ -2455,20 +2456,23 @@ public:
         m_frame_packets = 0U;
     }
 
-    // Sections 4.2.1.1 and 4.5.2: a loss of a packet sent since the last reaction is a congestion signal.
+    // Sections 4.2.1.1 and 4.5.2: a loss of a packet sent since the last reduction for a loss or CE is a congestion
+    // signal. A reduction for the queue delay alone answers neither: one comes about every smoothed RTT while the queue
+    // stays past half the target, before the losses of the packets sent ahead of it are detected, and gating them on it
+    // hid a drop-tail queue's overflow for seconds (2026-12-04).
     void on_lost(const CongestionPacket& packet, u64 /*now_ns*/) noexcept override
     {
         const u64 gain = loss_gain();
         m_loss_rate = m_loss_rate - multiply_divide(m_loss_rate, gain, kQ16) + (gain << 16U);
         m_round_lost = true;
-        if (m_reaction_ns == kNeverNs || packet.sent_ns > m_reaction_ns)
+        if (m_recovery_ns == kNeverNs || packet.sent_ns > m_recovery_ns)
         {
             m_lost = true;
         }
     }
 
-    // Sections 4.2.1.2 and 4.2.1.3: marks feed l4s_alpha; CE on a packet sent since the last reaction is a signal,
-    // and the frame's CE bytes, at its mean packet size, grow nothing.
+    // Sections 4.2.1.2 and 4.2.1.3: marks feed l4s_alpha; CE on a packet sent since the last reduction for a loss or
+    // CE is a signal, and the frame's CE bytes, at its mean packet size, grow nothing.
     void on_ecn(u64 marked, u64 ce, u64 newest_sent_ns, u64 /*now_ns*/) noexcept override
     {
         m_units_delivered = saturating_add(m_units_delivered, marked);
@@ -2480,7 +2484,7 @@ public:
         const u64 unit = (m_frame_packets != 0U) ? m_acked / m_frame_packets : m_datagram;
         const WideProduct bytes = multiply_wide(ce, unit);
         m_acked_ce = min_u64(m_acked, saturating_add(m_acked_ce, (bytes.hi != 0U) ? kInfinite : bytes.lo));
-        if (m_reaction_ns == kNeverNs || newest_sent_ns > m_reaction_ns)
+        if (m_recovery_ns == kNeverNs || newest_sent_ns > m_recovery_ns)
         {
             m_marked = true;
         }
@@ -2493,6 +2497,7 @@ public:
         m_ref_wnd = m_floor;
         m_carry = 0U;
         m_reaction_ns = now_ns;
+        m_recovery_ns = now_ns;
         m_detected_ns = now_ns;
         ++m_reductions;
         update_target(now_ns);
@@ -2550,7 +2555,7 @@ public:
         CongestionState out;
         out.window = m_ref_wnd;
         out.slow_start_threshold = m_ref_wnd; // no slow start: a controller swapped in avoids congestion from here
-        out.recovery_start_ns = m_reaction_ns;
+        out.recovery_start_ns = m_recovery_ns;
         out.reductions = m_reductions;
         out.undone = m_undone;
         out.alpha = static_cast<u32>(m_alpha);
@@ -2609,6 +2614,7 @@ private:
         m_congested = false;
         m_detected_ns = kNeverNs;
         m_reaction_ns = kNeverNs;
+        m_recovery_ns = kNeverNs;
         m_hold_until_ns = 0U;
         m_srtt_ns = kQuicInitialRttNs;
         m_sampled = false;
@@ -2857,6 +2863,7 @@ private:
         m_ref_wnd = max_u64(window, m_floor);
         m_ref_wnd_lowest = m_ref_wnd;
         m_reaction_ns = now_ns;
+        m_recovery_ns = (loss || ce) ? now_ns : m_recovery_ns;
         m_carry = 0U;
         ++m_reductions;
     }
@@ -2967,7 +2974,8 @@ private:
     u64 m_loss_rate = 0U;   // in 2^-32
     u64 m_loss_events = 0U; // the fraction of smoothed RTTs with a loss, in 2^-16
     u64 m_detected_ns = kNeverNs;
-    u64 m_reaction_ns = kNeverNs;
+    u64 m_reaction_ns = kNeverNs; // the last reduction, of any cause: at most one a smoothed RTT
+    u64 m_recovery_ns = kNeverNs; // the last reduction for a loss or CE, which answered the packets sent before it
     bool m_round_lost = false;
     bool m_lost = false;
     bool m_marked = false;

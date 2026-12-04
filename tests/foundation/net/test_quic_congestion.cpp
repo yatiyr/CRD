@@ -2957,6 +2957,7 @@ struct LeoRun
     u64 elapsed_ns = 0U;
     u64 handovers_lost = 0U;  // datagrams the handovers took
     u64 handover_losses = 0U; // the client's losses it kept from congestion control
+    u64 overflowed = 0U;      // client datagrams the bottleneck queue dropped
     u64 covered_dropped = 0U; // datagrams its schedule covered that the queue dropped
     u64 covered_taken = 0U;   // and those the handovers took
     u64 after_kept = 0U;      // the losses kept from `measure_from_ns` on
@@ -2981,8 +2982,9 @@ std::ostream& operator<<(std::ostream& out, const LeoRun& run)
 {
     return out << run.elapsed_ns / kMs << " ms, reductions " << run.state.reductions << ", undone " << run.state.undone
                << ", least window " << run.min_window << "; least target " << run.min_target_rate << ", least MTU "
-               << run.min_mtu << ", taken " << run.handovers_lost << ", kept " << run.handover_losses
-               << " (covered: " << run.covered_dropped << " queue drops, " << run.covered_taken << " taken)"
+               << run.min_mtu << ", taken " << run.handovers_lost << ", kept " << run.handover_losses << ", overflowed "
+               << run.overflowed << " (covered: " << run.covered_dropped << " queue drops, " << run.covered_taken
+               << " taken)"
                << "; from measuring: kept " << run.after_kept << ", client datagrams taken " << run.after_taken
                << ", covered " << run.after_covered << "; after: reductions " << run.after_reductions << ", undone "
                << run.after_undone << ", bytes " << run.after_bytes << " over " << run.measured << "; locks "
@@ -3096,6 +3098,7 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     run.elapsed_ns = pair.net->now - start;
     run.handovers_lost = handovers.taken();
     run.handover_losses = pair.client.counters().handover_losses;
+    run.overflowed = pair.net->overflowed[0];
     handovers.settle();
     run.covered_dropped = handovers.covered_dropped;
     run.covered_taken = handovers.covered_taken;
@@ -3296,13 +3299,11 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
           "[net][net-path][quic-connection][handover]")
 {
     // On every seed, one handover 3 s in: 40 ms down, then 80 ms more delay for 100 ms. Each run with the schedule
-    // holds the target rate higher through it and reads at least 25 ms of the link more in the 2 s after (SCReAM
-    // 48 to 52 KB, GCC 0.48 to 0.91 MB); GCC, which answers the spike as a queue for seconds, also ends sooner (0.65 to
-    // 2.3 s). SCReAM's lead stays about 40 ms of the link until its drift rule (section 4.5.1: a queue that stays
-    // above a quarter of its 60 ms target, as the 40 ms buffer's does here, resets the base delay and halves the rate
-    // for 0.2 s) fires a second time, in each aware run within 0.7 s of the end: where it falls moves a run's end by
-    // tens of ms (seed 0 ends 5 ms later with the schedule, seeds 1 to 3 38 to 46 ms sooner), so SCReAM's end is held
-    // over the four seeds.
+    // holds the target rate higher through it, reads at least 25 ms of the link more in the 2 s after (SCReAM 71 to
+    // 76 KB, GCC 0.48 to 0.91 MB) and ends sooner (SCReAM 51 to 67 ms, GCC 0.65 to 2.3 s): blind, SCReAM answers the
+    // handover's losses as an overflow, and GCC the spike as a queue for seconds. SCReAM's drift rule (section 4.5.1: a
+    // queue that stays above a quarter of its 60 ms target, as the 40 ms buffer's does here, resets the base delay and
+    // halves the rate for 0.2 s) fires twice in every run, with or without the schedule.
     constexpr u64 total = 16U << 20U;
     LeoLink spike;
     spike.outage_ns = 40U * kMs;
@@ -3329,10 +3330,12 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
             REQUIRE(blind.measured == 1U);
             REQUIRE(aware.measured == 1U);
             CHECK(aware.after_bytes >= blind.after_bytes + kLeoRate / 40U);
-            if (algorithm == CongestionAlgorithm::Gcc)
-            {
-                CHECK(aware.elapsed_ns < blind.elapsed_ns);
-            }
+            CHECK(aware.elapsed_ns < blind.elapsed_ns);
+            // The schedule only keeps the handover's losses from the controller, so the blind run answers them with
+            // a reduction the aware run does not make: every loss answered, its queue overflows no more than the
+            // aware run's (SCReAM 21 to 23 datagrams against 39 to 40, GCC none). SCReAM's losses hidden behind its
+            // reductions for the queue delay left seed 0's blind run overflowing for 6 s, 509 dropped.
+            CHECK(blind.overflowed <= aware.overflowed);
             blind_ns += blind.elapsed_ns;
             aware_ns += aware.elapsed_ns;
         }
