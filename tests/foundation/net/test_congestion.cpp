@@ -626,6 +626,66 @@ TEST_CASE("congestion: a period whose train loss proved spurious gives the train
     }
 }
 
+// The jittered 60 Hz host's collapse over 128 MiB (2026-12-05): a reduction's loss at a short train offset drops the
+// cap there, the cap doubles back to the length proven before as a probe with its drain, and a second short loss in
+// that drain is taken as the probe's: no congestion event, the cap the length before the last doubling, and the
+// ceiling gone, so the cap regrows a datagram a wait from there (129,536 bytes a 16.7 ms frame where the link drains
+// 208,533).
+TEST_CASE("congestion: a short loss in the drain of a train cap's return to its ceiling is the probe's answer, which "
+          "forgets the ceiling",
+          "[net][net-path][congestion]")
+{
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        CongestionState grown;
+        grown.window = 400000U;
+        grown.limited = true;
+        grown.train_cap = 36000U;
+        const Controller c(policy_of(algorithm), kMss, &grown);
+        Trains s{c};
+        const QuicRtt rtt = rtt_of(kMs, kMs);
+        // A loss past the initial window of a train within the proven length: a congestion event, the cap the bytes
+        // before it and the ceiling the 36000 proven bytes; the cap doubles back to it once each length is proven.
+        u64 first = s.train(36000U);
+        s.lose(first + 11U);
+        REQUIRE(c->state().reductions == 1U);
+        REQUIRE(c->state().train_cap == 13200U);
+        s.ack_all();
+        s.round(13200U);
+        s.round(13200U);
+        REQUIRE(c->state().train_cap == 26400U);
+        for (u32 round = 0U; round < 4U; ++round)
+        {
+            s.round(26400U);
+        }
+        REQUIRE(c->state().train_cap == 36000U);
+        // The return to 36000 bytes is a probe: one train at it, the round that proves it, then its drain round.
+        s.train(36000U);
+        s.train(26400U);
+        CHECK(c->burst(rtt) == 26400U);
+        s.ack_all();
+        s.round(26400U);
+        REQUIRE(c->burst(rtt) == 36000U);
+        // A loss in the drain round at 13,200 bytes, short of the 26400 bytes proven before the doubling: the probe's
+        // answer, so no congestion event and the cap the length before.
+        const u64 window = c->window();
+        first = s.train(36000U);
+        s.lose(first + 11U);
+        CHECK(c->state().reductions == 1U);
+        CHECK(c->window() == window);
+        CHECK(c->state().train_cap == 26400U);
+        s.ack_all();
+        // The ceiling is gone: the cap waits twice the hold and then grows a datagram, not back to 36000 bytes.
+        for (u32 round = 0U; round < 17U; ++round)
+        {
+            CHECK(c->state().train_cap == 26400U);
+            s.round(26400U);
+        }
+        CHECK(c->state().train_cap == 27600U);
+    }
+}
+
 TEST_CASE("congestion: neither a cold flight's first round (the first, or one after idle) nor trains short of the "
           "proven length grow the train cap, so an exact-timer host keeps the initial window's burst",
           "[net][net-path][congestion]")
