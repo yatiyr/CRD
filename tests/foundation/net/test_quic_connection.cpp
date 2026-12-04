@@ -2947,6 +2947,85 @@ TEST_CASE("QUIC connection: a peer that acknowledges only ack-eliciting packets 
     CHECK(run.server.recovery().can_send(QuicSpace::Application));
 }
 
+TEST_CASE("QUIC connection: a receiver's ACK-only runs carry a PING once a round trip",
+          "[net][4.2a][quic-connection]")
+{
+    // A bulk receiver behind a deep queue: its peer's acknowledgements of its PINGs come late, and every PING waits in
+    // its window, where MAX_DATA would wait behind them. One a run of 16 ACK-only packets kept 29 in flight over these
+    // 100 ms; one a round trip keeps the window for the credit (RFC 9000 section 13.2.4).
+    Identity identity;
+    RawRun run(identity);
+    run.handshake();
+    const auto ping = [](Span<u8> out)
+    {
+        QuicFrame frame;
+        frame.kind = QuicFrameKind::Ping;
+        return write_quic_frame(frame, out);
+    };
+    run.now += 20U * kMs; // the HANDSHAKE_DONE packet acknowledged a 20 ms round trip on
+    run.send(QuicPacketType::OneRtt,
+             [&](Span<u8> out)
+             {
+                 const usize ack = run.ack_received(out);
+                 return ack + ping(out.subspan(ack));
+             });
+    const u64 rtt = run.server.recovery().rtt().smoothed_ns;
+    REQUIRE(rtt >= 20U * kMs);
+    const usize before = run.raw.eliciting_seen;
+    const u64 start = run.now;
+    usize ack_only = 0U;
+    for (usize packet = 0U; packet < 1000U; ++packet) // a PING each 100 us, none of the server's acknowledged
+    {
+        const usize datagrams = run.raw.datagrams;
+        const usize eliciting = run.raw.eliciting_seen;
+        run.send(QuicPacketType::OneRtt, ping);
+        ack_only += (run.raw.datagrams - datagrams) - (run.raw.eliciting_seen - eliciting);
+        run.now += kMs / 10U;
+    }
+    const usize pings = run.raw.eliciting_seen - before;
+    CHECK(ack_only >= 400U);                      // the server acknowledges each second packet
+    CHECK(pings >= 2U);                           // the run still elicits, so its packets' storage is freed
+    CHECK(pings <= (run.now - start) / rtt + 1U); // at most one a round trip
+    CHECK(run.server.state() == QuicConnectionState::Established);
+    CHECK(run.server.recovery().can_send_data(QuicSpace::Application));
+}
+
+TEST_CASE("QUIC connection: a receiver's ACK-only runs carry no PING past its window",
+          "[net][4.2a][quic-connection]")
+{
+    // A PING puts its packet in flight, so only a probe may take it past the window (RFC 9002 section 7): a receiver
+    // whose PINGs are never acknowledged stops adding them once they fill its window.
+    Identity identity;
+    RawRun run(identity);
+    run.handshake();
+    const auto ping = [](Span<u8> out)
+    {
+        QuicFrame frame;
+        frame.kind = QuicFrameKind::Ping;
+        return write_quic_frame(frame, out);
+    };
+    run.now += kMs; // the HANDSHAKE_DONE packet acknowledged a 1 ms round trip on: a PING each round trip after it
+    run.send(QuicPacketType::OneRtt,
+             [&](Span<u8> out)
+             {
+                 const usize ack = run.ack_received(out);
+                 return ack + ping(out.subspan(ack));
+             });
+    const QuicPathControl* const path = run.server.path_control(0U);
+    REQUIRE(path != nullptr);
+    u64 most = 0U;
+    for (usize packet = 0U; packet < 30000U; ++packet) // 3 s of PINGs each 100 us, none of the server's acknowledged
+    {
+        run.send(QuicPacketType::OneRtt, ping);
+        run.now += kMs / 10U;
+        const u64 in_flight = run.server.recovery().bytes_in_flight();
+        CHECK(in_flight <= path->congestion().window());
+        most = (in_flight > most) ? in_flight : most;
+    }
+    CHECK(most + path->datagram_bytes() > path->congestion().window()); // the PINGs reached the window's room
+    CHECK(run.server.state() == QuicConnectionState::Established);
+}
+
 TEST_CASE("QUIC connection: a space whose storage is full reports no ACK timer it cannot serve",
           "[net][4.2a][quic-connection]")
 {

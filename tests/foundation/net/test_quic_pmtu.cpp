@@ -57,7 +57,8 @@ constexpr u64 kIdleFallFoundNs = 250U * kMs;
 constexpr u64 kCanaryFallFoundNs = 240U * kMs;
 constexpr u64 kSilenceFallFoundNs = 380U * kMs;
 constexpr u64 kStreamSilenceFallFoundNs = 240U * kMs;
-constexpr u64 kServerProbeFallFoundNs = 180U * kMs;
+constexpr u64 kServerProbeFallFoundNs = 180U * kMs; // from the server's PING, kServerPingNs after the fall
+constexpr u64 kServerPingNs = 5U * kMs;
 
 // Runs the search against a path that carries `carries` bytes: each probe is acknowledged or lost by its size.
 // Returns the probes sent.
@@ -1286,7 +1287,10 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
     // The path falls to 1300 bytes under a datagram every 30 ms and nothing else: nothing is acknowledged, and each
     // datagram arms the probe timeout again before it fires, so no loss is ever declared. The silence past a probe
     // timeout asks for a canary instead, and no probe timeout fires. A 1400-byte stream write every 30 ms is found
-    // sooner, by the server's own probe timeout where one fires, else by the silence (kServerProbeFallFoundNs).
+    // sooner, by the server's own probe timeout where one fires, else by the silence (kServerProbeFallFoundNs). The
+    // server probes once it has a PING outstanding whose acknowledgement rides the client's next write, which the path
+    // drops: on the even seeds it sends one kServerPingNs after the fall (a receiver PINGs only once a round trip, so
+    // no seed leaves one outstanding by chance), and both ways are taken by construction.
     usize probed_streams = 0U;
     for (usize seed = 0U; seed < 4U; ++seed)
     {
@@ -1316,6 +1320,7 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
                         QuicDatagramError::None);
             };
             const u64 fell = pair.net->now;
+            const bool pinged = stream && (seed % 2U) == 0U;
             usize held_most = 0U;
             u32 probe_timeouts = 0U;
             bool server_probed = false;
@@ -1325,6 +1330,10 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
                 if ((at - fell) % (30U * kMs) == 0U)
                 {
                     send();
+                }
+                if (pinged && at == fell + kServerPingNs)
+                {
+                    pair.server.ping();
                 }
                 static_cast<void>(bulk.step());
                 pair.net->advance(at);
@@ -1337,10 +1346,11 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             INFO("found " << (pair.net->now - fell) / kMs << " ms after the fall");
             CHECK(pair.client.path_mtu().counters().black_holes == 1U);
             INFO("the server " << (server_probed ? "probed" : "did not probe"));
+            CHECK(server_probed == pinged);
             u64 bound = kSilenceFallFoundNs;
             if (stream)
             {
-                bound = server_probed ? kServerProbeFallFoundNs : kStreamSilenceFallFoundNs;
+                bound = server_probed ? kServerPingNs + kServerProbeFallFoundNs : kStreamSilenceFallFoundNs;
             }
             CHECK(pair.net->now - fell <= bound);
             probed_streams += (stream && server_probed) ? 1U : 0U;
@@ -1352,9 +1362,8 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             CHECK(pair.client.state() == QuicConnectionState::Established);
         }
     }
-    // The seeds take both ways to the fall (the server probes on two of the four).
-    CHECK(probed_streams > 0U);
-    CHECK(probed_streams < 4U);
+    // Both ways to the fall were taken: the server probed on the two seeds it pinged on.
+    CHECK(probed_streams == 2U);
 }
 
 TEST_CASE("QUIC PMTU: large packets that arrive while their acknowledgements come late are no black hole",

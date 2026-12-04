@@ -135,18 +135,23 @@ struct Bulk
     }
 };
 
-// Watches every client datagram: bytes in flight never pass the window once confirmed (no probe runs on these paths).
+// Watches every client datagram: one whose packet went in flight never leaves the flight past the window once
+// confirmed (no probe runs on these paths). The packet is the client's record of it, found by its tag (the four bytes
+// after the server's connection ID, as the connection takes them): an ACK-only packet, in no flight, may leave while a
+// loss's cut holds the window under what is in flight (BBR's inflight_shortterm), as RFC 9002 section 7 allows.
 class WindowWatch final : public Filter
 {
 public:
     explicit WindowWatch(const QuicConnection& client) : m_client(client) {}
 
-    bool drop(usize from, ConstSpan<u8> /*datagram*/) override
+    bool drop(usize from, ConstSpan<u8> datagram) override
     {
         if (from == 0U && m_client.confirmed() && m_client.recovery().pto_count() == 0U)
         {
             const u64 in_flight = m_client.recovery().bytes_in_flight();
-            over = over || in_flight > m_client.congestion().window();
+            const QuicSentPacket* const packet = record_of(datagram);
+            unmatched += (packet == nullptr) ? 1U : 0U;
+            over = over || (packet != nullptr && packet->in_flight && in_flight > m_client.congestion().window());
             peak = (in_flight > peak) ? in_flight : peak;
             const usize entries = m_client.recovery().held(QuicSpace::Application);
             held = (entries > held) ? entries : held;
@@ -157,11 +162,24 @@ public:
     }
 
     bool over = false;
+    usize unmatched = 0U; // datagrams whose packet the client holds no record of
     u64 peak = 0U;
     usize held = 0U;    // the most sent packets the Application space held (QuicRecovery::held())
     usize storage = 0U; // and its largest storage
 
 private:
+    [[nodiscard]] const QuicSentPacket* record_of(ConstSpan<u8> datagram) const
+    {
+        static constexpr usize kTagAt = 1U + sizeof(kNetServerCid);
+        u32 tag = 0U;
+        if (datagram.size() < kTagAt + sizeof(tag) || (datagram[0] & 0x80U) != 0U)
+        {
+            return nullptr;
+        }
+        std::memcpy(&tag, datagram.data() + kTagAt, sizeof(tag));
+        return m_client.recovery().unacknowledged(QuicSpace::Application, (tag == 0U) ? 1U : tag);
+    }
+
     const QuicConnection& m_client;
 };
 
@@ -393,6 +411,7 @@ TEST_CASE("QUIC congestion: bytes in flight stay inside a growing window, and a 
     REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
     CHECK(pair.others() == allocations); // nothing allocated on the way but the streams' buffers, as they grew
     CHECK_FALSE(watch.over);
+    CHECK(watch.unmatched == 0U);
     CHECK(watch.peak > 12000U);
     CHECK(pair.client.congestion().state().reductions == 0U);
     CHECK(pair.client.congestion().window() >= half.window);
@@ -838,6 +857,7 @@ TEST_CASE("QUIC BBR: a transfer over a bottleneck finds its rate and round trip,
     REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
     CHECK(pair.others() == allocations); // nothing allocated on the way but the streams' buffers, as they grew
     CHECK_FALSE(watch.over);
+    CHECK(watch.unmatched == 0U);
     const u64 elapsed = pair.net->now - start;
     CHECK(bulk.total * 1000U * kMs / elapsed >= kRate * 85U / 100U); // the whole transfer, Startup included
     CHECK(pair.net->overflowed[0] * 50U <= pair.net->sent[0]);       // under 2% of datagrams overflowed the queue
@@ -1896,6 +1916,7 @@ TEST_CASE("QUIC GCC: probes pad and find the path inside the window while the pr
     CHECK(pair.client.state() == QuicConnectionState::Established);
     CHECK(pair.client.counters().probe_fills > 0U);
     CHECK_FALSE(watch.over);
+    CHECK(watch.unmatched == 0U);
     CHECK(back_read + 20U * kBack >= back_total);
     CHECK(pair.client.congestion().state().bandwidth >= 3U * kFrame * 50U);
 }

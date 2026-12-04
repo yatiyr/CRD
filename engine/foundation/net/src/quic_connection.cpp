@@ -47,7 +47,7 @@ constexpr usize kKeyedHelloPrefix = 2U; // a keyed connection's parameters follo
 // A packet's skip distance takes its draw's bits above bit 0, as it always has: a seeded run skips the same numbers.
 constexpr u32 kSkipShift = 1U;
 constexpr u64 kGreaseInputs = u64{1} << 63U; // the grease stream's PRF inputs, apart from every counter value
-constexpr u32 kAckOnlyRun = 16U; // ACK-only packets in a row before one carries a PING
+constexpr u32 kAckOnlyRun = 16U; // ACK-only packets in a row before one may carry a PING (one a round trip)
 constexpr u8 kRefreshPackets = 2U;           // the PINGs, each in a packet of its own, that measure an idle path's RTT
 // The PATH_ACKs move to a shorter path only once its smoothed RTT is this fraction (a right shift) below the current
 // carrier's, so estimates crossing under jitter move nothing (RFC 10069 section 5.5: a stable strategy converges).
@@ -3004,22 +3004,28 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
     {
         put_ack();
     }
-    // A probe owes an ack-eliciting packet, and so does a run of ACK-only packets: those are never acknowledged
-    // by themselves, so a PING lets the peer's ACK free their storage (RFC 9000 section 13.2.4). A packet carrying
-    // other paths' acknowledgements of more than PINGs is ack-eliciting a round trip after the path's last
-    // ack-eliciting packet when none is in flight (the same section's PING per round trip, one outstanding, so that
-    // its probe timeout is never pushed back): a path whose return goes dark meets that timeout while the peer sends,
-    // and the acknowledgements riding it go elsewhere. Those of PINGs alone never elicit, so two ends whose shortest
-    // paths differ never trade PINGs while idle. A suspected black hole's canary is owed one too: datagrams too large
-    // for its floor (DATAGRAM frames, which never split) would otherwise hold it, and every datagram, back.
+    // A probe owes an ack-eliciting packet, and so does a run of ACK-only packets: those are never acknowledged by
+    // themselves, so a PING lets the peer's ACK free their storage, once a round trip (RFC 9000 section 13.2.4). A PING
+    // each run alone filled a receiver's window: a bulk receiver's 36,000 ACKs a second over a queue of 100 ms held 270
+    // PINGs in flight, and its MAX_DATA waited behind them while the sender starved. A packet carrying other paths'
+    // acknowledgements of more than PINGs is ack-eliciting a round trip after the path's last ack-eliciting packet when
+    // none is in flight (the same section's PING per round trip, one outstanding, so that its probe timeout is never
+    // pushed back): a path whose return goes dark meets that timeout while the peer sends, and the acknowledgements
+    // riding it go elsewhere. Those of PINGs alone never elicit, so two ends whose shortest paths differ never trade
+    // PINGs while idle. A suspected black hole's canary is owed one too: datagrams too large for its floor (DATAGRAM
+    // frames, which never split) would otherwise hold it, and every datagram, back.
     const auto put_owed_ping = [&]
     {
         const Numbering& numbers = m_numbers[number_space(space, slot)];
-        const bool round = written.carried_other && m_recovery->bytes_in_flight(slot) == 0U &&
-                           add_saturating(numbers.eliciting_ns, m_recovery->rtt(slot).smoothed_ns) <= now_ns;
-        const bool canary = space == QuicSpace::Application && control(slot).path_mtu().canary();
-        if (!written.eliciting &&
-            (numbers.probes > 0U || numbers.ack_only >= kAckOnlyRun || refresh_owed(slot) || round || canary))
+        const bool round_trip = add_saturating(numbers.eliciting_ns, m_recovery->rtt(slot).smoothed_ns) <= now_ns;
+        const u64 in_flight = m_recovery->bytes_in_flight(slot);
+        const bool round = written.carried_other && in_flight == 0U && round_trip;
+        const QuicPathControl& path = control(slot);
+        const bool canary = space == QuicSpace::Application && path.path_mtu().canary();
+        // A PING puts the packet in flight, which only a probe may take past the window (RFC 9002 section 7).
+        const bool room = in_flight + path.datagram_bytes() <= path.congestion().window();
+        const bool run = numbers.ack_only >= kAckOnlyRun && room && round_trip;
+        if (!written.eliciting && (numbers.probes > 0U || run || refresh_owed(slot) || round || canary))
         {
             QuicFrame ping;
             ping.kind = QuicFrameKind::Ping;
@@ -3983,7 +3989,14 @@ void QuicConnection::grow_sent(QuicSpace space, usize slot) noexcept
     {
         return; // a long flight's every packet
     }
-    const usize needed = m_recovery->stored(space, slot) + kSentHeadroom;
+    // Entries a new packet takes over, outstanding ACK-only ones and settled ones from the head on, need no room of
+    // their own (QuicRecovery::held): a bulk receiver's round trip of ACK-only packets, which a PING frees once a round
+    // trip, would otherwise grow its table to hold them.
+    if (m_recovery->stored(space, slot) + kSentHeadroom <= size)
+    {
+        return;
+    }
+    const usize needed = m_recovery->held(space, slot) + kSentHeadroom;
     if (needed > size)
     {
         const usize grown = static_cast<usize>(min_u64(full, max_u64(2U * u64{size}, needed)));
