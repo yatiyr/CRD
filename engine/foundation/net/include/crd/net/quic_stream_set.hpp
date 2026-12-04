@@ -225,6 +225,9 @@ public:
     // Whether next_frame() on `route` would give a frame now: a credit or control frame owed, or data within both
     // credits.
     [[nodiscard]] bool has_frame(const QuicStreamRoute& route = QuicStreamRoute{}) const noexcept;
+    // Whether data within both credits waits on `route`, whatever control frames are owed (a sender holding only a
+    // blocked frame or a grant has run out of data, RFC 9002 section 7.8).
+    [[nodiscard]] bool has_data(const QuicStreamRoute& route = QuicStreamRoute{}) const noexcept;
     // The next frame on `route`, at most `room` bytes, and its record; false when none fits, and with no room `frame`
     // and `record` are left as they were. `rtt_ns` (the smoothed RTT) tunes the windows. The frame is taken as sent:
     // the caller writes it (it fits) and keeps the record.
@@ -467,6 +470,8 @@ private:
     // MAX_DATA, MAX_STREAMS, STREAMS_BLOCKED or DATA_BLOCKED when owed.
     [[nodiscard]] bool connection_frame(usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame,
                                         QuicStreamRecord& record) noexcept;
+    // has_frame() with control frames counted only when `control`.
+    [[nodiscard]] bool waits(const QuicStreamRoute& route, bool control) const noexcept;
     // Whether `route` takes the stream's data.
     [[nodiscard]] static bool routes(const Slot& slot, const QuicStreamRoute& route) noexcept
     {

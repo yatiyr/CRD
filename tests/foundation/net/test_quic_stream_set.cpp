@@ -511,6 +511,7 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     u64 written_b = 0U;
     CHECK(write_pattern(c, a, written_a, 3000U, a));
     CHECK(write_pattern(c, b, written_b, 3000U, b));
+    CHECK(c.has_data());
     // Stream a takes its 1024 bytes, b the connection's last 512; then a's STREAM_DATA_BLOCKED and the
     // connection's DATA_BLOCKED go, once each.
     usize stream_blocked = 0U;
@@ -540,6 +541,7 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     CHECK(c.connection_sent() == 1536U);
     CHECK(c.connection_credit().limit() == 1536U);
     CHECK_FALSE(c.has_frame()); // blocked once per limit: nothing more until credit arrives
+    CHECK_FALSE(c.has_data());
     // The server reads: its window updates go once half of each window was read.
     u64 read_a = 0U;
     u64 read_b = 0U;
@@ -547,6 +549,7 @@ TEST_CASE("QUIC stream set: data crosses both credits, with blocked frames once 
     CHECK_FALSE(drain(s, b, read_b, b));
     CHECK(read_a + read_b == 1536U);
     REQUIRE(s.has_frame());
+    CHECK_FALSE(s.has_data()); // the updates owed are no data
     pair.settle();
     CHECK(c.send_credit(a) >= read_a + 1024U); // MAX_STREAM_DATA raised both
     CHECK(c.send_credit(b) >= read_b + 1024U);

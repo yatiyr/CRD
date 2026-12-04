@@ -915,13 +915,23 @@ bool QuicStreamSet::grant_owed(const Type& type) const noexcept
 
 bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
 {
-    if (route.any && m_window.update_owed())
+    return waits(route, route.any);
+}
+
+bool QuicStreamSet::has_data(const QuicStreamRoute& route) const noexcept
+{
+    return waits(route, false);
+}
+
+bool QuicStreamSet::waits(const QuicStreamRoute& route, bool control) const noexcept
+{
+    if (control && m_window.update_owed())
     {
         return true;
     }
     for (const Type& type : m_types)
     {
-        if (route.any && (grant_owed(type) || type.blocked_owed))
+        if (control && (grant_owed(type) || type.blocked_owed))
         {
             return true;
         }
@@ -932,13 +942,13 @@ bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
         for (u32 walked = 0U; walked < m_listed[urgency]; ++walked, at = m_slots[at].send_next)
         {
             const Slot& slot = m_slots[at];
-            if ((route.any && control_owed(slot)) || (routes(slot, route) && data_ready(slot)))
+            if ((control && control_owed(slot)) || (routes(slot, route) && data_ready(slot)))
             {
                 return true;
             }
         }
     }
-    return route.any && m_credit.blocked_owed(m_sent, data_waiting_on_connection());
+    return control && m_credit.blocked_owed(m_sent, data_waiting_on_connection());
 }
 
 bool QuicStreamSet::control_frame(Slot& slot, usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame,
