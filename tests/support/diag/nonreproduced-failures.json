@@ -153,10 +153,22 @@
    "lane": "win-debug (hosted only: push run 47305814979 at 0ab8434b, job 144977849656, 2026-12-04; WARP driver 10.0.26100.33648)",
    "target": "crd-gpu-context-dx12-tests: diag10c: an injected DX12 removal abandons the pending steps and the depth reads as lost",
    "signature": "SIGSEGV after 22 passed assertions (Catch2: 23 assertions, 22 passed, 1 failed, the failure the fatal signal, reported at the TEST_CASE line). The body's 22nd assertion is since(start) Balanced after the raster and compute contexts' scope, so the fault falls in the last CHECK_FALSE(ctx->queue_pressure().counts.lost) on the removed device or in the teardown of the context, the hook guard, the injector or the allocator.",
-   "reruns": "The same run's win-asan shard 2 and win-clang-cl passed the case; the last passing run before it (47265327955 at 2570fe9c) passed it on every Windows lane, and no commit between 2570fe9c and 0ab8434b touches engine/gpu, tests/gpu, engine/core or engine/foundation/diag (all 17 are crd-net). The failed win-debug job was rerun (attempt 2, 2026-12-04), which a newer push cancelled at 14:19:24Z before any job ran; run 47342913403 at 5ce9fdf1 (queued 2026-12-04) is the next hosted win-debug run of the case.",
+   "reruns": "The same run's win-asan shard 2 and win-clang-cl passed the case; the last passing run before it (47265327955 at 2570fe9c) passed it on every Windows lane, and no commit between 2570fe9c and 0ab8434b touches engine/gpu, tests/gpu, engine/core or engine/foundation/diag (all 17 are crd-net). The failed win-debug job was rerun (attempt 2, 2026-12-04), which a newer push cancelled at 14:19:24Z before any job ran; run 47342913403 at 5ce9fdf1 (queued 2026-12-04) is the next hosted win-debug run of the case. That run's win-debug job passed the case in both of its CTest passes (runner image windows-2025-vs2026 20261129.326.1).",
    "status": "nonreproduced",
    "explanation": "Not explained. No GPU, diagnostic or core code changed in the range; the fault's place is bounded to the case's tail by the assertion count, and no dump was captured.",
    "session": "2026-12-04-net-path-slow-start-turn.md",
+   "rows": ["NET-PATH"]
+  },
+  {
+   "id": "win-debug-scalar-dx12-curve-traversal-device-misses",
+   "first_seen": "2026-12-04",
+   "lane": "win-debug-scalar (hosted only: push run 47342913403 at 5ce9fdf1, job 145088139929, 2026-12-04; pinned Microsoft WARP 1.0.20, runner image windows-2025-vs2026 20261129.326.1)",
+   "target": "crd-gpu-context-dx12-tests: D-007 B18-f DX12: CKIR TraceRayCurves on DXR procedural AABBs == CPU oracle",
+   "signature": "CHECK( hits > 32 ) 24 > 32 and CHECK( disagree == 0 ) 21 == 0: 256 rays over 36 segments, 24 hits, maxabs 2.38419e-07, 21 disagreements, all oracle-only (the device missed 21 rays the brute-force oracle hits and reported no hit the oracle lacks)",
+   "reruns": "Only win-debug-scalar installs the pinned WARP 1.0.20 (CRD_WARP_DLL); the other lanes use the image's own WARP. In the same run the case passed on win-debug, win-asan shard 1 and win-shipping (image 20261129.326.1) and on win-relwithdebinfo, win-release, win-clang-cl-shipping and win-shipping-profile (image 20261123.321.1); win-debug-scalar passed it in run 47262679732 at 7916732a1 (2026-12-04, pinned WARP 1.0.20, image 20261123.321.1). No commit from 7916732a1 to 5ce9fdf1 touches engine/gpu, engine/kir, tests/gpu or any code outside crd-net, its tests and the standards register. The hosted job cannot be rerun until its run ends.",
+   "status": "nonreproduced",
+   "explanation": "Not explained. The oracle side is unchanged: 24 shared hits and 21 oracle-only make the 45 hits recorded for this scene and seed on Vulkan and DX12 (2026-07-20). Where both hit, the device's (t, u) agree to 2.4e-07, so the misses are whole rays the DXR traversal never committed: an intersection shader not run for those AABBs, or its hits rejected. The one pairing not seen passing is the pinned WARP 1.0.20 on image 20261129.326.1; one failure does not tell that pairing from an intermittent one.",
+   "session": "2026-12-04-net-path-send-bookkeeping.md",
    "rows": ["NET-PATH"]
   }
 ]
