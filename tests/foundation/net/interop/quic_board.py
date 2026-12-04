@@ -49,7 +49,7 @@ rate and round trip, whose loss and limit act on datagrams, not trains (Link), a
 send buffers at `--window` (they tune by default). `--baseline` adds another build's crd-quic-board as
 its own offload arm, for a before and after on one host; `--ack-frequency` adds an offload arm whose ends ask each
 other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each
-implementation's server with the other's client, which separate what an end costs from what it makes its peer pay;
+implementation's server with the other's client, which show how a pair's summed cost moves with each end;
 `--workload` runs one workload alone.
 The arms run interleaved, `rounds` times, and the board keeps each arm's best round and its median. Every run must
 report every connection established, every byte delivered, and AES-128-GCM and version 1 on every connection; crd-net
