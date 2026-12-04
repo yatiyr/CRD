@@ -258,8 +258,13 @@ byte budgets, replay semantics (idempotent or not) and padding policy. Channel c
   the next wait once. The host takes a buffer before it reads, so with every buffer lent the receive is not armed
   again and the wait watches the socket itself until the next receive gives the buffers back; an end the host posts
   right behind the last datagram taken is read at once, so it wakes no wait. Closing cancels the requests and reads
-  each one's last completion before the pages go. Anything the host refuses (no io_uring, a sandbox, a kernel before
-  6.0, which refuses the multishot flag at once on the still unbound socket) and `CRD_NET_UDP_RING=0` keep `recvmmsg`;
+  each one's last completion before the pages go. The host posts a completion on the reading thread's next kernel
+  transition, never by interrupting it (`COOP_TASKRUN` with `TASKRUN_FLAG`, as the zero-copy send): a receive that finds
+  none but the flag set enters the host once to run them, and a wait runs them as it enters (a receive another thread
+  still holds posts on that thread's next call or scheduler tick until the first receive here takes it over); an
+  interrupt for each train that arrived while the thread ran cost a loopback server 3% of its CPU (2026-12-05). Anything
+  the host refuses (no io_uring, a sandbox, a kernel before 5.19, which refuses those setup flags, or before 6.0, which
+  refuses the multishot flag at once on the still unbound socket) and `CRD_NET_UDP_RING=0` keep `recvmmsg`;
   `crd-net-udp-recvmmsg` and `crd-net-router-namespace-recvmmsg` run every real-socket case again on that path
   (and on `sendmmsg` alone). A socket that asked for a ring and has none says why (2026-11-24):
   `SocketFeatures::ring_refusal` names the step (`Count`, `Off`, `Memory`, `Setup`, `Register`, `Arm`; Registered I/O
