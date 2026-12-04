@@ -2574,6 +2574,10 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
         if (room)
         {
             path.arm_pace(release);
+            if (!probe_wants && !own_ready(now_ns))
+            {
+                path.on_data_out(in_flight); // only control frames wait, a credit-limited sender's blocked frame
+            }
         }
     }
     else if (room && storage_holds(slot, now_ns))

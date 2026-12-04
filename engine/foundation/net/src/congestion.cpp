@@ -267,13 +267,18 @@ public:
         }
     }
 
-    // RFC 9002 section 7.8: a sender that ran out of data while the window and the pacer had room, with a flight
-    // under half the window, does not use it until a flight reaches half of it again (on_sent); until then the
-    // application's data or the peer's credit limits the flight, and each burst they let through is only paced out.
-    // This is RFC 7661's non-validated phase (section 4.3: half the window in use validates it; Linux's TCP likewise
-    // grows its slow start window only below twice its largest flight, tcp_is_cwnd_limited). A sender the pacer alone
-    // holds under half its window, as a host's turns and train cap shape the flight, never ran out and still grows.
-    void on_app_limited(u64 in_flight) noexcept override { m_dry = 2U * in_flight < m_window; }
+    // RFC 9002 section 7.8: a sender that ran out of data while the window had room, with a flight under half the
+    // window, does not use it until a flight reaches half of it again (on_sent) or a whole round passes without the
+    // data running out; until then the application's data or the peer's credit limits the flight, and each burst
+    // they let through is only paced out. This is RFC 7661's non-validated phase (section 4.3: half the window in use
+    // validates it; Linux's TCP likewise grows its slow start window only below twice its largest flight,
+    // tcp_is_cwnd_limited). A sender the pacer alone holds under half its window, as a host's turns and train cap
+    // shape the flight (a 60 Hz game's bulk transfer after a short exchange), is pacing limited and grows.
+    void on_app_limited(u64 in_flight) noexcept override
+    {
+        m_dry = 2U * in_flight < m_window;
+        m_dried = true;
+    }
 
     void on_acked(const CongestionPacket& packet, u64 now_ns) noexcept override
     {
@@ -323,6 +328,8 @@ public:
             m_limited = false;
             m_stored_before = m_stored;
             m_stored = false;
+            m_dry = m_dry && m_dried; // a round in which the data never ran out ends the phase
+            m_dried = false;
             grow_train(rtt, now_ns);
             if (m_phase == CongestionPhase::ConservativeSlowStart && ++m_css_rounds >= kHystartCssRounds)
             {
@@ -817,6 +824,7 @@ private:
     bool m_stored = false;         // the storage held sending back this round (CongestionHold::Storage)
     bool m_stored_before = false;  // the round before
     bool m_dry = false;            // the data ran out under half the window, and no flight reached half since
+    bool m_dried = false;          // the data ran out this round (on_app_limited)
     bool m_restarted = false;      // the flight started from nothing in flight and nothing has held it back since
     bool m_restart_round = false;  // the flight started from nothing in flight and nothing of it is acknowledged yet
     bool m_cold_round = false;     // so did it, with no acknowledgement just before (on_sent)

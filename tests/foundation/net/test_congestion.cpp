@@ -893,7 +893,7 @@ TEST_CASE("congestion: a window the sender's storage held back grows in no round
 }
 
 TEST_CASE("congestion: a window grows no more once the data runs out under half of it, until a flight reaches half "
-          "of it again",
+          "of it again or a round passes without the data running out",
           "[net][net-path][congestion]")
 {
     // RFC 9002 section 7.8 and RFC 7661 section 4.3: a flight the peer's credit or the application holds under half
@@ -946,7 +946,22 @@ TEST_CASE("congestion: a window grows no more once the data runs out under half 
         c->on_app_limited(kMss);
         c.send(11U, 11U, 300U * kMs, again - kMss);
         c.ack(11U, 300U * kMs, 400U * kMs, 100U * kMs);
-        CHECK(c->window() > again);
+        const u64 held = c->window();
+        CHECK(held > again);
+        // Dry once more; the round it ran dry in ends dry, and a whole round in which the pacer alone held a small
+        // flight (data waiting) ends the phase.
+        c->on_app_limited(kMss);
+        c.send(12U, 13U, 400U * kMs);
+        c->on_limited(CongestionHold::Pacer, 400U * kMs);
+        c.ack(12U, 400U * kMs, 500U * kMs, 100U * kMs);
+        CHECK(c->window() == held);
+        c.send(14U, 15U, 500U * kMs);
+        c->on_limited(CongestionHold::Pacer, 500U * kMs);
+        c.ack(13U, 400U * kMs, 501U * kMs, 100U * kMs);
+        c.ack(14U, 500U * kMs, 600U * kMs, 100U * kMs); // ends the round without a dry report
+        CHECK(c->window() == held);
+        c.ack(15U, 500U * kMs, 601U * kMs, 100U * kMs);
+        CHECK(c->window() > held);
     }
     // BBR reads the sampler's mark; the call changes nothing of its own.
     const Controller bbr(policy_of(CongestionAlgorithm::Bbr));
@@ -1672,6 +1687,40 @@ TEST_CASE("congestion: a host's turn is the shortest gap of its last eight paced
         seven.version = 7U;
         CHECK(Controller(seven, kMss, &held)->state().host_turn_ns == 0U);
         CHECK(Controller(policy_of(CongestionAlgorithm::Prague), kMss, &held)->state().host_turn_ns == 0U);
+    }
+}
+
+TEST_CASE("congestion: a sender whose data ran out under half its window fills a coarse host's link once a bulk "
+          "transfer follows",
+          "[net][net-path][congestion]")
+{
+    // A short exchange (four initial windows) leaves the window unvalidated (RFC 7661's non-validated phase); the bulk
+    // transfer after it reaches half the window in its first flights and grows on as the host-turn case's rows do: a
+    // 60 Hz game over 100 Mbit/s and 2 ms, and a 1 ms host over 1 Gbit/s and 2 ms.
+    struct Path
+    {
+        u64 rate;
+        u64 turn_ns;
+        u64 queue;
+        u64 percent; // of the link at least, over the bulk transfer's 10 s
+    };
+    const Path paths[] = {{12500000U, 16666667U, 524288U, 90U}, {125000000U, kMs, 262144U, 90U}};
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const Path& path : paths)
+        {
+            INFO("algorithm " << static_cast<int>(algorithm) << " rate " << path.rate << " turn " << path.turn_ns);
+            crd::net::testing::Flow flow(policy_of(algorithm, true), path.rate, kMs, path.queue);
+            flow.set_turn(path.turn_ns);
+            flow.set_data(4U * 12000U);
+            flow.run(kSecond);
+            REQUIRE(flow.acked_bytes == 4U * 12000U);
+            flow.set_data(crd::net::testing::kInfiniteData);
+            flow.run(11U * kSecond);
+            const u64 bulk = flow.acked_bytes - 4U * 12000U;
+            INFO("bulk " << bulk << " window " << flow.ctl->window());
+            CHECK(bulk * 100U >= path.rate * 10U * path.percent);
+        }
     }
 }
 
