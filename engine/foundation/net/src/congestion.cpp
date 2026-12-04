@@ -202,7 +202,14 @@ public:
         m_recovery_start_ns = from.recovery_start_ns;
         m_reductions = from.reductions;
         m_undone = from.undone;
-        m_limited = from.limited;
+        // What held the rounds before the swap counts as the round before this controller's first, which ends a round
+        // trip after its first send: as without a swap, the holds reach one round past the one they came in, and the
+        // non-validated phase ends with that round unless the data runs out again. A swap that carried the hold as its
+        // own round's, and dropped the storage and the phase, grew a dry flight's window two rounds on from a flight
+        // that had filled it long before.
+        m_limited_before = from.limited;
+        m_stored_before = from.stored;
+        m_dry = from.dry;
         m_phase = (from.phase == CongestionPhase::Recovery) ? CongestionPhase::Recovery : grown_phase();
     }
 
@@ -484,6 +491,8 @@ public:
         out.undone = m_undone;
         out.phase = m_phase;
         out.limited = m_limited || m_limited_before;
+        out.stored = m_stored || m_stored_before;
+        out.dry = m_dry;
         out.train_cap = trains() ? m_train_cap : 0U;
         out.host_turn_ns = host_turn_ns();
         return out;

@@ -273,7 +273,12 @@ struct CongestionState
     // controller.
     u64 host_turn_ns = 0U;
     CongestionPhase phase = CongestionPhase::SlowStart;
-    bool limited = false; // the window or the pacer held sending back this round (RFC 9002 section 7.8)
+    bool limited = false; // the window or the pacer held sending back this round or the round before (section 7.8)
+    // NewReno, CUBIC and Prague: the sender's storage held sending back this round or the round before
+    // (CongestionHold::Storage), and the data ran out under half the window with no flight reaching half of it since
+    // (RFC 7661's non-validated phase, on_app_limited). Each holds the window's growth; a live swap keeps both.
+    bool stored = false;
+    bool dry = false;
 };
 
 // A packet counted in bytes in flight, as it leaves or settles.

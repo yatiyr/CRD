@@ -735,7 +735,8 @@ TEST_CASE("congestion: a flight restarted from nothing in flight paces at one wi
             CHECK(c->pacing_rate(rtt) == at(125U)); // nothing sent yet: no flight restarted
             c.send(0U, 9U, 0U);                     // from nothing in flight
             CHECK(c->pacing_rate(rtt) == at(restarted));
-            c->on_limited(CongestionHold::Pacer, 0U); // the pacer holding it back ends the restart's burst, not its round
+            // The pacer holding it back ends the restart's burst, not its round.
+            c->on_limited(CongestionHold::Pacer, 0U);
             CHECK(c->pacing_rate(rtt) == at(restarted));
             c.ack(0U, 0U, 10U * kMs, 10U * kMs, 10U * kMs); // its first acknowledgement: the ACK clock runs again
             CHECK(c->pacing_rate(rtt) == at(125U));
@@ -963,11 +964,118 @@ TEST_CASE("congestion: a window grows no more once the data runs out under half 
         c.ack(15U, 500U * kMs, 601U * kMs, 100U * kMs);
         CHECK(c->window() > held);
     }
+    // A live swap between window controllers keeps the phase, as the round before its first: the round trip that
+    // round lasts past its first send stands for the round after the one the data ran out in, and ends the phase
+    // unless the data runs out again.
+    const CongestionAlgorithm swaps[3U][2U] = {{CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno},
+                                               {CongestionAlgorithm::NewReno, CongestionAlgorithm::Prague},
+                                               {CongestionAlgorithm::Prague, CongestionAlgorithm::Cubic}};
+    for (const auto& swap : swaps)
+    {
+        INFO("swap " << static_cast<int>(swap[0]) << " to " << static_cast<int>(swap[1]));
+        CongestionState held;
+        {
+            const Controller from(policy_of(swap[0]));
+            from.send(0U, 3U, 0U);
+            from->on_limited(CongestionHold::Pacer, 0U);
+            from->on_app_limited(4U * kMss);
+            held = from->state();
+        }
+        CHECK(held.dry);
+        CHECK(held.limited);
+        const Controller c(policy_of(swap[1]), kMss, &held);
+        CHECK(c->state().dry);
+        for (u64 n = 0U; n <= 3U; ++n)
+        {
+            c.ack(n, 0U, 100U * kMs, 100U * kMs);
+        }
+        CHECK(c->window() == held.window);
+        c.send(4U, 5U, 100U * kMs);
+        c->on_limited(CongestionHold::Pacer, 100U * kMs);
+        c.ack(4U, 100U * kMs, 200U * kMs, 100U * kMs); // ends its first round with no dry report: the phase ends
+        CHECK(c->window() == held.window);
+        CHECK_FALSE(c->state().dry);
+        c.ack(5U, 100U * kMs, 201U * kMs, 100U * kMs); // the pacer held that round
+        CHECK(c->window() > held.window);
+    }
+}
+
+TEST_CASE("congestion: a live swap carries the rounds the window, the pacer or the storage held as the round before "
+          "the new controller's first",
+          "[net][net-path][congestion]")
+{
+    // RFC 9002 section 7.8 across a swap: a hold reaches one round past the one it came in, never two.
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        CongestionState held;
+        {
+            const Controller from(policy_of(CongestionAlgorithm::Cubic));
+            from.send(0U, 3U, 0U);
+            from->on_limited(CongestionHold::Pacer, 0U);
+            held = from->state();
+        }
+        CHECK(held.limited);
+        CHECK_FALSE(held.stored);
+        const Controller c(policy_of(algorithm), kMss, &held);
+        CHECK(c->state().limited);
+        c.ack(0U, 0U, 100U * kMs, 100U * kMs); // the cut round's: it grows
+        const u64 grown = c->window();
+        CHECK(grown > held.window);
+        c.send(4U, 4U, 100U * kMs, 3U * kMss);
+        c.ack(1U, 0U, 101U * kMs, 100U * kMs);
+        CHECK(c->window() > grown);
+        c.ack(4U, 100U * kMs, 200U * kMs, 100U * kMs); // ends the first round, which nothing held
+        const u64 first = c->window();
+        CHECK_FALSE(c->state().limited);
+        c.send(5U, 5U, 200U * kMs, kMss);
+        c.ack(2U, 0U, 201U * kMs, 100U * kMs);
+        c.ack(3U, 0U, 201U * kMs, 100U * kMs);
+        CHECK(c->window() == first); // the second does not grow
+    }
+    // The storage's hold: the window grows neither in the new controller's first round nor, with the pacer holding
+    // it, before that round ends; the round after, with no storage hold, the pacer's counts again.
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        INFO("stored, to algorithm " << static_cast<int>(algorithm));
+        CongestionState held;
+        {
+            const Controller from(policy_of(CongestionAlgorithm::NewReno));
+            from.send(0U, 3U, 0U);
+            from->on_limited(CongestionHold::Pacer, 0U);
+            from->on_limited(CongestionHold::Storage, 0U);
+            held = from->state();
+        }
+        CHECK(held.stored);
+        const Controller c(policy_of(algorithm), kMss, &held);
+        CHECK(c->state().stored);
+        c.ack(0U, 0U, 100U * kMs, 100U * kMs);
+        c.send(4U, 4U, 100U * kMs, 3U * kMss);
+        c->on_limited(CongestionHold::Pacer, 100U * kMs);
+        c.ack(1U, 0U, 101U * kMs, 100U * kMs);
+        c.ack(4U, 100U * kMs, 200U * kMs, 100U * kMs); // ends the first round
+        CHECK(c->window() == held.window);
+        CHECK_FALSE(c->state().stored);
+        c.send(5U, 5U, 200U * kMs, 2U * kMss);
+        c->on_limited(CongestionHold::Pacer, 200U * kMs);
+        c.ack(2U, 0U, 201U * kMs, 100U * kMs);
+        CHECK(c->window() > held.window);
+    }
+}
+
+TEST_CASE("congestion: BBR reads the sampler's application-limited mark and reports no window controller's holds",
+          "[net][net-path][congestion]")
+{
     // BBR reads the sampler's mark; the call changes nothing of its own.
     const Controller bbr(policy_of(CongestionAlgorithm::Bbr));
     const CongestionState held = bbr->state();
     bbr->on_app_limited(0U);
     CHECK(bbr->window() == held.window);
+    bbr->on_limited(CongestionHold::Storage, 0U);
+    CHECK_FALSE(bbr->state().dry);
+    CHECK_FALSE(bbr->state().stored);
 }
 
 TEST_CASE("congestion: slow start without pacing grows by at most eight datagrams an acknowledgement under HyStart++",

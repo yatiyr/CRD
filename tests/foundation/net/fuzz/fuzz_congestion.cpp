@@ -25,24 +25,25 @@
 // while its flight or the round before's reached half of it; a window that held a send grows two rounds on from a
 // flight that filled it). Only an acknowledgement, an undo, a reset, a swap to BBR (whose floor is four datagrams) or
 // BBR leaving ProbeRTT on a restart from idle raises the window, and a reset restores the initial one.
-// A live swap keeps the window, threshold and recovery period. The pacing rate is 0 without pacing and never 0 for
-// BBR, whose bandwidth is never above a rate the sampler gave and whose window after an ACK frame is at least four
-// datagrams; Prague's alpha stays within 0 and 1, its classic share within 0 and 2^16, and a mark's reduction takes
-// at most half the window. SCReAM's reference window stays at or above MIN_REF_WND, grows only to 1.5 times the
-// largest flight since it was built (or its first window), and lets 1.5 to 3 of it be in flight; its target rate
-// stays within the policy's bounds, its delay target within QDELAY_TARGET_LO and _HI, and it paces at least 1.5 times
-// RATE_PACE_MIN. GCC's window stays at or above its 3000-byte floor and halves on persistent congestion; its target
-// rate stays within the policy's bounds (its 5 kbit/s floor included) and under its delay-based estimate, and it paces
-// at 1.1 or 2.5 times that target; while a probe wants bytes it paces at the probe's rate, at most the policy's
-// maximum or 5 Mbit/s, one datagram at a time, with the probe's bytes over its window (less at the largest window),
-// and no other controller ever wants any. A window controller's burst is its initial window or, while its flight is
-// held back outside a recovery period, a millisecond of its pacing rate, at most its train cap and at least that
-// window, and the cap stays within that window and one train of whole datagrams (packets carry the train offsets
-// the input picks); on a host whose measured turn (a millisecond or more) at that rate passes a train, that turn's
-// whole datagrams instead. The sampler's delivered bytes are what was acknowledged. The pacer's release time is never
-// before now, its credit stays within one burst above zero and the last send's burst below, and is positive at its
-// release time. A coupled NewReno is its coupling's one member until a swap, and a twin uncoupled NewReno fed every
-// same event keeps its state, window and pacing rate to the byte (RFC 6356: one path is Reno).
+// A live swap keeps the window, threshold and recovery period, and between window controllers the holds and that dry
+// phase. The pacing rate is 0 without pacing and never 0 for BBR, whose bandwidth is never above a rate the sampler
+// gave and whose window after an ACK frame is at least four datagrams; Prague's alpha stays within 0 and 1, its classic
+// share within 0 and 2^16, and a mark's reduction takes at most half the window. SCReAM's reference window stays at or
+// above MIN_REF_WND, grows only to 1.5 times the largest flight since it was built (or its first window), and lets 1.5
+// to 3 of it be in flight; its target rate stays within the policy's bounds, its delay target within QDELAY_TARGET_LO
+// and _HI, and it paces at least 1.5 times RATE_PACE_MIN. GCC's window stays at or above its 3000-byte floor and halves
+// on persistent congestion; its target rate stays within the policy's bounds (its 5 kbit/s floor included) and under
+// its delay-based estimate, and it paces at 1.1 or 2.5 times that target; while a probe wants bytes it paces at the
+// probe's rate, at most the policy's maximum or 5 Mbit/s, one datagram at a time, with the probe's bytes over its
+// window (less at the largest window), and no other controller ever wants any. A window controller's burst is its
+// initial window or, while its flight is held back outside a recovery period, a millisecond of its pacing rate, at most
+// its train cap and at least that window, and the cap stays within that window and one train of whole datagrams
+// (packets carry the train offsets the input picks); on a host whose measured turn (a millisecond or more) at that rate
+// passes a train, that turn's whole datagrams instead. The sampler's delivered bytes are what was acknowledged. The
+// pacer's release time is never before now, its credit stays within one burst above zero and the last send's burst
+// below, and is positive at its release time. A coupled NewReno is its coupling's one member until a swap, and a twin
+// uncoupled NewReno fed every same event keeps its state, window and pacing rate to the byte (RFC 6356: one path is
+// Reno).
 #include <crd/core/platform.hpp>
 #include <crd/core/wide_multiply.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -256,7 +257,7 @@ void check(const World& w)
         CRD_FUZZ_REQUIRE(state.window == alone.window && state.slow_start_threshold == alone.slow_start_threshold &&
                          state.phase == alone.phase && state.recovery_start_ns == alone.recovery_start_ns &&
                          state.reductions == alone.reductions && state.undone == alone.undone &&
-                         state.limited == alone.limited);
+                         state.limited == alone.limited && state.stored == alone.stored && state.dry == alone.dry);
         QuicRtt rtt;
         CRD_FUZZ_REQUIRE(w.ctl->pacing_rate(rtt) == w.twin->pacing_rate(rtt) &&
                          w.ctl->burst(rtt) == w.twin->burst(rtt));
@@ -350,7 +351,7 @@ void check(const World& w)
     }
     else if (!is_prague(w))
     {
-        CRD_FUZZ_REQUIRE(state.train_cap == 0U);
+        CRD_FUZZ_REQUIRE(state.train_cap == 0U && !state.stored && !state.dry);
     }
 }
 
@@ -586,7 +587,10 @@ void run(World& w, u8 op, u8 parameter)
                 w.modelled = true;
                 break;
             }
-            CRD_FUZZ_REQUIRE(now.window == held.window && now.slow_start_threshold == held.slow_start_threshold);
+            // From a window controller it keeps the holds and the non-validated phase too; BBR, SCReAM and GCC
+            // report no storage hold and no phase.
+            CRD_FUZZ_REQUIRE(now.window == held.window && now.slow_start_threshold == held.slow_start_threshold &&
+                             now.limited == held.limited && now.stored == held.stored && now.dry == held.dry);
             break;
         }
         case 10U:
