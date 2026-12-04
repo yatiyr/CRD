@@ -17,7 +17,8 @@ win-asan among them); 47250751268 (a431b572) was cancelled and 47252401857 (b5e4
 - Doubled turn with 128 slots: 8,980 instants of 84 datagrams, 44 a message, server waits 8.0 to 8.9 thousand a GiB.
   128 slots alone change neither messages nor server waits (17,633; 16.2 thousand). Board (`quic_board.py
   --workload bytes`, 5 rounds, two interleaved runs), both ends MiB per CPU-second, HEAD against the arm: 1 MiB
-  671/735 and 689/745, 64 KiB 674/725 and 672/733 (+8% to +10%); server waits 16 against 9 a MiB, ACKs 16 against 9; wall 1,195/1,287, 1,180/1,282, 1,217/1,217, 1,144/1,250.
+  671/735 and 689/745, 64 KiB 674/725 and 672/733 (+8% to +10%); server waits 16 against 9 a MiB, ACKs 16
+  against 9; wall 1,195/1,287, 1,180/1,282, 1,217/1,217, 1,144/1,250.
 - As congestion interface version 10 (a fine host's turn: a quantum of whole datagrams up to two trains, the burst's
   cap in whole datagrams, 128 send slots): the 400-row grid moved two rows (1 Gbit/s, 100 us, 250 us turns, 512 KiB:
   drops 600 to 626 and 882 to 899, shares equal). The polled-host case failed: 500 us turns over 100 us with 1 MiB
