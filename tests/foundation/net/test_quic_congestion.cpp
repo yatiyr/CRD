@@ -199,12 +199,14 @@ struct Pair
 
     // `client_times` and `server_times`: the receive timestamps each end asks for (0: none). `ack_frequency`: which
     // ends send min_ack_delay (draft-ietf-quic-ack-frequency-14), a bit each, the client's first.
+    // `datagrams`: both ends' DATAGRAM frames (none by default).
     explicit Pair(const CongestionPolicy& policy, usize seed = 0U, bool ecn = true, u64 client_times = 0U,
-                  u64 server_times = 0U, Storage storage = {}, Windows windows = {}, u32 ack_frequency = 0U)
+                  u64 server_times = 0U, Storage storage = {}, Windows windows = {}, u32 ack_frequency = 0U,
+                  const QuicDatagramLimits& datagrams = {})
         : client(allocator, with(bulk_config(QuicSide::Client, identity, seed, storage, windows), policy, ecn,
-                                 client_times, (ack_frequency & 1U) != 0U)),
+                                 client_times, (ack_frequency & 1U) != 0U, datagrams)),
           server(allocator, with(bulk_config(QuicSide::Server, identity, seed + 1U, storage, windows), policy, ecn,
-                                 server_times, (ack_frequency & 2U) != 0U))
+                                 server_times, (ack_frequency & 2U) != 0U, datagrams))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -218,9 +220,10 @@ struct Pair
     }
 
     static QuicConnectionConfig with(QuicConnectionConfig config, const CongestionPolicy& policy, bool ecn, u64 times,
-                                     bool ack_frequency)
+                                     bool ack_frequency, const QuicDatagramLimits& datagrams)
     {
         config.congestion = policy;
+        config.datagrams = datagrams;
         config.ecn = ecn;
         config.parameters.max_receive_timestamps_per_ack = times;
         config.ack_frequency = ack_frequency;
@@ -241,6 +244,40 @@ struct Pair
         REQUIRE(id == kStream);
     }
 };
+
+// DATAGRAM frames both ways: a queue of 256 full ones, and a receive queue the reader empties each 1 ms turn of a
+// 1 Gbit/s link.
+QuicDatagramLimits datagram_limits()
+{
+    QuicDatagramLimits limits;
+    limits.max_frame_bytes = 1200U;
+    limits.receive_bytes = 1U << 19U;
+    limits.receive_count = 512U;
+    limits.send_bytes = 1U << 19U;
+    limits.send_count = 256U;
+    return limits;
+}
+
+// The client fills its datagram queue with its largest payload; the server reads every one that arrived. Returns the
+// payload bytes read.
+usize queue_datagrams(Pair& pair)
+{
+    u8 payload[kDatagram] = {};
+    QuicDatagrams& out = pair.client.datagrams();
+    REQUIRE(out.max_payload() <= sizeof(payload));
+    u64 id = 0U;
+    while (out.queue(ConstSpan<u8>(payload, out.max_payload()), pair.net->now, id) == QuicDatagramError::None)
+    {
+    }
+    usize read = 0U;
+    ConstSpan<u8> held;
+    while (pair.server.datagrams().peek(held))
+    {
+        read += held.size();
+        pair.server.datagrams().pop();
+    }
+    return read;
+}
 
 constexpr u8 kResetKeys[2][kQuicResetKeyBytes] = {{0x71U, 0x01U}, {0x72U, 0x02U}};
 
@@ -1225,6 +1262,63 @@ TEST_CASE("QUIC congestion: a flight the peer's credit or the application holds 
             CHECK(state.reductions == 0U);
             CHECK(pair.client.state() == QuicConnectionState::Established);
         }
+    }
+}
+
+TEST_CASE("QUIC congestion: a datagram backlog the pacer holds on 1 ms turns grows the window as a stream backlog "
+          "does",
+          "[net][net-path][quic-connection]")
+{
+    // RFC 9002 section 7.8: a sender the pacer holds while what waits would fill the window is pacing limited, and
+    // its window grows. Datagrams wait in their queue, not the streams: a queue of 256 refilled each 1 ms turn offers
+    // twice the 1 Gbit/s link over the 2 ms round trip, as a stream kept full does, and moves as much. Prague, whose
+    // send quantum learns no host turn, is held by the pacer under half its window here: with its queued datagrams
+    // not counted (2026-12-04), its datagrams moved 59 MB/s against its stream's 69.
+    static constexpr u64 kRate = 125000000U;
+    static constexpr u64 kTurns = 1000U;
+    static constexpr u64 kFrom = 300U; // the turn the rate is measured from
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        u64 rates[2] = {};
+        for (const bool datagrams : {false, true})
+        {
+            INFO("algorithm " << static_cast<unsigned>(algorithm) << (datagrams ? ", datagrams" : ", stream"));
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{}, 0U, datagram_limits());
+            for (Path& path : pair.net->path)
+            {
+                path.delay_ns = kMs;
+            }
+            pair.net->path[0].rate = kRate;
+            pair.net->path[0].buffer = 262144U; // about the link's 250 KB round trip: the Net's flights hold the queue
+            pair.confirm();
+            Bulk bulk{pair.client, pair.server, datagrams ? 0U : u64{1U} << 40U};
+            usize received = 0U;
+            usize from = 0U;
+            u64 at = pair.net->now;
+            for (u64 turn = 0U; turn < kTurns; ++turn)
+            {
+                from = (turn == kFrom) ? received : from;
+                if (datagrams)
+                {
+                    received += queue_datagrams(pair);
+                }
+                else
+                {
+                    static_cast<void>(bulk.step());
+                    received = static_cast<usize>(bulk.read);
+                }
+                at += kMs;
+                pair.net->run_at(at);
+                pair.net->flush();
+            }
+            rates[datagrams ? 1U : 0U] = u64{received - from} * 1000U / (kTurns - kFrom); // bytes a second
+            CHECK(pair.client.state() == QuicConnectionState::Established);
+        }
+        INFO("stream " << rates[0] << ", datagrams " << rates[1]);
+        CHECK(rates[1] * 20U >= rates[0] * 19U);
     }
 }
 

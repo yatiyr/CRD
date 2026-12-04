@@ -10167,6 +10167,73 @@ TEST_CASE("QUIC connection: a backlog pinned to a path that yields its data grow
     CHECK(client.state() == QuicConnectionState::Established);
 }
 
+TEST_CASE("QUIC connection: a stream pinned to a path that yields its data, its credit holding the flight under half "
+          "the window on 1 ms turns, keeps that path's window from growing past twice it",
+          "[net][net-path][quic-connection][multipath]")
+{
+    // RFC 9002 section 7.8, on the path that yields: path ID 1 is 0.5 ms slower each way, so under LowestRtt it leaves
+    // its data to the idle path ID 0 and sends only the stream pinned to it, whose fixed 128 KiB window holds the
+    // flight under the 1 Gbit/s link's 250 KB. Each credit burst waits behind the pacer's 1 ms turn burst with data
+    // waiting, but what waits and what is in flight stay under half the window: the pacer is not what leaves it
+    // unused, so the window stops at twice the flight, as the single path's credit rows do. Counted as pacing
+    // limited there, the window grew to 350 KB over a 106 KB flight.
+    QuicStreamLimits fixed = stream_limits();
+    fixed.receive_bytes = 128U * 1024U;
+    fixed.stream_window = 128U * 1024U;
+    fixed.send_bytes = 1024U * 1024U;
+    fixed.connection_window = 16U * 1024U * 1024U;
+    fixed.connection_max_window = 16U * 1024U * 1024U;
+    MultipathPair pair(2U, 2U, false, true, 4096U, false, 0U, true, fixed);
+    for (Path& path : pair.net->path)
+    {
+        path.delay_ns = kMs / 2U;
+    }
+    pair.net->socket_delay_ns[1] = kMs / 2U;
+    pair.net->path[0].rate = 125000000U;
+    pair.net->path[0].buffer = 524288U;
+    pair.open_second();
+    QuicConnection& client = pair.client;
+    QuicConnection& server = pair.server;
+    const QuicPathControl& pinned = *client.path_control(1U);
+    u64 id = 0U;
+    REQUIRE(client.streams().open(true, id) == QuicStreamError::None);
+    REQUIRE(client.streams().pin(id, 1U) == QuicStreamError::None);
+    DataWatch watch(client, 0U, pair.net->now);
+    pair.net->filter = &watch;
+    static constexpr u64 kTotal = 32U << 20U;
+    u64 written = 0U;
+    u64 read = 0U;
+    u64 peak = 0U;
+    u64 half = 0U; // the window halfway, long after the flight first ran dry
+    u64 at = pair.net->now;
+    const u64 start = at;
+    while (read < kTotal)
+    {
+        static_cast<void>(write_pattern(client.streams(), id, written, kTotal, id, false));
+        if (server.streams().recv_state(id) != QuicRecvState::None)
+        {
+            static_cast<void>(drain(server.streams(), id, read, id));
+        }
+        half = (half == 0U && read >= kTotal / 2U) ? pinned.congestion().window() : half;
+        at += kMs;
+        REQUIRE(at - start < 60000U * kMs);
+        pair.net->run_at(at);
+        pair.net->flush();
+        const u64 in_flight = client.recovery().bytes_in_flight(1U);
+        peak = (in_flight > peak) ? in_flight : peak;
+    }
+    const CongestionState state = pinned.congestion().state();
+    INFO("window " << state.window << ", halfway " << half << ", peak flight " << peak);
+    CHECK(watch.data(0U) == 0U); // path ID 0 carried none of it
+    CHECK(watch.data(1U) != 0U);
+    CHECK(half != 0U);
+    CHECK(state.window == half);
+    CHECK(state.window <= 3U * peak);
+    CHECK(state.reductions == 0U);
+    CHECK(client.state() == QuicConnectionState::Established);
+    pair.net->filter = nullptr;
+}
+
 TEST_CASE("QUIC connection: a datagram pinned to a dark path gives way once what other paths sent waits on it, so "
           "the live path's datagrams never meet a full queue",
           "[net][net-path][quic-connection][multipath]")
