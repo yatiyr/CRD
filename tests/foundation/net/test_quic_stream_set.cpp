@@ -2437,10 +2437,7 @@ TEST_CASE("QUIC stream set: reliable resets survive an exchange that loses, reor
             }
             for (QuicStreamRead read = s.peek(id); !read.data.empty(); read = s.peek(id))
             {
-                for (usize at = 0U; at < read.data.size(); ++at)
-                {
-                    REQUIRE(read.data[at] == pattern(id, got + at));
-                }
+                require_pattern(read.data, id, got);
                 got += read.data.size();
                 REQUIRE(s.consume(id, read.data.size()) == QuicStreamError::None);
             }

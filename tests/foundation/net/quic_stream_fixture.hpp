@@ -15,6 +15,23 @@ inline u8 pattern(u64 pattern_id, u64 offset)
     return static_cast<u8>((offset * 31U) + (pattern_id * 7U) + (offset >> 8U));
 }
 
+// Fails at the first byte of `data`, read at stream offset `offset`, that is not pattern `pattern_id`. Every byte is
+// compared, as one assertion a read: an assertion a byte made the 32 MiB congestion transfers 1.1 billion of them.
+inline void require_pattern(containers::ConstSpan<u8> data, u64 pattern_id, u64 offset)
+{
+    usize at = 0U;
+    while (at < data.size() && data[at] == pattern(pattern_id, offset + at))
+    {
+        ++at;
+    }
+    if (at != data.size())
+    {
+        FAIL("byte " << offset + at << " of pattern " << pattern_id << " is " << u32{data[at]} << ", not "
+                     << u32{pattern(pattern_id, offset + at)});
+    }
+    SUCCEED();
+}
+
 // Reads everything readable on `id`, checking the pattern from `offset` and adding the bytes 0-RTT carried to
 // `early` when given; true once the FIN was read (or before).
 inline bool drain(QuicStreamSet& set, u64 id, u64& offset, u64 pattern_id, u64* early = nullptr)
@@ -25,10 +42,7 @@ inline bool drain(QuicStreamSet& set, u64 id, u64& offset, u64 pattern_id, u64* 
     }
     for (QuicStreamRead read = set.peek(id);; read = set.peek(id))
     {
-        for (usize at = 0U; at < read.data.size(); ++at)
-        {
-            REQUIRE(read.data[at] == pattern(pattern_id, offset + at));
-        }
+        require_pattern(read.data, pattern_id, offset);
         offset += read.data.size();
         if (early != nullptr)
         {

@@ -3484,10 +3484,7 @@ TEST_CASE("QUIC connection: a reliable reset delivers its bytes and then the res
                 QuicStreamRead part = server.streams().peek(stream);
                 for (; !part.data.empty(); part = server.streams().peek(stream))
                 {
-                    for (usize at = 0U; at < part.data.size(); ++at)
-                    {
-                        REQUIRE(part.data[at] == pattern(stream, read + at));
-                    }
+                    require_pattern(part.data, stream, read);
                     read += part.data.size();
                     REQUIRE(server.streams().consume(stream, part.data.size()) == QuicStreamError::None);
                 }
@@ -4747,10 +4744,7 @@ bool read_stream(QuicConnection& server, u64 stream, u64& read, u64& early)
     }
     for (QuicStreamRead peeked = set.peek(stream); !peeked.data.empty() || peeked.fin; peeked = set.peek(stream))
     {
-        for (usize at = 0U; at < peeked.data.size(); ++at)
-        {
-            REQUIRE(peeked.data[at] == pattern(kEarlyPattern, read + at));
-        }
+        require_pattern(peeked.data, kEarlyPattern, read);
         early += peeked.early_bytes;
         read += peeked.data.size();
         REQUIRE(set.consume(stream, peeked.data.size()) == QuicStreamError::None);
