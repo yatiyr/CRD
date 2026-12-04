@@ -1152,8 +1152,8 @@ TEST_CASE("QUIC congestion: a flight the peer's credit or the application holds 
     // with windows that never bind: the credit or the data runs out each round, the pacer holding each burst the
     // credit lets through. Before (2026-12-04), those holds grew the window on (the credit rows to 33 MB; a fixed
     // 4 MiB window on the 1 Gbit/s netem board closed at 58 MB). On 1 ms turns a credit burst also waits behind the
-    // pacer's turn burst for whole rounds, data waiting, which is pacing limited and grows the window (3.0 MB over a
-    // 124 KB flight): the slow-start window held to the flight its burst leaves is a NET-PATH item of its own.
+    // pacer's turn burst for whole rounds; what waits and what is in flight stay under half the window, so the
+    // pacer is not what leaves it unused (before, those rows grew to 3.0 MB over a 124 KB flight).
     static constexpr u32 kWindow = 128U << 10U;
     static constexpr u32 kWide = 16U << 20U;
     static constexpr u64 kTotal = 32U << 20U;
@@ -1167,6 +1167,8 @@ TEST_CASE("QUIC congestion: a flight the peer's credit or the application holds 
     };
     const Shape shapes[] = {{"stream window", {kWindow, kWindow, kWide, 0U, kWide}, false, 0U},
                             {"connection window", {kWide, kWide, kWide, 0U, kWindow}, false, 0U},
+                            {"stream window", {kWindow, kWindow, kWide, 0U, kWide}, false, kMs},
+                            {"connection window", {kWide, kWide, kWide, 0U, kWindow}, false, kMs},
                             {"application", {kWide, kWide, kWide, 0U, kWide}, true, kMs}};
     for (const CongestionAlgorithm algorithm :
          {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})

@@ -941,6 +941,33 @@ bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
     return route.any && m_credit.blocked_owed(m_sent, data_waiting_on_connection());
 }
 
+u64 QuicStreamSet::ready_bytes(const QuicStreamRoute& route, u64 enough) const noexcept
+{
+    const u64 credit = m_credit.available(m_sent);
+    u64 lost = 0U;
+    u64 fresh = 0U;
+    for (u32 urgency = 0U; urgency < kQuicStreamUrgencies; ++urgency)
+    {
+        u32 at = m_heads[urgency];
+        for (u32 walked = 0U; walked < m_listed[urgency]; ++walked, at = m_slots[at].send_next)
+        {
+            const Slot& slot = m_slots[at];
+            if (!routes(slot, route) || !delivering(slot.send, slot.reset_at))
+            {
+                continue;
+            }
+            lost += slot.out.lost_bytes();
+            const u64 end = min_u64(slot.out.written_end(), slot.credit.limit());
+            fresh += (end > slot.out.sent_end()) ? end - slot.out.sent_end() : 0U;
+            if (lost + min_u64(fresh, credit) >= enough)
+            {
+                return enough;
+            }
+        }
+    }
+    return lost + min_u64(fresh, credit);
+}
+
 bool QuicStreamSet::control_frame(Slot& slot, usize room, u64 now_ns, u64 rtt_ns, QuicFrame& frame,
                                   QuicStreamRecord& record) noexcept
 {

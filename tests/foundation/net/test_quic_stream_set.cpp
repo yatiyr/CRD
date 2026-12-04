@@ -652,6 +652,72 @@ TEST_CASE("QUIC stream set: a peer blocked at an older limit is owed no update b
     CHECK(h.receive_window(id) == 8192U);
 }
 
+TEST_CASE("QUIC stream set: the ready bytes are lost data whatever the credit and data never sent within both "
+          "credits, on the route, up to enough",
+          "[net][net-path][quic-stream-set]")
+{
+    QuicStreamLimits server = limits(2U, 1U, 1024U);
+    server.connection_window = 1536U;
+    server.connection_max_window = 1536U;
+    Pair pair(limits(2U, 1U, 1024U), server);
+    QuicStreamSet& c = pair.end[0];
+    const QuicStreamRoute any;
+    u64 a = 0U;
+    u64 b = 0U;
+    REQUIRE(c.open(true, a) == QuicStreamError::None);
+    REQUIRE(c.open(true, b) == QuicStreamError::None);
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // nothing written
+    u64 written_a = 0U;
+    u64 written_b = 0U;
+    static_cast<void>(write_pattern(c, a, written_a, 600U, a));
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 600U);
+    static_cast<void>(write_pattern(c, b, written_b, 3000U, b));
+    // a's 600 and b's 1024 of stream credit, the connection's 1536 over both; counting stops at enough.
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 1536U);
+    CHECK(c.ready_bytes(any, 100U) == 100U);
+    CHECK(c.ready_bytes(any, 0U) == 0U);
+    const auto stream_bytes = [](const Packet& packet)
+    {
+        u64 bytes = 0U;
+        for (usize index = 0U; index < packet.count; ++index)
+        {
+            bytes += (packet.records[index].kind == QuicFrameKind::Stream) ? packet.records[index].length : 0U;
+        }
+        return bytes;
+    };
+    const Packet first = pair.take(0U, 700U);
+    const u64 sent = stream_bytes(first);
+    REQUIRE(sent != 0U);
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 1536U - sent);
+    pair.lost(first); // lost data goes again, and the credit it used stays used
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 1536U);
+    Packet last;
+    for (Packet more = pair.take(0U, 700U); more.count != 0U; more = pair.take(0U, 700U))
+    {
+        if (stream_bytes(more) != 0U)
+        {
+            last = more;
+        }
+    }
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // the rest of b waits on credit
+    const u64 last_bytes = stream_bytes(last);
+    REQUIRE(last_bytes != 0U);
+    pair.lost(last);
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == last_bytes); // past both credits
+    // A stream pinned to another slot counts there alone; a slot carrying only pinned data counts none of the rest.
+    c.open_path(1U, 7U);
+    REQUIRE(c.pin(a, 7U) == QuicStreamError::None);
+    REQUIRE(c.pin(b, 7U) == QuicStreamError::None);
+    QuicStreamRoute zero;
+    zero.any = false;
+    QuicStreamRoute one;
+    one.slot = 1U;
+    one.any = false;
+    CHECK(c.ready_bytes(zero, kQuicMaxVarint) == 0U);
+    CHECK(c.ready_bytes(one, kQuicMaxVarint) == last_bytes);
+    CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // pinned data goes only on its slot
+}
+
 TEST_CASE("QUIC stream set: lost credit frames go again as section 13.3 says", "[net][4.2a][quic-stream-set]")
 {
     Pair pair(limits(2U, 1U, 1024U), limits(2U, 1U, 1024U));

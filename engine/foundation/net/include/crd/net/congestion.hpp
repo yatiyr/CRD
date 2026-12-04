@@ -304,8 +304,9 @@ public:
     // Sending had more to send and `hold` held it back. The window controllers grow only in rounds the window or the
     // pacer held, and in none the storage held, nor the round after (RFC 9002 section 7.8).
     virtual void on_limited(CongestionHold hold, u64 now_ns) noexcept = 0;
-    // Nothing waited while the window and the pacer would have let it go, with `in_flight` bytes in flight: the
-    // application's data or the peer's credit limits the flight (RFC 9002 section 7.8). A window controller whose
+    // Nothing waited while the window and the pacer would have let it go, with `in_flight` bytes in flight, or the
+    // pacer held data whose whole, with the flight, is `in_flight` bytes: the application's data or the peer's credit
+    // limits the flight (RFC 9002 section 7.8). A window controller whose
     // flight is then under half its window grows no more until a flight reaches half of it or a round passes without
     // the call; the others read the delivery rate sampler's mark instead.
     virtual void on_app_limited(u64 /*in_flight*/) noexcept {}

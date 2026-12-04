@@ -171,6 +171,10 @@ public:
         m_dry_flight = in_flight;
         m_dry_held = m_held;
     }
+    // The pacer holds data back, yet what is in flight and all that waits, `reach` bytes, is under half the window:
+    // without the pacer the flight would still not use the window (RFC 9002 section 7.8), so the controller learns
+    // the data ran out. Rate samples stay pacing limited and the burst keeps its bound.
+    void on_paced_dry(u64 reach) noexcept { m_controller->on_app_limited(reach); }
     // A packet of `bytes` in flight leaving with `in_flight` bytes in flight after it: its delivery stamp.
     [[nodiscard]] DeliveryStamp stamp(u64 bytes, u64 in_flight, u64 now_ns) noexcept;
     // Bytes of the train a packet in flight leaving at `now_ns` joins (Pacer::train).

@@ -225,6 +225,10 @@ public:
     // Whether next_frame() on `route` would give a frame now: a credit or control frame owed, or data within both
     // credits.
     [[nodiscard]] bool has_frame(const QuicStreamRoute& route = QuicStreamRoute{}) const noexcept;
+    // The stream data next_frame() on `route` would send before the application writes more or the peer grants more:
+    // lost data, which goes again whatever the credit, and data never sent within both credits; counted up to
+    // `enough`, past which it answers `enough`.
+    [[nodiscard]] u64 ready_bytes(const QuicStreamRoute& route, u64 enough) const noexcept;
     // The next frame on `route`, at most `room` bytes, and its record; false when none fits, and with no room `frame`
     // and `record` are left as they were. `rtt_ns` (the smoothed RTT) tunes the windows. The frame is taken as sent:
     // the caller writes it (it fits) and keeps the record.

@@ -2545,6 +2545,7 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
             if (room)
             {
                 path.arm_pace(release);
+                pacer_held(path, in_flight, datagram, false);
             }
         }
         return false;
@@ -2574,6 +2575,10 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
         if (room)
         {
             path.arm_pace(release);
+            if (!probe_wants)
+            {
+                pacer_held(path, in_flight, datagram, true);
+            }
         }
     }
     else if (room && storage_holds(slot, now_ns))
@@ -2581,6 +2586,29 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
         path.on_limited(CongestionHold::Storage, now_ns); // it would hold the data the pacer released
     }
     return false;
+}
+
+void QuicConnection::pacer_held(QuicPathControl& path, u64 in_flight, usize datagram, bool any) const noexcept
+{
+    // RFC 9002 section 7.8: a pacing-limited sender grows its window only when it "would have fully utilized the
+    // congestion window without pacing delay"; RFC 7661 section 4.3 counts half the window used as using it. A
+    // 128 KiB credit window held for whole rounds behind a 1 ms host's turn burst grew to 3.0 MB over a 124 KB flight.
+    const u64 half = (path.congestion().window() + 1U) / 2U; // a reach under it leaves the window under half used
+    if (in_flight >= half)
+    {
+        return;
+    }
+    const u64 enough = half - in_flight;
+    const u64 datagrams = u64{m_datagrams.queued()} * datagram;
+    if (datagrams >= enough)
+    {
+        return;
+    }
+    const u64 reach = in_flight + datagrams + m_streams.ready_bytes(stream_route(any), enough - datagrams);
+    if (reach < half)
+    {
+        path.on_paced_dry(reach);
+    }
 }
 
 bool QuicConnection::storage_holds(usize slot, u64 now_ns) const noexcept

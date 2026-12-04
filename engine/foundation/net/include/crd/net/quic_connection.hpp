@@ -1110,6 +1110,10 @@ private:
     // Whether this slot's Application data waits on its sent-packet storage or the frame ledger, not on the window or
     // the pacer (CongestionHold::Storage): the window is then not what limits the flight (RFC 9002 section 7.8).
     [[nodiscard]] bool storage_holds(usize slot, u64 now_ns) const noexcept;
+    // The pacer holds this slot's data (`any`; its own work alone while it yields) with room in the window. When the
+    // flight and all that waits, stream data and datagrams (each at most `datagram` bytes), stay under half the window,
+    // the data or the peer's credit leaves the window unused, not the pacer (QuicPathControl::on_paced_dry).
+    void pacer_held(QuicPathControl& path, u64 in_flight, usize datagram, bool any) const noexcept;
     // Whether the Application space may carry this slot's own work while it yields its data (m_own_open): copies of
     // redundant datagrams another path sent and the datagrams and stream data pinned here, inside its own window and
     // pacer, as data.
