@@ -3303,7 +3303,8 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
     // 76 KB, GCC 0.48 to 0.91 MB) and ends sooner (SCReAM 51 to 67 ms, GCC 0.65 to 2.3 s): blind, SCReAM answers the
     // handover's losses as an overflow, and GCC the spike as a queue for seconds. SCReAM's drift rule (section 4.5.1: a
     // queue that stays above a quarter of its 60 ms target, as the 40 ms buffer's does here, resets the base delay and
-    // halves the rate for 0.2 s) fires twice in every run, with or without the schedule.
+    // halves the rate for 0.2 s) fires once at each end in every run, with or without the schedule; the client's base
+    // then holds the standing queue, and the overflows that follow it 0.4 to 0.5 s later are the blind run's only ones.
     constexpr u64 total = 16U << 20U;
     LeoLink spike;
     spike.outage_ns = 40U * kMs;

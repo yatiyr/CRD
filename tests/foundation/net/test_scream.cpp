@@ -599,7 +599,8 @@ TEST_CASE("SCReAM: beside CUBIC in a deep drop-tail queue the delay target's adj
     INFO("SCReAM's share in permille: " << adjusted << " adjusting its target, " << fixed << " with it fixed");
     // 10.0% adjusting, 4.4% fixed, every loss CUBIC's overflow causes answered once a recovery: 31 lost, 9
     // reductions for them. The 16.4% this case held before 2026-12-04 hid 54 of 59 losses behind the reductions for
-    // the queue delay (3 for losses in 90 s), as the LEO case's 509 overflows did.
+    // the queue delay (3 for losses in 90 s), as the LEO case's 509 overflows did. The draft's own gate, one reduction
+    // a smoothed RTT for any loss, keeps 6.1% (3.8% fixed).
     CHECK(adjusted >= 90U);
     CHECK(adjusted > 2U * fixed);
 }
