@@ -391,7 +391,9 @@ u64 QuicDatagrams::next_for(const QuicDatagramPaths& paths, u64 now_ns) const no
 
 bool QuicDatagrams::has_frame(u64 now_ns, const QuicDatagramPaths& paths) const noexcept
 {
-    return next_for(paths, now_ns) != end();
+    // A bulk sender asks each packet with none queued: next_for() would only clamp the slot's cursor, which its next
+    // call does first anyway.
+    return m_send.count() != 0U && next_for(paths, now_ns) != end();
 }
 
 void QuicDatagrams::expire(u64 now_ns) noexcept

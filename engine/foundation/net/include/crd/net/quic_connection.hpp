@@ -1161,6 +1161,9 @@ private:
     [[nodiscard]] bool yields_data(usize slot, usize out_bytes, u64 now_ns, u32 held_sockets) const noexcept;
     // Whether a local PATH_STATUS frame waits.
     [[nodiscard]] bool status_owed() const noexcept;
+    // Whether write_frames() owes a connection frame of its own on send_slot() in a 1-RTT packet: HANDSHAKE_DONE,
+    // NEW_TOKEN, MAX_PATH_ID, PATH_STATUS, PATHS_BLOCKED, PATH_ABANDON, PATH_CIDS_BLOCKED, a retirement or an ID.
+    [[nodiscard]] bool control_owed() const noexcept;
     // The slot being written and the slots carrying data, for the datagrams: `copies_only` while it yields its data.
     [[nodiscard]] QuicDatagramPaths datagram_paths(bool copies_only) const noexcept;
     // Whether a datagram can go now for `paths`: one waits, and it has a ledger record free when its acknowledgement

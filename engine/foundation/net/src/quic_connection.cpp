@@ -2490,6 +2490,15 @@ bool QuicConnection::has_data(QuicSpace space, u64 now_ns) const noexcept
     {
         return false;
     }
+    // Every term only reads state, so only cost decides their order: the stream frames a bulk sender's packets find
+    // come before the connection's own frames.
+    return m_ping_owed || m_probe_fill || ((m_answer_owed >> send_slot()) & 1U) != 0U ||
+           (ledger && (m_streams.has_frame(stream_route(true)) || control_owed())) ||
+           datagram_ready(now_ns, datagram_paths(false));
+}
+
+bool QuicConnection::control_owed() const noexcept
+{
     const auto abandon_owed = [&]
     {
         bool owed = false;
@@ -2499,13 +2508,9 @@ bool QuicConnection::has_data(QuicSpace space, u64 now_ns) const noexcept
         }
         return owed;
     };
-    // Every term only reads state, so only cost decides their order: flags first, then the stream frames a bulk
-    // sender's packets find, then the scans.
-    return m_ping_owed || m_probe_fill || ((m_answer_owed >> send_slot()) & 1U) != 0U ||
-           (ledger && (m_handshake_done_owed || m_new_token_owed || m_max_path_id_owed || m_paths_blocked_owed ||
-                       m_cids_blocked != 0U || m_streams.has_frame(stream_route(true)) || m_cids.retirement_owed() ||
-                       m_cids.local_owed() || abandon_owed() || status_owed())) ||
-           datagram_ready(now_ns, datagram_paths(false));
+    // Flags first, then the scans.
+    return m_handshake_done_owed || m_new_token_owed || m_max_path_id_owed || m_paths_blocked_owed ||
+           m_cids_blocked != 0U || m_cids.local_owed() || m_cids.retirement_owed() || abandon_owed() || status_owed();
 }
 
 bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 held_sockets) noexcept
@@ -3117,7 +3122,8 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         put_owed_ping();
         return used;
     }
-    if (space == QuicSpace::Application && !early)
+    // The connection's own frames, each written while owed: a bulk sender's packets find none.
+    if (space == QuicSpace::Application && !early && control_owed())
     {
         if (m_handshake_done_owed && m_frame_count < m_sent_limits.frames)
         {
@@ -3249,7 +3255,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         used += write_owed_ids(frames.subspan(used), packet, written);
     }
     QuicSendBuffer& out = m_levels[index].out;
-    while (m_frame_count < m_sent_limits.frames)
+    while (out.pending() && m_frame_count < m_sent_limits.frames)
     {
         // CRYPTO's type, offset and length take at most 1 + 8 + 4 bytes of a datagram-sized packet.
         const usize left = frames.size() - used;
