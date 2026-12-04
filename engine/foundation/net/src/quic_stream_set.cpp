@@ -1051,11 +1051,7 @@ bool QuicStreamSet::data_frame(Slot& slot, usize room, QuicFrame& frame, QuicStr
     {
         return false;
     }
-    const QuicSendChunk chunk = slot.out.next(room - header, limit);
-    if (chunk.empty())
-    {
-        return false;
-    }
+    const QuicSendChunk chunk = probe.first(room - header); // next() at the room the header leaves
     frame.kind = QuicFrameKind::Stream;
     frame.offset = chunk.offset;
     frame.data = slot.out.bytes_of(chunk);

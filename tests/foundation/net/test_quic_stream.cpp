@@ -471,6 +471,69 @@ TEST_CASE("quic send buffer: resent losses are not searched again, and a loss be
     CHECK(chunk.length == 100U);
 }
 
+TEST_CASE("quic send buffer: the next chunk at a smaller bound is the first bytes of the one at a larger bound",
+          "[net][quic][stream]")
+{
+    // The stream set sizes a STREAM frame's header from the chunk at the whole room and sends that chunk's first
+    // bytes (QuicSendChunk::first) instead of asking again: over seeded walks of writes, sends under a flow-control
+    // limit, losses, acknowledgements, wraps and the FIN, every bound from 1 to a larger one agrees.
+    const Pattern data;
+    u64 compared = 0U;
+    u64 differed = 0U;
+    for (u64 seed = 1U; seed <= 64U; ++seed)
+    {
+        Lcg random{seed};
+        Sender<256U> sender;
+        u64 written = 0U;
+        for (usize step = 0U; step < 400U; ++step)
+        {
+            const u64 op = random.next() % 8U;
+            if (op <= 1U && written < 7000U && !sender.buffer.finished())
+            {
+                const usize count = static_cast<usize>(random.next() % 200U) + 1U;
+                written += sender.buffer.write(data.at(static_cast<usize>(written), count));
+            }
+            else if (op == 2U && random.percent(10U))
+            {
+                sender.buffer.finish();
+            }
+            else if (op <= 4U)
+            {
+                static_cast<void>(sender.send(static_cast<usize>(random.next() % 120U) + 1U));
+            }
+            else if (sender.buffer.sent_end() > sender.buffer.acked_end())
+            {
+                const u64 low = sender.buffer.acked_end();
+                const u64 offset = low + random.next() % (sender.buffer.sent_end() - low);
+                const usize length = static_cast<usize>(random.next() % (sender.buffer.sent_end() - offset)) + 1U;
+                const bool fin = sender.buffer.finished() && offset + length == written && random.percent(50U);
+                if (op <= 6U)
+                {
+                    sender.buffer.on_lost(offset, length, fin);
+                }
+                else
+                {
+                    sender.buffer.on_acked(offset, length, fin);
+                }
+            }
+            const usize most = static_cast<usize>(random.next() % 300U) + 1U;
+            const u64 limit = random.percent(30U) ? kQuicMaxVarint : sender.buffer.sent_end() + random.next() % 200U;
+            const QuicSendChunk whole = sender.buffer.next(most, limit);
+            for (usize less = 1U; less <= most; ++less)
+            {
+                const QuicSendChunk cut = sender.buffer.next(less, limit);
+                const QuicSendChunk first = whole.first(less);
+                ++compared;
+                differed +=
+                    (cut.offset == first.offset && cut.length == first.length && cut.fin == first.fin) ? 0U : 1U;
+            }
+        }
+    }
+    INFO(compared << " bounds compared");
+    CHECK(differed == 0U);
+    CHECK(compared > 1000000U);
+}
+
 TEST_CASE("quic send buffer: acknowledgements in order set no bit, and early ones' bits are gone once joined",
           "[net][quic][stream]")
 {

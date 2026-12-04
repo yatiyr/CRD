@@ -15,9 +15,9 @@
 // exactly when nothing is held and keeps every offset (the storage is scribbled over), and the contiguous end,
 // the received end, the final size and the readable bytes are the model's. The send buffer's next chunk is the
 // model's (the lowest lost run, else the data never sent within the limit, never wrapping, the FIN with the last
-// byte or alone), its bytes are what was written, and the acknowledged end, the lost bytes, the room and the FIN's
-// state are the model's. The window's limit never falls, never passes the bytes read plus its maximum, admits every
-// end at or below it and refuses every end above it.
+// byte or alone), at any smaller bound its first bytes, its bytes are what was written, and the acknowledged end, the
+// lost bytes, the room and the FIN's state are the model's. The window's limit never falls, never passes the bytes read
+// plus its maximum, admits every end at or below it and refuses every end above it.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/quic_header.hpp>
 #include <crd/net/quic_stream.hpp>
@@ -325,6 +325,17 @@ void send(World& w, Input& in)
     CRD_FUZZ_REQUIRE(chunk.offset == expected.offset || chunk.empty());
     CRD_FUZZ_REQUIRE(chunk.length == expected.length);
     CRD_FUZZ_REQUIRE(chunk.fin == expected.fin);
+    // A smaller bound gives the first bytes of the answer (QuicSendChunk::first), each side of its length.
+    for (const usize less : {usize{1}, max / 2U, chunk.length - 1U, chunk.length, chunk.length + 1U, max - 1U})
+    {
+        if (less == 0U || less >= max)
+        {
+            continue;
+        }
+        const QuicSendChunk cut = w.send.next(less, limit);
+        const QuicSendChunk first = chunk.first(less);
+        CRD_FUZZ_REQUIRE(cut.offset == first.offset && cut.length == first.length && cut.fin == first.fin);
+    }
     const ConstSpan<u8> view = w.send.bytes_of(chunk);
     CRD_FUZZ_REQUIRE(view.size() == chunk.length);
     for (usize i = 0U; i < view.size(); ++i)

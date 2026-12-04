@@ -192,6 +192,7 @@ bool QuicCids::abandon(u64 path_id) noexcept
     {
         entry = QuicCidSpace::Retired{}; // nothing is owed: the PATH_ABANDON frame retires every one
     }
+    target->m_owed = 0U;
     for (usize index = 0U; index < target->m_local_count; ++index)
     {
         target->m_local[index].owed = false;
@@ -317,6 +318,7 @@ bool QuicCids::owe(QuicCidSpace& space, u64 sequence, u64 limit) noexcept
     free = (entry != nullptr) ? entry : free; // a settled retirement of the same ID is owed again in its own entry
     free->sequence = sequence;
     free->state = QuicCidSpace::Retirement::Owed;
+    ++space.m_owed;
     return true;
 }
 
@@ -527,7 +529,7 @@ bool QuicCids::next_retirement(u64& path_id, u64& sequence) const noexcept
 {
     for (const QuicCidSpace* held : m_spaces)
     {
-        if (held == nullptr)
+        if (held == nullptr || held->m_owed == 0U)
         {
             continue;
         }
@@ -551,6 +553,7 @@ void QuicCids::retirement_sent(u64 path_id, u64 sequence) noexcept
     if (entry != nullptr && entry->state == QuicCidSpace::Retirement::Owed)
     {
         entry->state = QuicCidSpace::Retirement::InFlight;
+        --target->m_owed;
     }
 }
 
@@ -561,6 +564,7 @@ void QuicCids::retirement_settled(u64 path_id, u64 sequence, bool acked) noexcep
     if (entry != nullptr && entry->state == QuicCidSpace::Retirement::InFlight)
     {
         entry->state = acked ? QuicCidSpace::Retirement::Done : QuicCidSpace::Retirement::Owed;
+        target->m_owed += acked ? 0U : 1U;
     }
 }
 

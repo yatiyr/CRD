@@ -544,6 +544,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         u64 again = 0U;      // bytes a second over a second 16 MiB write after an idle (`Shape::again`)
         u64 again_lost = 0U; // and the datagrams the path dropped in it
         u64 idle_ns = 0U;    // the idle before it
+        u64 first = 0U;      // datagrams the path dropped before the first reduction: the first slow start's
     };
     // `served`: the handshake runs at the turns too, not on exact timers first; `jitter`: each turn comes up to that
     // percent early or late (a fixed sequence).
@@ -582,8 +583,10 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         {
             sequence = sequence * 6364136223846793005U + 1442695040888963407U; // Knuth's MMIX generator
             at += turn_ns - spread + (sequence >> 33U) % (2U * spread + 1U);
+            const bool first = pair.client.congestion().state().reductions == 0U;
             pair.net->run_at(at);
             pair.net->flush();
+            out.first = first ? pair.net->dropped[0] : out.first;
             const QuicRtt& rtt = pair.client.recovery().rtt();
             const u64 path_burst = pair.client.path_control().burst(rtt);
             const u64 controller = pair.client.congestion().burst(rtt);
@@ -628,9 +631,11 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         {
             CHECK(state.host_turn_ns == turn_ns);
         }
-        if (turn_ns == kMs && (shape.jitter == 0U || shape.policy.version >= 11U))
+        if (turn_ns == kMs && (shape.jitter == 0U || shape.policy.version >= 11U) &&
+            shape.rate * 2U >= u64{kMaxUdpPayloadV4} * 3U * 1000U)
         {
-            // More than a train a turn (a jittered turn under a millisecond held a version 10 host to one).
+            // More than a train a turn (a jittered turn under a millisecond held a version 10 host to one), where the
+            // link drains that much a turn.
             const u64 turns = (at - half_at) / turn_ns;
             CHECK((bulk.read - half_read) * 2U >= turns * u64{kMaxUdpPayloadV4} * 3U);
         }
@@ -689,6 +694,25 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             CHECK(jittered.reductions <= exact.reductions);
             CHECK(ten.rate * 3U < jittered.rate * 2U);
         }
+    }
+    // The same jittered 1 ms host at 100 Mbit/s: its shortest turn is under a send quantum, so Prague paces its own
+    // 250 us bursts and HyStart ends its first slow start before the 512 KiB queue overflows (no drop), where NewReno's
+    // proven trains a turn drop 93 before its first reduction. Prague bursting that turn as an exact millisecond's
+    // (version 12's arm, measured 2026-12-04 and not landed) dropped 203 there: a turn burst may cost Prague's first
+    // slow start no more than NewReno's. On the exact millisecond HyStart's 4 ms rise is met by NewReno (a round's
+    // minimum of 10 ms against 6) and missed by Prague (rounds 1 to 2 ms apart until one of 21 ms overflows the
+    // queue): 177 drops against 90, the carried slow-start item.
+    {
+        CongestionPolicy reno;
+        reno.algorithm = CongestionAlgorithm::NewReno;
+        CongestionPolicy prague;
+        prague.algorithm = CongestionAlgorithm::Prague;
+        const Transfer reno_jittered = transfer({kMs, 12500000U, 1U << 20U, kMs, false, 5U, false, reno});
+        const Transfer prague_jittered = transfer({kMs, 12500000U, 1U << 20U, kMs, false, 5U, false, prague});
+        INFO("100 Mbit/s, 1 ms 5% jittered: NewReno " << reno_jittered.first << " drops before its first reduction, "
+                                                      << "Prague " << prague_jittered.first);
+        CHECK(reno_jittered.first != 0U);
+        CHECK(prague_jittered.first <= reno_jittered.first);
     }
     const Transfer coarse = transfer({kMs, kGigabit, 1U << 20U});
     const Transfer fine = transfer({50000U, kGigabit, 1U << 20U});

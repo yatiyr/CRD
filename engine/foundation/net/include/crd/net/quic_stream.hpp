@@ -119,6 +119,12 @@ struct QuicSendChunk
     bool  fin    = false;
 
     [[nodiscard]] bool empty() const noexcept { return length == 0U && !fin; }
+    // This chunk cut to at most `bytes`, 1 or more: QuicSendBuffer::next() at that bound, whose answer at a smaller
+    // bound is the first bytes of its answer at a larger one. A cut chunk ends below the final size: no FIN.
+    [[nodiscard]] QuicSendChunk first(usize bytes) const noexcept
+    {
+        return (length <= bytes) ? *this : QuicSendChunk{offset, bytes, false};
+    }
 };
 
 // One stream's data to send, or one encryption level's CRYPTO data, held until the peer acknowledged it.
@@ -146,7 +152,8 @@ public:
 
     // The next data to send, at most `max_bytes` of it: the lowest lost data first, then data never sent, which stays
     // below `fresh_limit` (the stream's flow-control limit; kQuicMaxVarint for CRYPTO data). A chunk never wraps the
-    // storage, and the FIN rides on a chunk ending at the final size, or alone when only it is owed.
+    // storage, and the FIN rides on a chunk ending at the final size, or alone when only it is owed. A smaller
+    // `max_bytes`, 1 or more, gives this answer's first bytes (QuicSendChunk::first).
     [[nodiscard]] QuicSendChunk next(usize max_bytes, u64 fresh_limit) const noexcept;
     // The bytes of a chunk next() gave.
     [[nodiscard]] cont::ConstSpan<u8> bytes_of(const QuicSendChunk& chunk) const noexcept;

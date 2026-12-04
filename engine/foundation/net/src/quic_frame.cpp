@@ -1071,21 +1071,28 @@ usize quic_frame_bytes(const QuicFrame& frame) noexcept
 
 usize write_quic_frame(const QuicFrame& frame, cont::Span<u8> out) noexcept
 {
-    const usize bytes = quic_frame_bytes(frame);
-    if (bytes == 0U || bytes > out.size())
-    {
-        return 0U;
-    }
     if (frame.kind == QuicFrameKind::Padding)
     {
+        const usize bytes = frame.data.size();
+        if (bytes == 0U || bytes > out.size())
+        {
+            return 0U;
+        }
         for (usize index = 0U; index < bytes; ++index)
         {
             out[index] = 0U;
         }
         return bytes;
     }
+    // quic_frame_bytes() with the type found once for its size and its encoding.
+    const u64 type = wire_type(frame);
+    usize bytes = quic_varint_bytes(type);
+    if (!add_body(frame, bytes) || bytes > out.size())
+    {
+        return 0U;
+    }
     cont::WireWriter writer(out.first(bytes));
-    put_quic_varint(writer, wire_type(frame));
+    put_quic_varint(writer, type);
     write_body(frame, writer);
     return bytes;
 }

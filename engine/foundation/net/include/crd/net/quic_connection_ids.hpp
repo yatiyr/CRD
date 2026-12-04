@@ -146,6 +146,7 @@ private:
     u64 m_peer_next = 0U;            // one past the largest sequence of the peer's held so far
     u64 m_retire_prior_to = 0U;      // the peer's
     Retired m_retired[2U * kQuicMaxPeerConnectionIds];
+    usize m_owed = 0U; // entries of m_retired Retirement::Owed: a bulk sender asks every packet, and none is owed
     QuicLocalCid m_local[2U * kQuicMaxLocalConnectionIds]; // the active ones and those a rotation retires
     usize m_local_count = 0U;
     u64 m_local_next = 0U;
