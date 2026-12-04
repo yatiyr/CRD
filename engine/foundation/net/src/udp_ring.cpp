@@ -132,6 +132,19 @@ void release(u32* at, u32 value) noexcept
     return entry;
 }
 
+// Both rings run their completions' task work (what posts a completion) only on a kernel transition, never by
+// interrupting the thread (COOP_TASKRUN), and flag it waiting (TASKRUN_FLAG): this runs it where it is flagged, so
+// the completions it posts can be read. True when it entered the host.
+bool run_task_work(RingQueues& ring) noexcept
+{
+    if ((acquire(ring.sq_flags) & IORING_SQ_TASKRUN) == 0U)
+    {
+        return false;
+    }
+    static_cast<void>(enter(ring.fd, 0U, 0U, IORING_ENTER_GETEVENTS));
+    return true;
+}
+
 // Submits the `count` entries next_entry() placed; false, taking them back, when the host took none of them now.
 [[nodiscard]] bool submit(RingQueues& ring, u32 count) noexcept
 {
@@ -363,8 +376,11 @@ UdpRing* ring_open(int socket, u32 buffers, u32 datagram_bytes, u32 control_byte
 
     // Room for every buffer's completion and the cancellations', so the host never holds completions back.
     io_uring_params params{};
-    // Every entry of a submit is taken, one the host refuses answered by its own completion (SUBMIT_ALL).
-    params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_SUBMIT_ALL;
+    // Every entry of a submit is taken, one the host refuses answered by its own completion (SUBMIT_ALL). A datagram's
+    // completion is posted on the receiving thread's next kernel transition (run_task_work): an interrupt for each
+    // train that arrives while the thread runs cost a loopback server 3% of its CPU (2026-12-05).
+    params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN |
+                   IORING_SETUP_TASKRUN_FLAG;
     params.cq_entries = 2U * buffers;
     ring->fd = setup(kSubmissionEntries, params);
     if (ring->fd < 0 || !map_rings(*ring, params))
@@ -469,12 +485,18 @@ bool ring_follow(UdpRing& ring) noexcept
 bool ring_next(UdpRing& ring, RingCompletion& completion, bool ends_only) noexcept
 {
     completion = RingCompletion{};
+    bool ran = false;
     for (;;)
     {
         const u32 head = *ring.cq_head;
         if (head == acquire(ring.cq_tail))
         {
-            return false;
+            if (ran || !run_task_work(ring))
+            {
+                return false;
+            }
+            ran = true; // what the flagged task work posted, read once per call
+            continue;
         }
         const io_uring_cqe entry = ring.cqes[head & ring.cq_mask];
         if (ends_only && (entry.flags & IORING_CQE_F_BUFFER) != 0U)
@@ -703,13 +725,10 @@ void reap(UdpSendRing& ring, int* results, u32& seen, OffloadCounters& counters)
     return fragments;
 }
 
-// Runs the task work that posts notifications where the host flagged some waiting (TASKRUN_FLAG), then reads them.
+// Runs the task work that posts notifications where the host flagged some waiting, then reads them.
 void collect(UdpSendRing& ring, OffloadCounters& counters) noexcept
 {
-    if ((acquire(ring.sq_flags) & IORING_SQ_TASKRUN) != 0U)
-    {
-        static_cast<void>(enter(ring.fd, 0U, 0U, IORING_ENTER_GETEVENTS));
-    }
+    static_cast<void>(run_task_work(ring));
     int results[kSendRingMessages];
     u32 seen = 0U;
     reap(ring, results, seen, counters);

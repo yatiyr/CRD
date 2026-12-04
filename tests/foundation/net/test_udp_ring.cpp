@@ -584,6 +584,49 @@ TEST_CASE("a ring of four buffers receives a burst whole and in order however fe
     }
 }
 
+TEST_CASE("a ring thread that made no call while datagrams arrived reads them all at once, by a wait or a receive",
+          "[net][udp][net-path]")
+{
+    // The host posts a ring's completions on the reading thread's next kernel transition, never by interrupting it:
+    // the receive, and a wait that does not block, run what it flagged waiting.
+    UdpSocket receiver = open_ring();
+    UdpSocket sender = open_with(UdpOptions{});
+    REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U));
+    REQUIRE(take_lent(receiver, sender.local_endpoint(), 1U, 1U) == 1U); // this thread now holds the receive
+    constexpr usize arrivals = 32U;
+    u32 first = 1U;
+    for (const bool wait_first : {false, true})
+    {
+        INFO((wait_first ? "a wait" : "a receive") << " first");
+        std::atomic<int> sent{0};
+        std::thread peer(
+            [&]
+            {
+                const bool whole = send_burst(sender, receiver.local_endpoint(), arrivals, first);
+                sent.store(whole ? 1 : 2, std::memory_order_release);
+            });
+        while (sent.load(std::memory_order_acquire) == 0)
+        {
+            // No call: this thread stays in user mode while the datagrams arrive.
+        }
+        const bool readable = !wait_first || receiver.wait_readable(0U);
+        ReceivedDatagram slots[64];
+        const BatchResult result = receiver.receive(Span<ReceivedDatagram>(slots, 64U));
+        peer.join();
+        REQUIRE(sent.load() == 1);
+        CHECK(readable);
+        CHECK(result.error == SocketError::None);
+        CHECK(result.count == arrivals);
+        for (usize index = 0U; index < result.count; ++index)
+        {
+            const u32 number = first + static_cast<u32>(index);
+            CHECK(index_of(slots[index].storage) == number);
+            CHECK(same_pattern(slots[index].storage, number));
+        }
+        first += arrivals;
+    }
+}
+
 TEST_CASE("a ring socket opened on one thread is read on another, after the first ends, and by threads in turn",
           "[net][udp][net-path]")
 {
