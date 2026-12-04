@@ -1380,6 +1380,7 @@ private:
     u64 m_local_max_path_id = 0U;      // the largest path ID this side accepts
     bool m_max_path_id_owed = false;   // a MAX_PATH_ID at this side's limit (RFC 10069 section 4.6)
     bool m_paths_blocked_owed = false; // a client's PATHS_BLOCKED at the peer's limit (RFC 10069 section 4.7)
+    bool m_peer_backups = false;       // an entry of m_peer_statuses below is Backup (else no slot is the peer's)
     u64 m_cids_blocked = 0U;           // a client's PATH_CIDS_BLOCKED owed for this path ID (0: none)
     // The newest PATH_STATUS frame per path ID (section 4.3): the peer's, for any path ID under this side's limit,
     // open or not yet, and this side's, for those also under the peer's (`owed` while it waits to be sent). An entry
@@ -1395,7 +1396,6 @@ private:
     [[nodiscard]] static PathStatusEntry* status_entry(PathStatusEntry (&table)[kQuicMaxPaths], u64 path_id) noexcept;
     PathStatusEntry m_peer_statuses[kQuicMaxPaths];
     PathStatusEntry m_local_statuses[kQuicMaxPaths];
-    bool m_peer_backups = false; // an entry of m_peer_statuses is Backup; without one no slot is the peer's backup
     // The path IDs being abandoned: at most one per ID space open, so kQuicMaxPaths. An entry is free unless used.
     QuicPathAbandon m_abandons[kQuicMaxPaths];
     u64 m_early_udp_payload = 0U;         // a client's 0-RTT: the max_udp_payload_size its ticket remembers
