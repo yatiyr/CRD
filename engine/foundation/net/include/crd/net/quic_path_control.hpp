@@ -162,19 +162,15 @@ public:
         m_controller->on_limited(hold, now_ns);
     }
     // Nothing waits while the window and the pacer would let it go: rate samples show the application's rate, the
-    // flight of `in_flight` bytes bounds the burst, and the data ran out (on_data_out).
+    // controller learns the data ran out (a window that flight uses under half of grows no more for a while), and
+    // the flight of `in_flight` bytes bounds the burst.
     void on_app_limited(u64 in_flight) noexcept
     {
         m_delivery.on_app_limited(in_flight);
-        on_data_out(in_flight);
+        m_controller->on_app_limited(in_flight);
         m_dry_flight = in_flight;
         m_dry_held = m_held;
     }
-    // No data waits (control frames may), with `in_flight` bytes in flight, whatever the pacer holds: a window that
-    // flight uses under half of grows no more until a flight reaches half of it or a round passes with data waiting
-    // (RFC 9002 section 7.8: a sender with no data is not pacing limited). The sampler's mark waits for a send the
-    // pacer would release (on_app_limited).
-    void on_data_out(u64 in_flight) noexcept { m_controller->on_app_limited(in_flight); }
     // A packet of `bytes` in flight leaving with `in_flight` bytes in flight after it: its delivery stamp.
     [[nodiscard]] DeliveryStamp stamp(u64 bytes, u64 in_flight, u64 now_ns) noexcept;
     // Bytes of the train a packet in flight leaving at `now_ns` joins (Pacer::train).

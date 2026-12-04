@@ -267,13 +267,13 @@ public:
         }
     }
 
-    // RFC 9002 section 7.8: a sender that ran out of data while the window had room, with a flight under half the
-    // window, does not use it until a flight reaches half of it again (on_sent) or a whole round passes without the
-    // data running out; until then the application's data or the peer's credit limits the flight, and each burst
-    // they let through is only paced out. This is RFC 7661's non-validated phase (section 4.3: half the window in use
-    // validates it; Linux's TCP likewise grows its slow start window only below twice its largest flight,
-    // tcp_is_cwnd_limited). A sender the pacer alone holds under half its window, as a host's turns and train cap
-    // shape the flight (a 60 Hz game's bulk transfer after a short exchange), is pacing limited and grows.
+    // RFC 9002 section 7.8: a sender that ran out of data while the window and the pacer had room, with a flight
+    // under half the window, does not use it until a flight reaches half of it again (on_sent) or a whole round
+    // passes without the data running out; until then the application's data or the peer's credit limits the
+    // flight, and each burst they let through is only paced out. This is RFC 7661's non-validated phase (section
+    // 4.3: half the window in use validates it; Linux's TCP likewise grows its slow start window only below twice
+    // its largest flight, tcp_is_cwnd_limited). A sender the pacer alone holds under half its window, as a host's
+    // turns and train cap shape the flight (a 60 Hz game's bulk transfer after a short exchange), grows.
     void on_app_limited(u64 in_flight) noexcept override
     {
         m_dry = 2U * in_flight < m_window;
