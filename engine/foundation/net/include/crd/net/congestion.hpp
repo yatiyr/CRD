@@ -91,11 +91,12 @@ namespace crd::net
 // 2 added BBRv3 and the delivery rate samples; 3 added Prague and the ECN feedback's extent (on_ecn); 4 added SCReAM
 // v2 and the source's target rate; 5 added GCC and the peer's receive time of a packet; 6 added GCC's probing and
 // probe_bytes(); 7 added coupling (RFC 6356); 8 added the window controllers' send quantum, a held flight's burst,
-// and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt. A policy of an earlier
-// version still runs (a GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a CUBIC of version 7
-// bursts its initial window and restarts at its pacing gain, a window controller of version 8 has no release
-// quantum).
-inline constexpr u32 kCongestionInterfaceVersion = 9U;
+// and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt; 10 has Prague measure
+// the host's turn, which its burst covers. A policy of an earlier version still runs (a GCC of version 5 does not
+// probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial window and restarts at its
+// pacing gain, a window controller of version 8 has no release quantum, a Prague of version 9 bursts 250 us of its
+// rate on any host).
+inline constexpr u32 kCongestionInterfaceVersion = 10U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 // A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
 // whose turn (CongestionState::host_turn_ns) is a quantum or longer is a coarse one, which bursts its turn's datagrams.
@@ -263,12 +264,13 @@ struct CongestionState
     u64 target_rate = 0U;
     u64 queue_delay_ns = 0U;
     u64 queue_delay_target_ns = 0U;
-    // NewReno and CUBIC: the longest train their send quantum may be, which the path's losses teach (from the initial
-    // window to one host train of whole datagrams, or a coarse host's turn of them); 0 for any other controller and
-    // before version 8.
+    // NewReno and CUBIC from version 8, Prague from version 10 on a host turn of a send quantum or more: the longest
+    // train their send quantum may be, which the path's losses teach (from the initial window to one host train of
+    // whole datagrams, or a coarse host's turn of them); 0 otherwise.
     u64 train_cap = 0U;
-    // NewReno and CUBIC from version 8: how far apart the host's paced sends come while the pacer holds the flight,
-    // the shortest of the last few gaps; 0 before one is measured, for any other controller and before version 8.
+    // NewReno and CUBIC from version 8, Prague from version 10: how far apart the host's paced sends come while the
+    // pacer holds the flight, the shortest of the last few gaps; 0 before one is measured and for any other
+    // controller.
     u64 host_turn_ns = 0U;
     CongestionPhase phase = CongestionPhase::SlowStart;
     bool limited = false; // the window or the pacer held sending back this round (RFC 9002 section 7.8)

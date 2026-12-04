@@ -1676,7 +1676,8 @@ TEST_CASE("congestion: a host's turn is the shortest gap of its last eight paced
             c.ack(i, kSecond, now, 2U * kMs, 2U * kMs);
         }
         CHECK(c->state().host_turn_ns == 20000U);
-        // A live swap keeps the host's turn; a policy before version 8, or Prague, measures none.
+        // A live swap keeps the host's turn, to Prague from version 10 too; a policy before version 8, or a Prague
+        // before version 10, measures none.
         CongestionState held = c->state();
         CHECK(Controller(policy_of(algorithm == CongestionAlgorithm::Cubic ? CongestionAlgorithm::NewReno
                                                                            : CongestionAlgorithm::Cubic),
@@ -1686,8 +1687,116 @@ TEST_CASE("congestion: a host's turn is the shortest gap of its last eight paced
         CongestionPolicy seven = policy_of(algorithm);
         seven.version = 7U;
         CHECK(Controller(seven, kMss, &held)->state().host_turn_ns == 0U);
-        CHECK(Controller(policy_of(CongestionAlgorithm::Prague), kMss, &held)->state().host_turn_ns == 0U);
+        CHECK(Controller(policy_of(CongestionAlgorithm::Prague), kMss, &held)->state().host_turn_ns == 20000U);
+        CongestionPolicy prague_nine = policy_of(CongestionAlgorithm::Prague);
+        prague_nine.version = 9U;
+        CHECK(Controller(prague_nine, kMss, &held)->state().host_turn_ns == 0U);
     }
+}
+
+TEST_CASE("congestion: from version 10 Prague's burst covers a coarse host's turn within the train cap, and a finer "
+          "host's stays 250 us",
+          "[net][net-path][congestion][prague]")
+{
+    // Section 2.5.2 holds a burst to 250 us of queue at the bottleneck. A host woken once a millisecond paces no finer:
+    // held to 250 us a turn, it sends a quarter of its rate a turn, and every rate that fills the link queues a turn's
+    // bytes there whatever the burst. Through a 1 ms L4S step a Prague of version 9 fills 45% of 1 Gbit/s and 89% of
+    // 100 Mbit/s with deeper queues than version 10's 98% and 99%. Through a drop-tail queue it is Reno, and version
+    // 10 does as NewReno does: the train cap keeps a shallow queue's losses, and a deep queue's are the sawtooth of a
+    // full link (600 drops and 5 reductions at 1 Gbit/s and 256 KiB, NewReno's 606 and 10, where version 9 dropped 398
+    // filling 66%; a 60 Hz frame fills 92% of 100 Mbit/s where version 9 filled 34%). Every host finer than a send
+    // quantum keeps version 9's sends exactly.
+    struct Path
+    {
+        u64 rate;
+        u64 turn_ns;
+        u64 queue;
+        u64 step; // the L4S step (Link::ce_queue), 0 for a drop-tail queue and no ECN
+    };
+    struct Run
+    {
+        u64 acked = 0U;
+        u64 dropped = 0U;
+        u64 marked = 0U;
+        u64 max_queue = 0U;
+        u64 reductions = 0U;
+        u64 turn_ns = 0U;
+        u64 train_cap = 0U;
+        u64 quantum = 0U; // the release quantum
+    };
+    const auto run = [](u32 version, const Path& path, CongestionAlgorithm algorithm)
+    {
+        CongestionPolicy policy = policy_of(algorithm, true);
+        policy.version = version;
+        crd::net::testing::Flow flow(policy, path.rate, kMs, path.queue);
+        flow.set_ce_queue(path.step);
+        flow.set_turn(path.turn_ns);
+        flow.run(5U * kSecond);
+        const CongestionState state = flow.ctl->state();
+        return Run{flow.acked_bytes, flow.dropped,       flow.marked,     flow.max_queue,
+                   state.reductions, state.host_turn_ns, state.train_cap, flow.ctl->release_quantum(flow.rtt)};
+    };
+    constexpr u64 gigabit = 125000000U;
+    constexpr u64 hundred_megabit = 12500000U;
+    const Path paths[] = {{gigabit, kMs, 12000U, 0U},
+                          {gigabit, kMs, 32768U, 0U},
+                          {gigabit, kMs, 262144U, 0U},
+                          {hundred_megabit, kMs, 12000U, 0U},
+                          {hundred_megabit, kMs, 131072U, 0U},
+                          {hundred_megabit, 16666667U, 524288U, 0U},
+                          {gigabit, kMs, 774272U, 0U},
+                          {gigabit, kMs, 500000U, 125000U},
+                          {hundred_megabit, kMs, 50000U, 12500U},
+                          {gigabit, 0U, 262144U, 0U},
+                          {gigabit, 250000U, 262144U, 0U},
+                          {gigabit, 0U, 500000U, 125000U},
+                          {gigabit, 250000U, 500000U, 125000U}};
+    bool any_quantum = false;
+    for (const Path& path : paths)
+    {
+        const Run nine = run(9U, path, CongestionAlgorithm::Prague);
+        const Run ten = run(10U, path, CongestionAlgorithm::Prague);
+        const u64 basis = path.rate * 5U;
+        INFO("rate " << path.rate << ", turn " << path.turn_ns << ", queue " << path.queue << ", step " << path.step
+                     << ": version 9 " << nine.acked * 10000U / basis << " (" << nine.dropped << " dropped, "
+                     << nine.max_queue << " queued), version 10 " << ten.acked * 10000U / basis << " (" << ten.dropped
+                     << " dropped, " << ten.max_queue << " queued, " << ten.reductions << " reductions)");
+        CHECK(nine.turn_ns == 0U);
+        CHECK(nine.train_cap == 0U);
+        CHECK(nine.quantum == 0U);
+        if (path.turn_ns < kMs)
+        {
+            CHECK(ten.turn_ns < kCongestionSendQuantumNs); // exact timers: the shortest gap between ACK frames
+            CHECK(ten.train_cap == 0U);
+            CHECK(ten.quantum == 0U);
+            CHECK(ten.acked == nine.acked);
+            CHECK(ten.dropped == nine.dropped);
+            CHECK(ten.marked == nine.marked);
+            CHECK(ten.max_queue == nine.max_queue);
+            CHECK(ten.reductions == nine.reductions);
+            continue;
+        }
+        CHECK(ten.turn_ns == path.turn_ns);
+        CHECK(ten.train_cap != 0U);
+        // The release quantum: the proven train past the initial window, which no cap exceeds.
+        CHECK(ten.quantum < ten.train_cap);
+        any_quantum = any_quantum || ten.quantum != 0U;
+        if (path.step != 0U)
+        {
+            CHECK(ten.dropped == 0U);
+            CHECK(ten.marked > 0U);
+            CHECK(ten.acked * 100U >= basis * 97U);
+            CHECK(ten.max_queue <= nine.max_queue);
+            continue;
+        }
+        // Classic: NewReno's share of the link, and its losses with at most an initial window's datagrams more.
+        const Run reno = run(10U, path, CongestionAlgorithm::NewReno);
+        INFO("NewReno " << reno.acked * 10000U / basis << " (" << reno.dropped << " dropped)");
+        CHECK(ten.acked * 100U >= reno.acked * 99U);
+        CHECK(ten.acked >= nine.acked * 99U / 100U);
+        CHECK(ten.dropped <= reno.dropped + 10U);
+    }
+    CHECK(any_quantum);
 }
 
 TEST_CASE("congestion: a sender whose data ran out under half its window fills a coarse host's link once a bulk "

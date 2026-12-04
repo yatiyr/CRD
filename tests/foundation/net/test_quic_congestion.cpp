@@ -556,6 +556,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         bool served = false;
         u64 jitter = 0U;
         bool again = false; // then idles 8 turns and a send quantum at least, and writes 16 MiB more
+        CongestionPolicy policy{};
     };
     const auto transfer = [](const Shape& shape)
     {
@@ -564,7 +565,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         Windows windows;
         windows.first = shape.window;
         windows.most = shape.window;
-        Pair pair(CongestionPolicy{}, 0U, true, 0U, 0U, Storage{}, windows);
+        Pair pair(shape.policy, 0U, true, 0U, 0U, Storage{}, windows);
         for (Path& path : pair.net->path)
         {
             path.delay_ns = shape.delay_ns;
@@ -698,7 +699,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // A flight after idle (nothing acknowledged for a smoothed RTT, or a send quantum when shorter) is a new one the
     // same way: a second 16 MiB write after 8 idle turns met the bound the first one's tail left, half a flight of two
     // bursts (28.5 MB/s at 500 us; 285 MB/s at 50 us, whose 400 us idle is under a quantum).
-    for (const Shape shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
+    for (const Shape& shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
                               Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
     {
         const Transfer polled = transfer(shape);
@@ -722,6 +723,28 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     CHECK(held.turn_ns == 500000U);
     CHECK(2U * held.turn_ns >= held.min_rtt_ns);
     CHECK(held.controller > held.widest);
+    // Prague from version 10 measures the turn too, so the path keeps its burst on these hosts as theirs, and on a
+    // coarse one its burst is theirs. A Prague of version 9 moved 0.94 MB/s at 60 Hz (the initial window a frame) and
+    // 28.6 MB/s at 500 us. Its own 250 us bursts before the turn is measured prove no train, and the probe they had
+    // marked out held version 10's frames to the initial window for good until such rounds forgot the train cap.
+    CongestionPolicy prague;
+    prague.algorithm = CongestionAlgorithm::Prague;
+    const Transfer prague_fits = transfer(
+        {kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk), kMs, false, 0U, false, prague});
+    CHECK(prague_fits.turn_ns == kMs);
+    CHECK(prague_fits.reductions == 0U);
+    CHECK(prague_fits.drops == 0U);
+    const Transfer prague_frame = transfer({16666667U, 12500000U, 1U << 20U, kMs, false, 0U, false, prague});
+    INFO("Prague 60 Hz: " << prague_frame.rate << " bytes a second, " << prague_frame.reductions << " reductions, "
+                          << prague_frame.drops << " drops");
+    CHECK(prague_frame.rate * 10U >= 12500000U * 9U);
+    CHECK(prague_frame.reductions <= 8U);
+    CHECK(prague_frame.drops <= 1000U);
+    const Transfer prague_polled = transfer({500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true, prague});
+    INFO("Prague 500 us: " << prague_polled.rate << ", again " << prague_polled.again);
+    CHECK(prague_polled.rate * 10U >= kGigabit * 9U);
+    CHECK(prague_polled.again * 10U >= kGigabit * 9U);
+    CHECK(prague_polled.drops + prague_polled.again_lost <= 1000U);
 }
 
 TEST_CASE("QUIC congestion: a full window holds data while ACK-only packets still go",
@@ -1271,21 +1294,33 @@ TEST_CASE("QUIC congestion: a datagram backlog the pacer holds on 1 ms turns gro
 {
     // RFC 9002 section 7.8: a sender the pacer holds while what waits would fill the window is pacing limited, and
     // its window grows. Datagrams wait in their queue, not the streams: a queue of 256 refilled each 1 ms turn offers
-    // twice the 1 Gbit/s link over the 2 ms round trip, as a stream kept full does, and moves as much. Prague, whose
-    // send quantum learns no host turn, is held by the pacer under half its window here: with its queued datagrams
-    // not counted (2026-12-04), its datagrams moved 59 MB/s against its stream's 69.
+    // twice the 1 Gbit/s link over the 2 ms round trip, as a stream kept full does, and moves as much. A Prague of
+    // version 9 bursts 250 us of its rate a turn and is held by the pacer under half its window here: with its queued
+    // datagrams not counted (2026-12-04), its datagrams moved 59 MB/s against its stream's 69; it is the arm that
+    // fails without them. From version 10 its burst covers the turn and every controller's stream fills most of the
+    // link: 113.9, 119.6 and 110.6 MB/s (NewReno, CUBIC, Prague) where a Prague of version 9 moves 68.6.
     static constexpr u64 kRate = 125000000U;
     static constexpr u64 kTurns = 1000U;
     static constexpr u64 kFrom = 300U; // the turn the rate is measured from
-    for (const CongestionAlgorithm algorithm :
-         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    struct Arm
     {
+        CongestionAlgorithm algorithm;
+        u32 version;
+    };
+    for (const Arm arm :
+         {Arm{CongestionAlgorithm::NewReno, kCongestionInterfaceVersion},
+          Arm{CongestionAlgorithm::Cubic, kCongestionInterfaceVersion},
+          Arm{CongestionAlgorithm::Prague, kCongestionInterfaceVersion}, Arm{CongestionAlgorithm::Prague, 9U}})
+    {
+        const CongestionAlgorithm algorithm = arm.algorithm;
         u64 rates[2] = {};
         for (const bool datagrams : {false, true})
         {
-            INFO("algorithm " << static_cast<unsigned>(algorithm) << (datagrams ? ", datagrams" : ", stream"));
+            INFO("algorithm " << static_cast<unsigned>(algorithm) << ", version " << arm.version
+                              << (datagrams ? ", datagrams" : ", stream"));
             CongestionPolicy policy;
             policy.algorithm = algorithm;
+            policy.version = arm.version;
             Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{}, 0U, datagram_limits());
             for (Path& path : pair.net->path)
             {
@@ -1317,8 +1352,10 @@ TEST_CASE("QUIC congestion: a datagram backlog the pacer holds on 1 ms turns gro
             rates[datagrams ? 1U : 0U] = u64{received - from} * 1000U / (kTurns - kFrom); // bytes a second
             CHECK(pair.client.state() == QuicConnectionState::Established);
         }
-        INFO("stream " << rates[0] << ", datagrams " << rates[1]);
+        INFO("algorithm " << static_cast<unsigned>(algorithm) << ", version " << arm.version << ", stream " << rates[0]
+                          << ", datagrams " << rates[1]);
         CHECK(rates[1] * 20U >= rates[0] * 19U);
+        CHECK((arm.version < 10U || rates[0] * 20U >= kRate * 17U));
     }
 }
 

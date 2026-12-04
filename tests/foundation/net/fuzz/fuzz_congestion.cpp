@@ -299,6 +299,13 @@ void check(const World& w)
     {
         CRD_FUZZ_REQUIRE(w.ctl->pacing_rate(rtt) != 0U && w.ctl->burst(rtt) >= w.datagram);
         CRD_FUZZ_REQUIRE(state.alpha <= kCongestionAlphaOne && state.classic <= (crd::u32{1} << 16U));
+        // From version 10 it measures the host's turn, and on a turn of a send quantum or more keeps the train cap
+        // (the initial window at least), which its burst keeps within, its own included; a finer host keeps none.
+        CRD_FUZZ_REQUIRE(w.policy.version >= 10U || state.host_turn_ns == 0U);
+        const bool coarse = state.host_turn_ns >= crd::net::kCongestionSendQuantumNs;
+        CRD_FUZZ_REQUIRE(coarse == (state.train_cap != 0U));
+        CRD_FUZZ_REQUIRE(!coarse || (state.train_cap >= congestion_initial_window(w.policy, w.datagram) &&
+                                     w.ctl->burst(rtt) <= state.train_cap));
     }
     else if (!is_scream(w))
     {
@@ -341,7 +348,7 @@ void check(const World& w)
         CRD_FUZZ_REQUIRE(!w.policy.pacing || rate == paced(w.policy.pacing_gain) ||
                          (w.policy.version >= 8U && rate == paced(100U)));
     }
-    else
+    else if (!is_prague(w))
     {
         CRD_FUZZ_REQUIRE(state.train_cap == 0U);
     }

@@ -177,9 +177,11 @@ private:
 class WindowController : public CongestionController
 {
 public:
-    // Prague bursts 250 us of its own rate and keeps no train cap (teach_train); before version 8 nothing does.
+    // Prague bursts its own 250 us of rate and keeps no train cap (teach_train); before version 8 nothing does. From
+    // version 10 Prague measures the host's turn too, and on a coarse host keeps the cap (trains(), Prague::burst).
     WindowController(const CongestionPolicy& policy, u64 max_datagram) noexcept
-        : m_policy(policy), m_trains(policy.version >= 8U && policy.algorithm != CongestionAlgorithm::Prague)
+        : m_policy(policy), m_trains(policy.version >= 8U && policy.algorithm != CongestionAlgorithm::Prague),
+          m_turns(m_trains || (policy.version >= 10U && policy.algorithm == CongestionAlgorithm::Prague))
     {
         size_windows(max_datagram);
         restart();
@@ -187,14 +189,14 @@ public:
 
     void seed(const CongestionState& from) noexcept
     {
-        if (from.train_cap != 0U && m_trains)
+        m_turn.seed(m_turns ? from.host_turn_ns : 0U); // the host's, whichever controller measured it
+        if (from.train_cap != 0U && trains())
         {
             m_train_cap = max_u64(min_u64(from.train_cap, m_quantum_max), m_initial);
             m_train_proven = m_train_cap;
             m_train_before = m_train_cap;
             m_train_taught = true; // what another window controller learned grows on from it a datagram a round
         }
-        m_turn.seed(m_trains ? from.host_turn_ns : 0U); // the host's, whichever controller measured it
         m_window = min_u64(max_u64(from.window, m_minimum), kCongestionMaxWindow);
         m_threshold = max_u64(from.slow_start_threshold, m_minimum);
         m_recovery_start_ns = from.recovery_start_ns;
@@ -220,7 +222,7 @@ public:
         // acknowledgements emptied it, did not idle: a game polling once a 60 Hz frame over a 2 ms path sent the
         // initial window a frame.
         m_dry = m_dry && 2U * in_flight < m_window; // a flight of half the window validates it (on_app_limited)
-        const bool restart = in_flight <= packet.bytes && !(m_trains && m_turn.holding());
+        const bool restart = in_flight <= packet.bytes && !(m_turns && m_turn.holding());
         m_restarted = m_restarted || restart;
         m_restart_round = m_restart_round || restart;
         if (in_flight + m_datagram > m_window)
@@ -245,7 +247,7 @@ public:
         {
             m_probe_out = true;
         }
-        if (m_trains)
+        if (m_turns)
         {
             m_turn.on_sent(packet);
         }
@@ -304,7 +306,7 @@ public:
     void on_ack_end(const QuicRtt& rtt, bool sampled, u64 in_flight, u64 now_ns) noexcept override
     {
         ack_ended(rtt, in_flight);
-        if (m_trains)
+        if (m_turns)
         {
             m_turn.on_ack(now_ns);
         }
@@ -482,8 +484,8 @@ public:
         out.undone = m_undone;
         out.phase = m_phase;
         out.limited = m_limited || m_limited_before;
-        out.train_cap = m_trains ? m_train_cap : 0U;
-        out.host_turn_ns = m_trains ? m_turn.ns() : 0U;
+        out.train_cap = trains() ? m_train_cap : 0U;
+        out.host_turn_ns = host_turn_ns();
         return out;
     }
 
@@ -524,10 +526,38 @@ protected:
 
     void no_undo() noexcept { m_undoable = false; }
 
+    // The host's turn (HostTurn), 0 before one is measured and for a controller that measures none.
+    [[nodiscard]] u64 host_turn_ns() const noexcept { return m_turns ? m_turn.ns() : 0U; }
+
+    // The train cap is kept (teach_train): NewReno's and CUBIC's from version 8, and Prague's from version 10 while its
+    // host's turn is a send quantum or longer, where its burst is theirs (Prague::burst).
+    [[nodiscard]] bool trains() const noexcept { return m_trains || host_turn_ns() >= kCongestionSendQuantumNs; }
+
+    // burst() at `rate`.
+    [[nodiscard]] u64 burst_at(u64 rate) const noexcept { return max_u64(turn_burst(rate), m_initial); }
+
+    // The longest train the path's losses have proven, the initial window at least.
+    [[nodiscard]] u64 train_proven() const noexcept { return m_train_proven; }
+
+    // What a held flight's turn bursts at `rate` past any floor: a send quantum, or a coarse host's whole turn, within
+    // the train cap (the proven length while a probe is out or a recovery period lasts); 0 before version 8, for a
+    // flight that restarted from nothing in flight since, and while nothing holds the flight back.
+    [[nodiscard]] u64 turn_burst(u64 rate) const noexcept
+    {
+        if (m_policy.version < 8U || m_restarted || !(m_limited || m_limited_before))
+        {
+            return 0U;
+        }
+        const u64 most = turn_most(rate);
+        const u64 quantum = (most > m_quantum_max) ? most : quantum_bytes(rate);
+        const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
+        return min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most);
+    }
+
     // release_quantum() at `rate`.
     [[nodiscard]] u64 quantum_at(u64 rate) const noexcept
     {
-        if (m_policy.version < 9U || !m_trains || m_train_proven <= m_initial)
+        if (m_policy.version < 9U || !trains() || m_train_proven <= m_initial)
         {
             return 0U;
         }
@@ -562,19 +592,6 @@ private:
         }
         const u64 bytes = min_u64(multiply_divide(rate, turn_ns, kNanosPerSecond), kCongestionMaxWindow);
         return max_u64(bytes / m_datagram * m_datagram, m_quantum_max);
-    }
-
-    // burst() at `rate`.
-    [[nodiscard]] u64 burst_at(u64 rate) const noexcept
-    {
-        if (m_policy.version < 8U || m_restarted || !(m_limited || m_limited_before))
-        {
-            return m_initial;
-        }
-        const u64 most = turn_most(rate);
-        const u64 quantum = (most > m_quantum_max) ? most : quantum_bytes(rate);
-        const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
-        return max_u64(min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most), m_initial);
     }
 
     [[nodiscard]] CongestionPhase grown_phase() const noexcept
@@ -616,6 +633,12 @@ private:
         m_css_rounds = 0U;
         m_css_carry = 0U;
         m_undoable = false;
+        forget_trains();
+    }
+
+    // The train cap back to the initial window, nothing proven past it and no probe out.
+    void forget_trains() noexcept
+    {
         m_train_cap = m_initial;
         m_train_proven = m_initial;
         m_train_ceiling = 0U;
@@ -654,7 +677,7 @@ private:
     // window's bytes, or before version 8, teaches nothing. True for a loss of the probe's.
     [[nodiscard]] bool teach_train(const CongestionPacket& packet, u64 now_ns) noexcept
     {
-        if (packet.train < m_initial || !m_trains)
+        if (packet.train < m_initial || !trains())
         {
             return false;
         }
@@ -703,7 +726,14 @@ private:
         m_probe_sent_before = m_probe_sent;
         m_probe_sent = false;
         m_train_lost = false;
-        if (!m_trains || lost)
+        if (!trains())
+        {
+            // A Prague host finer than a send quantum bursts its own 250 us, which proves no train: a probe its
+            // bursts marked out would hold a later coarse turn's bursts to the initial window for good.
+            forget_trains();
+            return;
+        }
+        if (lost)
         {
             return;
         }
@@ -850,6 +880,7 @@ private:
     bool m_probe_sent = false;           // a probe train left this round
     bool m_probe_sent_before = false;    // the round before
     bool m_probe_out = false;            // it ended, and the trains after it keep to the proven bytes
+    bool m_turns = false;                // the host's turn is measured
     HostTurn m_turn;                     // the host's, which a turn's burst and the cap reach to
 
     // HyStart++.
@@ -2208,7 +2239,18 @@ public:
             // The initial window, before a round trip is known (section 3.1.1).
             return congestion_initial_window(m_policy, m_datagram);
         }
-        return max_u64(multiply_divide(rate(m_srtt_ns), kPragueBurstNs, kNanosPerSecond), m_datagram);
+        // Section 2.5.2: a burst induces at most MAX_BURST_DELAY of queue at the bottleneck, so that a host without
+        // hardware pacing scales with segmentation offload. A host that sends once a turn of a send quantum or more
+        // (from version 10) paces no finer than its turn, and every rate that fills the link queues a turn's bytes
+        // there whatever the burst: held to 250 us a turn, a stream filled 46% of 1 Gbit/s through a 1 ms step
+        // (2026-12-04). It bursts a held flight's turn as the window controllers do there, within the train cap the
+        // path's losses teach, which keeps a shallow drop-tail queue's losses where 250 us kept them. Its floor is
+        // its own burst, within the proven train: their floor, the initial window, put 10 datagrams a turn into a
+        // 1 ms step at 2.5 MB/s where 250 us is one, and the marks held the link to 12% (picoquic_interop.py), while
+        // an own burst past the proven train made every train a probe whose losses started no congestion event.
+        const u64 pace = rate(m_srtt_ns);
+        const u64 own = max_u64(multiply_divide(pace, kPragueBurstNs, kNanosPerSecond), m_datagram);
+        return trains() ? max_u64(turn_burst(pace), min_u64(own, train_proven())) : own;
     }
 
     [[nodiscard]] CongestionPace pace(const QuicRtt& rtt) const noexcept override
