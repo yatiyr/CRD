@@ -61,7 +61,8 @@ struct QuicClientConfig
     QuicConnectionConfig connection;
     u32 connections = 16U;        // live connections at most (1 to kQuicMaxHostConnections)
     u32 tokens = 16U;             // servers whose NEW_TOKEN token is remembered (0 to kQuicMaxClientTokens)
-    u32 send_slots = 64U;         // datagrams waiting for the host at most
+    // Datagrams waiting for the host at most: by default what one call of a flush hands a socket (kSendQueueBatch).
+    u32 send_slots = static_cast<u32>(kSendQueueBatch);
     u32 receive_bytes = 1500U;    // the loop's slot_bytes: what each connection advertises (QuicHostLimits)
     u64 send_retry_ns = 1000000U; // a connection the busy host held back is served again within 1 ms
     TicketCacheConfig tickets;    // the client's own store (entries 0: no resumption); unused with connection.tickets

@@ -11,9 +11,6 @@ namespace
 {
 constexpr u32 kMaxBatch = 1024U;
 constexpr u32 kMaxQueueSlots = 65536U;
-// Datagrams one send() of a flush hands a socket at most: two of the host's longest trains, so a call carries whole
-// trains however a quantum's lie in it.
-constexpr usize kSendBatch = 2U * kMaxTrainDatagrams;
 constexpr u64 kAnswerRetryNs = 1000000U; // an answer the host was too busy to take is offered again within 1 ms
 } // namespace
 
@@ -200,14 +197,14 @@ void SendQueue::send_through(DatagramSocket& socket, u32 index, SendFlush& flush
 {
     // One datagram past the batch tells whether its last train goes on: a segmenting socket makes trains of each call
     // (segment_train), so a batch ends before a train it would cut, and that train leaves whole in the next call.
-    OutgoingDatagram batch[kSendBatch + 1U];
-    u32 slots[kSendBatch + 1U];
-    u32 places[kSendBatch + 1U]; // each one's position in the order
+    OutgoingDatagram batch[kSendQueueBatch + 1U];
+    u32 slots[kSendQueueBatch + 1U];
+    u32 places[kSendQueueBatch + 1U]; // each one's position in the order
     u32 position = 0U;
     for (;;)
     {
         usize count = 0U;
-        for (; position < m_queued && count <= kSendBatch; ++position)
+        for (; position < m_queued && count <= kSendQueueBatch; ++position)
         {
             const Entry& entry = m_entries[m_order[position]];
             if (!entry.done && entry.socket == index)
@@ -219,16 +216,16 @@ void SendQueue::send_through(DatagramSocket& socket, u32 index, SendFlush& flush
         }
         const SocketFeatures features = socket.features();
         m_lenders[index] = features.lent_send ? &socket : m_lenders[index];
-        const bool more = count > kSendBatch;
+        const bool more = count > kSendQueueBatch;
         if (more)
         {
             usize last = 0U; // where the train holding the datagram past the batch begins
-            for (usize at = 0U; features.segmented_send && at <= kSendBatch;)
+            for (usize at = 0U; features.segmented_send && at <= kSendQueueBatch;)
             {
                 last = at;
                 at += segment_train(cont::ConstSpan<OutgoingDatagram>(batch + at, count - at));
             }
-            count = (last != 0U) ? last : kSendBatch;
+            count = (last != 0U) ? last : kSendQueueBatch;
             position = places[count];
         }
         for (usize at = 0U; at < count;)

@@ -95,6 +95,12 @@ protected:
     IngressHandler& operator=(IngressHandler&&) noexcept = default;
 };
 
+// Datagrams one send() of a SendQueue::flush hands a socket at most: two of the host's longest trains, so a call
+// carries whole trains however a quantum's lie in it. A QUIC host's queue defaults to this many slots, so a send
+// instant of two trains leaves in one call: at 64 slots the loopback board's sender, whose instants carry about 80
+// datagrams, flushed each twice, and the receiver woke 13 times a MiB where it wakes 8 at this size (2026-12-04).
+inline constexpr usize kSendQueueBatch = 2U * kMaxTrainDatagrams;
+
 // What one SendQueue::flush did.
 struct SendFlush
 {

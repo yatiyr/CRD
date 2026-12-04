@@ -603,10 +603,11 @@ private:
 
     // The most one host turn sends at once at `rate` bytes a second, the burst's and the train cap's: one train
     // (quantum_max), or the whole datagrams of the host's turn at that rate when more. A finer host is one a train
-    // covers: the loopback board's, its turn the acknowledgements that wake it. Two trains a turn there halve the
-    // receiver's wakes once the host's send queue holds both (64 slots cut the second into messages of 26 to 29
-    // datagrams), but on a link that drains one train a turn (500 us turns at 1 Gbit/s) they send twice that and
-    // overrun a queue the flight outgrows (2026-12-04). Before version 11 only a turn of a send quantum or longer
+    // covers. The loopback board's sender, its turn the acknowledgements that wake it (50 to 110 us), passes a train
+    // at its rate from version 11 and bursts about two a turn, which the host's send queue takes whole
+    // (kSendQueueBatch: at 64 slots each turn left in two calls and the receiver woke 13 times a MiB, not 8); a
+    // fine host's second train on a link that drains one a turn (500 us turns at 1 Gbit/s) sends twice that and
+    // overruns a queue the flight outgrows (2026-12-04). Before version 11 only a turn of a send quantum or longer
     // counts: a host on a 1 ms timer whose turns came 5% early or late measured 996.6 us, its shortest, and sent one
     // train a turn, 62.4 MB/s over 1 Gbit/s where an exact millisecond moved 119.7 (2026-12-04).
     [[nodiscard]] u64 turn_most(u64 rate) const noexcept

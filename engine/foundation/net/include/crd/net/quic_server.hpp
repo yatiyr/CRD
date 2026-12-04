@@ -56,7 +56,8 @@ struct QuicServerConfig
     // and the largest 0-RTT datagram held.
     u32 receive_bytes = 1500U;
     u64 early_lifetime_ns = 100000000U; // how long one is held (100 ms)
-    u32 send_slots = 64U;               // datagrams waiting for the host at most
+    // Datagrams waiting for the host at most: by default what one call of a flush hands a socket (kSendQueueBatch).
+    u32 send_slots = static_cast<u32>(kSendQueueBatch);
     u64 send_retry_ns = 1000000U;       // a connection the busy host held back is served again within 1 ms
     bool new_tokens = true;             // send each client a NEW_TOKEN token (with the server's token keys)
 };

@@ -10,6 +10,8 @@
 #include "quic_connection_fixture.hpp"
 
 #include <crd/net/io_loop.hpp>
+#include <crd/net/quic_client.hpp>
+#include <crd/net/quic_server.hpp>
 #include <crd/net/udp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -954,6 +956,35 @@ TEST_CASE("A send queue's call ends before a train it would cut, so a segmenting
     CHECK(socket.send_calls == 2U);
     CHECK(socket.trains == 0U);
     CHECK(in_order());
+}
+
+TEST_CASE("A QUIC host's default send queue holds what one call of a flush carries, so a send instant of two of the "
+          "host's longest trains leaves in one call",
+          "[net][io-loop][net-path]")
+{
+    // The loopback board's sender bursts about 80 datagrams a send instant; 64 slots flushed each instant in two calls,
+    // each waking the receiver (13 waits a MiB against 8 at 128, 2026-12-04).
+    const QuicClientConfig client;
+    const QuicServerConfig server;
+    CHECK(client.send_slots == kSendQueueBatch);
+    CHECK(server.send_slots == kSendQueueBatch);
+    CountingAllocator allocator;
+    SendQueue queue(allocator, client.send_slots, kDatagramBytes);
+    REQUIRE(queue.ready());
+    VirtualSocket socket;
+    socket.offers.segmented_send = true;
+    DatagramSocket* const one[] = {&socket};
+    const SocketSet set{ConstSpan<DatagramSocket*>(one)};
+    for (usize index = 0U; index < 2U * kMaxTrainDatagrams; ++index)
+    {
+        REQUIRE(queue.room(0U).size() >= 1000U);
+        REQUIRE(queue.push(1000U, kClient, Ecn::Ect0));
+    }
+    CHECK(queue.full());
+    const SendFlush flushed = queue.flush(set);
+    CHECK(flushed.sent == 2U * kMaxTrainDatagrams);
+    CHECK(socket.send_calls == 1U);
+    CHECK(socket.trains == 2U);
 }
 
 TEST_CASE("A send queue keeps every socket's order and accounts for every datagram under random busy, refusing "
