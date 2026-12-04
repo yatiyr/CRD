@@ -5,10 +5,10 @@
 // Input: byte 0 picks the policy (bits 0 and 7: CUBIC, NewReno, BBRv3 or Prague, SCReAM v2 with bits 3 and 7, and GCC
 // with bits 2, 3 and 7, bit 1: HyStart++, bit 2: pacing, which BBR, Prague, SCReAM and GCC always have, bit 3: fast
 // convergence, for NewReno coupling, bits 4 to 6: the initial window's packets; for SCReAM bit 0 is L4S and bit 1
-// jitter reduction); byte 1
-// the datagram size step, for SCReAM its link loss tolerance (bit 0) and no delay target adjustment (bit 1), for
-// SCReAM and GCC target rate bounds (bit 2), and for GCC its probing off (bit 0), ALR probes (bit 1) and repeated
-// initial probes (bit 3).
+// jitter reduction); byte 1 the datagram size step, for the window controllers a sender that runs out of data at
+// every hold (bit 0), for SCReAM its link loss tolerance (bit 0) and no delay target adjustment (bit 1), for SCReAM and
+// GCC target rate bounds (bit 2), and for GCC its probing off (bit 0), ALR probes (bit 1) and repeated initial probes
+// (bit 3).
 // Then operations of two bytes, an operation and its parameter, on one controller, the delivery rate sampler and one
 // pacer, driven as a connection drives them: packets sent with their stamps, acknowledged in ACK frames with any RTT
 // samples and the peer's receive times (on any clock), lost, acknowledged after their loss, ECN feedback (marked
@@ -19,8 +19,12 @@
 // Oracles. The window stays between the minimum and kCongestionMaxWindow and the threshold at or above the minimum;
 // avoidance holds a window at or above its threshold; reductions only rise, undos never pass them, and persistent
 // congestion leaves the minimum window. A window controller neither the window nor the pacer ever held back (the
-// storage may), with no BBR run before it, never grows past its initial window. Only an acknowledgement, an undo, a reset, a swap to BBR (whose floor is four
-// datagrams) or BBR leaving ProbeRTT on a restart from idle raises the window, and a reset restores the initial one.
+// storage may), with no BBR run before it, never grows past its initial window. One whose sender runs out of data at
+// every hold (byte 1 bit 0 for the window controllers), with no BBR, SCReAM or GCC run before it, never grows past
+// four times its largest flight and eight datagrams (RFC 9002 section 7.8: a round that ran dry grows the window only
+// while its flight or the round before's reached half of it; a window that held a send grows two rounds on from a
+// flight that filled it). Only an acknowledgement, an undo, a reset, a swap to BBR (whose floor is four datagrams) or
+// BBR leaving ProbeRTT on a restart from idle raises the window, and a reset restores the initial one.
 // A live swap keeps the window, threshold and recovery period. The pacing rate is 0 without pacing and never 0 for
 // BBR, whose bandwidth is never above a rate the sampler gave and whose window after an ACK frame is at least four
 // datagrams; Prague's alpha stays within 0 and 1, its classic share within 0 and 2^16, and a mark's reduction takes
@@ -96,6 +100,9 @@ struct World
     bool ever_limited = false; // held back, or a BBR, SCReAM or GCC ran: a window may pass the initial one
     u64 grow_base = 0U;        // SCReAM: its reference window when built, swapped in or reset
     u64 max_in_flight = 0U;    // SCReAM: the largest flight since then
+    u64 peak_flight = 0U;      // the largest flight since the controller was built
+    bool modelled = false;     // a BBR, SCReAM or GCC ran: a window controller swapped in keeps its model's window
+    bool dry = false;          // the sender runs out of data at every hold
 
     ~World()
     {
@@ -180,6 +187,7 @@ void scream_started(World& w)
     w.grow_base = w.ctl->state().window;
     w.max_in_flight = w.in_flight;
     w.ever_limited = w.ever_limited || is_scream(w) || is_gcc(w);
+    w.modelled = w.modelled || is_bbr(w) || is_scream(w) || is_gcc(w);
 }
 
 // SCReAM's own bounds: its reference window, the room in flight it gives, its target rate and delay target.
@@ -272,6 +280,8 @@ void check(const World& w)
     CRD_FUZZ_REQUIRE(state.phase != CongestionPhase::Avoidance || state.window >= state.slow_start_threshold);
     CRD_FUZZ_REQUIRE(state.reductions >= w.reductions && state.undone <= state.reductions);
     CRD_FUZZ_REQUIRE(is_bbr(w) || w.ever_limited || state.window <= w.initial);
+    const u64 used = 4U * w.peak_flight + 8U * w.datagram;
+    CRD_FUZZ_REQUIRE(!w.dry || w.modelled || state.window <= ((used > w.initial) ? used : w.initial));
     CRD_FUZZ_REQUIRE(w.delivery.delivered() == w.acked);
     QuicRtt rtt;
     rtt.smoothed_ns = 1U + (w.now % (500U * kMs));
@@ -397,6 +407,7 @@ void run(World& w, u8 op, u8 parameter)
             p.sent.space = (parameter & 0x80U) != 0U ? QuicSpace::Handshake : QuicSpace::Application;
             w.in_flight += p.sent.bytes;
             w.max_in_flight = (w.in_flight > w.max_in_flight) ? w.in_flight : w.max_in_flight;
+            w.peak_flight = (w.in_flight > w.peak_flight) ? w.in_flight : w.peak_flight;
             w.ever_limited = w.ever_limited || w.in_flight + w.datagram > w.ctl->window();
             p.sent.delivery = w.delivery.on_sent(p.sent.bytes, w.in_flight, w.now);
             CRD_FUZZ_REQUIRE(p.sent.delivery.in_flight == w.in_flight && p.sent.delivery.delivered == w.acked);
@@ -507,6 +518,7 @@ void run(World& w, u8 op, u8 parameter)
             if ((parameter & 1U) != 0U)
             {
                 w.delivery.on_app_limited(w.in_flight);
+                each(w, [&](CongestionController& c) { c.on_app_limited(w.in_flight); });
                 CRD_FUZZ_REQUIRE(w.delivery.app_limited());
                 break;
             }
@@ -517,6 +529,10 @@ void run(World& w, u8 op, u8 parameter)
                 break;
             }
             w.ever_limited = true;
+            if (w.dry)
+            {
+                each(w, [&](CongestionController& c) { c.on_app_limited(w.in_flight); });
+            }
             each(w,
                  [&](CongestionController& c)
                  {
@@ -560,6 +576,7 @@ void run(World& w, u8 op, u8 parameter)
                 CRD_FUZZ_REQUIRE(now.window == ((held.window > floor) ? held.window : floor));
                 may_grow = true;
                 w.ever_limited = true; // BBR grows its window by the model, held back or not (section 5.6.4.6)
+                w.modelled = true;
                 break;
             }
             CRD_FUZZ_REQUIRE(now.window == held.window && now.slow_start_threshold == held.slow_start_threshold);
@@ -673,6 +690,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     w.policy.coupled = w.policy.algorithm == CongestionAlgorithm::NewReno && w.policy.fast_convergence;
     w.policy.initial_packets = 2U + ((data[0] >> 4U) & 7U) * 4U;
     w.datagram = 1200U + u64{data[1]} * 64U;
+    w.dry = !is_bbr(w) && !is_scream(w) && !is_gcc(w) && (data[1] & 1U) != 0U;
     w.ctl = make_congestion(w.policy, w.datagram, nullptr, w.slot, w.delivery, data[1], &w.coupling);
     CRD_FUZZ_REQUIRE(w.ctl != nullptr);
     if (w.policy.coupled)

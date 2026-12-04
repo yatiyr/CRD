@@ -2580,6 +2580,10 @@ bool QuicConnection::gate_data(usize datagram, usize out_bytes, u64 now_ns, u32 
     {
         path.on_limited(CongestionHold::Storage, now_ns); // it would hold the data the pacer released
     }
+    else if (sendable && !m_streams.has_frame(stream_route(true)))
+    {
+        path.on_data_out(in_flight); // the pacer holds nothing back
+    }
     return false;
 }
 

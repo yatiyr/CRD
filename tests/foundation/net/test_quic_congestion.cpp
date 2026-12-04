@@ -1142,6 +1142,93 @@ TEST_CASE("QUIC congestion: a sent-packet storage that holds the flight back kee
     }
 }
 
+TEST_CASE("QUIC congestion: a flight the peer's credit or the application holds under half the window keeps the window "
+          "from growing past twice it",
+          "[net][net-path][quic-connection]")
+{
+    // RFC 9002 section 7.8: a window the flight does not use does not grow, whatever the pacer held. A fixed 128 KiB
+    // stream or connection window holds the flight under the 250 KB a 1 Gbit/s link keeps over the Pair's 2 ms round
+    // trip, and so does a writer of 8 KiB a 1 ms turn (under the initial window, so the pacer never holds it back)
+    // with windows that never bind: the credit or the data runs out each round, the pacer holding each burst the
+    // credit lets through. Before (2026-12-04), those holds grew the window on (the credit rows to 3.0 MB on 1 ms
+    // turns; a fixed 4 MiB window on the 1 Gbit/s netem board closed at 58 MB).
+    static constexpr u32 kWindow = 128U << 10U;
+    static constexpr u32 kWide = 16U << 20U;
+    static constexpr u64 kTotal = 32U << 20U;
+    static constexpr u64 kWrite = 8U << 10U; // the application's, a turn
+    struct Shape
+    {
+        const char* name;
+        Windows windows;
+        bool paced_writer;
+    };
+    const Shape shapes[] = {{"stream window", {kWindow, kWindow, kWide, 0U, kWide}, false},
+                            {"connection window", {kWide, kWide, kWide, 0U, kWindow}, false},
+                            {"application", {kWide, kWide, kWide, 0U, kWide}, true}};
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        for (const Shape& shape : shapes)
+        {
+            for (const u64 turn_ns : {u64{0U}, kMs})
+            {
+                if (turn_ns == 0U && shape.paced_writer)
+                {
+                    continue; // the writer writes once a 1 ms turn; credit binds on exact timers as on the turns
+                }
+                INFO("algorithm " << static_cast<unsigned>(algorithm) << ", " << shape.name << ", turn " << turn_ns);
+                CongestionPolicy policy;
+                policy.algorithm = algorithm;
+                Pair pair(policy, 0U, true, 0U, 0U, Storage{}, shape.windows);
+                for (Path& path : pair.net->path)
+                {
+                    path.delay_ns = kMs;
+                }
+                pair.net->path[0].rate = 125000000U;
+                pair.net->path[0].buffer = 524288U;
+                WindowWatch watch(pair.client);
+                pair.net->filter = &watch;
+                pair.confirm();
+                Bulk bulk{pair.client, pair.server, shape.paced_writer ? kWrite : kTotal};
+                u64 half = 0U; // the window halfway, long after the flight first ran dry
+                const auto step = [&]
+                {
+                    if (half == 0U && bulk.read >= kTotal / 2U)
+                    {
+                        half = pair.client.congestion().window();
+                    }
+                    return bulk.step() && bulk.total >= kTotal;
+                };
+                if (turn_ns == 0U)
+                {
+                    REQUIRE(pair.net->run_until(step));
+                }
+                else
+                {
+                    const u64 start = pair.net->now;
+                    u64 at = start;
+                    while (!step())
+                    {
+                        bulk.total = (bulk.total + kWrite < kTotal) ? bulk.total + kWrite : kTotal;
+                        at += turn_ns;
+                        REQUIRE(at - start < 60000U * kMs);
+                        pair.net->run_at(at);
+                        pair.net->flush();
+                    }
+                }
+                const CongestionState state = pair.client.congestion().state();
+                INFO("window " << state.window << ", halfway " << half << ", peak flight " << watch.peak);
+                CHECK((shape.paced_writer || watch.peak <= u64{kWindow} + 8U * 1500U));
+                CHECK(half != 0U);
+                CHECK(state.window == half);
+                CHECK(state.window <= 3U * watch.peak); // twice the flight, and the ACK frame that passed it
+                CHECK(state.reductions == 0U);
+                CHECK(pair.client.state() == QuicConnectionState::Established);
+            }
+        }
+    }
+}
+
 // BBR's defaulted storage is kQuicBbrSentPackets until its Startup stops overshooting a shallow queue (2026-12-02):
 // this case pins it, so lifting the bound is a deliberate change here.
 TEST_CASE("QUIC BBR: a defaulted storage holds its flight to kQuicBbrSentPackets, an explicit one and every other "

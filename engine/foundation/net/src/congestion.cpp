@@ -219,6 +219,7 @@ public:
         // window or the pacer holds it back. One the pacer held until a host turn longer than the round trip, whose
         // acknowledgements emptied it, did not idle: a game polling once a 60 Hz frame over a 2 ms path sent the
         // initial window a frame.
+        m_dry = m_dry && 2U * in_flight < m_window; // a flight of half the window validates it (on_app_limited)
         const bool restart = in_flight <= packet.bytes && !(m_trains && m_turn.holding());
         m_restarted = m_restarted || restart;
         m_restart_round = m_restart_round || restart;
@@ -266,6 +267,14 @@ public:
         }
     }
 
+    // RFC 9002 section 7.8: a sender that ran out of data while the window and the pacer had room, with a flight
+    // under half the window, does not use it until a flight reaches half of it again (on_sent); until then the
+    // application's data or the peer's credit limits the flight, and each burst they let through is only paced out.
+    // This is RFC 7661's non-validated phase (section 4.3: half the window in use validates it; Linux's TCP likewise
+    // grows its slow start window only below twice its largest flight, tcp_is_cwnd_limited). A sender the pacer alone
+    // holds under half its window, as a host's turns and train cap shape the flight, never ran out and still grows.
+    void on_app_limited(u64 in_flight) noexcept override { m_dry = 2U * in_flight < m_window; }
+
     void on_acked(const CongestionPacket& packet, u64 now_ns) noexcept override
     {
         m_restart_round = false; // the restarted flight's ACK clock runs again
@@ -298,7 +307,7 @@ public:
             m_round_min_ns = min_u64(m_round_min_ns, rtt.latest_ns);
             ++m_samples;
         }
-        if (m_acked != 0U && (m_limited || m_limited_before) && !(m_stored || m_stored_before))
+        if (m_acked != 0U && (m_limited || m_limited_before) && !(m_stored || m_stored_before) && !m_dry)
         {
             grow(min_u64(m_acked, m_window), rtt, now_ns);
         }
@@ -807,6 +816,7 @@ private:
     bool m_limited_before = false; // the round before
     bool m_stored = false;         // the storage held sending back this round (CongestionHold::Storage)
     bool m_stored_before = false;  // the round before
+    bool m_dry = false;            // the data ran out under half the window, and no flight reached half since
     bool m_restarted = false;      // the flight started from nothing in flight and nothing has held it back since
     bool m_restart_round = false;  // the flight started from nothing in flight and nothing of it is acknowledged yet
     bool m_cold_round = false;     // so did it, with no acknowledgement just before (on_sent)

@@ -387,6 +387,7 @@ private:
         if (!data && ctl->probe_bytes() == 0U)
         {
             delivery.on_app_limited(in_flight);
+            ctl->on_app_limited(in_flight);
             return kNeverNs;
         }
         if (in_flight + kBottleneckMss > ctl->window())

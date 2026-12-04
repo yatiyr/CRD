@@ -892,6 +892,69 @@ TEST_CASE("congestion: a window the sender's storage held back grows in no round
     CHECK(bbr->state().limited);
 }
 
+TEST_CASE("congestion: a window grows no more once the data runs out under half of it, until a flight reaches half "
+          "of it again",
+          "[net][net-path][congestion]")
+{
+    // RFC 9002 section 7.8 and RFC 7661 section 4.3: a flight the peer's credit or the application holds under half
+    // the window does not use it, whatever the pacer held; one the pacer alone holds there, as a coarse host's turns
+    // and train cap shape it, does.
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const Controller paced(policy_of(algorithm));
+        const u64 initial = paced->window();
+        REQUIRE(initial == 10U * kMss);
+        paced.send(0U, 3U, 0U); // 4 of the 10 datagrams
+        paced->on_limited(CongestionHold::Pacer, 0U);
+        paced.ack(0U, 0U, 100U * kMs, 100U * kMs);
+        CHECK(paced->window() > initial);
+
+        const Controller c(policy_of(algorithm));
+        c.send(0U, 3U, 0U);
+        c->on_limited(CongestionHold::Pacer, 0U);
+        c->on_app_limited(4U * kMss);          // then the data ran out
+        c.ack(0U, 0U, 100U * kMs, 100U * kMs); // ends the first round
+        CHECK(c->window() == initial);
+        CHECK(c->state().limited); // the burst still reads the hold
+        c.ack(1U, 0U, 100U * kMs, 100U * kMs);
+        CHECK(c->window() == initial);
+        // A flight that reaches half of it: each acknowledgement grows it again.
+        c.send(4U, 9U, 100U * kMs, 2U * kMss); // 8 datagrams in flight
+        c->on_limited(CongestionHold::Pacer, 100U * kMs);
+        c.ack(2U, 0U, 101U * kMs, 100U * kMs);
+        c.ack(3U, 0U, 101U * kMs, 100U * kMs);
+        const u64 grown = c->window();
+        CHECK(grown > initial);
+        // Dry again under half: no growth, through the round's end and the next round's acknowledgements.
+        c->on_app_limited(2U * kMss);
+        for (u64 n = 4U; n <= 9U; ++n)
+        {
+            c.ack(n, 100U * kMs, 200U * kMs, 100U * kMs);
+        }
+        CHECK(c->window() == grown);
+        // Dry at half the window or more: the window is in use, and grows.
+        REQUIRE(grown % 2U == 0U);
+        c->on_app_limited(grown / 2U);
+        c.send(10U, 10U, 200U * kMs);
+        c->on_limited(CongestionHold::Pacer, 200U * kMs);
+        c.ack(10U, 200U * kMs, 300U * kMs, 100U * kMs);
+        const u64 again = c->window();
+        CHECK(again > grown);
+        // The window's own hold: the flight that fills it ends the dry phase.
+        c->on_app_limited(kMss);
+        c.send(11U, 11U, 300U * kMs, again - kMss);
+        c.ack(11U, 300U * kMs, 400U * kMs, 100U * kMs);
+        CHECK(c->window() > again);
+    }
+    // BBR reads the sampler's mark; the call changes nothing of its own.
+    const Controller bbr(policy_of(CongestionAlgorithm::Bbr));
+    const CongestionState held = bbr->state();
+    bbr->on_app_limited(0U);
+    CHECK(bbr->window() == held.window);
+}
+
 TEST_CASE("congestion: slow start without pacing grows by at most eight datagrams an acknowledgement under HyStart++",
           "[net][net-path][congestion]")
 {
