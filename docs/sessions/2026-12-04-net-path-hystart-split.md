@@ -33,27 +33,26 @@ AND WITHOUT ANY DEFERS!" WSL2 here (linux-gcc-release, -relwithdebinfo, -debug, 
 - `write_quic_frame` finds the frame's wire type once, for both its size and its encoding.
 - Each connection ID space counts its owed retirements. A bulk sender asked twice a packet, and each ask scanned 16
   entries a space to find none.
-- Client samples in those symbols, 2 GiB at 1 MiB windows: from 6.1% to 2.6%. The board's five interleaved rounds
-  against HEAD's binary cannot resolve a change that small:
+- Client samples in those symbols, 2 GiB at 1 MiB windows, one profile of about 5K samples each: from 6.1% to 2.6%,
+  but `write_streams` rose from 3.2% to 4.2% as inlining moved, so about 2.5 points net (9.3% to 6.8%). The process
+  read 1.41 against 1.42 s of user time, and the board's five interleaved rounds against HEAD's binary are flat:
   - 1 MiB windows: client 1,233 against 1,238 MiB per CPU-second, both ends 717 against 706.
   - Fixed 64 KiB: client 801 against 801, both ends 445 against 444.
-- Tests:
-  - A seeded walk compares 3,863,478 bounds (64 seeds of writes, sends, losses, acknowledgements, wraps and FINs).
-  - The stream fuzzer checks the prefix at six bounds per send.
-  - The CID fuzzer's model already checks `retirement_owed()` after every operation.
-- Teeth:
-  - Without the count's increment in `owe`, the CID corpus replay fails (line 344).
-  - With a cut chunk keeping its FIN, the walk differs on 3,385 bounds. The stream corpus does not reach that case.
-- Verification:
-  - Replays of the stream, CID, stream-set and connection corpora pass.
-  - libFuzzer runs for 180 s each: stream 752,424 runs, CIDs 382,809, stream set 560,186; none failed.
+- Proof: a seeded walk compares 3,863,478 bounds (64 seeds of writes, sends, losses, acknowledgements, wraps, FINs);
+  the stream fuzzer checks the prefix at six bounds a send; the CID fuzzer's model checks `retirement_owed()` after
+  every operation. Teeth: without `owe`'s increment the CID corpus replay fails (line 344); a cut chunk keeping its
+  FIN differs on 3,385 bounds of the walk (the stream corpus does not reach it).
+- Corpus replays (stream, CIDs, stream set, connection) pass; libFuzzer 180 s each: 752,424, 382,809 and 560,186 runs,
+  clean. crd-net-tests debug: 1,281 of 1,289 cases pass, 8 skip; the 19 guards pass; LLVM 22 tidy clean on 5 files.
 
 ## Next
 
 1. CI: read 47342913403 (including win-debug `diag10c`), then the first finished run holding 6706bc9c to this batch.
 2. The slow-start window held to the flight a burst leaves, with this oracle: HyStart's round minimum at each round on
-   both exact-1 ms rows. Then the drain rule, then version 12 against the committed gate (its kept diff still lacks
+   both exact-1 ms rows (if it brings the jittered row's NewReno to no drop, keep the gate's bound and drop its
+   `!= 0` check). Then the drain rule, then version 12 against the committed gate (its kept diff still lacks
    the line-635 exemption, the swap case and a fuzz assertion between 250 us and 1 ms).
-3. The bulk gap: the slot facts (`path_open` 1.3%, `data_path` 13 calls a datagram), pacing 3.8%, the server's wakes.
+3. The bulk gap: the slot facts (`path_open` 1.3%, `data_path` 13 calls a datagram), pacing 3.8%, the server's wakes;
+   `QuicCidSpace::m_owed` to a `u8` beside its two bools; the stream fuzzer's MSVC build read in CI.
 4. The bottleneck fixture's 1 ms rows (140 against 138 and 131): the phase at the first drop, to close the fixtures'
    disagreement.
