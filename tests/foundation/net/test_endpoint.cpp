@@ -188,6 +188,44 @@ TEST_CASE("endpoints read and print bracketed IPv6 and plain IPv4 with a port", 
     }
 }
 
+// The folded compare stays a constant expression.
+static_assert(IpAddress::v6_loopback() == IpAddress::v6_loopback());
+static_assert(!(IpAddress::v4(192U, 0U, 2U, 1U) == IpAddress::v4(192U, 0U, 2U, 2U)));
+
+TEST_CASE("addresses are equal exactly when the family, every byte and the scope are", "[net][endpoint]")
+{
+    // Each bit of each byte, the family and the scope differ alone, then every byte at once.
+    const IpAddress base = IpAddress::v6({0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 7U);
+    const IpAddress same = base;
+    CHECK(same == base);
+    for (usize index = 0U; index < 16U; ++index)
+    {
+        for (u32 bit = 0U; bit < 8U; ++bit)
+        {
+            IpAddress other = base;
+            other.bytes[index] = static_cast<u8>(other.bytes[index] ^ (1U << bit));
+            CHECK_FALSE(other == base);
+            CHECK_FALSE(base == other);
+        }
+    }
+    IpAddress family = base;
+    family.family = AddressFamily::V4;
+    CHECK_FALSE(family == base);
+    IpAddress scope = base;
+    scope.scope = 8U;
+    CHECK_FALSE(scope == base);
+    IpAddress every = base;
+    for (u8& byte : every.bytes)
+    {
+        byte = static_cast<u8>(~byte);
+    }
+    CHECK_FALSE(every == base);
+    CHECK(IpAddress::v4(192U, 0U, 2U, 1U) == IpAddress::v4(192U, 0U, 2U, 1U));
+    CHECK_FALSE(IpAddress::v4(192U, 0U, 2U, 1U) == IpAddress::v4(192U, 0U, 2U, 1U).mapped());
+    CHECK(Endpoint{base, 443U} == Endpoint{base, 443U});
+    CHECK_FALSE(Endpoint{base, 443U} == Endpoint{base, 444U});
+}
+
 TEST_CASE("addresses map, unmap and cut to S3's prefixes", "[net][endpoint]")
 {
     const IpAddress v4 = IpAddress::v4(192U, 0U, 2U, 77U);

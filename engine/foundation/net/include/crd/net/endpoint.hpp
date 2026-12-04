@@ -93,7 +93,17 @@ struct IpAddress
         return cont::ConstSpan<u8>(bytes, (family == AddressFamily::V4) ? 4U : 16U);
     }
 
-    friend bool operator==(const IpAddress&, const IpAddress&) noexcept = default;
+    // The bytes are folded, not compared one by one: a defaulted compare is a sixteen-step byte loop, and a path's
+    // peer is compared on every datagram sent and received. Equal exactly when every field is.
+    friend constexpr bool operator==(const IpAddress& a, const IpAddress& b) noexcept
+    {
+        u8 differ = 0U;
+        for (usize index = 0U; index < 16U; ++index)
+        {
+            differ = static_cast<u8>(differ | (a.bytes[index] ^ b.bytes[index]));
+        }
+        return a.family == b.family && a.scope == b.scope && differ == 0U;
+    }
 };
 
 struct Endpoint

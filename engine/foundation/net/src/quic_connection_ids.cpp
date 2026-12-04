@@ -197,6 +197,7 @@ bool QuicCids::abandon(u64 path_id) noexcept
     {
         target->m_local[index].owed = false;
     }
+    recount_owed();
     target->m_abandoned = true;
     return true;
 }
@@ -617,6 +618,7 @@ bool QuicCids::issue(u64 path_id, bool announced) noexcept
     id.sequence = target->m_local_next++;
     id.owed = !announced;
     id.acked = announced;
+    m_local_owed = m_local_owed || id.owed;
     ++target->m_local_count;
     return true;
 }
@@ -763,6 +765,10 @@ bool QuicCids::local_owed() const noexcept
 
 const QuicLocalCid* QuicCids::next_owed(u64& path_id) const noexcept
 {
+    if (!m_local_owed)
+    {
+        return nullptr; // a bulk sender's every packet asks: no ID is owed
+    }
     for (const QuicCidSpace* held : m_spaces)
     {
         for (usize index = 0U; held != nullptr && index < held->m_local_count; ++index)
@@ -784,6 +790,7 @@ void QuicCids::local_sent(u64 path_id, u64 sequence) noexcept
     if (id != nullptr)
     {
         id->owed = false;
+        recount_owed();
     }
 }
 
@@ -796,6 +803,7 @@ void QuicCids::local_settled(u64 path_id, u64 sequence, bool acked) noexcept
     {
         id->acked = id->acked || acked;
         id->owed = !id->acked && !target->m_abandoned;
+        recount_owed();
     }
 }
 
@@ -807,6 +815,19 @@ void QuicCids::reannounce() noexcept
         {
             QuicLocalCid& id = held->m_local[index];
             id.owed = id.owed || (!id.acked && !held->m_abandoned);
+            m_local_owed = m_local_owed || id.owed;
+        }
+    }
+}
+
+void QuicCids::recount_owed() noexcept
+{
+    m_local_owed = false;
+    for (const QuicCidSpace* held : m_spaces)
+    {
+        for (usize index = 0U; held != nullptr && index < held->m_local_count; ++index)
+        {
+            m_local_owed = m_local_owed || held->m_local[index].owed;
         }
     }
 }

@@ -281,10 +281,15 @@ private:
     void forget_peer(QuicCidSpace& space, usize index) noexcept;
     void unroute(QuicCidSpace& space) noexcept;
     [[nodiscard]] static usize active(const QuicCidSpace& space) noexcept;
+    // m_local_owed again from the IDs themselves, where one stopped being owed.
+    void recount_owed() noexcept;
 
     QuicConnectionIds* m_host = nullptr;
     u8 m_local_bytes = 0U; // this side's IDs' length: sequence 0's
     u64 m_next_path = 1U;  // the smallest path ID not consumed
+    // True whenever one of this side's IDs is owed (false proves none is, so next_owed() asks no ID); set wherever one
+    // becomes owed and recounted wherever one stops being owed. It may stay true past a retired owed ID.
+    bool m_local_owed = false;
     QuicCidSpace m_first;
     QuicCidSpace* m_spaces[kQuicMaxPaths] = {&m_first};
 };

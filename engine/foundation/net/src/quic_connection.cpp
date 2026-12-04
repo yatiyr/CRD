@@ -2279,10 +2279,11 @@ void QuicConnection::owe_refreshes(usize from, u64 now_ns) noexcept
     // Two PINGs in two packets: the second draws the peer's acknowledgement at once (RFC 9000 section 13.2.2), so the
     // sample carries no ACK delay, which a sample under the path's minimum could not have taken off (RFC 9002
     // section 5.3). Nothing in flight: no sample is on its way already, and both fit any window.
+    // A slot without a controller is never refreshable (data_path()): asked first, it ends an unused slot's turn.
     for (usize slot = 0U; slot < kQuicMaxPaths && m_config.path_refresh_ns != 0U; ++slot)
     {
         Numbering& numbers = m_numbers[number_space(QuicSpace::Application, slot)];
-        if (slot != from && numbers.refresh == 0U &&
+        if (slot != from && m_controls[slot] != nullptr && numbers.refresh == 0U &&
             add_saturating(numbers.eliciting_ns, m_config.path_refresh_ns) <= now_ns &&
             m_recovery->bytes_in_flight(slot) == 0U && refreshable(slot))
         {
