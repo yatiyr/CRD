@@ -345,9 +345,10 @@ if(CRD_BUILD_QUIC_VS_MSQUIC)
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/msquic_interop.py"
                      --cerid "$<TARGET_FILE:crd-quic-peer>" --msquic "$<TARGET_FILE:crd-msquic-quic-peer>")
     set_tests_properties(crd-net-quic-interop-msquic PROPERTIES TIMEOUT 600 LABELS "net;quic-interop")
-    # The board's short round: every arm completes with equal parameters; the numbers are a release tree's (docs/bench).
+    # The board's short round: every arm completes with equal parameters, the crossed pairs too (each server with the
+    # other's client); the numbers are a release tree's (docs/bench).
     add_test(NAME crd-net-quic-board-check
-             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/quic_board.py" --check
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/quic_board.py" --check --cross
                      --cerid "$<TARGET_FILE:crd-quic-board>" --msquic "$<TARGET_FILE:crd-msquic-quic-board>")
     set_tests_properties(crd-net-quic-board-check PROPERTIES TIMEOUT 300 LABELS "net;quic-interop")
     message(STATUS "[quic-vs-msquic] QUIC interoperability against msquic ${msquic_version}")

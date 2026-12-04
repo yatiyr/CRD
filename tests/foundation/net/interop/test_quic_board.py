@@ -2,12 +2,16 @@
 """What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
 installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
 the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
-loss's. No build, no namespace. Run:
+loss's; and --cross's pairs, each end run and checked as its own program, with the sleeps column. No build, no
+namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
 import argparse
+import contextlib
+import io
 import json
+import re
 import sys
 import unittest
 
@@ -82,6 +86,91 @@ class Report(unittest.TestCase):
         for work_ns in (None, '0', 'soon'):
             with self.subTest(work_ns=work_ns), self.assertRaisesRegex(AssertionError, 'work_ns'):
                 self.check(self.ends(work_ns))
+
+
+def report(own, connections=1):
+    """One end's report as a run with `connections` connections and one burst leaves it: crd-net's program (`own`)
+    with its group, loop, levels and trims, or msquic's without."""
+    report = {'connections': str(connections), 'established': str(connections), 'cipher': 'aes128', 'version': '1',
+              'group': quic_board.GROUP if own else 'unreported'}
+    report.update({key: '7' for key in quic_board.COUNTS})
+    if own:
+        report.update({key: '3' for key in quic_board.OWN + quic_board.LEVELS})
+        report.update(exchanges=str(connections), due='0', missed='0')
+    return report
+
+
+def row(own_server, own_client, sleeps):
+    """A bulk slope as board() keeps it: (CPU both, server, client, wall, counts, peaks, levels) per byte."""
+    counts = {(role, key): 1 / quic_board.MIB for role in ('client', 'server') for key in quic_board.COUNTS}
+    for role, own in (('server', own_server), ('client', own_client)):
+        counts.update({(role, key): 1 / quic_board.MIB for key in (quic_board.OWN if own else ())})
+        counts[(role, 'sleeps')] = sleeps[role] / quic_board.MIB
+    levels = {(role, key): 1 for role in ('client', 'server') for key in quic_board.LEVELS}
+    return 2e-9, 1e-9, 1e-9, 1e-9, counts, (1, 1), levels
+
+
+class Crossed(unittest.TestCase):
+    cerid = quic_board.Arm('crd-net', 'crd', offload=True, trims=True)
+    msquic = quic_board.Arm('msquic', 'msq', group=False)
+    cerid_client = quic_board.Arm('msquic server, crd-net client', 'crd', offload=True, trims=True, server=msquic)
+    msquic_client = quic_board.Arm('crd-net server, msquic client', 'msq', group=False, server=cerid)
+
+    def test_each_end_its_own_program(self):
+        for arm, server, client in ((self.cerid_client, 'msq', 'crd'), (self.msquic_client, 'crd', 'msq')):
+            for role, program in (('server', server), ('client', client)):
+                command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                with self.subTest(arm=arm.name, role=role):
+                    self.assertEqual(command[0], program)
+                    self.assertEqual('--group' in command, program == 'crd')
+                    self.assertEqual(command[command.index('--offload') + 1] if '--offload' in command else None,
+                                     '1' if program == 'crd' else None)
+
+    def test_own_only_when_both_ends_are_cerid(self):
+        self.assertTrue(self.cerid.own())
+        for arm in (self.msquic, self.cerid_client, self.msquic_client):
+            with self.subTest(arm=arm.name):
+                self.assertFalse(arm.own())
+
+    def test_each_end_checked_as_its_program(self):
+        quic_board.check(self.cerid_client, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
+                                                    dict(report(False), bytes_received='4096')), 1, 4096, False, 1, '')
+        quic_board.check(self.msquic_client, (0, 0), (dict(report(False), bytes_sent='4096', work_ns='9'),
+                                                     dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
+        # crd-net's end still owes its own reports in a crossed pair, and msquic's end is not held to them.
+        client = dict(report(True), bytes_sent='4096', work_ns='9', exchanges='0')
+        with self.assertRaisesRegex(AssertionError, 'the client did 0 exchanges'):
+            quic_board.check(self.cerid_client, (0, 0), (client, dict(report(False), bytes_received='4096')), 1, 4096,
+                             False, 1, '')
+        server = dict(report(True), bytes_received='4096', group='unreported')
+        with self.assertRaisesRegex(AssertionError, 'the server negotiated group=unreported'):
+            quic_board.check(self.msquic_client, (0, 0), (dict(report(False), bytes_sent='4096', work_ns='9'), server),
+                             1, 4096, False, 1, '')
+
+    def test_sleeps_column_and_waits_rows(self):
+        arms = [self.cerid, self.msquic, self.cerid_client, self.msquic_client]
+        owns = {self.cerid.name: (True, True), self.msquic.name: (False, False),
+                self.cerid_client.name: (False, True), self.msquic_client.name: (True, False)}
+        results = {(arm.name, 'bytes'): [row(*owns[arm.name], {'server': 6000 + index, 'client': 400 + index})]
+                   for index, arm in enumerate(arms)}
+        text = quic_board.table(arms, results, {'bytes': (1, 2)})
+        bulk, _, waits = text.partition('client waits')
+        self.assertIn('server sleeps per MiB | client sleeps per MiB |', bulk)
+        for index, arm in enumerate(arms):
+            with self.subTest(arm=arm.name):
+                cells = rf'\| {6000 + index:,.1f} \| {400 + index:.1f} \|\n'
+                self.assertRegex(bulk, rf'\| {re.escape(arm.name)} \|[^\n]* ' + cells)
+                self.assertEqual(f'| {arm.name} |' in waits, arm is self.cerid)
+
+    def test_cross_needs_msquic(self):
+        argv = sys.argv
+        sys.argv = ['quic_board.py', '--cerid', 'crd', '--cross']
+        try:
+            with self.assertRaises(SystemExit) as refused, contextlib.redirect_stderr(io.StringIO()):
+                quic_board.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(refused.exception.code, 2)
 
 
 class Check(unittest.TestCase):
