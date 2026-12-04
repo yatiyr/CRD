@@ -17,6 +17,8 @@ inline u8 pattern(u64 pattern_id, u64 offset)
 
 // Fails at the first byte of `data`, read at stream offset `offset`, that is not pattern `pattern_id`. Every byte is
 // compared, as one assertion a read: an assertion a byte made the 32 MiB congestion transfers 1.1 billion of them.
+// Decomposed comparisons report it, never a streamed message: the hosts' noexcept callbacks call this, and a message
+// stream's inline operators may throw (clang-tidy's bugprone-exception-escape).
 inline void require_pattern(containers::ConstSpan<u8> data, u64 pattern_id, u64 offset)
 {
     usize at = 0U;
@@ -26,8 +28,9 @@ inline void require_pattern(containers::ConstSpan<u8> data, u64 pattern_id, u64 
     }
     if (at != data.size())
     {
-        FAIL("byte " << offset + at << " of pattern " << pattern_id << " is " << u32{data[at]} << ", not "
-                     << u32{pattern(pattern_id, offset + at)});
+        // The wrong byte against the pattern's, then its stream offset against the read's end.
+        CHECK(u32{data[at]} == u32{pattern(pattern_id, offset + at)});
+        REQUIRE(offset + at == offset + data.size());
     }
     SUCCEED();
 }
