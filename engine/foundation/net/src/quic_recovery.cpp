@@ -45,10 +45,16 @@ constexpr u64 kNanosPerMicro = 1000U;
     return (shift >= 64U || value > (kMaxU64 >> shift)) ? kMaxU64 : value << shift;
 }
 
+// a * b, saturated. The divisor is `b`, which most calls pass as a constant, so the overflow test is a compare on every
+// compiler: GCC rewrote the other form so too; one that does not divided once a datagram (persistent congestion).
 [[nodiscard]] constexpr u64 mul_sat(u64 a, u64 b) noexcept
 {
-    return (a != 0U && b > kMaxU64 / a) ? kMaxU64 : a * b;
+    return (b != 0U && a > kMaxU64 / b) ? kMaxU64 : a * b;
 }
+static_assert(mul_sat(0U, kMaxU64) == 0U && mul_sat(kMaxU64, 0U) == 0U && mul_sat(kMaxU64, 1U) == kMaxU64);
+static_assert(mul_sat(kMaxU64 / 7U, 7U) == kMaxU64 - 1U); // the largest product that fits: exact, not saturated
+static_assert(mul_sat(kMaxU64 / 7U + 1U, 7U) == kMaxU64 && mul_sat(7U, kMaxU64 / 7U + 1U) == kMaxU64); // would wrap
+static_assert(mul_sat(u64{1} << 32U, u64{1} << 32U) == kMaxU64);
 
 [[nodiscard]] constexpr bool lost(u8 state) noexcept
 {
@@ -880,20 +886,21 @@ bool QuicRecovery::earliest_loss(u64& time_ns, QuicSpace& id, usize& path) const
     return time_ns != kNeverNs;
 }
 
-u64 QuicRecovery::pto_time(u64 now_ns, QuicSpace& id, usize& path) const noexcept
+u64 QuicRecovery::pto_time(QuicSpace& id, usize& path) const noexcept
 {
+    // Only a space with ack-eliciting packets in flight has a timeout: its period is computed for no other (a bulk
+    // sender's arm, once a packet, asked six periods for the one that counts).
     path = 0U;
-    if (!any_eliciting_in_flight())
-    {
-        id = m_handshake_keys ? QuicSpace::Handshake : QuicSpace::Initial;
-        return add_sat(now_ns, probe_period_ns(id));
-    }
     u64 time = kNeverNs;
     for (usize i = 0U; i < 2U; ++i)
     {
+        if (m_spaces[i].eliciting_in_flight == 0U)
+        {
+            continue;
+        }
         const QuicSpace candidate = static_cast<QuicSpace>(i);
         const u64 at = add_sat(m_spaces[i].last_eliciting_ns, probe_period_ns(candidate));
-        if (m_spaces[i].eliciting_in_flight != 0U && at < time)
+        if (at < time)
         {
             time = at;
             id   = candidate;
@@ -903,8 +910,12 @@ u64 QuicRecovery::pto_time(u64 now_ns, QuicSpace& id, usize& path) const noexcep
     for (usize i = 0U; i < kQuicMaxPaths && m_confirmed; ++i)
     {
         const Space& space = view(i).application;
+        if (space.eliciting_in_flight == 0U)
+        {
+            continue;
+        }
         const u64 at = add_sat(space.last_eliciting_ns, probe_period_ns(QuicSpace::Application, i));
-        if (space.eliciting_in_flight != 0U && at < time)
+        if (at < time)
         {
             time = at;
             id   = QuicSpace::Application;
@@ -929,12 +940,20 @@ void QuicRecovery::arm(u64 now_ns) noexcept
         m_timer_ns = kNeverNs; // a datagram from the client unblocks it
         return;
     }
-    if (!any_eliciting_in_flight() && peer_validated())
+    if (any_eliciting_in_flight())
+    {
+        m_timer_ns = pto_time(id, path);
+    }
+    else if (peer_validated())
     {
         m_timer_ns = kNeverNs;
-        return;
     }
-    m_timer_ns = pto_time(now_ns, id, path);
+    else
+    {
+        // Section 6.2.2.1: a client not yet sure the server validated its address arms the anti-deadlock probe.
+        id = m_handshake_keys ? QuicSpace::Handshake : QuicSpace::Initial;
+        m_timer_ns = add_sat(now_ns, probe_period_ns(id));
+    }
 }
 
 void QuicRecovery::set_peer_parameters(u64 max_ack_delay_ns, u64 ack_delay_exponent, u64 now_ns) noexcept
@@ -1529,7 +1548,7 @@ QuicTimeout QuicRecovery::on_timeout(u64 now_ns, QuicRecoveryEvents& events) noe
     }
     else
     {
-        (void)pto_time(now_ns, id, path);
+        (void)pto_time(id, path);
         out.kind   = QuicTimeoutKind::Probe;
         out.space  = id;
         out.path   = path;

@@ -2489,15 +2489,21 @@ bool QuicConnection::has_data(QuicSpace space, u64 now_ns) const noexcept
     {
         return false;
     }
-    bool abandon_owed = false;
-    for (const QuicPathAbandon& entry : m_abandons)
+    const auto abandon_owed = [&]
     {
-        abandon_owed = abandon_owed || (entry.owed && slot_of(entry.path_id) != send_slot());
-    }
+        bool owed = false;
+        for (const QuicPathAbandon& entry : m_abandons)
+        {
+            owed = owed || (entry.owed && slot_of(entry.path_id) != send_slot());
+        }
+        return owed;
+    };
+    // Every term only reads state, so only cost decides their order: flags first, then the stream frames a bulk
+    // sender's packets find, then the scans.
     return m_ping_owed || m_probe_fill || ((m_answer_owed >> send_slot()) & 1U) != 0U ||
-           (ledger && (m_handshake_done_owed || m_cids.retirement_owed() || m_streams.has_frame(stream_route(true)) ||
-                       m_cids.local_owed() || m_new_token_owed || m_max_path_id_owed || m_paths_blocked_owed ||
-                       m_cids_blocked != 0U || abandon_owed || status_owed())) ||
+           (ledger && (m_handshake_done_owed || m_new_token_owed || m_max_path_id_owed || m_paths_blocked_owed ||
+                       m_cids_blocked != 0U || m_streams.has_frame(stream_route(true)) || m_cids.retirement_owed() ||
+                       m_cids.local_owed() || abandon_owed() || status_owed())) ||
            datagram_ready(now_ns, datagram_paths(false));
 }
 

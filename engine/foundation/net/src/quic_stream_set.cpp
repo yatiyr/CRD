@@ -915,30 +915,36 @@ bool QuicStreamSet::grant_owed(const Type& type) const noexcept
 
 bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
 {
-    if (route.any && m_window.update_owed())
-    {
-        return true;
-    }
-    for (const Type& type : m_types)
-    {
-        if (route.any && (grant_owed(type) || type.blocked_owed))
-        {
-            return true;
-        }
-    }
+    // Every term only reads state, so only cost decides their order: a bulk sender's first listed stream has data,
+    // which ends the walk before a stream's or the connection's control frames are asked.
     for (u32 urgency = 0U; urgency < kQuicStreamUrgencies; ++urgency)
     {
         u32 at = m_heads[urgency];
         for (u32 walked = 0U; walked < m_listed[urgency]; ++walked, at = m_slots[at].send_next)
         {
             const Slot& slot = m_slots[at];
-            if ((route.any && control_owed(slot)) || (routes(slot, route) && data_ready(slot)))
+            if ((routes(slot, route) && data_ready(slot)) || (route.any && control_owed(slot)))
             {
                 return true;
             }
         }
     }
-    return route.any && m_credit.blocked_owed(m_sent, data_waiting_on_connection());
+    if (!route.any)
+    {
+        return false;
+    }
+    if (m_window.update_owed())
+    {
+        return true;
+    }
+    for (const Type& type : m_types)
+    {
+        if (grant_owed(type) || type.blocked_owed)
+        {
+            return true;
+        }
+    }
+    return m_credit.blocked_owed(m_sent, data_waiting_on_connection());
 }
 
 u64 QuicStreamSet::ready_bytes(const QuicStreamRoute& route, u64 enough) const noexcept

@@ -672,7 +672,9 @@ private:
     [[nodiscard]] bool any_eliciting_in_flight() const noexcept;
     [[nodiscard]] u64 decoded_ack_delay_ns(QuicSpace id, u64 raw) const noexcept;
     [[nodiscard]] bool earliest_loss(u64& time_ns, QuicSpace& id, usize& path) const noexcept;
-    [[nodiscard]] u64 pto_time(u64 now_ns, QuicSpace& id, usize& path) const noexcept;
+    // The earliest probe timeout of a space with ack-eliciting packets in flight, kNeverNs with none; `id` and
+    // `path` name its space.
+    [[nodiscard]] u64 pto_time(QuicSpace& id, usize& path) const noexcept;
     void arm(u64 now_ns) noexcept;
 
     Space            m_spaces[2]; // Initial and Handshake
