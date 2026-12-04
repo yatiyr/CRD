@@ -628,8 +628,9 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         {
             CHECK(state.host_turn_ns == turn_ns);
         }
-        if (turn_ns == kMs)
+        if (turn_ns == kMs && (shape.jitter == 0U || shape.policy.version >= 11U))
         {
+            // More than a train a turn (a jittered turn under a millisecond held a version 10 host to one).
             const u64 turns = (at - half_at) / turn_ns;
             CHECK((bulk.read - half_read) * 2U >= turns * u64{kMaxUdpPayloadV4} * 3U);
         }
@@ -664,6 +665,31 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     const Transfer fits = transfer({kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk)});
     CHECK(fits.reductions == 0U);
     CHECK(fits.drops == 0U);
+    // A host on a 1 ms timer whose turns come up to 5% early or late measures its shortest turn, under a millisecond
+    // (952 to 997 us). Before version 11 that held it to one train a turn: 62.4 MB/s with either window, where an
+    // exact millisecond moved 105.3 (the window fits) and 119.7 (1 MiB). From 11 a turn's whole datagrams that pass a
+    // train are its burst, as on an exact millisecond (2026-12-04).
+    for (const u32 window : {static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk), 1U << 20U})
+    {
+        for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+        {
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            const Transfer exact = transfer({kMs, kGigabit, window, kMs, false, 0U, false, policy});
+            const Transfer jittered = transfer({kMs, kGigabit, window, kMs, false, 5U, false, policy});
+            policy.version = 10U;
+            const Transfer ten = transfer({kMs, kGigabit, window, kMs, false, 5U, false, policy});
+            INFO("algorithm " << static_cast<int>(algorithm) << ", window " << window << ": exact " << exact.rate
+                              << " bytes a second, " << exact.drops << " drops; jittered " << jittered.rate << ", "
+                              << jittered.drops << " drops, turn " << jittered.turn_ns << "; version 10 " << ten.rate);
+            CHECK(jittered.turn_ns >= kMs * 95U / 100U);
+            CHECK(jittered.turn_ns < kMs);
+            CHECK(jittered.rate * 10U >= exact.rate * 9U);
+            CHECK(jittered.drops <= exact.drops);
+            CHECK(jittered.reductions <= exact.reductions);
+            CHECK(ten.rate * 3U < jittered.rate * 2U);
+        }
+    }
     const Transfer coarse = transfer({kMs, kGigabit, 1U << 20U});
     const Transfer fine = transfer({50000U, kGigabit, 1U << 20U});
     INFO("1 ms: " << coarse.reductions << " reductions, " << coarse.drops << " drops; 50 us: " << fine.reductions
@@ -698,15 +724,22 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // handshake's, which says nothing of the data's flight: the controller's burst goes, which fills the link (96%).
     // A flight after idle (nothing acknowledged for a smoothed RTT, or a send quantum when shorter) is a new one the
     // same way: a second 16 MiB write after 8 idle turns met the bound the first one's tail left, half a flight of two
-    // bursts (28.5 MB/s at 500 us; 285 MB/s at 50 us, whose 400 us idle is under a quantum).
+    // bursts (28.5 MB/s at 500 us; 285 MB/s at 50 us, whose 400 us idle is under a quantum). From version 11 a turn
+    // whose bytes at the pacing rate pass a train is coarse, for the controller's burst and the path's bound alike
+    // (congestion_turn_coarse): a 750 us host sent one train a turn under version 10, 83.5 MB/s, and a 500 us one whose
+    // controller burst its turn kept a recovery's dry flight of two 41 KB bursts as its bound, 82.6 MB/s, until the
+    // path read the turn as the controller does (2026-12-04). A 500 us host's turns 5% early or late too.
     for (const Shape& shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
-                              Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
+                               Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 5U, true},
+                               Shape{750000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
+                               Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
     {
         const Transfer polled = transfer(shape);
-        INFO("turn " << shape.turn_ns << ": " << polled.rate << " bytes a second, " << polled.reductions
-                     << " reductions, " << polled.drops << " drops; again " << polled.again << ", " << polled.again_lost
-                     << " drops");
-        CHECK(polled.turn_ns == shape.turn_ns);
+        INFO("turn " << shape.turn_ns << ", jitter " << shape.jitter << ": " << polled.rate << " bytes a second, "
+                     << polled.reductions << " reductions, " << polled.drops << " drops; again " << polled.again << ", "
+                     << polled.again_lost << " drops");
+        CHECK(polled.turn_ns <= shape.turn_ns);
+        CHECK(polled.turn_ns * 100U >= shape.turn_ns * (100U - shape.jitter));
         CHECK(2U * polled.turn_ns >= polled.min_rtt_ns);
         CHECK(polled.rate * 10U >= shape.rate * 9U);
         CHECK(polled.reductions <= 8U);
@@ -715,14 +748,27 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         CHECK(polled.again * 10U >= shape.rate * 9U);
         CHECK(polled.again_lost <= 1000U);
     }
-    // Once one did (a fixed 64 KiB stream window that credit holds), a sub-millisecond turn keeps the bound: the
-    // loopback board's fixed windows, whose ends wake on each other's datagrams, moved 505 MiB a wall second without it
-    // against 693 (each end read both halves of the window in one wake and acknowledged once). Held to the bound here
-    // (the path's burst under the controller's), this polled host moves 27 MB/s where the controller's burst moved 40.
-    const Transfer held = transfer({500000U, kGigabit, 65536U, 50000U});
+    CongestionPolicy ten;
+    ten.version = 10U;
+    const Transfer one_train = transfer({750000U, kGigabit, 1U << 20U, 50000U, false, 0U, false, ten});
+    INFO("version 10 at 750 us: " << one_train.rate << " bytes a second");
+    CHECK(one_train.rate * 4U < kGigabit * 3U);
+    // Once one did (a fixed 64 KiB stream window that credit holds), a fine turn keeps the bound: the loopback board's
+    // fixed windows, whose ends wake on each other's datagrams, moved 505 MiB a wall second without it against 693
+    // (each end read both halves of the window in one wake and acknowledged once; from version 11 that board's 64 KiB
+    // windows keep it, 447 against 450 MiB per CPU-second). Held to the bound (the path's burst under the
+    // controller's), a 500 us host of version 10 moved 27.0 MB/s; from version 11 its turn passes a train at its
+    // rate, so the controller's burst goes (32.8 MB/s, the window's credit a turn behind).
+    const Transfer held = transfer({500000U, kGigabit, 65536U, 50000U, false, 0U, false, ten});
     CHECK(held.turn_ns == 500000U);
     CHECK(2U * held.turn_ns >= held.min_rtt_ns);
     CHECK(held.controller > held.widest);
+    const Transfer lifted = transfer({500000U, kGigabit, 65536U, 50000U});
+    INFO("64 KiB at 500 us: version 10 " << held.rate << ", 11 " << lifted.rate << " (widest " << lifted.widest
+                                         << " of " << lifted.controller << ")");
+    CHECK(lifted.turn_ns == 500000U);
+    CHECK(lifted.widest == lifted.controller);
+    CHECK(lifted.rate * 10U >= held.rate * 11U);
     // Prague from version 10 measures the turn too, so the path keeps its burst on these hosts as theirs, and on a
     // coarse one its burst is theirs. A Prague of version 9 moved 0.94 MB/s at 60 Hz (the initial window a frame) and
     // 28.6 MB/s at 500 us. Its own 250 us bursts before the turn is measured prove no train, and the probe they had

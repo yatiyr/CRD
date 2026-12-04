@@ -92,11 +92,12 @@ namespace crd::net
 // v2 and the source's target rate; 5 added GCC and the peer's receive time of a packet; 6 added GCC's probing and
 // probe_bytes(); 7 added coupling (RFC 6356); 8 added the window controllers' send quantum, a held flight's burst,
 // and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt; 10 has Prague measure
-// the host's turn, which its burst covers. A policy of an earlier version still runs (a GCC of version 5 does not
+// the host's turn, which its burst covers; 11 has a window controller's turn burst cover a host turn finer than a send
+// quantum whose bytes at its rate pass a train. A policy of an earlier version still runs (a GCC of version 5 does not
 // probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial window and restarts at its
 // pacing gain, a window controller of version 8 has no release quantum, a Prague of version 9 bursts 250 us of its
-// rate on any host).
-inline constexpr u32 kCongestionInterfaceVersion = 10U;
+// rate on any host, a window controller of version 10 one train a turn on a host turning finer than a millisecond).
+inline constexpr u32 kCongestionInterfaceVersion = 11U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 // A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
 // whose turn (CongestionState::host_turn_ns) is a quantum or longer is a coarse one, which bursts its turn's datagrams.
@@ -205,6 +206,13 @@ struct CongestionPolicy
                           (policy.algorithm == CongestionAlgorithm::Scream && policy.scalable_ecn);
     return scalable ? Ecn::Ect1 : Ecn::Ect0;
 }
+
+// Whether a host whose turn (CongestionState::host_turn_ns) is `turn_ns` sends coarser than its pacer at `rate` bytes
+// a second: from version 11 when that turn's whole datagrams of `max_datagram` bytes at that rate pass the ones one
+// host train carries (one train a wake under-fills the rate), before it when the turn is a send quantum or longer. An
+// exact-timer host's turn is its pacer's release gap, a train at most; 0 (no turn measured) is never coarse.
+[[nodiscard]] bool congestion_turn_coarse(const CongestionPolicy& policy, u64 turn_ns, u64 rate,
+                                          u64 max_datagram) noexcept;
 
 // Whether a policy is one this build runs: its version, algorithm and bounds.
 [[nodiscard]] bool congestion_policy_valid(const CongestionPolicy& policy) noexcept;

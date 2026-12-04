@@ -318,15 +318,15 @@ void check(const World& w)
         // rate, the initial window at least and its train cap at most (the proven length, within it, while a probe is
         // out or a recovery period lasts). The cap stays within that window and the whole datagrams one host train
         // carries (or is that window, when larger) until a host turn is measured; before version 8 neither is kept.
-        // On a host whose turn is a millisecond or more and at this rate passes a train, the burst is that turn's
-        // whole datagrams at most.
+        // On a host whose turn at this rate passes a train, the burst is that turn's whole datagrams at most (before
+        // version 11 only a turn of a millisecond or more counts).
         const u64 initial = congestion_initial_window(w.policy, w.datagram);
         const u64 cap = (w.policy.version >= 8U) ? state.train_cap : initial;
         const u64 train = (u64{crd::net::kMaxUdpPayloadV4} / w.datagram) * w.datagram;
         CRD_FUZZ_REQUIRE(cap >= initial && (cap <= train || cap == initial || state.host_turn_ns != 0U));
         CRD_FUZZ_REQUIRE(cap <= crd::net::kCongestionMaxWindow || cap == initial);
         CRD_FUZZ_REQUIRE(w.policy.version >= 8U || (state.train_cap == 0U && state.host_turn_ns == 0U));
-        u64 turn = (state.host_turn_ns >= 1000000U)
+        u64 turn = (state.host_turn_ns >= 1000000U || w.policy.version >= 11U)
                        ? crd::multiply_divide(w.ctl->pacing_rate(rtt), state.host_turn_ns, kNanosPerSecond)
                        : 0U;
         turn = (turn < crd::net::kCongestionMaxWindow) ? turn : crd::net::kCongestionMaxWindow;

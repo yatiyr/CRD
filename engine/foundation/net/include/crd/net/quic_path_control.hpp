@@ -146,8 +146,8 @@ public:
     [[nodiscard]] u64 release_ns(u64 now_ns, const QuicRtt& rtt) const noexcept;
     // The pacer's burst: the controller's, under a policy of version 8 or later at most half the flight that last ran
     // out of data or any larger one since (congestion_flight_burst), except on a host whose turn, at the last ACK
-    // frame's end, was half the minimum RTT or more and either a send quantum or longer or the flight that ran dry
-    // was the one before the window or the pacer first held the path since it started or last idled (nothing in
+    // frame's end, was half the minimum RTT or more and either coarse (congestion_turn_coarse) or the flight that ran
+    // dry was the one before the window or the pacer first held the path since it started or last idled (nothing in
     // flight, nothing acknowledged for a smoothed RTT or a send quantum, the shorter: a handshake's, or the write's
     // before an idle).
     [[nodiscard]] u64 burst(const QuicRtt& rtt) const noexcept;
@@ -237,7 +237,7 @@ private:
     bool m_held = false;        // the window or the pacer held this path's sending since it started, reset or idled
     bool m_dry_held = false;    // m_dry_flight ran out of data after such a hold, not before (a handshake's)
     bool m_turn_half = false;   // a host turn of half the minimum RTT or more, read at each ACK frame's end
-    bool m_turn_coarse = false; // and that turn a send quantum or longer
+    bool m_turn_coarse = false; // and that turn coarse (congestion_turn_coarse)
     QuicEcnValidator m_ecn;
     QuicPathMtu m_pmtu;
     u32 m_ceiling = 0U; // the peer's, 0 until known

@@ -82,6 +82,12 @@ static_assert(kMaxUdpPayloadV4 / kQuicMinInitialDatagram <= kMaxTrainDatagrams);
     return max_u64(u64{kMaxUdpPayloadV4} / datagram, 1U) * datagram;
 }
 
+// The whole datagrams of `datagram` bytes a host turn of `turn_ns` carries at `rate` bytes a second.
+[[nodiscard]] u64 turn_bytes(u64 rate, u64 turn_ns, u64 datagram) noexcept
+{
+    return min_u64(multiply_divide(rate, turn_ns, kNanosPerSecond), kCongestionMaxWindow) / datagram * datagram;
+}
+
 // The shortest gap between distinct instants over the last kHostTurnGaps gaps, published at each kHostTurnGaps-th.
 constexpr u32 kHostTurnGaps = 8U;
 class ShortestGap
@@ -587,20 +593,21 @@ private:
     }
 
     // The most one host turn sends at once at `rate` bytes a second, the burst's and the train cap's: one train
-    // (quantum_max), or on a host whose turn is a send quantum's millisecond or longer the whole datagrams of that turn
-    // at that rate when more. A finer host is one the quantum covers: the loopback board's, its turn the
-    // acknowledgements that wake it. Two trains a turn there halve the receiver's wakes once the host's send queue
-    // holds both (64 slots cut the second into messages of 26 to 29 datagrams), but on a link that drains one train a
-    // turn (500 us turns at 1 Gbit/s) they send twice that and overrun a queue the flight outgrows (2026-12-04).
+    // (quantum_max), or the whole datagrams of the host's turn at that rate when more. A finer host is one a train
+    // covers: the loopback board's, its turn the acknowledgements that wake it. Two trains a turn there halve the
+    // receiver's wakes once the host's send queue holds both (64 slots cut the second into messages of 26 to 29
+    // datagrams), but on a link that drains one train a turn (500 us turns at 1 Gbit/s) they send twice that and
+    // overrun a queue the flight outgrows (2026-12-04). Before version 11 only a turn of a send quantum or longer
+    // counts: a host on a 1 ms timer whose turns came 5% early or late measured 996.6 us, its shortest, and sent one
+    // train a turn, 62.4 MB/s over 1 Gbit/s where an exact millisecond moved 119.7 (2026-12-04).
     [[nodiscard]] u64 turn_most(u64 rate) const noexcept
     {
         const u64 turn_ns = m_turn.ns();
-        if (turn_ns < kCongestionSendQuantumNs)
+        if (!congestion_turn_coarse(m_policy, turn_ns, rate, m_datagram))
         {
             return m_quantum_max;
         }
-        const u64 bytes = min_u64(multiply_divide(rate, turn_ns, kNanosPerSecond), kCongestionMaxWindow);
-        return max_u64(bytes / m_datagram * m_datagram, m_quantum_max);
+        return max_u64(turn_bytes(rate, turn_ns, m_datagram), m_quantum_max);
     }
 
     [[nodiscard]] CongestionPhase grown_phase() const noexcept
@@ -4365,6 +4372,15 @@ static_assert(sizeof(Gcc) <= kCongestionSlotBytes && alignof(Gcc) <= kCongestion
 }
 
 } // namespace
+
+bool congestion_turn_coarse(const CongestionPolicy& policy, u64 turn_ns, u64 rate, u64 max_datagram) noexcept
+{
+    if (policy.version < 11U || turn_ns >= kCongestionSendQuantumNs)
+    {
+        return turn_ns >= kCongestionSendQuantumNs;
+    }
+    return turn_bytes(rate, turn_ns, max_datagram) > quantum_max(max_datagram);
+}
 
 bool congestion_policy_valid(const CongestionPolicy& policy) noexcept
 {

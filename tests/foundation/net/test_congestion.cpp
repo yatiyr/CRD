@@ -1941,6 +1941,46 @@ TEST_CASE("congestion: a sender whose data ran out under half its window fills a
     }
 }
 
+TEST_CASE("congestion: a host's turn is coarse from version 11 where its whole datagrams at the rate pass one train, "
+          "before it from a send quantum",
+          "[net][net-path][congestion]")
+{
+    // One train is 54 datagrams of 1200 bytes (64,800 bytes). Version 10 read only the turn, so a host on a 1 ms timer
+    // that measured 996.6 us sent one train a turn; version 11 reads the turn's whole datagrams at the rate, so an
+    // exact-timer host (its turn its pacer's release gap, a train at most) stays fine at any rate.
+    CongestionPolicy eleven;
+    eleven.version = 11U;
+    CongestionPolicy ten;
+    ten.version = 10U;
+    constexpr u64 train = 54U * kMss;
+    constexpr u64 half = 500000U;
+    // The rate that carries `bytes` a half millisecond.
+    const auto rate_for = [](u64 bytes)
+    {
+        return bytes * kNanosPerSecond / half;
+    };
+    for (const CongestionPolicy& policy : {ten, eleven})
+    {
+        INFO("version " << policy.version);
+        CHECK_FALSE(congestion_turn_coarse(policy, 0U, ~u64{0}, kMss)); // no turn measured
+        CHECK(congestion_turn_coarse(policy, kMs, 1U, kMss));           // a quantum or longer, at any rate
+        CHECK(congestion_turn_coarse(policy, 16666667U, 0U, kMss));
+        CHECK_FALSE(congestion_turn_coarse(policy, half, rate_for(train), kMss)); // one train exactly
+    }
+    // Under a quantum version 10 is never coarse, 11 from a datagram past the train: whole datagrams only, and the
+    // turn's bytes held to kCongestionMaxWindow where the product passes 64 bits.
+    CHECK_FALSE(congestion_turn_coarse(ten, kMs - 1U, ~u64{0}, kMss));
+    CHECK_FALSE(congestion_turn_coarse(ten, half, rate_for(train + kMss), kMss));
+    CHECK(congestion_turn_coarse(eleven, half, rate_for(train + kMss), kMss));
+    CHECK_FALSE(congestion_turn_coarse(eleven, half, rate_for(train + kMss - 1U), kMss));
+    CHECK(congestion_turn_coarse(eleven, kMs - 1U, ~u64{0}, kMss));
+    CHECK(congestion_turn_coarse(eleven, 996563U, 125000000U, kMss));       // the jittered 1 ms host at 1 Gbit/s
+    CHECK_FALSE(congestion_turn_coarse(eleven, 20000U, 2500000000U, kMss)); // 50 KB a 20 us turn at 20 Gbit/s
+    // A train is the whole datagrams of the largest IPv4 UDP payload at every datagram size: 44 of 1472 bytes.
+    CHECK_FALSE(congestion_turn_coarse(eleven, half, rate_for(44U * 1472U), 1472U));
+    CHECK(congestion_turn_coarse(eleven, half, rate_for(45U * 1472U), 1472U));
+}
+
 TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole datagrams past one train where the queue "
           "takes them, and a stall or a timely host keeps one train",
           "[net][net-path][congestion]")
@@ -1989,15 +2029,26 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
         }
     }
 
-    // A host whose turn is under a send quantum's millisecond keeps one train a turn, whatever that turn carries at
-    // its rate (here 2.5 trains at 10 Gbit/s): the quantum covers it.
+    // A host whose turn is under a send quantum's millisecond: before version 11 one train a turn, whatever that turn
+    // carries at its rate (4.8 trains at 10 Gbit/s); from 11 its turn's whole datagrams, as a coarser host's
+    // (512.8 MB in 2 s and no drop against 2,398 MB, 3,012 drops and 14 reductions through a 2 MiB queue).
+    for (const u32 version : {10U, 11U})
     {
-        crd::net::testing::Flow flow(policy_of(CongestionAlgorithm::Cubic, true), 10U * gigabit, kMs, 2097152U);
+        CongestionPolicy policy = policy_of(CongestionAlgorithm::Cubic, true);
+        policy.version = version;
+        crd::net::testing::Flow flow(policy, 10U * gigabit, kMs, 2097152U);
         flow.set_turn(250000U);
         flow.run(2U * kSecond);
-        CHECK(flow.ctl->state().host_turn_ns == 250000U);
-        CHECK(flow.ctl->state().train_cap <= train);
-        CHECK(flow.ctl->burst(flow.rtt) <= train);
+        const CongestionState state = flow.ctl->state();
+        INFO("version " << version << ": " << flow.acked_bytes << " bytes, " << flow.dropped << " drops, "
+                        << state.reductions << " reductions, train cap " << state.train_cap);
+        CHECK(state.host_turn_ns == 250000U);
+        CHECK((state.train_cap <= train) == (version == 10U));
+        CHECK((flow.ctl->burst(flow.rtt) <= train) == (version == 10U));
+        // Version 10 fills a fifth of the link (one train every 250 us), 11 nearly all of it.
+        CHECK((flow.acked_bytes * 100U >= 10U * gigabit * 2U * 90U) == (version == 11U));
+        CHECK(flow.acked_bytes * 100U >= 10U * gigabit * 2U * 19U);
+        CHECK(state.reductions <= 20U);
     }
 
     // A timely host stalled once for 50 ms, and a 1 ms host that turns exact, burst one train at most after.

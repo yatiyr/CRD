@@ -492,10 +492,13 @@ QuicPathSignals QuicPathControl::on_ack_end(QuicSpace space, const QuicAck& ack,
     // host turning finer than a send quantum keeps the bound once a flight the window or the pacer held ran dry: the
     // loopback board's ends wake on each other's datagrams, and a fixed 64 KiB window sent whole was read in one wake
     // and acknowledged once (505 against 693 MiB a wall second). A third of the minimum RTT took a 1 ms host's bound
-    // off a path its window fits, which then lost packets.
+    // off a path its window fits, which then lost packets. From version 11 a turn is coarse as the controller's burst
+    // reads it (congestion_turn_coarse): a 500 us host over 100 us whose recovery left a dry flight of two 41 KB bursts
+    // kept that bound, 82 MB/s of 1 Gbit/s, once its controller burst a turn's bytes (2026-12-04).
     const u64 turn_ns = m_controller->state().host_turn_ns;
     m_turn_half = turn_ns != 0U && 2U * turn_ns >= rtt.min_ns;
-    m_turn_coarse = turn_ns >= kCongestionSendQuantumNs;
+    m_turn_coarse =
+        congestion_turn_coarse(m_config.congestion, turn_ns, m_controller->pacing_rate(rtt), m_datagram_bytes);
     end_detection(outcome.lost, rtt, now_ns);
     return signals;
 }
