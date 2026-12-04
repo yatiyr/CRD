@@ -86,6 +86,11 @@ class Check(unittest.TestCase):
             self.link.check('arm', self.before, reading(packets=500 + 748800, drops=3 + 1200), ends(750000, 748800),
                             True)
 
+    def test_too_few_drops_fail(self):
+        with self.assertRaisesRegex(AssertionError, 'too few for its loss'):
+            self.link.check('arm', self.before, reading(packets=500 + 749900, drops=3 + 100), ends(750000, 749900),
+                            True)
+
     def test_lossless_link_drops_nothing(self):
         lossless = Link('rate 1gbit delay 10ms limit 100000')
         lossless.check('arm', reading(), reading(packets=1000), ends(1000), True)

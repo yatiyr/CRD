@@ -140,8 +140,9 @@ class Link:
             raise AssertionError(f'{name}: netem took {packets} packets for {datagrams} datagrams: {cause}')
         expected = self.loss * packets
         if abs(netem['drops'] - expected) > self.SIGMAS * math.sqrt(expected * (1 - self.loss)):
+            cause = 'its limit overflowed; raise it' if netem['drops'] > expected else 'too few for its loss'
             raise AssertionError(f'{name}: netem dropped {netem["drops"]} of {packets} packets, not about '
-                                 f'{expected:.0f} ({self.loss:.4%}): its limit overflowed; raise it')
+                                 f'{expected:.0f} ({self.loss:.4%}): {cause}')
 
 
 class Arm:
