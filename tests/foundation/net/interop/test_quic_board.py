@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""What quic_board.py's --netem link refuses and what its check proves (NET-PATH): the spec it accepts, the qdiscs it
-installs, and check() failing a run whose trains crossed the link whole, whose frames tbf dropped, whose datagrams
-missed netem, or whose drops are a queue's, not the random loss's. No build, no namespace. Run:
+"""What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
+installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
+the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
+loss's. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -57,6 +58,30 @@ class Help(unittest.TestCase):
     def test_help_formats(self):
         # argparse substitutes %-style fields into help: an undoubled % in --netem's example broke --help.
         self.assertIn("loss 0.1% limit 100000'", ' '.join(quic_board.parser().format_help().split()))
+
+
+class Report(unittest.TestCase):
+    arm = quic_board.Arm('msquic', 'board', group=False)
+
+    def ends(self, work_ns='250000000'):
+        common = {'connections': '1', 'established': '1', 'cipher': 'aes128', 'version': '1', 'group': 'unreported'}
+        common.update({key: '7' for key in quic_board.COUNTS})
+        client = dict(common, bytes_sent='4096')
+        if work_ns is not None:
+            client['work_ns'] = work_ns
+        return client, dict(common, bytes_received='4096')
+
+    def check(self, reports):
+        quic_board.check(self.arm, (0, 0), reports, 1, 4096, False, 1, '')
+
+    def test_work_time_kept(self):
+        self.check(self.ends())
+
+    def test_work_time_required(self):
+        # The wall is the client's work time: a client that reports none, or none taken, fails the run.
+        for work_ns in (None, '0', 'soon'):
+            with self.subTest(work_ns=work_ns), self.assertRaisesRegex(AssertionError, 'work_ns'):
+                self.check(self.ends(work_ns))
 
 
 class Check(unittest.TestCase):

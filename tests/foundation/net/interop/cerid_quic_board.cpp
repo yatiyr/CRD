@@ -40,10 +40,10 @@
 // began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), the congestion
 // controller's `host_turn_ns`, `train_cap`, `window`, `slow_start_threshold` (kCongestionMaxWindow while slow start
 // lasts) and `reductions`, and the path's `smoothed_rtt_ns`, as the connections closed (each the largest; 0 where it
-// measures none), what
-// every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the
-// most connections live at once (a client's started, a server's accepted, and not yet closed), a server's Initials it
-// `refused`, and what the socket handed the host and took from it: `datagrams_sent` and `send_messages`,
+// measures none), what every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two
+// differed), `peak_live`, the most connections live at once (a client's started, a server's accepted, and not yet
+// closed), a client's `work_ns` (from its loop's start to its last connection's work done, the closing periods after it
+// not counted), a server's Initials it `refused`, and what the socket handed the host and took from it: `datagrams_sent` and `send_messages`,
 // `datagrams_received` and `receive_messages`, a message being one datagram or one segmented or coalesced train (one
 // buffer the host's stack carries whole on Linux), and the loop's `waits` for its next event, the `wait_timeouts` among
 // them that no datagram ended, and the time they asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while
@@ -222,6 +222,8 @@ public:
         ++m_started;
         open(handle);
     }
+    // A client's loop starts at `now_ns`: its work time runs from here.
+    void begin(u64 now_ns) noexcept { m_begin_ns = now_ns; }
     // When a client's next exchange is due (kNeverNs for none); take_due() hands its connection to wake once.
     [[nodiscard]] u64 due_ns() const noexcept { return m_due_ns; }
     [[nodiscard]] bool take_due(u64 now_ns, QuicHandle& handle) noexcept
@@ -265,6 +267,10 @@ public:
                     static_cast<unsigned long long>(m_window), static_cast<unsigned long long>(m_threshold),
                     static_cast<unsigned long long>(m_reductions));
         std::printf("smoothed_rtt_ns=%llu\n", static_cast<unsigned long long>(m_smoothed_rtt_ns));
+        if (m_options.client)
+        {
+            std::printf("work_ns=%llu\n", static_cast<unsigned long long>(m_work_ns));
+        }
         std::fflush(stdout);
     }
 
@@ -343,6 +349,9 @@ private:
         if (m_options.client && work.exchanges >= m_options.bursts)
         {
             finish(work);
+            // The work ends here: each connection's closing period (three probe timeouts, RFC 9000 section 10.2)
+            // grows with the round trip the transfer left, and carries none of it.
+            m_work_ns = (m_finished == m_options.connections) ? now_ns - m_begin_ns : m_work_ns;
             return;
         }
         work.stream += 4U; // the next client-initiated bidirectional stream (RFC 9000 section 2.1)
@@ -417,6 +426,8 @@ private:
     u64 m_threshold = 0U;
     u64 m_reductions = 0U;
     u64 m_smoothed_rtt_ns = 0U;
+    u64 m_begin_ns = 0U; // a client's loop start (begin())
+    u64 m_work_ns = 0U;  // and its time to the last connection's work done
     u64 m_due_ns = kNeverNs;
     QuicHandle m_due;
     AlgorithmId m_group{};
@@ -629,6 +640,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
         return true;
     };
     Waits waits;
+    board.begin(clock.monotonic_ns());
     const int result = drive(clock, sockets, loop, board, start, waits);
     board.report();
     report_loop(socket, loop, waits);

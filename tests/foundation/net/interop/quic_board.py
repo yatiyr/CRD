@@ -29,7 +29,9 @@ stream). Three workloads every arm runs, and a fourth only crd-net's program has
               from this tree. The retake's cost is the long gap's CPU per burst over the short's, each round, and
               with --baseline (a build without the trim) that difference over the baseline's
 
-The driver measures from outside: each process's user and system CPU time (os.wait4) and the client's wall time. Each
+The driver measures each process's user and system CPU time from outside (os.wait4); the client reports its wall time,
+from its first connection's start to its last one's work done (`work_ns`): the closing periods after it (three probe
+timeouts each, RFC 9000 section 10.2) grow with the round trip a transfer leaves behind and carry no work. Each
 workload runs at two sizes, and the cost is the slope between them, (cost at the larger minus cost at the smaller) over
 the difference in work, so process start, credential set-up and thread pools cancel. CPU is summed over both ends:
 on the loopback the receiver's kernel work is billed to whichever process runs, so one end's share is not comparable.
@@ -60,7 +62,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 SEED = '11' * 32
 RUN_SECONDS = 600
@@ -185,7 +186,7 @@ def cpu_of(usage):
 
 
 def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, link=None):
-    """One server and one client of `arm`: (client CPU, server CPU, client wall seconds, counts), the counts by
+    """One server and one client of `arm`: (client CPU, server CPU, client work seconds, counts), the counts by
     (role, COUNTS or OWN name, or `peak_kib`: the end's peak resident set in KiB). Over a `link`, its counters prove
     it."""
     before = link.read() if link else None
@@ -199,13 +200,11 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
             first = server.stdout.readline().strip()
             if not first.startswith('port='):
                 raise AssertionError(f'{arm.name}: the server printed {first!r}')
-            started = time.perf_counter()
             client = subprocess.Popen(arm.command('client', int(first[len('port='):]), connections, parallel, size,
                                                   window, hold, bursts, gap),
                                       stdout=subprocess.PIPE, stderr=client_err, text=True)
             client_out = client.stdout.read()
             _, client_status, client_usage = os.wait4(client.pid, 0)
-            wall = time.perf_counter() - started
             server_out = server.stdout.read()
             _, server_status, server_usage = os.wait4(server.pid, 0)
         finally:
@@ -225,7 +224,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
                   for key in COUNTS + OWN + TRIMS + LEVELS}
         counts[('client', 'peak_kib')] = client_usage.ru_maxrss  # KiB on Linux
         counts[('server', 'peak_kib')] = server_usage.ru_maxrss
-        return cpu_of(client_usage), cpu_of(server_usage), wall, counts
+        return cpu_of(client_usage), cpu_of(server_usage), int(reports[0]['work_ns']) / 1e9, counts
 
 
 def check(arm, statuses, reports, connections, size, hold, bursts, detail):
@@ -251,6 +250,8 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
         if hold and report.get('peak_live') != str(connections):
             raise AssertionError(f'{arm.name}: the {name} held {report.get("peak_live")} connections at once, not '
                                  f'{connections}: {detail}')
+    if not client.get('work_ns', '').isdigit() or client['work_ns'] == '0':
+        raise AssertionError(f'{arm.name}: the client reported work_ns={client.get("work_ns")}')
     if server.get('refused', '0') != '0':
         raise AssertionError(f'{arm.name}: the server refused {server["refused"]} connections')
     if client.get('bytes_sent') != str(size * bursts) or server.get('bytes_received') != str(size * bursts):

@@ -57,6 +57,8 @@ typedef struct
     /* Under the lock. */
     uint64_t started;
     uint64_t finished; /* a client's connections done with their work: closing, or shut down before */
+    uint64_t begin_ns; /* a client's start of its connections (CLOCK_MONOTONIC) */
+    uint64_t work_ns;  /* and its time to the last one's work done, the closing periods after it not counted */
     uint64_t closed;
     uint64_t opened;    /* connections a client started or a server accepted */
     uint64_t peak_live; /* the most opened and not yet shut down at once */
@@ -128,6 +130,13 @@ static void pump(work_t* work)
     work->pumping = 0;
 }
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000U + (uint64_t)now.tv_nsec;
+}
+
 /* The connection's work is done: its place among the `parallel` under way is free while it closes. */
 static void finish(work_t* work)
 {
@@ -139,6 +148,10 @@ static void finish(work_t* work)
     work->finished = 1;
     pthread_mutex_lock(&board->lock);
     ++board->finished;
+    if (board->finished == board->connections)
+    {
+        board->work_ns = monotonic_ns() - board->begin_ns;
+    }
     pthread_cond_signal(&board->changed);
     pthread_mutex_unlock(&board->lock);
 }
@@ -454,6 +467,7 @@ static int wait_done(board_t* board)
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += RUN_SECONDS;
     pthread_mutex_lock(&board->lock);
+    board->begin_ns = monotonic_ns();
     int waited = 0;
     while (waited == 0 && !board->failed)
     {
@@ -494,6 +508,10 @@ static void report(board_t* board)
     const char* cipher = board->suite == QUIC_CIPHER_SUITE_TLS_AES_128_GCM_SHA256 ? "aes128" : "other";
     printf("group=unreported\ncipher=%s\nversion=%s\npeak_live=%llu\n", board->mixed ? "mixed" : cipher,
            board->mixed ? "mixed" : (board->version == 1U ? "1" : "other"), (unsigned long long)board->peak_live);
+    if (board->client)
+    {
+        printf("work_ns=%llu\n", (unsigned long long)board->work_ns);
+    }
     pthread_mutex_unlock(&board->lock);
     uint64_t counters[QUIC_PERF_COUNTER_MAX];
     uint32_t size = sizeof(counters);
