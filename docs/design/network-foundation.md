@@ -526,14 +526,14 @@ versions, HANDSHAKE_DONE confirming it) and `crd-fuzz-net-quic-packet` (received
   max(smoothed, latest) RTT (at least 1 ms), the remainder setting the loss timer; the probe timeout is smoothed +
   max(4 rttvar, 1 ms), plus max_ack_delay in Application, doubled per expiry and reset by an ACK once the peer has
   validated the address, one newly acknowledging an ack-eliciting packet (RFC 9002 section 6.2.1 resets on any: an
-  ACK-only packet's acknowledgement may come any time later, and one sent before a multipath server's path went dark
-  moved its PATH_ACKs back into the dark, 2026-12-05); a timeout served late counts as on time (its space's newest
-  ack-eliciting packet a period before it), so it probes once rather than through every backoff step at once
-  (2026-12-03); the Application space waits for confirmation, a client with nothing in flight before validation sends an
-  anti-deadlock Initial (Handshake once it has those keys), a server blocked by the amplification
-  limit arms nothing until a datagram arrives. Discarding Initial or Handshake keys removes the space's packets from
-  flight as `on_discarded`, forgets its ranges and resets the backoff. Persistent congestion is a run of lost
-  ack-eliciting packets sent after the first sample with no acknowledged packet between whose send times span more
+  ACK-only packet's acknowledgement may come any time later, and under a held rule writing fewer ACK frames one sent
+  before a multipath server's path went dark moved its PATH_ACKs back into the dark, 2026-12-05); a timeout served late
+  counts as on time (its space's newest ack-eliciting packet a period before it), so it probes once rather than through
+  every backoff step at once (2026-12-03); the Application space waits for confirmation, a client with nothing in flight
+  before validation sends an anti-deadlock Initial (Handshake once it has those keys), a server blocked by the
+  amplification limit arms nothing until a datagram arrives. Discarding Initial or Handshake keys removes the space's
+  packets from flight as `on_discarded`, forgets its ranges and resets the backoff. Persistent congestion is a run of
+  lost ack-eliciting packets sent after the first sample with no acknowledged packet between whose send times span more
   than three times (PTO + max_ack_delay).
 - **Spurious losses raise the thresholds** (RFC 9002 section 6.1, by RFC 8985 section 6.2's mechanism; 2026-11-08).
   A lost packet stays in its slot for one probe period after its loss, or until a send needs the slot, so a late

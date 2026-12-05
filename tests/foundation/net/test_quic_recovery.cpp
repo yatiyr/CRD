@@ -1117,8 +1117,9 @@ TEST_CASE("quic recovery: an acknowledgement of ACK-only packets alone keeps the
           "[net][quic][recovery][net-path]")
 {
     // An ACK-only packet's acknowledgement may wait any time (RFC 9000 section 13.2.1): one sent before the path went
-    // dark and reported after the probe timeout says nothing of the path now. A multipath server took its dark
-    // path for carrying again on one and moved its PATH_ACKs back into the dark (2026-12-05).
+    // dark and reported after the probe timeout says nothing of the path now. Under a held rule that wrote fewer ACK
+    // frames, a multipath server took its dark path for carrying again on one and moved its PATH_ACKs back into the
+    // dark (2026-12-05).
     Fixture f;
     f.recovery.set_peer_parameters(kMaxAckDelay, 3U, 0U);
     f.confirmed_with_rtt(100U * kMs);
