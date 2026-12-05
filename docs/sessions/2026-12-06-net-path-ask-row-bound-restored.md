@@ -42,8 +42,9 @@ datagrams later. Which trigger (threshold, delay timer, ride, reordering) sends 
 3. Bulk gap, causes first (the arm's reds, each check restated only by a rule fixed from HEAD before the arm is read):
    the executor's jittered fall (the credit loop at the turns) and its fits row; the repair row's geometry; SCReAM's
    low mode (the event the blind run's 52 KB skips); HEAD's 787 ACKs under windows that never bind (split the ACKs
-   by trigger; why the 31 ask comes 80 datagrams later); the arm's missing 4 ms lost dip (it read 3 last batch).
-   Then the arm with fuzz, debug, public-checks, tidy, the split link and loopback boards; the flag deleted; a lost-report case only the ride repairs. `immediates` at padding 40 (control) stays listed.
+   by trigger; why the 31 ask comes 80 datagrams later); the arm's missing 4 ms lost dip (3 last batch). Then
+   the arm with fuzz, debug, public-checks, tidy, the split link and loopback boards; the flag deleted; a lost-report
+   case only the ride repairs. `immediates` at padding 40 (control) stays listed.
 4. Carried bulk gap: the shimmed `Link.check` and netem's coalesced pair; the split link's 0 to 2 reductions; 64 KiB
    server sleeps; the 622-cycle send; the discriminator; the step (five cases, `fuzz_quic_stream`, PMTU one-end
    1114); drain-excuse Next 4; the 4-turn ramp; single-datagram loss; the served 60 Hz RTT.
