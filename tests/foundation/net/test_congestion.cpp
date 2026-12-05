@@ -688,10 +688,10 @@ TEST_CASE("congestion: a short loss in the drain of a train cap's return to its 
 
 // A full queue's tail drop loses the rest of a train with its first lost packet. The next of those losses, at or past
 // the cap the first lowered, is taken as a probe's: the ceiling goes, so the cap regrows a datagram a wait and a
-// spurious drop's undo cannot give it back (2026-12-05: 13 of 14 ceilings a jittered 60 Hz host's reductions set went
-// at the next loss of the same train). Covering those losses by the first's lesson kept the ceiling and moved that
-// host's 128 MiB from 9.96 to 12.04 MB/s, but each return to a ceiling proven over an emptier queue cost drops (8,836
-// more over the 600-row grid, CUBIC at 60 Hz and 100 us 87.2% to 81.4% of the link over 60 s), so this answer stands.
+// spurious drop's undo cannot give it back (2026-12-05: 13 of the 14 ceilings set over the executor case's transfers
+// went at the next loss of the same train). Covering those losses by the first's lesson kept the ceiling and moved the
+// jittered 60 Hz host's 128 MiB from 9.96 to 12.04 MB/s, but the returns to it cost drops (8,836 more over the
+// 600-row grid, CUBIC at 60 Hz and 100 us 87.2% to 81.4% of the link over 60 s), so this answer stands.
 TEST_CASE("congestion: the rest of a train a short loss's tail drop lost is a probe's answer, which forgets the "
           "ceiling, also for a spurious drop's undo",
           "[net][net-path][congestion]")

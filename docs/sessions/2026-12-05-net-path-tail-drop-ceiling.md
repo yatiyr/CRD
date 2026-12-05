@@ -10,9 +10,10 @@ is 523cb3f6's; the runs holding it were cancelled by newer pushes and 4744912665
 
 **Cause found.** A short loss lowers the cap and keeps the length proven before as its ceiling. A full queue's tail
 drop loses the rest of that train too, and the next of those losses, at or past the lowered cap, is taken as a probe's
-answer, which forgets the ceiling (`teach_train`). Traced: 13 of 14 ceilings the jittered 60 Hz host's reductions set
-(128 MiB, version 11) went at the same instant, 56 of 115 over the ten 60 Hz 256 KiB `Flow` rows. The arms of
-2026-12-05 were measured with that erasure, so their figures (11.92 and 6.10 MB/s) are stale.
+answer, which forgets the ceiling (`teach_train`). Traced (version 11): 13 of the 14 ceilings set over the executor
+case's six transfers went at the same instant (2 of 3 on the jittered 128 MiB row), 56 of 115 over the ten 60 Hz
+256 KiB `Flow` rows in 20 s. A spurious tail drop's undo restores the cap from that ceiling, so it stays lowered.
+The arms of 2026-12-05 were measured with that erasure, so their figures (11.92 and 6.10 MB/s) are stale.
 
 **60 Hz 256 KiB rows over 60 s (version 11, per frame):** NewReno at 100 us is window-bound (2,163 of its 2,182
 frames under a 208 KB frame have a window under it, mean 196 KB); at 10 and 20 ms the train cap bounds them (1,817 and
@@ -25,7 +26,9 @@ covers its period), not landed:** the jittered 60 Hz 128 MiB row 9.96 to 12.04 M
 Prague, 10 s) changes 138 rows, drops +8,836 (60 Hz 512 KiB rows 889 to 1,309), Prague at 60 Hz and 100 us 81.9 to
 69.7%, CUBIC 90.1 to 81.5%, NewReno at 1 Gbit/s, 100 us and 1 ms turns with 128 KiB 94.8 to 89.9%; over 60 s CUBIC at
 60 Hz and 100 us 87.2 to 81.4%, under version 11's family minimum. Executor rows: 750 us 544 to 612 drops, jittered
-500 us 239 to 420, 60 Hz 104 to 293. A return to the whole ceiling meets a queue fuller than the one it was proven on.
+500 us 239 to 420, 60 Hz 104 to 293: the drops came with the returns to the whole ceiling (the queue at a return was
+not measured). Kept in `~/cerid-track-c-build/arms/`: `2026-12-05-v12-tail-drop-lesson.diff` and the per-frame trace
+case and switches, `2026-12-05-trace60-harness-and-trace.diff`.
 
 **Landed (tests only):** a `Trains` case pins version 11's answer for both window controllers: a tail drop and a later
 train's loss leave one congestion event, the cap 13,200 bytes and no ceiling (nine rounds, then a datagram), and a
@@ -40,6 +43,9 @@ spurious tail drop's undo leaves the cap lowered (36 assertions; teeth: the fix 
    earlier boards, the server's ACKs to msquic's client, the blast board with trains and the ring's blast loss, the
    client's time outside its calls.
 3. Rotation after it: a ceiling return that keeps the tail drop's lesson without returning into a fuller queue (return
-   to the ceiling the drain proves, not at once), then re-measure the drain rule (version 12/13 arms) on it; the window
-   unvalidated under the cap (into RFC 9002 7.8's item); carried: the hold's preconditions, the Prague sub-millisecond
-   arm, the bottleneck fixture's 1 ms rows, BBR at most one batch in three.
+   to the ceiling the drain proves, not at once), then re-measure the drain rule (version 12/13 arms) on it with the
+   shrinking-queue case and the loopback board, and land it with its owed tests (a `Flow` pair, the sampler edges, the
+   50 us oracle with a red arm, the version 11 pin beside the new one's); a spurious tail drop's undo; NewReno's window
+   under a frame at 60 Hz and 100 us after a halving; the window unvalidated under the cap (RFC 9002 7.8's item);
+   carried: the hold's preconditions, the Prague sub-millisecond arm, the bottleneck fixture's 1 ms rows, BBR at most
+   one batch in three, line cuts only on a body above 3% of the client's samples.
