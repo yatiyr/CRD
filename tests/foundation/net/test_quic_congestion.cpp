@@ -2154,11 +2154,11 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
           "asks where the peer may hold the whole flight or a repair",
           "[net][net-path][quic][ack-frequency]")
 {
-    // 10 Mbit/s, 2 ms each way and a 128 KiB queue, the window opened at 64 packets so that the asked threshold is
-    // 15 (an ACK each 16 packets): the writer always has more than the send buffer holds, so each burst ends with the
-    // buffer full and every byte sent (section 8.1.1's last data, though the writer is not idle).
+    // 10 Mbit/s, 2 ms each way and a 128 KiB queue unless named, the window opened at 64 packets so that the asked
+    // threshold is 15 (an ACK each 16 packets): the writer always has more than the send buffer holds, so each burst
+    // ends with the buffer full and every byte sent (section 8.1.1's last data, though the writer is not idle).
     static constexpr u64 kRate = 1250000U;
-    const auto run = [](u32 send_bytes, u64 total)
+    const auto run = [](u32 send_bytes, u64 total, usize queue = 128U << 10U)
     {
         Windows windows;
         windows.send = send_bytes;
@@ -2170,7 +2170,7 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
             path.delay_ns = 2U * kMs;
         }
         pair.net->path[0].rate = kRate;
-        pair.net->path[0].buffer = 128U << 10U;
+        pair.net->path[0].buffer = queue;
         AskWatch watch(pair.client, pair.server, AskWatch::kNone);
         pair.net->filter = &watch;
         pair.confirm();
@@ -2208,10 +2208,14 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
     CHECK(whole.threshold == 15U);
     CHECK(whole.immediates * 4U >= whole.server_acks * 3U);
     CHECK(whole.goodput * 100U >= kRate * 95U);
-    // A 128 KiB buffer and window overflow the queue: while a repair's ACK, which frees the buffer's front, would wait
-    // for the threshold's packets after it, the end asks (asking at every end moved 1,197,306 B/s, this 1,199,035;
-    // without the repair clause the row falls under the bound below).
-    const HeldRun repaired = run(128U << 10U, 1U << 20U);
+    // A 128 KiB buffer and window overflow a queue of three quarters of it: while a repair's ACK, which frees the
+    // buffer's front, would wait for the threshold's packets after it, the end asks. The queue is set from the buffer,
+    // not from the packets' fill: an equal 128 KiB queue overflowed only by the ACK frames' share of each packet (2
+    // drops, 3 asks), and packets 61 bytes fuller kept the buffer inside it. At 96 KiB (2026-12-06) the row overflows
+    // 24 datagrams with 22 asks at 1,197,876 B/s, and without the repair clause 2 asks at 1,183,780, under the bound
+    // below; at 90 and 100 KiB 51 and 40 overflows with 25 asks, without the clause 1 ask and 0.1% faster: there
+    // only the asks show the clause.
+    const HeldRun repaired = run(128U << 10U, 1U << 20U, 96U << 10U);
     INFO("repaired: " << repaired);
     CHECK(repaired.threshold_covered);
     CHECK(repaired.lowerings >= 1U);
