@@ -2,8 +2,8 @@
 """What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
 installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
 the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
-loss's; --cross's pairs, each end run and checked as its own program, with the sleeps column; --host-buffer's arm;
-and the arms' order reversed every other round. No build, no namespace. Run:
+loss's; --cross's pairs, each end run and checked as its own program, with the sleeps and system time columns;
+--host-buffer's arm; and the arms' order reversed every other round. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -101,12 +101,14 @@ def report(own, connections=1):
     return report
 
 
-def row(own_server, own_client, sleeps):
-    """A bulk slope as board() keeps it: (CPU both, server, client, wall, counts, peaks, levels) per byte."""
+def row(own_server, own_client, sleeps, system):
+    """A bulk slope as board() keeps it: (CPU both, server, client, wall, counts, peaks, levels) per byte; `system` in
+    seconds per MiB."""
     counts = {(role, key): 1 / quic_board.MIB for role in ('client', 'server') for key in quic_board.COUNTS}
     for role, own in (('server', own_server), ('client', own_client)):
         counts.update({(role, key): 1 / quic_board.MIB for key in (quic_board.OWN if own else ())})
         counts[(role, 'sleeps')] = sleeps[role] / quic_board.MIB
+        counts[(role, 'system')] = system[role] / quic_board.MIB
     levels = {(role, key): 1 for role in ('client', 'server') for key in quic_board.LEVELS}
     return 2e-9, 1e-9, 1e-9, 1e-9, counts, (1, 1), levels
 
@@ -152,14 +154,16 @@ class Crossed(unittest.TestCase):
         arms = [self.cerid, self.msquic, self.cerid_client, self.msquic_client]
         owns = {self.cerid.name: (True, True), self.msquic.name: (False, False),
                 self.cerid_client.name: (False, True), self.msquic_client.name: (True, False)}
-        results = {(arm.name, 'bytes'): [row(*owns[arm.name], {'server': 6000 + index, 'client': 400 + index})]
+        results = {(arm.name, 'bytes'): [row(*owns[arm.name], {'server': 6000 + index, 'client': 400 + index},
+                                             {'server': (150 + index) / 1e6, 'client': (1400 + index) / 1e6})]
                    for index, arm in enumerate(arms)}
         text = quic_board.table(arms, results, {'bytes': (1, 2)})
         bulk, _, waits = text.partition('client waits')
-        self.assertIn('server sleeps per MiB | client sleeps per MiB |', bulk)
+        self.assertIn('server sleeps per MiB | client sleeps per MiB | server system us per MiB | '
+                      'client system us per MiB |', bulk)
         for index, arm in enumerate(arms):
             with self.subTest(arm=arm.name):
-                cells = rf'\| {6000 + index:,.1f} \| {400 + index:.1f} \|\n'
+                cells = rf'\| {6000 + index:,.1f} \| {400 + index:.1f} \| {150 + index} \| {1400 + index:,} \|\n'
                 self.assertRegex(bulk, rf'\| {re.escape(arm.name)} \|[^\n]* ' + cells)
                 self.assertEqual(f'| {arm.name} |' in waits, arm is self.cerid)
 
@@ -169,7 +173,7 @@ class Crossed(unittest.TestCase):
 
         def slope(arm, *_):
             taken.append(arm.name)
-            return row(True, True, {'server': 1, 'client': 1})
+            return row(True, True, {'server': 1, 'client': 1}, {'server': 1e-6, 'client': 1e-6})
 
         with mock.patch.object(quic_board, 'slope', slope), contextlib.redirect_stderr(io.StringIO()):
             results = quic_board.board(arms, 3, {'bytes': (1, 2)}, 1, 65536, 4096, (20, 300))

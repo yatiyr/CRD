@@ -39,12 +39,14 @@ Each end also reports its datagrams and the messages that carried them each way 
 segmented or coalesced train, which the host's stack carries as one buffer): the bulk table gives them per MiB, from the
 same slope, so the kernel's share of a byte's cost reads as datagrams per message and datagrams per acknowledgement (the
 server sends almost nothing but ACKs), beside each end's sleeps per MiB (os.wait4's ru_nvcsw: waits that blocked, every
-thread's; on the loopback the sender pays each wake of a sleeping receiver). crd-net's ends also report their loop's
-waits for the next event (how many, those their timeout ended, the time asked and taken), per MiB in a third table: an
-end idle while the other works is wall time the CPU columns do not show, with the sending client's congestion controller
-as it closed at the larger size: the host turn it measured and the train cap it learned. `--netem` shapes the loopback
-with a tc netem qdisc (rate, delay, loss, limit) in a network namespace of the board's own, a real kernel path of that
-rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each run's qdisc counters prove.
+thread's; on the loopback the sender pays each wake of a sleeping receiver) and each end's system time per MiB (its
+ru_stime, the kernel's work billed to it, the other end's receive path among it). crd-net's ends also report their
+loop's waits for the next event (how many, those their timeout ended, the time asked and taken), per MiB in a third
+table: an end idle while the other works is wall time the CPU columns do not show, with the sending client's
+congestion controller as it closed at the larger size: the host turn it measured and the train cap it learned.
+`--netem` shapes the loopback with a tc netem qdisc (rate, delay, loss, limit) in a network namespace of the board's
+own, a real kernel path of that rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each
+run's qdisc counters prove.
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
@@ -243,6 +245,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         for role, usage in (('client', client_usage), ('server', server_usage)):
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
             counts[(role, 'sleeps')] = usage.ru_nvcsw  # waits that blocked, every thread's
+            counts[(role, 'system')] = usage.ru_stime  # seconds
         return cpu_of(client_usage), cpu_of(server_usage), int(reports[0]['work_ns']) / 1e9, counts
 
 
@@ -399,7 +402,8 @@ def table(arms, results, sizes):
                          f'{rate(best[2], MIB)} | {rate(best[3], MIB)} | {ratio(best_base, best[0])} |')
         lines += ['', '| arm (best round) | data datagrams per MiB | per send message | ACK datagrams per MiB | '
                   'data per ACK | server datagrams per receive message | client datagrams per receive message | '
-                  'server sleeps per MiB | client sleeps per MiB |', '|---|---|---|---|---|---|---|---|---|']
+                  'server sleeps per MiB | client sleeps per MiB | server system us per MiB | '
+                  'client system us per MiB |', '|---|---|---|---|---|---|---|---|---|---|---|']
         for arm in arms:
             counts = min(results[(arm.name, 'bytes')], key=lambda r: r[0])[4]
             data, acks = counts[('client', 'datagrams_sent')] * MIB, counts[('server', 'datagrams_sent')] * MIB
@@ -408,7 +412,9 @@ def table(arms, results, sizes):
                          f'{acks:,.0f} | {per(data, acks)} | '
                          f'{per(counts[("server", "datagrams_received")], counts[("server", "receive_messages")])} | '
                          f'{per(counts[("client", "datagrams_received")], counts[("client", "receive_messages")])} | '
-                         f'{counts[("server", "sleeps")] * MIB:,.1f} | {counts[("client", "sleeps")] * MIB:,.1f} |')
+                         f'{counts[("server", "sleeps")] * MIB:,.1f} | {counts[("client", "sleeps")] * MIB:,.1f} | '
+                         f'{counts[("server", "system")] * MIB * 1e6:,.0f} | '
+                         f'{counts[("client", "system")] * MIB * 1e6:,.0f} |')
         lines += ['', '| arm (best round), per MiB | client waits | timed out | asked us | took us | server waits | '
                   'timed out | asked us | took us | sender host turn us | sender train cap | sender window | '
                   'sender slow start threshold | sender reductions | sender smoothed RTT ms |',
