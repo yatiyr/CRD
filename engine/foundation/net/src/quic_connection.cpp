@@ -1714,7 +1714,7 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
     if (application)
     {
         m_protection.acknowledged(frame.ack.largest, slot);
-        owe_return_refresh(slot, timeouts);
+        owe_return_refresh(slot, timeouts, outcome.rtt_held);
     }
     if (m_keyed && !handshake_validated() && outcome.acked_packets != 0U)
     {
@@ -2321,12 +2321,13 @@ void QuicConnection::owe_refreshes(usize from, u64 now_ns) noexcept
     }
 }
 
-void QuicConnection::owe_return_refresh(usize slot, u32 timeouts) noexcept
+void QuicConnection::owe_return_refresh(usize slot, u32 timeouts, bool held) noexcept
 {
-    // Back from the dark: the acknowledgements the dark held count as path delay in its estimate (RFC 9002 section
+    // Back from the dark: the acknowledgement the dark held counts as path delay in its estimate (RFC 9002 section
     // 5.3; a reported delay of 3.25 s took a 40 ms path's smoothed RTT to 469 ms), which ranks it behind every live
-    // path until it has idled a refresh period. Its PINGs measure it again at once.
-    if (timeouts != 0U && m_recovery->pto_count(slot) == 0U && m_config.path_refresh_ns != 0U &&
+    // path until it has idled a refresh period. Its PINGs measure it again at once. A timeout whose probe is
+    // acknowledged on time (a tail loss) leaves a sound estimate as it is.
+    if (held && timeouts != 0U && m_recovery->pto_count(slot) == 0U && m_config.path_refresh_ns != 0U &&
         refreshable(slot) && fresher_path(slot, 1U))
     {
         m_numbers[number_space(QuicSpace::Application, slot)].refresh = kRefreshPackets;

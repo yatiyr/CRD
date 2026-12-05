@@ -15,20 +15,23 @@ max_ack_delay and counts the rest as path delay ("loss of previous acknowledgmen
 `LowestRtt` gave the path only spill. Skipping that sample (env-gated, not landed: it breaks the RFC's rule) gave 88
 to 104 packets under both steps, which proves the cause.
 
-**Landed.** An ACK frame that ends a slot's probe timeouts while another path is live (`owe_return_refresh()`)
-owes the refresh's two PINGs at once and calls `QuicRecovery::renew_rtt(slot)`: the first sample of a packet the
+**Landed.** An ACK frame that ends a slot's probe timeouts with a held sample (reported delay past max_ack_delay,
+`QuicAckOutcome::rtt_held`) while another path is live (`owe_return_refresh()`) owes the refresh's two PINGs at once
+and calls `QuicRecovery::renew_rtt(slot)`: the first sample of a packet the
 slot sends from then on renews its smoothed RTT and variance (`renew_from`; the clamp is unchanged). PINGs alone did
 not do it: the next packet, no refresh packet, was the largest acknowledged. Returned share over the four runs: HEAD
-42/110/22/33 to 105/117/98/95, the arm 32/80/7/55 to 103/105/107/116; both paths read 40 ms.
+42/110/22/33, the arm 32/80/7/55; with the change, before the gate below, 105/117/98/95 and 103/105/107/116, both
+paths at 40 ms; gated, every run passes 64.
 
 **Tests.** A recovery case with the trace's numbers: 446 ms held; a packet sent before `renew_rtt` is still an
 average's step; the next renews to 40/20 ms; a later 100 ms rise is learned as an average; unopened slots are
-ignored. The dark case now asserts more than 64 returned packets (was 16), a refresh, and a returned srtt within an
-eighth of the live one; without the fix all three fail (45.9 against a 45.0 ms bound). `fuzz_quic_recovery` gains a
-renew operation (nothing changes until a later packet's sample renews) and the `server-application-renewed` seed.
-Evidence: linux-gcc-debug 1,307 cases pass (8 skipped), 11 `[.netns]`, CTest's 19 guards; release `[net-path]` and
-`[recovery]` 441 pass; both corpora replay clean; libFuzzer 300 s on each (376,522 and 13,175 runs) and 120 s more
-on recovery (177,317) found nothing; clang-tidy clean.
+ignored. The dark case now asserts more than 64 returned packets (was 16) and a returned srtt within an
+eighth of the live one; without the fix both fail (45.9 against a 45.0 ms bound). A new case pins the gate: a
+tail loss whose probe is acknowledged on time owes no refresh, its sample an average's step (ungated: a refresh).
+`fuzz_quic_recovery` gains a renew operation (nothing changes until a later packet's sample renews) and the `server-application-renewed` seed.
+Evidence on the final tree: linux-gcc-debug 1,308 cases pass (8 skipped), 11 `[.netns]`, CTest's 20 guards and the
+recovery corpus; release `[net-path]` and `[recovery]` 442 pass; libFuzzer 300 s on recovery and connection before the
+gate (376,522 and 13,175 runs) and 120 s on recovery after it (179,697) found nothing; clang-tidy clean.
 
 **Byte-paced step, still held.** No CHECK fails on the executor case under HEAD, the arm or the arm with doubling
 split off; the numbers fall. At 1 MiB HEAD's 128 and 53 drops are all train-probe losses with no reduction: credit

@@ -7379,11 +7379,10 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
         CHECK(receiver.state() == QuicConnectionState::Established);
 
         // It returns: its probes are answered, the timeout clears and data rides it again; nothing more was resent.
-        // The acknowledgement that clears it was held through the dark and counts as path delay (RFC 9002 section
-        // 5.3), so the path owes its refresh's PINGs at once and their sample starts its estimate again: it ranks
-        // beside the live path, where the held delay (a smoothed 74 to 469 ms over these 40 ms paths) left it 7 to 42
-        // of about 450 packets (2026-12-05).
-        const u64 refreshes = sender.counters().path_refreshes;
+        // An acknowledgement that clears it held through the dark counts as path delay (RFC 9002 section 5.3), so the
+        // path owes its refresh's PINGs at once and their sample starts its estimate again: it ranks beside the live
+        // path, where the held delay (a smoothed 74 to 469 ms over these 40 ms paths) left it 22 to 42 of about 450
+        // packets in three of the four runs (2026-12-05).
         pair.net->down = 0U;
         REQUIRE(pair.net->run_until([&] { return recovery.pto_count(dark) == 0U; }));
         CHECK(sender.counters().pto_resends == resent);
@@ -7401,9 +7400,37 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
             }));
         CHECK(sender.next_packet_number(QuicSpace::Application, dark) > before + 64U);
         CHECK(sender.counters().pto_resends == resent);
-        CHECK(sender.counters().path_refreshes > refreshes);
         CHECK(recovery.rtt(dark).smoothed_ns * 8U <= recovery.rtt(live).smoothed_ns * 9U);
     }
+}
+
+TEST_CASE("QUIC connection: a path's probe timeout whose probe is acknowledged on time owes no refresh and keeps its "
+          "estimate",
+          "[net][net-path][quic-connection][multipath]")
+{
+    // A tail loss, not a dark path: slot 0 drops a short write while slot 1 is live, its probe timeout fires, and the
+    // probe, through, is acknowledged within max_ack_delay. Nothing was held, so its estimate is sound: no PINGs, and
+    // the clearing sample moves the average as any does.
+    MultipathPair pair;
+    pair.open_second();
+    QuicConnection& sender = pair.client;
+    const QuicRecovery& recovery = sender.recovery();
+    u64 stream = 0U;
+    REQUIRE(sender.streams().open(true, stream) == QuicStreamError::None);
+    u64 written = 0U;
+    pair.net->down = 1U;
+    static_cast<void>(write_pattern(sender.streams(), stream, written, 1000U, stream));
+    REQUIRE(pair.net->run_until([&] { return recovery.pto_count(0U) != 0U; }));
+    pair.net->down = 0U;
+    const u64 refreshes = sender.counters().path_refreshes;
+    const QuicRtt before = recovery.rtt(0U);
+    REQUIRE(pair.net->run_until([&] { return recovery.pto_count(0U) == 0U; }));
+    const QuicRtt& after = recovery.rtt(0U);
+    INFO("smoothed " << before.smoothed_ns << " then " << after.smoothed_ns << ", sample " << after.adjusted_ns);
+    CHECK(after.smoothed_ns == (7U * before.smoothed_ns + after.adjusted_ns) / 8U);
+    pair.net->advance(pair.net->now + 200U * kMs);
+    CHECK(sender.counters().path_refreshes == refreshes);
+    CHECK(sender.state() == QuicConnectionState::Established);
 }
 
 TEST_CASE("QUIC connection: a path dark for long stays held while the path carrying its data takes a timeout of its "

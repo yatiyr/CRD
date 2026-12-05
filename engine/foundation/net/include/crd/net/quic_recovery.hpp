@@ -341,6 +341,9 @@ struct QuicAckOutcome
     u64               newest_sent_ns = 0U;
     bool              rtt_sampled = false;
     bool              rtt_handover = false; // the sample's packet was sent in a scheduled handover (handover.hpp)
+    // Confirmed, the sample's reported ACK delay passed the peer's max_ack_delay: the acknowledgement was held, and
+    // what passed the cap counted as path delay (RFC 9002 section 5.3).
+    bool              rtt_held = false;
     QuicLoss          lost;
 };
 

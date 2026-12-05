@@ -1483,6 +1483,8 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
         estimate.min_via = via;
         out.rtt_sampled = true;
         out.rtt_handover = largest_handover;
+        out.rtt_held = m_confirmed && id == QuicSpace::Application &&
+                       decoded_ack_delay_ns(id, ack.delay) > m_peer_max_ack_delay_ns;
     }
     out.lost = detect_lost(id, path, now_ns, events);
 

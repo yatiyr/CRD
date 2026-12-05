@@ -2232,7 +2232,9 @@ TEST_CASE("quic recovery: renew_rtt starts a stale estimate again from the first
     f.recovery.set_peer_parameters(kMaxAckDelay, 0U, 0U); // the delay in microseconds
     f.confirmed_with_rtt(40U * kMs);
     f.send(app, 1U, 100U * kMs);
-    REQUIRE(f.ack(app, 1U, 1U, 3413U * kMs, 3254000U).rtt_sampled);
+    const QuicAckOutcome late = f.ack(app, 1U, 1U, 3413U * kMs, 3254000U);
+    REQUIRE(late.rtt_sampled);
+    CHECK(late.rtt_held); // past max_ack_delay: what the connection reads as a path back from the dark
     const u64 held = (7U * 40U * kMs + 3288U * kMs) / 8U;
     CHECK(f.recovery.rtt().smoothed_ns == held);
 
@@ -2247,7 +2249,9 @@ TEST_CASE("quic recovery: renew_rtt starts a stale estimate again from the first
 
     // Packet 3, sent after: its sample is the estimate, the ACK delay taken off against the kept minimum.
     f.send(app, 3U, 3460U * kMs);
-    REQUIRE(f.ack(app, 3U, 3U, 3505U * kMs, 5000U).rtt_sampled);
+    const QuicAckOutcome prompt = f.ack(app, 3U, 3U, 3505U * kMs, 5000U);
+    REQUIRE(prompt.rtt_sampled);
+    CHECK_FALSE(prompt.rtt_held);
     CHECK(f.recovery.rtt().smoothed_ns == 40U * kMs);
     CHECK(f.recovery.rtt().variance_ns == 20U * kMs);
     CHECK(f.recovery.rtt().min_ns == 40U * kMs);
