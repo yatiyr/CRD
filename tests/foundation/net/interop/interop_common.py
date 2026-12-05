@@ -97,7 +97,8 @@ class Relay:
     that would take the queue past `buffer` bytes is dropped (drop-tail) and counted in `tail_drops`. `queued` sums
     the seconds each datagram that entered waited, over `entered` of them, so their mean is the standing queue.
     `utilisation` is the share of the link's rate that full datagrams (data, not acknowledgements) used each way, from
-    `after` seconds past the first that entered until the last left.
+    `after` seconds past the first that entered until the last left. `arrivals` keeps each datagram that reached a
+    bottleneck's queue each way, kept or dropped, as (time.monotonic(), bytes): what a recorded run replays.
 
     The relay is a NAT toward the server: each client address it hears from gets a socket of its own facing the
     server, so a client that migrates to another socket reaches the server from another address (`mappings` counts
@@ -137,6 +138,7 @@ class Relay:
         self.tail_drops = {'server': 0, 'client': 0}
         self.queued = {'server': 0.0, 'client': 0.0}
         self.entered = {'server': 0, 'client': 0}
+        self.arrivals = {'server': [], 'client': []}
         self.full = {'server': [], 'client': []}  # each full datagram's start on the link, departure and bytes
         self.crossed = {'server': 0, 'client': 0}
         self.largest = {'server': 0, 'client': 0}
@@ -262,6 +264,7 @@ class Relay:
         leaves = time.monotonic()
         if self.rate is not None:
             start = max(leaves, self.link_free[toward])
+            self.arrivals[toward].append((leaves, len(datagram)))
             if (start - leaves) * self.rate + len(datagram) > self.buffer:
                 self.tail_drops[toward] += 1
                 return

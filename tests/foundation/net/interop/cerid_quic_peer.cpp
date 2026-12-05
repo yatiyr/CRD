@@ -7,7 +7,7 @@
 //                      [--connections 2 [--early 1] [--reject-early 1]] [--only-version 1] [--progress-at N]
 //                      [--receive-bytes N] [--congestion newreno|cubic|bbr|prague] [--migrate-at N]
 //                      [--preferred 1] [--follow-preferred 0] [--disable-migration 1] [--multipath N]
-//                      [--ack-frequency 1]
+//                      [--ack-frequency 1] [--sent-packets N]
 //                      [--add-path-at N [--pin-added 1 [--abandon-added 1]] [--backup-added 1]]
 //                      [--http3 1 ...] [--webtransport legacy|h3 ...] [--transport h3 --alpn NAME ...]
 //
@@ -41,6 +41,8 @@
 //   multipath    this end offers RFC 10069 with initial_max_path_id N (1 to 3: kQuicMaxPaths - 1)
 //   ack-frequency  1: this end sends min_ack_delay and acknowledges as the peer's ACK_FREQUENCY frames ask
 //                (draft-ietf-quic-ack-frequency-14; off by default, as QuicConnectionConfig's)
+//   sent-packets the sent-packet storage (QuicConnectionConfig::sent_packets, its frame ledger eight frames a packet;
+//                1 to kQuicMaxSentPackets), so a run can lift a controller's defaulted bound; the default's otherwise
 //   add-path-at  a client opens a further path from a second socket of its own once it has read this many stream
 //                bytes (RFC 10069 section 3.1), asking again while the connection answers NotConfirmed or
 //                NoConnectionId
@@ -160,6 +162,7 @@ struct Options : QmuxOptions
     bool disable_migration = false;
     u64 multipath = 0U; // initial_max_path_id, 0 for none
     bool ack_frequency = false;
+    u64 sent_packets = 0U; // 0: QuicConnectionConfig's
     u64 add_path_at = 0U;
     bool backup_added = false;
     bool abandon_added = false;
@@ -687,6 +690,11 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     config.parameters.has_initial_max_path_id = options.multipath != 0U;
     config.parameters.initial_max_path_id = options.multipath;
     config.ack_frequency = options.ack_frequency;
+    if (options.sent_packets != 0U)
+    {
+        config.sent_packets = static_cast<u32>(options.sent_packets);
+        config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
+    }
     return config;
 }
 
@@ -903,6 +911,7 @@ int usage()
                "[--datagram-probe 1]] [--connections 2 [--early 1] [--reject-early 1]] [--only-version 1] "
                "[--progress-at N] [--receive-bytes N] [--congestion newreno|cubic|bbr|prague] [--migrate-at N] "
                "[--preferred 1] [--follow-preferred 0] [--disable-migration 1] [--multipath N] [--ack-frequency 1] "
+               "[--sent-packets N] "
                "[--add-path-at N [--pin-added 1 [--abandon-added 1]] [--backup-added 1]] "
                "[--address-discovery off|provide|receive|both] [--http3 1 ...] "
                "[--webtransport legacy|h3 ...] "
@@ -982,6 +991,10 @@ int main(int argc, char** argv)
         {
             options.ack_frequency = std::strcmp(value, "0") != 0;
         }
+        else if (std::strcmp(name, "--sent-packets") == 0)
+        {
+            options.sent_packets = std::strtoull(value, nullptr, 10);
+        }
         else if (std::strcmp(name, "--add-path-at") == 0)
         {
             options.add_path_at = std::strtoull(value, nullptr, 10);
@@ -1020,6 +1033,7 @@ int main(int argc, char** argv)
     const bool other_http3 = options.http3.enabled != 0 || runs_webtransport(options);
     if (argc % 2 == 0 || required != kRequiredEchoOptions || !echo_options_valid(options) ||
         (options.version != 1U && options.version != 2U) || options.multipath >= kQuicMaxPaths ||
+        options.sent_packets > kQuicMaxSentPackets ||
         (options.add_path_at != 0U && (options.multipath == 0U || !options.client)) ||
         (options.pin_last && (options.add_path_at == 0U || options.streams < 2U)) ||
         (options.backup_added && options.add_path_at == 0U) || (options.abandon_added && !options.pin_last) ||

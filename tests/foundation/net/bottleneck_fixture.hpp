@@ -8,7 +8,7 @@
 // when the controller's bandwidth probe wants bytes the source has not written (CongestionController::probe_bytes),
 // its sender woken at exact times or, as an event loop on a coarse timer, once a host turn, and its ACKs queued on a
 // loaded return path that then drains (compressed ACKs) or, as two-way traffic, behind the reverse flow's data in that
-// flow's bottleneck, which may echo what this one delivers.
+// flow's bottleneck, which may echo what this one delivers, or whose data a real run's recorded upload replays.
 
 #include <crd/net/congestion.hpp>
 
@@ -25,6 +25,14 @@ inline constexpr u64 kInfiniteData = ~u64{0};
 // A FIFO bottleneck of `rate` bytes per second with a `buffer` byte drop-tail queue. With `ce_queue` set, a
 // step-marking AQM: CE on every packet that finds more than that many bytes queued (L4S's step, RFC 9332's 1 ms; a
 // classic one's deeper), and the packets of every flow through it are ECN-capable, their feedback reaching on_ecn().
+// One datagram of a recorded upload (quic_interop.py --record): when it reached the bottleneck, in microseconds from
+// the run's first datagram, and its bytes.
+struct RecordedSend
+{
+    u64 at_us = 0U;
+    u64 bytes = 0U;
+};
+
 struct Link
 {
     u64 rate = 0U;
@@ -123,6 +131,17 @@ public:
     // The host's turn: from now each ACK and each send waits for the next multiple of `period_ns` (an event loop
     // that a timer of that resolution wakes), and a turn settles every ACK due before it sends; 0 for exact times.
     void set_turn(u64 period_ns) { m_turn_ns = period_ns; }
+    // An open-loop source: from now, each of `sends` enters the link at its recorded time, whatever the controller
+    // holds, and the flow's data ends with the last; its far end still acknowledges and echoes what arrives. `sends`
+    // outlives the flow.
+    template <usize N> void set_recorded(const RecordedSend (&sends)[N])
+    {
+        m_recorded = sends;
+        m_recorded_count = N;
+        m_recorded_next = 0U;
+        m_recorded_start_ns = now;
+        m_data = kInfiniteData;
+    }
     // Bytes the application has written so far; kInfiniteData for a bulk transfer.
     void set_data(u64 bytes) { m_data = bytes; }
     void add_data(u64 bytes) { m_data += bytes; }
@@ -383,6 +402,15 @@ private:
 
     [[nodiscard]] u64 next_send_ns()
     {
+        if (m_recorded != nullptr)
+        {
+            if (m_recorded_next == m_recorded_count || m_tail - m_head == kFlight)
+            {
+                return kNeverNs;
+            }
+            const u64 at = m_recorded_start_ns + m_recorded[m_recorded_next].at_us * 1000U;
+            return (at > now) ? at : now;
+        }
         const bool data = sent_bytes + kBottleneckMss <= m_data || m_data == kInfiniteData;
         if (!data && ctl->probe_bytes() == 0U)
         {
@@ -419,27 +447,28 @@ private:
 
     void transmit()
     {
+        const u64 bytes = (m_recorded != nullptr) ? m_recorded[m_recorded_next++].bytes : kBottleneckMss;
         Flight& f = m_flight[m_tail % kFlight];
         f = Flight{};
-        f.packet.bytes = kBottleneckMss;
+        f.packet.bytes = bytes;
         f.packet.number = m_number++;
         f.packet.sent_ns = now;
         f.packet.train = m_pacer.train(now);
         f.packet.space = QuicSpace::Application;
-        in_flight += kBottleneckMss;
-        const bool data = sent_bytes + kBottleneckMss <= m_data || m_data == kInfiniteData;
-        sent_bytes += data ? kBottleneckMss : 0U;
-        padding_bytes += data ? 0U : kBottleneckMss;
-        f.packet.delivery = delivery.on_sent(kBottleneckMss, in_flight, now);
+        in_flight += bytes;
+        const bool data = sent_bytes + bytes <= m_data || m_data == kInfiniteData;
+        sent_bytes += data ? bytes : 0U;
+        padding_bytes += data ? 0U : bytes;
+        f.packet.delivery = delivery.on_sent(bytes, in_flight, now);
         ctl->on_sent(f.packet, in_flight, now);
         const CongestionPace pace = ctl->pace(rtt);
-        m_pacer.on_sent(kBottleneckMss, now, pace.rate, pace.burst);
+        m_pacer.on_sent(bytes, now, pace.rate, pace.burst);
         const u64 queue = queue_bytes();
         max_queue = (queue > max_queue) ? queue : max_queue;
         m_seed = m_seed * 6364136223846793005U + 1442695040888963407U;
         const bool random_loss = m_loss != 0U && (m_seed >> 33U) % 1000U < m_loss;
         const u64 start = (m_link->free_ns > now) ? m_link->free_ns : now;
-        if (queue + kBottleneckMss > m_link->buffer || random_loss)
+        if (queue + bytes > m_link->buffer || random_loss)
         {
             f.dropped = true;
             f.ack_ns = returned_ns(start + m_one_way_ns);
@@ -447,7 +476,7 @@ private:
         }
         else
         {
-            m_link->free_ns = start + kBottleneckMss * kBottleneckSecond / m_link->rate;
+            m_link->free_ns = start + bytes * kBottleneckSecond / m_link->rate;
             f.far_ns = m_link->free_ns + m_one_way_ns;
             f.ack_ns = (m_return != nullptr) ? kNeverNs : returned_ns(f.far_ns);
             f.packet.received_ns = m_timestamps ? m_link->free_ns + m_one_way_ns + m_clock_offset_ns : kNeverNs;
@@ -507,6 +536,10 @@ private:
     u64 m_data = kInfiniteData;
     u64 m_frame_period_ns = 0U;
     u64 m_frame_ns = kNeverNs;
+    const RecordedSend* m_recorded = nullptr; // set_recorded's sends, the next to enter, and when the recording began
+    usize m_recorded_count = 0U;
+    usize m_recorded_next = 0U;
+    u64 m_recorded_start_ns = 0U;
     u32 m_loss = 0U;
     bool m_timestamps = true;
     u64 m_clock_offset_ns = 0U;

@@ -46,10 +46,16 @@ second socket of its own a quarter of the way in (section 9.2), on the loopback 
 with the server following; a server's disable_active_migration keeps it where it was. A server that offers a second
 socket as its preferred address (section 9.6) ends there with a client that follows it, alone or before the client's
 own move, and on its handshake address with one that declines it.
+
+--sent-packets N gives Cerid's ends that sent-packet storage (a controller's defaulted bound lifted). --record FILE runs
+one bottleneck case and writes, as a C++ include the congestion fixture replays (tests/foundation/net), each full
+datagram that reached the bottleneck toward Cerid's end, kept or dropped: the peer's upload a two-way run's ACKs wait
+behind, recorded whether the case passed or failed.
 """
 import argparse
 import subprocess
 import sys
+import textwrap
 import threading
 
 from interop_common import (CERID_RECEIVE, QUIC_MIN, Relay, check_cerid_pmtu, check_relay_sizes, collect,
@@ -91,7 +97,7 @@ class Case:
                  size=4096, closer='client', code=0, max_streams=16, compat=False, retry=False, updater=None,
                  updates=64, path=None, datagrams=0, datagram_bytes=1000, datagram_limit=None, resume=None,
                  negotiate=False, reset=False, receive_bytes=None, congestion=None, peer_cc=None, migrate_at=None,
-                 preferred=False, follow=True, disable=False):
+                 preferred=False, follow=True, disable=False, sent_packets=0):
         self.cerid = cerid
         self.ngtcp2 = ngtcp2
         self.cerid_is_client = cerid_is_client
@@ -121,6 +127,8 @@ class Case:
         self.preferred = preferred  # the server offers a second socket as its preferred address
         self.follow = follow  # the client follows a preferred address
         self.disable = disable  # the server sends disable_active_migration
+        self.sent_packets = sent_packets  # Cerid's sent-packet storage, 0 for its default
+        self.record = None  # where run() writes the relay's recorded upload toward Cerid (--record)
 
     def command(self, program, role, port):
         cerid = program == self.cerid
@@ -157,6 +165,8 @@ class Case:
             command += ['--receive-bytes', str(self.receive_bytes)]
         if cerid and self.congestion:
             command += ['--congestion', self.congestion]
+        if cerid and self.sent_packets:
+            command += ['--sent-packets', str(self.sent_packets)]
         if not cerid and self.peer_cc:
             command += ['--cc', self.peer_cc]
         if self.migrate_at and role == 'client':
@@ -201,6 +211,7 @@ class Case:
                                   stderr=subprocess.PIPE, text=True)
         client = None
         relay = None
+        failure = 'did not finish'  # the check that failed, None once every check passed
         try:
             first = server.stdout.readline().strip()
             if not first.startswith('port='):
@@ -232,13 +243,44 @@ class Case:
                 expect(1 <= relay.retries <= 2, f'{relay.retries} Retry packets crossed the path')
             if self.negotiate:
                 expect(1 <= relay.negotiations <= 2, f'{relay.negotiations} Version Negotiation packets crossed')
+            failure = None
+        except AssertionError as error:
+            failure = str(error).split(':', 1)[0]
+            raise
         finally:
             if relay is not None:
                 relay.stop()
+                if self.record is not None:
+                    self.write_recording(relay, failure)
             for process in (server, client):
                 if process is not None and process.poll() is None:
                     process.kill()
                     process.wait()
+
+    def write_recording(self, relay, failure):
+        """Each full datagram that reached the bottleneck toward Cerid's end: its time in microseconds from the run's
+        first datagram either way, and its bytes, one `{at_us, bytes}` initialiser each (bottleneck_fixture.hpp's
+        RecordedSend)."""
+        toward = 'client' if self.cerid_is_client else 'server'
+        other = 'server' if self.cerid_is_client else 'client'
+        begin = min(arrivals[0][0] for arrivals in relay.arrivals.values() if arrivals)
+        full = [(round((at - begin) * 1e6), size) for at, size in relay.arrivals[toward] if size >= Relay.FULL]
+        items = [f'{{{at}, {size}}}' for at, size in full]
+        lines, line = [], ''
+        for item in items:
+            if len(line) + len(item) + 2 > 116:
+                lines.append(line.rstrip())
+                line = ''
+            line += item + ', '
+        lines.append(line.rstrip())
+        outcome = 'passed' if failure is None else f'failed: {failure}'
+        storage = f', --sent-packets {self.sent_packets}' if self.sent_packets else ''
+        text = (f'Recorded by quic_interop.py --record{storage} ({outcome}): {self.describe()}. Toward the {toward}: '
+                f'{len(full)} full datagrams of {relay.entered[toward]} kept and {relay.tail_drops[toward]} dropped; '
+                f'toward the {other}: {relay.entered[other]} kept and {relay.tail_drops[other]} dropped.')
+        header = textwrap.wrap(text, 117, initial_indent='// ', subsequent_indent='// ', break_on_hyphens=False)
+        with open(self.record, 'w', encoding='utf-8', newline='\n') as out:
+            out.write('\n'.join(header + ['{'] + [f'    {line}' for line in lines] + ['}']) + '\n')
 
     def run_reset(self):
         """A server killed in the middle of a transfer, and another on its port with the same key: the client's next
@@ -487,10 +529,10 @@ class Case:
             expect(int(client.get('datagrams_acked', '0')) >= self.datagrams / 2, f'too few acknowledged: {detail}')
 
 
-def cases(cerid, ngtcp2):
+def cases(cerid, ngtcp2, sent_packets=0):
     for cerid_is_client in (True, False):
         def case(**settings):
-            return Case(cerid, ngtcp2, cerid_is_client, **settings)
+            return Case(cerid, ngtcp2, cerid_is_client, sent_packets=sent_packets, **settings)
 
         for version in (1, 2):
             for closer, code in (('client', 0), ('server', 0x2A)):
@@ -570,8 +612,15 @@ def main():
     parser.add_argument('--cerid', required=True)
     parser.add_argument('--ngtcp2', required=True)
     parser.add_argument('--only', default='', help='run only the cases whose description contains this text')
+    parser.add_argument('--sent-packets', type=int, default=0, help="Cerid's sent-packet storage (0: its default)")
+    parser.add_argument('--record', help="write one bottleneck case's upload toward Cerid as a C++ include")
     arguments = parser.parse_args()
-    all_cases = [case for case in cases(arguments.cerid, arguments.ngtcp2) if arguments.only in case.describe()]
+    all_cases = [case for case in cases(arguments.cerid, arguments.ngtcp2, arguments.sent_packets)
+                 if arguments.only in case.describe()]
+    if arguments.record is not None:
+        if len(all_cases) != 1 or (all_cases[0].path or {}).get('rate') is None:
+            parser.error(f'--record runs one bottleneck case; --only selects {len(all_cases)}')
+        all_cases[0].record = arguments.record
     failures = 0
     for index, case in enumerate(all_cases):
         try:

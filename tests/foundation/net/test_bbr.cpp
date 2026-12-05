@@ -515,6 +515,25 @@ TEST_CASE("BBR: two-way traffic: ACKs ride behind the reverse flow's data, every
         CHECK(sender.in_flight == 0U);
     }
 
+    // A return link whose buffer is under one ACK drops every ACK: each packet is acknowledged by the ACK a probe
+    // timeout elicits, later than any ACK delay, and none is lost for an ACK's sake.
+    {
+        Link forward{relay_rate, relay_buffer};
+        Link back{relay_rate, ack_bytes - 1U};
+        Flow sender(CongestionPolicy{}, forward, relay_one_way);
+        Flow quiet(CongestionPolicy{}, back, relay_one_way);
+        quiet.set_data(0U);
+        sender.set_data(16U * kMss);
+        sender.set_return_link(back, ack_bytes);
+        run_flows({&sender, &quiet}, 20U * kSecond, [] {});
+        CAPTURE(sender.rtt.min_ns, sender.acks_dropped);
+        CHECK(sender.acks_dropped == 16U);
+        CHECK(sender.acked_bytes == 16U * kMss);
+        CHECK(sender.lost_bytes == 0U);
+        CHECK(sender.in_flight == 0U);
+        CHECK(sender.rtt.min_ns > 2U * relay_one_way + 25U * kMs);
+    }
+
     // The 2.5 MB/s, 30 ms, 150 KB relay row of crd-net-quic-interop-ngtcp2 with BBR as the echo server: a CUBIC
     // client writes 4 MiB, the server writes back what reaches it, and each end's ACKs (every second packet) queue
     // behind the other's data. With and without the client's receive times, the server's model stays at the link, its
@@ -547,5 +566,86 @@ TEST_CASE("BBR: two-way traffic: ACKs ride behind the reverse flow's data, every
         CHECK(peak_bw <= relay_rate * 101U / 100U);
         CHECK(peak_flight <= relay_rate * 2U * relay_one_way / kSecond + relay_buffer);
         CHECK(server.dropped * 100U <= server.sent_bytes / kMss);
+    }
+}
+
+TEST_CASE("BBR: a relay row's recorded upload, replayed, queues the echo server's ACKs and sends them in bursts as "
+          "the real row did",
+          "[net][net-path][bbr]")
+{
+    // A failing run of crd-net-quic-interop-ngtcp2's 2.5 MB/s, 30 ms, 150 KB relay row (an ngtcp2 Reno client, Cerid's
+    // BBR as the echo server, its sent-packet storage lifted): the client's datagrams as they reached the bottleneck
+    // toward the server, which this fixture's link queues and drops again, the ACKs of the server's echo behind them
+    // (docs/sessions/2026-12-05-net-path-bbr-recorded-upload.md). The recorded run dropped 27 of them, and 19% to 29%
+    // of the real rows' ACKs came within 50 us of the one before.
+    using crd::net::testing::Link;
+    using crd::net::testing::RecordedSend;
+    using crd::net::testing::run_flows;
+    static constexpr RecordedSend kUpload[] =
+#include "bbr_relay_upload.inc"
+        ;
+    u64 upload_bytes = 0U;
+    for (const RecordedSend& send : kUpload)
+    {
+        upload_bytes += send.bytes;
+    }
+    constexpr u64 relay_rate = 2500000U;
+    constexpr u64 relay_one_way = 15U * kMs;
+    constexpr u64 relay_buffer = 150000U;
+    constexpr u64 ack_bytes = 50U;
+
+    for (const bool timestamps : {false, true})
+    {
+        Link up{relay_rate, relay_buffer};
+        Link down{relay_rate, relay_buffer};
+        Flow client(CongestionPolicy{}, up, relay_one_way);
+        Flow server(bbr_policy(), down, relay_one_way);
+        server.set_data(0U);
+        server.set_timestamps(timestamps);
+        client.set_timestamps(timestamps);
+        client.set_recorded(kUpload);
+        client.set_return_link(down, ack_bytes, &server, 2U);
+        server.set_return_link(up, ack_bytes, nullptr, 2U);
+        bool startup = true;
+        u64 startup_peak = 0U; // the server's largest flight in Startup, against the 225 KB the path holds
+        u64 startup_bw = 0U;   // its bandwidth when Startup ended
+        u64 frames = 0U;
+        u64 bunched = 0U; // the server's ACK frames that came within 50 us of its previous one
+        u64 last_ns = 0U;
+        u64 acked = 0U;
+        u64 done_ns = 0U; // when the last of the echo was acknowledged
+        run_flows({&client, &server}, 20U * kSecond,
+                  [&]
+                  {
+                      if (server.acked_bytes == acked)
+                      {
+                          return;
+                      }
+                      acked = server.acked_bytes;
+                      done_ns = server.now;
+                      bunched += (frames != 0U && server.now - last_ns < 50000U) ? 1U : 0U;
+                      ++frames;
+                      last_ns = server.now;
+                      const CongestionState state = server.ctl->state();
+                      if (startup && state.phase != CongestionPhase::SlowStart)
+                      {
+                          startup = false;
+                          startup_bw = state.bandwidth;
+                      }
+                      startup_peak = (startup && server.in_flight > startup_peak) ? server.in_flight : startup_peak;
+                  });
+        CAPTURE(timestamps, startup_peak, startup_bw, frames, bunched, done_ns, server.dropped, client.dropped);
+        CHECK(client.sent_bytes == upload_bytes);
+        CHECK(client.acked_bytes + client.lost_bytes == client.sent_bytes);
+        CHECK(client.dropped >= 22U);
+        CHECK(client.dropped <= 32U);
+        CHECK(bunched * 5U >= frames);
+        CHECK(server.backlog() < kMss); // the echo sends whole packets
+        CHECK(server.sent_bytes + server.backlog() == client.acked_bytes);
+        CHECK(server.acked_bytes + server.lost_bytes == server.sent_bytes);
+        CHECK(server.dropped * 100U <= server.sent_bytes / kMss);
+        // The rate a fix keeps: Startup ends at the link or above, and the echo is done within 2.1 s.
+        CHECK(startup_bw >= relay_rate * 95U / 100U);
+        CHECK(done_ns <= 2100U * kMs);
     }
 }
