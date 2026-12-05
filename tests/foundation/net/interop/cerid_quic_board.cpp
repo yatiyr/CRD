@@ -42,16 +42,16 @@
 // began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), the congestion
 // controller's `host_turn_ns`, `train_cap`, `window`, `slow_start_threshold` (kCongestionMaxWindow while slow start
 // lasts) and `reductions`, and the path's `smoothed_rtt_ns`, as the connections closed (each the largest; 0 where it
-// measures none), what every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two
-// differed), `peak_live`, the most connections live at once (a client's started, a server's accepted, and not yet
-// closed), a client's `work_ns` (from its loop's start to its last connection's work done, the closing periods after it
-// not counted), a server's Initials it `refused`, the socket's `receive_buffer` as the host granted it
-// (SocketFeatures::receive_buffer_bytes), and what the socket handed the host and took from it: `datagrams_sent` and
-// `send_messages`, `datagrams_received` and `receive_messages`, a message being one datagram or one segmented or
-// coalesced train (one buffer the host's stack carries whole on Linux), and the loop's `waits` for its next event, the
-// `wait_timeouts` among them that no datagram ended, and the time they asked for (`wait_asked_ns`) and took
-// (`wait_ns`): an end idle while the other works. Why a connection ended unestablished goes to standard error. The CPU
-// time and memory are the driver's to measure.
+// measures none), the ACK and PATH_ACK frames they sent (`acks_sent`, their sum), what every established connection
+// negotiated (`group`, `cipher`, `version`; `mixed` when two differed), `peak_live`, the most connections live at once
+// (a client's started, a server's accepted, and not yet closed), a client's `work_ns` (from its loop's start to its
+// last connection's work done, the closing periods after it not counted), a server's Initials it `refused`, the
+// socket's `receive_buffer` as the host granted it (SocketFeatures::receive_buffer_bytes), and what the socket handed
+// the host and took from it: `datagrams_sent` and `send_messages`, `datagrams_received` and `receive_messages`, a
+// message being one datagram or one segmented or coalesced train (one buffer the host's stack carries whole on Linux),
+// and the loop's `waits` for its next event, the `wait_timeouts` among them that no datagram ended, and the time they
+// asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while the other works. Why a connection ended
+// unestablished goes to standard error. The CPU time and memory are the driver's to measure.
 
 #include <crd/containers/span.hpp>
 #include <crd/containers/string_view.hpp>
@@ -197,6 +197,7 @@ public:
         m_window = congestion.window > m_window ? congestion.window : m_window;
         m_threshold = congestion.slow_start_threshold > m_threshold ? congestion.slow_start_threshold : m_threshold;
         m_reductions = congestion.reductions > m_reductions ? congestion.reductions : m_reductions;
+        m_acks_sent += connection.counters().acks_sent;
         const u64 smoothed = connection.recovery().rtt().smoothed_ns;
         m_smoothed_rtt_ns = smoothed > m_smoothed_rtt_ns ? smoothed : m_smoothed_rtt_ns;
         Work& work = m_work[handle.slot];
@@ -270,7 +271,8 @@ public:
                     static_cast<unsigned long long>(m_host_turn_ns), static_cast<unsigned long long>(m_train_cap),
                     static_cast<unsigned long long>(m_window), static_cast<unsigned long long>(m_threshold),
                     static_cast<unsigned long long>(m_reductions));
-        std::printf("smoothed_rtt_ns=%llu\n", static_cast<unsigned long long>(m_smoothed_rtt_ns));
+        std::printf("smoothed_rtt_ns=%llu\nacks_sent=%llu\n", static_cast<unsigned long long>(m_smoothed_rtt_ns),
+                    static_cast<unsigned long long>(m_acks_sent));
         if (m_options.client)
         {
             std::printf("work_ns=%llu\n", static_cast<unsigned long long>(m_work_ns));
@@ -429,6 +431,7 @@ private:
     u64 m_window = 0U;
     u64 m_threshold = 0U;
     u64 m_reductions = 0U;
+    u64 m_acks_sent = 0U;
     u64 m_smoothed_rtt_ns = 0U;
     u64 m_begin_ns = 0U; // a client's loop start (begin())
     u64 m_work_ns = 0U;  // and its time to the last connection's work done
