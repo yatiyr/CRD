@@ -845,9 +845,9 @@ u64 receive_buffer_drops()
 // receives them 32 slots a call, lent from a ring of `buffers` (0: recvmmsg into storage of its own), each slot a
 // datagram or, coalescing, a train. Printed: the buffers the host granted, the receiver's CPU per datagram that
 // arrived, the host's drops for a full receive buffer, the wall to the last datagram (not the closing wait), the
-// receive calls and waits the receiver made, and the messages each side's host carried the datagrams in. A host
-// clamps the 8 MiB receive buffer asked to its rmem_max (212,992 bytes on WSL2), so the board races the receiver's
-// drain against a short queue.
+// receive calls and waits the receiver made, the messages each side's host carried the datagrams in, and the receive
+// buffer granted. The socket asks the host's most (the default), which Linux caps at twice its rmem_max (425,984 bytes
+// on WSL2), so the board races the receiver's drain against that queue.
 void board_round(u32 buffers, bool trains, u32 count)
 {
     const bool ring = buffers != 0U;
@@ -856,7 +856,6 @@ void board_round(u32 buffers, bool trains, u32 count)
     options.coalesce_receive = trains;
     options.ring_trains = ring;
     options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
-    options.receive_buffer_bytes = 8U << 20U;
     SocketError error = SocketError::Failed;
     UdpSocket receiver = UdpSocket::open(options, error);
     REQUIRE(receiver.features().lent_receive == ring);
@@ -925,13 +924,14 @@ void board_round(u32 buffers, bool trains, u32 count)
     const u64 taken = sender.sends_taken();
     const u64 sent_messages = taken - sent.train_datagrams_sent + sent.trains_sent;
     std::printf("%-8s %4u %-6s received %7llu of %u (host dropped %6llu) in %.3f s, receiver %.0f ns CPU a datagram, "
-                "%.1f datagrams a received message, %.1f a sent one, %llu receives, %llu waits\n",
+                "%.1f datagrams a received message, %.1f a sent one, %llu receives, %llu waits, %u bytes buffered\n",
                 ring ? "io_uring" : "recvmmsg", receiver.features().ring_buffers, trains ? "GRO" : "single",
                 static_cast<unsigned long long>(received), count, static_cast<unsigned long long>(drops), wall,
                 (received != 0U) ? static_cast<double>(cpu) / static_cast<double>(received) : 0.0,
                 (messages != 0U) ? static_cast<double>(received) / static_cast<double>(messages) : 0.0,
                 (sent_messages != 0U) ? static_cast<double>(taken) / static_cast<double>(sent_messages) : 0.0,
-                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(waits));
+                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(waits),
+                receiver.features().receive_buffer_bytes);
 }
 } // namespace
 
