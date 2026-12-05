@@ -26,7 +26,8 @@ constexpr u8 kRecordPathAbandon = 11U;     // a PATH_ABANDON frame: stream_id is
 constexpr u8 kRecordMaxPathId = 12U;       // a MAX_PATH_ID frame: value is its Maximum Path Identifier
 constexpr u8 kRecordPathStatus = 13U;      // a PATH_STATUS frame: value is its sequence, stream_id its path ID
 constexpr u8 kRecordPathAck = 14U;         // another slot's ACK frame: value is its largest, stream_id its path ID
-constexpr u8 kRecordAckFrequency = 15U;    // an ACK_FREQUENCY frame: value is its sequence, stream_id its delay in us
+constexpr u8 kRecordAckFrequency = 15U;    // an ACK_FREQUENCY frame: value is its sequence, stream_id its delay in us,
+                                           // length its threshold (under kQuicAckRequestPackets)
 constexpr u32 kNoRecord = ~u32{0};
 constexpr u64 kNsPerMs = 1000000U;
 constexpr u64 kCryptoFrameType = 0x06U;
@@ -1550,6 +1551,11 @@ u64 QuicConnection::peer_ack_delay_ns() const noexcept
                                   : max_u64(m_ack_ask.acked_delay_ns, m_ack_ask.flight_delay_ns);
 }
 
+u64 QuicConnection::peer_ack_threshold() const noexcept
+{
+    return (m_ack_ask.next == 0U) ? 1U : max_u64(m_ack_ask.acked_threshold, m_ack_ask.flight_threshold);
+}
+
 void QuicConnection::apply_peer_ack_delay(u64 now_ns) noexcept
 {
     m_recovery->set_peer_parameters(peer_ack_delay_ns(), m_peer.ack_delay_exponent, now_ns);
@@ -1572,12 +1578,13 @@ bool QuicConnection::clocked_by_acks(usize slot, u64 packet) const noexcept
 {
     // Section 8.1.1 asks at the last data before an idle period. A writer the send buffer holds is not idle: like a
     // sender the window holds (section 8.1), it resumes on the ACKs that the threshold draws from what is in flight.
+    // The threshold is the largest the peer may hold: a lowered one is not in force before it arrives.
+    const u64 threshold = peer_ack_threshold();
     const u64 packets = m_recovery->bytes_in_flight(slot) / max_u64(m_controls[slot]->datagram_bytes(), 1U);
     // A repair's ACK is drawn once more than the threshold's packets reach the peer after it, this one the last.
     const u64 repaired = m_ack_ask.repaired[slot];
-    const bool repair_held =
-        repaired != 0U && packet + 1U >= repaired && packet + 1U - repaired < m_ack_ask.sent.threshold;
-    return !repair_held && packets > m_ack_ask.sent.threshold && m_streams.writer_waiting(stream_route(m_data_open));
+    const bool repair_held = repaired != 0U && packet + 1U >= repaired && packet + 1U - repaired < threshold;
+    return !repair_held && packets > threshold && m_streams.writer_waiting(stream_route(m_data_open));
 }
 
 usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 packet, u64 now_ns,
@@ -1597,6 +1604,7 @@ usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 pack
         // Nothing asked yet: the peer acknowledges by its own transport parameters and RFC 9000's rule.
         m_ack_ask.sent = {.threshold = 1U, .max_ack_delay_us = m_peer.max_ack_delay * 1000U, .reordering = 1U};
         m_ack_ask.acked_delay_ns = m_peer.max_ack_delay * kNsPerMs;
+        m_ack_ask.acked_threshold = 1U;
     }
     const QuicAckFrequency wanted = wanted_ack_request();
     const bool due = m_ack_ask.owed || (quic_ack_request_changed(m_ack_ask.sent, wanted) &&
@@ -1616,14 +1624,17 @@ usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 pack
             QuicStreamRecord asked;
             asked.value = frame.sequence;
             asked.stream_id = wanted.max_ack_delay_us;
+            asked.length = static_cast<u32>(wanted.threshold);
             static_cast<void>(record(QuicSpace::Application, packet, kRecordAckFrequency, asked, written));
             m_ack_ask.sent = wanted;
             m_ack_ask.sent_ns = now_ns;
             m_ack_ask.owed = false;
             ++m_ack_ask.next;
             ++m_counters.ack_requests;
-            // Section 7: until it is acknowledged, the probe timeout takes the larger of it and what came before.
+            // Section 7: until it is acknowledged, the probe timeout takes the larger of it and what came before, and
+            // so does the threshold clocked_by_acks() relies on.
             m_ack_ask.flight_delay_ns = max_u64(m_ack_ask.flight_delay_ns, wanted.max_ack_delay_us * 1000U);
+            m_ack_ask.flight_threshold = max_u64(m_ack_ask.flight_threshold, wanted.threshold);
             apply_peer_ack_delay(now_ns);
         }
     }
@@ -2882,7 +2893,10 @@ void QuicConnection::settle_frame(SentFrame& frame, Settle how) noexcept
         {
             m_ack_ask.acked_next = sequence + 1U;
             m_ack_ask.acked_delay_ns = frame.frame.stream_id * 1000U;
-            m_ack_ask.flight_delay_ns = (m_ack_ask.acked_next == m_ack_ask.next) ? 0U : m_ack_ask.flight_delay_ns;
+            m_ack_ask.acked_threshold = frame.frame.length;
+            const bool newest = m_ack_ask.acked_next == m_ack_ask.next;
+            m_ack_ask.flight_delay_ns = newest ? 0U : m_ack_ask.flight_delay_ns;
+            m_ack_ask.flight_threshold = newest ? 0U : m_ack_ask.flight_threshold;
             apply_peer_ack_delay(m_event_ns);
         }
         m_ack_ask.owed = m_ack_ask.owed || (how == Settle::Lost && sequence + 1U == m_ack_ask.next);

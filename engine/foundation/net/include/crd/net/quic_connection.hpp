@@ -763,6 +763,10 @@ public:
     // Application space's of path slot `slot`.
     [[nodiscard]] u64 next_packet_number(QuicSpace space, usize slot = 0U) const noexcept;
     [[nodiscard]] bool skipped(QuicSpace space, u64 number, usize slot = 0U) const noexcept;
+    // The largest Ack-Eliciting Threshold the peer may hold as the ACK_FREQUENCY frames asked so far leave it
+    // (draft-ietf-quic-ack-frequency-14 section 7): the newest acknowledged frame's, or the largest of every newer
+    // one's; 1 until this side asked (RFC 9000 section 13.2.2's ACK every second packet).
+    [[nodiscard]] u64 peer_ack_threshold() const noexcept;
 
 private:
     enum class Settle : u8
@@ -1179,8 +1183,8 @@ private:
     // One IMMEDIATE_ACK frame at `used`, at most one a packet: whether it fit.
     bool put_immediate_ack(cont::Span<u8> frames, usize& used, Written& written) noexcept;
     // Whether the peer's acknowledgements return to `slot` unasked after `packet`: a writer waits for room its send
-    // buffer frees as data is acknowledged, more packets than the asked threshold are in flight there, and the
-    // threshold's count of packets followed the last that resent stream data (its ACK frees the buffer's front).
+    // buffer frees as data is acknowledged, more packets than peer_ack_threshold() are in flight there, and that many
+    // packets followed the last that resent stream data (its ACK frees the buffer's front).
     [[nodiscard]] bool clocked_by_acks(usize slot, u64 packet) const noexcept;
     // `pad`: the datagram reaches 1200 bytes (section 14.1), by this packet when it is the `last` or when what it
     // leaves is too small for another.
@@ -1334,6 +1338,8 @@ private:
         u64 acked_next = 0U;      // one past the largest Sequence Number acknowledged
         u64 acked_delay_ns = 0U;  // the delay that frame asked for: the peer's max_ack_delay before any
         u64 flight_delay_ns = 0U; // the largest delay asked in a frame above it, 0 for none
+        u64 acked_threshold = 0U; // the same for the Ack-Eliciting Threshold: 1 before any
+        u64 flight_threshold = 0U;
         u64 sent_ns = 0U;         // when the newest went
         bool owed = false;        // the newest was lost, or a migration was confirmed: ask at once
         bool immediate = false;   // an IMMEDIATE_ACK is owed by a move to another path (section 8.4)

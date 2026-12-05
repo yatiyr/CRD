@@ -1826,8 +1826,9 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
 namespace
 {
 // Watches the client's datagrams once confirmed, numbered from 0 (draft-ietf-quic-ack-frequency-14 section 7, design
-// S79): the probe timeout never assumes a shorter max_ack_delay than the server takes; the first that carried an
-// ACK_FREQUENCY frame is `first_ask`, and the one numbered `drop_at` is lost.
+// S79): the probe timeout never assumes a shorter max_ack_delay than the server takes, nor the client a smaller
+// Ack-Eliciting Threshold (a lowered one is not in force until it arrives); the first that carried an ACK_FREQUENCY
+// frame is `first_ask`, and the one numbered `drop_at` is lost.
 class AskWatch final : public Filter
 {
 public:
@@ -1844,7 +1845,11 @@ public:
         }
         ++m_number;
         first_ask = (first_ask == kNone && m_client.counters().ack_requests != 0U) ? m_number - 1U : first_ask;
-        covered = covered && pto_delay(m_client) >= m_server.recovery().ack_rule().max_ack_delay_ns;
+        const QuicAckRule& rule = m_server.recovery().ack_rule();
+        covered = covered && pto_delay(m_client) >= rule.max_ack_delay_ns;
+        threshold_covered = threshold_covered && m_client.peer_ack_threshold() >= rule.threshold;
+        lowerings += (rule.threshold < peak_threshold) ? 1U : 0U;
+        peak_threshold = (rule.threshold > peak_threshold) ? rule.threshold : peak_threshold;
     }
 
     bool drop(usize from, ConstSpan<u8> /*datagram*/) override
@@ -1864,6 +1869,9 @@ public:
 
     static constexpr u64 kNone = ~u64{0};
     bool covered = true;
+    bool threshold_covered = true;
+    u64 lowerings = 0U;      // the client's datagrams sent while the server held less than its peak threshold
+    u64 peak_threshold = 0U; // the server's
     u64 dropped = 0U;
     u64 first_ask = kNone;
 
@@ -1886,8 +1894,12 @@ struct AskRun
     u64 dropped = 0U;
     u64 first_ask = AskWatch::kNone;
     bool covered = false;
-    u64 settled_delay_ns = 0U; // the client's probe timeout's max_ack_delay once nothing is in flight
-    QuicAckRule rule;          // the server's
+    bool threshold_covered = false;
+    u64 lowerings = 0U;
+    u64 peak_threshold = 0U;
+    u64 settled_delay_ns = 0U;  // the client's probe timeout's max_ack_delay once nothing is in flight
+    u64 settled_threshold = 0U; // and its peer_ack_threshold()
+    QuicAckRule rule;           // the server's
     CongestionState state;
 };
 
@@ -1896,7 +1908,9 @@ std::ostream& operator<<(std::ostream& out, const AskRun& run)
     return out << "goodput " << run.goodput << " server ACKs " << run.server_acks << " of " << run.server_datagrams
                << " datagrams, asks " << run.asks << " taken " << run.taken << " immediates " << run.immediates
                << " threshold " << run.rule.threshold << " delay " << run.rule.max_ack_delay_ns << " reordering "
-               << run.rule.reordering << " settled " << run.settled_delay_ns << " reductions " << run.state.reductions;
+               << run.rule.reordering << " settled " << run.settled_delay_ns << " reductions " << run.state.reductions
+               << " threshold covered " << run.threshold_covered << " lowerings " << run.lowerings << " peak "
+               << run.peak_threshold << " settled " << run.settled_threshold;
 }
 
 // One transfer of a writer its send buffer holds, asking for acknowledgements.
@@ -1908,12 +1922,15 @@ struct HeldRun
     u64 server_datagrams = 0U;
     u64 threshold = 0U; // the server's
     u64 overflowed = 0U;
+    bool threshold_covered = false;
+    u64 lowerings = 0U;
 };
 
 std::ostream& operator<<(std::ostream& out, const HeldRun& run)
 {
     return out << "goodput " << run.goodput << " immediates " << run.immediates << " server ACKs " << run.server_acks
-               << " of " << run.server_datagrams << " threshold " << run.threshold << " overflowed " << run.overflowed;
+               << " of " << run.server_datagrams << " threshold " << run.threshold << " overflowed " << run.overflowed
+               << " threshold covered " << run.threshold_covered << " lowerings " << run.lowerings;
 }
 } // namespace
 
@@ -1956,7 +1973,11 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         out.dropped = watch.dropped;
         out.first_ask = watch.first_ask;
         out.covered = watch.covered;
+        out.threshold_covered = watch.threshold_covered;
+        out.lowerings = watch.lowerings;
+        out.peak_threshold = watch.peak_threshold;
         out.settled_delay_ns = AskWatch::pto_delay(pair.client);
+        out.settled_threshold = pair.client.peer_ack_threshold();
         out.rule = pair.server.recovery().ack_rule();
         out.state = pair.client.congestion().state();
         CHECK(pair.client.state() == QuicConnectionState::Established);
@@ -1966,6 +1987,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     // At 20 Mbit/s and 50 ms, then a short and a long path: each run with the extension against one without, the
     // second pair losing the datagram that carried the first ask in the run with it (the same datagram in both: the
     // runs are the same until then).
+    u64 lowered = 0U; // runs that ended below their peak threshold
     for (const Geometry geometry :
          {Geometry{2500000U, 25U * kMs, 31U}, Geometry{12500000U, 2U * kMs, 15U}, Geometry{1250000U, 100U * kMs, 31U}})
     {
@@ -2003,6 +2025,11 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
                 CHECK(asked->rule.max_ack_delay_ns >= geometry.one_way_ns / 2U);
             }
             CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
+            // So is the threshold the client takes the server to hold, which a lowering (the 4 ms path's 31 to 15, the
+            // 50 ms path's 15 to 7 after its loss) leaves larger until it arrives.
+            CHECK(asked->threshold_covered);
+            CHECK(asked->settled_threshold == asked->rule.threshold);
+            lowered += (asked->peak_threshold > asked->rule.threshold) ? 1U : 0U;
             CHECK(asked->server_acks <= plain->server_acks);
             // At the rate without the extension. After the early loss CUBIC's window stays below the path's
             // bandwidth-delay product for the run and queues nothing, so the ask stays at an ACK every second packet:
@@ -2021,6 +2048,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         CHECK(lost.dropped == 1U);
         CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
     }
+    CHECK(lowered >= 2U);
 
     // A side that did not send min_ack_delay is asked nothing; a side with the extension off asks nothing.
     for (const u32 ends : {1U, 2U})
@@ -2092,6 +2120,8 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
         }
         pair.net->path[0].rate = kRate;
         pair.net->path[0].buffer = 128U << 10U;
+        AskWatch watch(pair.client, pair.server, AskWatch::kNone);
+        pair.net->filter = &watch;
         pair.confirm();
         const u64 start_ns = pair.net->now;
         Bulk bulk{pair.client, pair.server, total};
@@ -2103,6 +2133,8 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
         out.server_datagrams = pair.server.counters().datagrams_received;
         out.threshold = pair.server.recovery().ack_rule().threshold;
         out.overflowed = pair.net->overflowed[0];
+        out.threshold_covered = watch.threshold_covered;
+        out.lowerings = watch.lowerings;
         CHECK(pair.client.state() == QuicConnectionState::Established);
         return out;
     };
@@ -2111,6 +2143,7 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
     // where 550 come, at 1,202,255 B/s where this moves 1,208,297.
     const HeldRun clocked = run(32U << 10U, 4U << 20U);
     INFO("clocked: " << clocked);
+    CHECK(clocked.threshold_covered);
     CHECK(clocked.threshold == 15U);
     CHECK(clocked.overflowed == 0U);
     CHECK(clocked.immediates * 100U <= clocked.server_datagrams);
@@ -2120,6 +2153,7 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
     // threshold is 6 or more (509 asks where asking at every end sent 649).
     const HeldRun whole = run(8U << 10U, 1U << 20U);
     INFO("whole: " << whole);
+    CHECK(whole.threshold_covered);
     CHECK(whole.threshold == 15U);
     CHECK(whole.immediates * 4U >= whole.server_acks * 3U);
     CHECK(whole.goodput * 100U >= kRate * 95U);
@@ -2128,6 +2162,8 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
     // without the repair clause the row falls under the bound below).
     const HeldRun repaired = run(128U << 10U, 1U << 20U);
     INFO("repaired: " << repaired);
+    CHECK(repaired.threshold_covered);
+    CHECK(repaired.lowerings >= 1U);
     CHECK(repaired.overflowed >= 1U);
     CHECK(repaired.immediates >= 3U);
     CHECK(repaired.goodput * 1000U >= kRate * 955U);
