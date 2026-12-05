@@ -3121,7 +3121,9 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
     // pushed back): a path whose return goes dark meets that timeout while the peer sends, and the acknowledgements
     // riding it go elsewhere. Those of PINGs alone never elicit, so two ends whose shortest paths differ never trade
     // PINGs while idle. A suspected black hole's canary is owed one too: datagrams too large for its floor (DATAGRAM
-    // frames, which never split) would otherwise hold it, and every datagram, back.
+    // frames, which never split) would otherwise hold it, and every datagram, back. It waits for room for the floor in
+    // the window, as a canary carrying data does: an ACK-only packet given a PING past the window after a reduction
+    // left the flight over it is a send RFC 9002 section 7 refuses.
     const auto put_owed_ping = [&]
     {
         const Numbering& numbers = m_numbers[number_space(space, slot)];
@@ -3129,10 +3131,11 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         const u64 in_flight = m_recovery->bytes_in_flight(slot);
         const bool round = written.carried_other && in_flight == 0U && round_trip;
         const QuicPathControl& path = control(slot);
-        const bool canary = space == QuicSpace::Application && path.path_mtu().canary();
         // A PING puts the packet in flight, which only a probe may take past the window (RFC 9002 section 7).
         const bool room = in_flight + path.datagram_bytes() <= path.congestion().window();
         const bool run = numbers.ack_only >= kAckOnlyRun && room && round_trip;
+        const bool canary = space == QuicSpace::Application && path.path_mtu().canary() &&
+                            in_flight + kQuicPmtuFloor <= path.congestion().window();
         if (!written.eliciting && (numbers.probes > 0U || run || refresh_owed(slot) || round || canary))
         {
             QuicFrame ping;

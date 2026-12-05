@@ -248,6 +248,8 @@ public:
     virtual ~Filter() = default;
     // Every datagram end `from` sends, before the network decides its fate; then drop() for one the network carries.
     virtual void sent(usize /*from*/, ConstSpan<u8> /*datagram*/) {}
+    // End `end` took a datagram or served its timers: what it holds in flight may have fallen.
+    virtual void took(usize /*end*/) {}
     virtual bool drop(usize from, ConstSpan<u8> datagram) = 0;
 
 protected:
@@ -256,6 +258,58 @@ protected:
     Filter(Filter&&) noexcept = default;
     Filter& operator=(const Filter&) = default;
     Filter& operator=(Filter&&) noexcept = default;
+};
+
+// Counts the datagrams end `from` put in flight past its congestion window with no probe timeout pending, which RFC
+// 9002 section 7 refuses (and its section 7.3.2 packet, which this engine does not send): a datagram that raised the
+// bytes in flight by its own size since the end last sent, took a datagram or served its timers. Every event also goes
+// to `inner`, which decides drops.
+class OverWindow final : public Filter
+{
+public:
+    OverWindow(const QuicConnection& end, usize from, Filter* inner = nullptr)
+        : m_end(end), m_from(from), m_inner(inner), m_flight(end.recovery().bytes_in_flight())
+    {
+    }
+
+    void sent(usize from, ConstSpan<u8> datagram) override
+    {
+        if (m_inner != nullptr)
+        {
+            m_inner->sent(from, datagram);
+        }
+        if (from != m_from)
+        {
+            return;
+        }
+        const u64 flight = m_end.recovery().bytes_in_flight();
+        if (flight >= m_flight + datagram.size() && flight > m_end.congestion().window() &&
+            m_end.recovery().pto_count() == 0U)
+        {
+            ++past;
+        }
+        m_flight = flight;
+    }
+    void took(usize end) override
+    {
+        if (m_inner != nullptr)
+        {
+            m_inner->took(end);
+        }
+        m_flight = (end == m_from) ? m_end.recovery().bytes_in_flight() : m_flight;
+    }
+    bool drop(usize from, ConstSpan<u8> datagram) override
+    {
+        return m_inner != nullptr && m_inner->drop(from, datagram);
+    }
+
+    u64 past = 0U;
+
+private:
+    const QuicConnection& m_end;
+    usize m_from = 0U;
+    Filter* m_inner = nullptr;
+    u64 m_flight = 0U;
 };
 
 // Takes out the earliest of `count` flights due by `now` (the first sent, `order`, at a tie) into `out`, the last
@@ -466,11 +520,15 @@ public:
         {
             deliver(flight);
         }
-        for (QuicConnection* const end : m_ends)
+        for (usize index = 0U; index < 2U; ++index)
         {
-            if (end->next_timer_ns() <= now)
+            if (m_ends[index]->next_timer_ns() <= now)
             {
-                end->on_timeout(now);
+                m_ends[index]->on_timeout(now);
+                if (filter != nullptr)
+                {
+                    filter->took(index);
+                }
             }
         }
     }
@@ -707,6 +765,10 @@ private:
         else
         {
             to.receive(Span<u8>(flight.bytes, flight.size), flight.ecn, now);
+        }
+        if (filter != nullptr)
+        {
+            filter->took(flight.to);
         }
         if (flight.to == 1U && tokens != nullptr && minted_bytes == 0U && to.peer_parameters_known())
         {

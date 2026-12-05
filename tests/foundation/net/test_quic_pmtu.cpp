@@ -1046,13 +1046,18 @@ TEST_CASE("QUIC PMTU: a path whose MTU falls mid-transfer is a black hole found 
             path.mtu = 1380U;
         }
         const u64 fell = pair.net->now;
+        // A suspicion's canaries keep to the window as data does, also when only an acknowledgement is owed.
+        OverWindow sender(pair.client, 0U);
+        pair.net->filter = &sender;
         REQUIRE(pair.net->run_until(
             [&]
             {
                 static_cast<void>(bulk.step());
                 return pair.client.path_mtu().counters().black_holes != 0U;
             }));
+        pair.net->filter = nullptr;
         CHECK(pair.net->now - fell <= kFallFoundNs);
+        CHECK(sender.past == 0U);
         REQUIRE(pair.net->run_until([&] { return bulk.step() && pair.searched(); }, 600U * kSecond));
         CHECK(pair.client.path_mtu().counters().black_holes == 1U);
         CHECK(pair.client.path_mtu().size() == 1380U);
@@ -1103,7 +1108,9 @@ TEST_CASE("QUIC PMTU: a path that falls toward one end of a two-way transfer is 
         pair.net->path[1].mtu = 1300U; // toward the client alone
         const u64 fell = pair.net->now;
         FirstFloor canary(*pair.net, 1U);
-        pair.net->filter = &canary;
+        OverWindow server(pair.server, 1U, &canary);
+        OverWindow client(pair.client, 0U, &server);
+        pair.net->filter = &client;
         REQUIRE(pair.net->run_until(
             [&]
             {
@@ -1112,6 +1119,8 @@ TEST_CASE("QUIC PMTU: a path that falls toward one end of a two-way transfer is 
             }));
         pair.net->filter = nullptr;
         CHECK(pair.net->now - fell <= kOneEndFallFoundNs);
+        CHECK(server.past == 0U);
+        CHECK(client.past == 0U);
         REQUIRE(canary.at != kNeverNs);
         CHECK(pair.net->now - canary.at <= kCanaryFoundNs);
         REQUIRE(pair.net->run_until([&] { return both() && pair.searched(); }, 600U * kSecond));

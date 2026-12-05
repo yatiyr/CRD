@@ -3719,6 +3719,11 @@ void hostile_datagrams(QuicVersion version, u64 seed, usize& lost, usize& acked)
     Echo echo(client, server, seed);
     DatagramFlow up(client, server, seed, false);
     DatagramFlow down(server, client, seed + 100U, false);
+    // Reordering past the thresholds takes large datagrams for a black hole's, so canaries are owed after reductions
+    // left a flight over the window: neither end's PING goes past it.
+    OverWindow server_sends(server, 1U);
+    OverWindow client_sends(client, 0U, &server_sends);
+    net->filter = &client_sends;
     REQUIRE(net->run_until(
         [&]
         {
@@ -3728,6 +3733,9 @@ void hostile_datagrams(QuicVersion version, u64 seed, usize& lost, usize& acked)
             return streams && sent_up && sent_down;
         },
         600000U * kMs));
+    net->filter = nullptr;
+    CHECK(client_sends.past == 0U);
+    CHECK(server_sends.past == 0U);
     up.check();
     down.check();
     lost += up.lost() + down.lost();
