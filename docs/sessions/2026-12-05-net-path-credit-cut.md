@@ -4,8 +4,8 @@
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
 Row: [NET-PATH](../ROADMAP.md#slice-net-path), bulk-gap batch two of two (item 2 of the
-[discriminator note](2026-12-05-net-path-standing-queue-discriminator.md)). User decision on record (2026-11-01): "I WANT
-NET DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 only; no cloud machine. **CI:** nothing to fix
+[discriminator note](2026-12-05-net-path-standing-queue-discriminator.md)). User decision on record (2026-11-01): "I
+WANT NET DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 only; no cloud machine. **CI:** nothing to fix
 (47510340585 and 47514834890: no failed job, still running).
 
 **Landed (interface version 12).** A window controller's reduction starts from the flight in use (the largest of this
@@ -15,8 +15,8 @@ A live swap counts its predecessor's hold as the window's, so its first round ke
 
 **Narrowing, `[net]` failed assertions:** the earlier arm (any window above the flight) 28; excluding rounds the window
 held 6 (the 16 pins, 799, SCReAM, Prague and `lowered` pass); requiring that the data ran out 3 (PMTU only), and the 36
-`Flow` rows of the 20 ms note equal version 11's (a pacer-only window would have been filled unpaced: the 250 us, 32 KiB,
-2 ms row had fallen from 99.6 to 75.0, a Reno sawtooth where the train cap paced it at the link); excluding dry windows
+`Flow` rows of the 20 ms note equal version 11's (a pacer-only window would have been filled unpaced: the 250 us, 32
+KiB, 2 ms row had fallen from 99.6 to 75.0, a Reno sawtooth where the train cap paced it at the link); excluding dry windows
 and flooring at the initial window 0 (the canary's 10,304-byte datagram window had been cut from a 7,502-byte flight).
 
 **Executor case, version 11 against 12** (MB/s second half, drops, reductions, whole transfer ms):
