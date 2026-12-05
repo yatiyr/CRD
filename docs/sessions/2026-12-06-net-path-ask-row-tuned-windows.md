@@ -18,6 +18,8 @@ uncounted; with tuned windows the old count fell to 1. A run now counts when its
 while the client sent: 4 ms `on` 31 to 15, 50 ms lost 7 to 3 twice, 100 ms lost 3 to 1 (215 datagrams at every
 offset); the 4 ms lost dip is not counted on, because the written-ACK arm skips it (HEAD counts 4, the arm 3; the
 check was first written at 4 and lowered to 3 after the arm showed 3). `CHECK(lowered >= 3U)`, up from 2.
+Corrected the same day: that bound fitted the held arm; it is HEAD's `>= 4U` again
+([bound note](2026-12-06-net-path-ask-row-bound-restored.md)).
 
 **Teeth (release).** A client taking a lowered threshold when it sends the ask fails `threshold_covered` in exactly
 the four lowering runs; an ask ignoring the queue fails the 98% check (1,347,366 against 1,459,029, 92.3%) and the
