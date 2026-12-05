@@ -2,21 +2,22 @@
 // bounds and RFC 9002 section 7.2's initial window, slow start and NewReno's avoidance (appendix B) with one reduction
 // per recovery period, persistent congestion, no growth while the window was not what held sending back (section 7.8),
 // HyStart++ (RFC 9406) into and out of its conservative phase and on to avoidance, CUBIC (RFC 9438) against its curve
-// worked in floating point, its Reno-friendly region, fast convergence and idle periods, the undo of a period whose
-// every loss proved spurious and never of a mark, a live swap carrying the window and the recovery period, a Retry's
-// reset, the window controllers' send quantum (a held flight's burst; a restart after idle into a shallow queue on a
-// fast short path loses no more than the initial window's burst would) and its train cap (grown from proven trains one
-// probe at a time and never from an exact-timer host's short trains or a cold flight's first round, a probe's loss
-// teaching it without a congestion event, a fuller queue's loss with one, the cap coming back from an undone period;
-// under coarse host turns no worse than the initial window's burst on a shallow queue and filling a deep one's link,
-// beside a version 7 flow too), a burst bounded by half a flight that ran out of data, and the pacer's exact credit,
-// burst, debt and release times.
+// worked in floating point, its Reno-friendly region, fast convergence and idle periods, both controllers' AIMD
+// response function on a path that drops datagrams at random, the undo of a period whose every loss proved spurious and
+// never of a mark, a live swap carrying the window and the recovery period, a Retry's reset, the window controllers'
+// send quantum (a held flight's burst; a restart after idle into a shallow queue on a fast short path loses no more
+// than the initial window's burst would) and its train cap (grown from proven trains one probe at a time and never from
+// an exact-timer host's short trains or a cold flight's first round, a probe's loss teaching it without a congestion
+// event, a fuller queue's loss with one, the cap coming back from an undone period; under coarse host turns no worse
+// than the initial window's burst on a shallow queue and filling a deep one's link, beside a version 7 flow too), a
+// burst bounded by half a flight that ran out of data, and the pacer's exact credit, burst, debt and release times.
 
 #include "bottleneck_fixture.hpp"
 
 #include <crd/net/congestion.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 
 namespace
 {
@@ -1613,6 +1614,55 @@ TEST_CASE("congestion: an idle period does not count toward CUBIC's curve", "[ne
         windows[idle] = cubic->window();
     }
     CHECK(windows[0] == windows[1]);
+}
+
+TEST_CASE("congestion: on a path that drops datagrams at random NewReno and CUBIC hold the AIMD response function, "
+          "a reduction for each loss outside a recovery period",
+          "[net][net-path][congestion]")
+{
+    // One datagram in 1/p lost at random on a 20 ms path far under its link's rate (no queue). An AIMD sender that adds
+    // alpha datagrams a round trip and keeps beta of its window averages sqrt(alpha (1 + beta) / (2 (1 - beta) p))
+    // datagrams a round trip: sqrt(3 / (2p)) for NewReno (1 and 1/2) and for CUBIC's Reno-friendly estimate (9/17 and
+    // 7/10, RFC 9438 section 4.3), which leads its curve here, where the next loss comes long before the curve's K.
+    // Random rather than periodic losses, and CUBIC's alpha of 1 past the window before its last reduction, raise the
+    // mean a little: over ten loss patterns at each p, HEAD (08aae8bb) read 0.95 to 1.08 of it for NewReno and 1.04 to
+    // 1.18 for CUBIC. The bounds come from the mechanism, HEAD's spread inside them: above 1.3 a sender reduces too
+    // little (beta 7/10 with alpha 1 reads sqrt(1.7 / 0.6 / 1.5), 1.37), under 0.85 it loses rate that no loss explains
+    // (CUBIC on its curve alone reads under 0.3). A loss of a packet sent before the last reduction began falls in its
+    // recovery period (about 1.22 sqrt(p) of them); every other loss is one reduction. 300 loss events a run, the first
+    // two patterns.
+    constexpr u64 gigabit = 125000000U;
+    constexpr double round_trip_s = 0.02;
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const u32 permille : {1U, 2U, 5U, 10U})
+        {
+            const double p = permille / 1000.0;
+            const double datagrams_per_s = std::sqrt(1.5 / p) / round_trip_s;
+            const u64 span = static_cast<u64>(300.0 / (p * datagrams_per_s) * 1e9);
+            for (const u64 seed : {u64{0x853C49E6748FEA9BU}, u64{0x2373C39FF3DA66B0U}})
+            {
+                INFO("algorithm " << static_cast<int>(algorithm) << ", loss " << permille << " per mille, seed "
+                                  << seed);
+                crd::net::testing::Flow flow(policy_of(algorithm, true), gigabit, 10U * kMs, 4U << 20U);
+                flow.set_seed(seed);
+                flow.set_loss(permille);
+                flow.run(5U * kSecond);
+                const u64 acked = flow.acked_bytes;
+                const u64 lost = flow.lost_bytes;
+                const u64 reductions = flow.ctl->state().reductions;
+                const u64 fresh = flow.fresh_losses;
+                flow.run(5U * kSecond + span);
+                const double ratio = static_cast<double>(flow.acked_bytes - acked) / static_cast<double>(kMss) /
+                                     (datagrams_per_s * static_cast<double>(span) / 1e9);
+                CHECK(ratio >= 0.85);
+                CHECK(ratio <= 1.3);
+                CHECK(flow.ctl->state().reductions - reductions == flow.fresh_losses - fresh);
+                CHECK(flow.fresh_losses - fresh < (flow.lost_bytes - lost) / kMss); // some fell in a recovery period
+                CHECK(flow.max_queue + kMss <= 4U << 20U); // the queue never overflowed: every loss was random
+            }
+        }
+    }
 }
 
 TEST_CASE("congestion: a period whose every loss proved spurious is undone, and nothing else is",

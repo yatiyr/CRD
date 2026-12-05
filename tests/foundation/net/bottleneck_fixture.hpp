@@ -84,6 +84,8 @@ public:
 
     void set_rate(u64 rate) { m_link->rate = rate; }
     void set_loss(u32 permille) { m_loss = permille; }
+    // Starts the generator that draws the random loss (and a CE ramp's marks) at `seed`: one loss pattern each.
+    void set_seed(u64 seed) { m_seed = seed; }
     // Whether each acknowledged packet carries the time it left the bottleneck's far end (CongestionPacket's
     // received_ns), on a receiver clock `offset_ns` ahead of the sender's.
     void set_timestamps(bool on, u64 offset_ns = 0U)
@@ -195,6 +197,8 @@ public:
     u64 acked_bytes = 0U;
     u64 lost_bytes = 0U;
     u64 dropped = 0U;
+    // Losses of packets sent after the last reduction began: each starts a recovery period (RFC 9002 section 7.3.2).
+    u64 fresh_losses = 0U;
     u64 acks_dropped = 0U; // ACK datagrams the return link's buffer dropped (set_return_link)
     u64 marked = 0U;
     u64 max_queue = 0U;
@@ -505,7 +509,10 @@ private:
         {
             lost_bytes += f.packet.bytes;
             delivery.on_lost(f.packet.bytes);
+            const u64 reductions = ctl->state().reductions;
+            fresh_losses += (m_reduced_ns == kNeverNs || f.packet.sent_ns > m_reduced_ns) ? 1U : 0U;
             ctl->on_lost(f.packet, now);
+            m_reduced_ns = (ctl->state().reductions != reductions) ? now : m_reduced_ns;
             return;
         }
         // One ACK frame: this packet and the delivered ones after it that the same return-link ACK covers.
@@ -551,6 +558,7 @@ private:
     usize m_recorded_next = 0U;
     u64 m_recorded_start_ns = 0U;
     u32 m_loss = 0U;
+    u64 m_reduced_ns = kNeverNs; // when the last reduction began (fresh_losses)
     bool m_timestamps = true;
     u64 m_clock_offset_ns = 0U;
     u64 m_turn_ns = 0U;
