@@ -45,7 +45,8 @@ for NewReno: 8 against 9 reductions (the check reads 32 <= 9 at four times), dro
 2. This chain, its next rotation slot. First, a served jittered 1 ms row at 1 Gbit/s (handshake turned) to isolate
    cause 1. Second, why the least-head window is inert on the exact row. Third, cause 3's residual. Then one arm:
    the drain as the window's bytes over its gaps times the host's turn (tried alone on 2026-12-05, when it failed
-   the executor case), and standing judged above the two-turn wait. Decide whether handshake ACK instants may enter the turn. Then the unit case, the executor, the
+   the executor case), and standing judged above the two-turn wait. Decide whether handshake ACK instants may enter
+   the turn. Then the unit case, the executor, the
    1 MiB loopback same-binary pair twice, fuzz and tidy. After that, version 12's mislabel, the fixture's in-phase
    tie, RFC 9002 7.8 with 2196 `Flow`, 750 us over 20 ms (0 reductions on 876 drops), the jittered 1 ms estimator
    (this trace's causes 2 and 3 are its first evidence), the 500 us jittered row, the short cap that halves 60 Hz,
