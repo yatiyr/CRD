@@ -24,7 +24,9 @@ which share the data's direction on this board's single link.
 | msquic | 111.8, 112.5, 112.5, 113.3 | 1,111k to 1,113k |
 
 The lossless gap (103 against 112) is explained: the arm plus asking is level with msquic. It closes when the arm lands
-and the asking default (the ACK_FREQUENCY item) follows. **The arm, held** (`~/cerid-track-c-build/arms/2026-12-05-ack-written-rule-v2.diff`, merged onto HEAD's fuzz model,
+and the asking default (the ACK_FREQUENCY item) follows.
+
+**The arm, held** (`~/cerid-track-c-build/arms/2026-12-05-ack-written-rule-v2.diff`, merged onto HEAD's fuzz model,
 which keeps `eliciting` for its PTO check). Release `~[.]`: 1,300 pass, 4 fail; the multipath ACK-path case passes now.
 
 1. Executor, window that fits: HEAD exact 105,327,433 B/s, jittered 100,563,007; arm 111,261,953 and 98,979,425
