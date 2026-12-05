@@ -134,16 +134,26 @@ constexpr u32 kNoPlace = ~u32{0};
 // The network events that set the set's event: every change a poll entry can report.
 constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE;
 
-// A poll set's wait sleeps in WSAPoll() itself, one look over the set, until this long before its time, and on the
-// set's event beside the high-resolution timer after: a port's or WSAPoll()'s own wait takes whole milliseconds and
-// ends on the timer tick (15.625 ms unless a process raised the host's timer resolution).
+// A port's wait sleeps in the port's own wait until this long before its time, and on the port beside the
+// high-resolution timer after: the port's own wait takes whole milliseconds and ends on the timer tick (15.625 ms
+// unless a process raised the host's timer resolution).
 constexpr u64 kTickMarginNs = 16'000'000U;
 
-// Whether an entry is ready now: WSAPoll() without a wait, which refuses an empty set. A failed look finds nothing,
-// and the wait then ends at its time.
-[[nodiscard]] bool any_ready(PollEntry* entries, u32 count) noexcept
+// What a poll set's look saw of an entry beyond its interests, an error or the peer's end: it sets the event once, so
+// every wait looks while a look still sees it.
+constexpr u8 kSeenFailed = 1U << 7U;
+// A note's mark that its token is on the set's list, so it is listed once until the next look.
+constexpr u8 kNoteListed = 1U << 6U;
+
+// What a look saw of an entry, as the readiness owed for it.
+[[nodiscard]] u8 seen_readiness(short revents) noexcept
 {
-    return count != 0U && ::WSAPoll(entries, count, 0) > 0;
+    if ((revents & ~(kPollReadable | kPollWritable)) != 0)
+    {
+        return kSeenFailed;
+    }
+    return static_cast<u8>((((revents & kPollReadable) != 0) ? kStreamReadable : 0U) |
+                           (((revents & kPollWritable) != 0) ? kStreamWritable : 0U));
 }
 
 // Where a stream host keeps its ready set (CRD_NET_STREAM_QUEUE): the best the host has (unset), the poll set ("0"), or
@@ -426,9 +436,15 @@ struct TcpPoller::Native
     u32 count = 0U;
     u32 rotation = 0U; // where the next report starts, so a full `out` starves nobody
 #if CRD_OS_WINDOWS
-    // Set by every watched socket's network events (WSAEventSelect), so the end of a wait sleeps on it beside the
-    // thread's high-resolution timer instead of in WSAPoll().
+    // Set by every watched socket's network events (WSAEventSelect) and auto-reset, so a wait sleeps on it beside the
+    // thread's high-resolution timer and takes it before each look.
     WSAEVENT event = WSA_INVALID_EVENT;
+    // The tokens whose readiness may not set the event, each noted once since the last look
+    // (TcpSocket::m_unsignalled): what the look saw ready and each interest a watched socket gains. A failed look saw
+    // nothing, and owes the next.
+    u32* owing = nullptr;
+    u32 owing_count = 0U;
+    bool blind = false; // the last look failed
     // Where the host lets it, the set is a completion port instead and the poll set is not made: a wait costs what is
     // ready, not what is watched. With socket notifications each watched socket's registration (level-triggered,
     // persistent) queues it while it is ready, again after each take; before them, each has AFD's poll.
@@ -734,8 +750,13 @@ bool TcpPoller::open_set() noexcept
         set.places[index] = kNoPlace;
     }
 #if CRD_OS_WINDOWS
-    set.event = ::WSACreateEvent();
-    return set.event != WSA_INVALID_EVENT;
+    if (m_listener != nullptr)
+    {
+        m_listener->m_unsignalled = 0U; // a borrowed listener's note from an earlier set lists it nowhere here
+    }
+    set.owing = memory::try_construct_array<u32>(m_allocator, tokens);
+    set.event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return set.owing != nullptr && set.event != WSA_INVALID_EVENT;
 #else
     return true;
 #endif
@@ -762,6 +783,7 @@ void TcpPoller::close_set() noexcept
         }
         ::WSACloseEvent(m_native->event);
     }
+    memory::destroy_array(m_allocator, m_native->owing, tokens);
 #endif
     memory::destroy_array(m_allocator, m_native->entries, tokens);
     memory::destroy_array(m_allocator, m_native->tokens, tokens);
@@ -792,6 +814,8 @@ bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
         return notify_change(set.notify, set.port, handle, key_of(token, set.generations[index]),
                              notify_events(interests), SOCK_NOTIFY_OP_ENABLE);
     }
+    // It sets the event for what has already happened (bytes waiting, room to write: documented, and held by the
+    // short-wait cases on build 26300), so a socket new to the set owes no look.
     if (::WSAEventSelect(native(handle), set.event, kSetEvents) != 0)
     {
         return false;
@@ -875,6 +899,9 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
         return;
     }
 #endif
+#if CRD_OS_WINDOWS
+    const u8 gained = static_cast<u8>(interests & ~current);
+#endif
     current = interests;
     if (interests == 0U)
     {
@@ -884,6 +911,12 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
     if (m_native->places[index] != kNoPlace)
     {
         m_native->entries[m_native->places[index]].events = poll_events(interests);
+#if CRD_OS_WINDOWS
+        if (gained != 0U)
+        {
+            owe(token, gained); // one the socket may meet already: its event came before, or never comes
+        }
+#endif
         return;
     }
     if (!watch(token, handle, interests))
@@ -900,11 +933,12 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
     {
         return set.take(m_interests, m_slots, out, timeout_ns);
     }
-    // Most of a long wait sleeps in WSAPoll() itself, one look over the set. Its last tick sleeps on the event: a
-    // socket's network event sets it once, and again only after the call that takes it (recv, send refused for room,
-    // accept), so it says only that something may have changed, and readiness is WSAPoll()'s look. The event is reset
-    // before the look, so a change after the look sets it again; a wake that finds nothing (a paused socket's bytes,
-    // an event no interest asks for) waits again for the time left.
+    // Most of a long wait sleeps in WSAPoll() itself, a look whose cost comes before the sleep. Its last tick sleeps
+    // on the event beside the thread's high-resolution timer, and looks only when the event was set or a look is owed:
+    // a socket a look saw ready sets the event again only after the call that takes it (a recv, a send refused for
+    // room, an accept), and a new interest may be met already; any other socket sets it once it becomes ready. The
+    // event is taken (auto-reset) before such a look, so a change after the look sets it again; a wake that finds
+    // nothing (a paused socket's bytes, an event no interest asks for) waits again for the time left.
     const i64 began = time::TickClock::now_ns();
     for (;;)
     {
@@ -912,7 +946,7 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
         const u64 left = (spent < timeout_ns) ? timeout_ns - spent : 0U;
         if (left > kTickMarginNs && set.count != 0U)
         {
-            const int fired = ::WSAPoll(set.entries, set.count, wait_milliseconds(left - kTickMarginNs));
+            const int fired = look(wait_milliseconds(left - kTickMarginNs));
             if (fired > 0)
             {
                 break;
@@ -922,14 +956,17 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
                 continue;
             }
         }
-        static_cast<void>(::WSAResetEvent(set.event));
-        if (any_ready(set.entries, set.count))
+        if ((::WaitForSingleObject(set.event, 0U) != WAIT_TIMEOUT || owed()) && look(0) > 0)
         {
             break;
         }
         if (left == 0U || !wait_events(&set.event, 1U, left))
         {
             return 0U;
+        }
+        if (look(0) > 0)
+        {
+            break;
         }
     }
 #else
@@ -967,6 +1004,68 @@ bool TcpPoller::queued() const noexcept
     return false;
 #endif
 }
+
+#if CRD_OS_WINDOWS
+u8& TcpPoller::unsignalled_of(u32 token) noexcept
+{
+    return (token == kStreamListener) ? m_listener->m_unsignalled : m_sockets[token].m_unsignalled;
+}
+
+// Notes `readiness` of `token` that may not set the event, so the next wait looks before it sleeps.
+void TcpPoller::owe(u32 token, u8 readiness) noexcept
+{
+    Native& set = *m_native;
+    u8& unsignalled = unsignalled_of(token);
+    if ((unsignalled & kNoteListed) == 0U)
+    {
+        set.owing[set.owing_count++] = token; // once a token: the list holds every token
+    }
+    unsignalled = static_cast<u8>(unsignalled | readiness | kNoteListed);
+}
+
+// Whether a socket in the set may be ready without having set the event.
+bool TcpPoller::owed() noexcept
+{
+    const Native& set = *m_native;
+    if (set.blind)
+    {
+        return true;
+    }
+    for (u32 at = 0U; at < set.owing_count; ++at)
+    {
+        const u32 token = set.owing[at];
+        if (set.places[(token == kStreamListener) ? m_slots : token] != kNoPlace &&
+            (unsignalled_of(token) & (interests_of(token) | kSeenFailed)) != 0U)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One look over the set, WSAPoll() waiting up to `timeout_ms`: how many entries are ready, negative when it failed.
+// What it saw is owed until taken, and nothing else is: every other socket sets the event when it becomes ready. A
+// failed look sees nothing and owes the next.
+int TcpPoller::look(int timeout_ms) noexcept
+{
+    Native& set = *m_native;
+    for (u32 at = 0U; at < set.owing_count; ++at)
+    {
+        unsignalled_of(set.owing[at]) = 0U;
+    }
+    set.owing_count = 0U;
+    const int fired = (set.count != 0U) ? ::WSAPoll(set.entries, set.count, timeout_ms) : 0;
+    set.blind = fired < 0;
+    for (u32 at = 0U; fired > 0 && at < set.count; ++at)
+    {
+        if (set.entries[at].revents != 0)
+        {
+            owe(set.tokens[at], seen_readiness(set.entries[at].revents));
+        }
+    }
+    return fired;
+}
+#endif
 
 #endif
 

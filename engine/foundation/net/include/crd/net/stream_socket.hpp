@@ -104,6 +104,12 @@ private:
     Endpoint m_local;
     Endpoint m_peer;
     bool m_connecting = false;
+#if CRD_OS_WINDOWS
+    // A Windows poll set's note (TcpPoller's, when a look sees the socket ready or its interests grow): readiness
+    // that will not set the set's event. A recv clears kStreamReadable and a send refused for room kStreamWritable,
+    // as each lets the socket set it again.
+    u8 m_unsignalled = 0U;
+#endif
 };
 
 struct TcpListenOptions
@@ -148,6 +154,9 @@ private:
     u64 m_handle = kNoHandle;
     Endpoint m_local;
     TcpOptions m_connection;
+#if CRD_OS_WINDOWS
+    u8 m_unsignalled = 0U; // as TcpSocket's: an accept clears kStreamReadable
+#endif
 };
 
 } // namespace crd::net

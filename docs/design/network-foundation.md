@@ -1379,11 +1379,15 @@ waits).
   descriptor in `ppoll`) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for
   the rest every watched socket's network events set one event (`WSAEventSelect`), the wait sleeps on it beside the thread's high-resolution
   timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that takes it (`recv`, a
-  `send` refused for room, `accept`), so it is reset before the look and a wake that finds nothing waits for the time left; `TcpSocket::write`
-  retries a short send until the host refuses, which is what arms `FD_WRITE`. On this PC (2026-12-03, win-release, two runs) a woken turn
+  `send` refused for room, `accept`), so it is auto-reset and taken before the look, and a wake that finds nothing waits for the time left;
+  `TcpSocket::write` retries a short send until the host refuses, which is what arms `FD_WRITE`. The tail looks before it sleeps only when the
+  event is set or a look is owed: each socket notes what a look saw ready and each interest it gains (`WSAEventSelect` itself sets the event for
+  a socket new to the set with bytes or room), the call that takes the readiness clears the note, and a failed look owes the next. On this PC (2026-12-03, win-release, two runs) a woken turn
   costs 7.4 to 15.9 thousand cycles from 1 to 1,024 idle connections with notifications and 9.6 to 20.5 thousand with AFD's poll, against
   12.9 thousand to 1.38 million for one sleeping `WSAPoll`; a ready turn 1.8 to 3.3 thousand and 6.2 to 13.0 thousand (the poll made again)
-  against 12.2 thousand to 1.48 million. The poll set's long wait costs one sleeping `WSAPoll`; a wait under a tick looks twice. macOS's
+  against 12.2 thousand to 1.48 million. The poll set's long wait costs one sleeping `WSAPoll`; a wait under a tick that follows another looks once (2026-12-05: 28.0 to 38.2 thousand
+  cycles at 1 idle connection and 2.30 to 2.36 million at 1,024, against a sleeping `WSAPoll`'s 23.9 to 29.8 thousand and 2.29 to 2.43 million),
+  and the first after a sleeping `WSAPoll` looks twice, as that sleep leaves the event set. macOS's
   `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is

@@ -149,6 +149,25 @@ usize fill(StreamSocket& socket, const crd::containers::Array<u8>& bytes)
     return total;
 }
 
+// A wait shorter than a timer tick, where the Windows poll set sleeps on its event and looks only when a look is owed:
+// the readiness reported for `token`.
+constexpr u64 kShortWaitNs = 2'000'000U;
+
+u8 short_wait(TcpPoller& poller, u32 token, usize room = kReports)
+{
+    StreamReady reports[kReports];
+    const usize count = poller.wait(Span<StreamReady>(reports, room), kShortWaitNs);
+    u8 ready = 0U;
+    for (usize at = 0U; at < count; ++at)
+    {
+        if (reports[at].token == token)
+        {
+            ready = static_cast<u8>(ready | reports[at].ready);
+        }
+    }
+    return ready;
+}
+
 } // namespace
 
 TEST_CASE("TcpPoller: a wait with nothing ready returns nothing, in time", "[net][tcp][poller]")
@@ -536,6 +555,11 @@ TEST_CASE("TcpPoller: a listener serves a second poller after the first ends wit
     TcpPoller second(net.allocator, kSlots, &net.listener);
     REQUIRE(second.ready());
     CHECK(wait_for(second, kStreamListener, kStreamReadable) == kStreamReadable);
+    // Short waits too: what the first set noted on the listener must not keep the second from noting it.
+    for (int turn = 0; turn < 3; ++turn)
+    {
+        CHECK(short_wait(second, kStreamListener) == kStreamReadable);
+    }
     SocketError error = SocketError::None;
     REQUIRE(second.accept(0U, error) != nullptr);
     TcpSocket second_client = TcpSocket::connect(net.address, TcpOptions{}, error);
@@ -658,6 +682,135 @@ TEST_CASE("TcpPoller: a full report list starves nobody", "[net][tcp][poller]")
     CHECK(seen[0]);
     CHECK(seen[1]);
     CHECK(seen[2]);
+}
+
+TEST_CASE("TcpPoller: short waits report what is still ready and what a new interest meets", "[net][tcp][poller]")
+{
+    // On Windows' poll set a socket sets the event once and again only after the call that takes it, so each short
+    // wait after the first (whose look the long setup waits leave owed) depends on the look the set owes.
+    Accepted pair;
+    const u8 byte = 3U;
+    u8 sink[4] = {};
+    SECTION("bytes left unread")
+    {
+        REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) == kStreamReadable);
+        for (int turn = 0; turn < 3; ++turn)
+        {
+            CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+        }
+    }
+    SECTION("a read that leaves bytes, then one that takes the last")
+    {
+        const u8 two[2] = {1U, 2U};
+        REQUIRE(pair.client->write(ConstSpan<u8>(two, 2U)).bytes == 2U);
+        REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) == kStreamReadable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+        REQUIRE(pair.server->read(Span<u8>(sink, 1U)).bytes == 1U);
+        CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+        REQUIRE(pair.server->read(Span<u8>(sink, 4U)).bytes == 1U);
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+    }
+    SECTION("an interest the socket meets already")
+    {
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+        pair.poller.interest(1U, kStreamReadable | kStreamWritable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamWritable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamWritable);
+        pair.poller.interest(1U, kStreamReadable);
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+    }
+    SECTION("a socket watched again with an interest it meets, which no look saw")
+    {
+        pair.poller.interest(1U, 0U);
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+        pair.poller.interest(1U, kStreamWritable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamWritable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamWritable);
+    }
+    SECTION("a connection made under short waits only")
+    {
+        SocketError error = SocketError::None;
+        REQUIRE(pair.poller.connect(2U, pair.net.address, error) != nullptr);
+        u8 ready = 0U;
+        for (int turn = 0; turn < 500 && ready == 0U; ++turn)
+        {
+            ready = short_wait(pair.poller, 2U);
+        }
+        CHECK(ready == kStreamWritable);
+        CHECK(short_wait(pair.poller, 2U) == kStreamWritable);
+    }
+    SECTION("a paused slot's bytes, seen once it resumes")
+    {
+        pair.poller.interest(1U, 0U);
+        REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+        CHECK(std::chrono::steady_clock::now() - start >=
+              std::chrono::nanoseconds(kShortWaitNs) - std::chrono::microseconds(250));
+        CHECK(short_wait(pair.poller, 1U) == 0U);
+        pair.poller.interest(1U, kStreamReadable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+        CHECK(short_wait(pair.poller, 1U) == kStreamReadable);
+    }
+    SECTION("what a full report left out, after the reported one is read")
+    {
+        REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        REQUIRE(pair.server->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        REQUIRE(wait_for(pair.poller, 0U, kStreamReadable) == kStreamReadable);
+        REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) == kStreamReadable);
+        CHECK(short_wait(pair.poller, 0U) == kStreamReadable);
+        StreamReady report;
+        REQUIRE(pair.poller.wait(Span<StreamReady>(&report, 1U), kShortWaitNs) == 1U);
+        StreamSocket* const reported = (report.token == 0U) ? pair.client : pair.server;
+        REQUIRE(reported->read(Span<u8>(sink, 4U)).bytes == 1U);
+        const u32 other = (report.token == 0U) ? 1U : 0U;
+        CHECK(short_wait(pair.poller, other, 1U) == kStreamReadable);
+        CHECK(short_wait(pair.poller, other, 1U) == kStreamReadable);
+    }
+}
+
+TEST_CASE("TcpPoller: short waits report a listener's connections until the last is accepted, and a reused slot",
+          "[net][tcp][poller]")
+{
+    Accepted pair;
+    SocketError error = SocketError::None;
+    TcpSocket first = TcpSocket::connect(pair.net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    TcpSocket second = TcpSocket::connect(pair.net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(wait_for(pair.poller, kStreamListener, kStreamReadable) == kStreamReadable);
+    const auto both_waiting = std::chrono::steady_clock::now() + kPrompt;
+    while (std::chrono::steady_clock::now() < both_waiting &&
+           (first.connected() == SocketError::Busy || second.connected() == SocketError::Busy))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(short_wait(pair.poller, kStreamListener) == kStreamReadable);
+    CHECK(short_wait(pair.poller, kStreamListener) == kStreamReadable);
+    REQUIRE(pair.poller.accept(2U, error) != nullptr);
+    REQUIRE(wait_for(pair.poller, kStreamListener, kStreamReadable) == kStreamReadable);
+    CHECK(short_wait(pair.poller, kStreamListener) == kStreamReadable);
+    CHECK(short_wait(pair.poller, kStreamListener) == kStreamReadable);
+    REQUIRE(pair.poller.accept(3U, error) != nullptr);
+    CHECK(short_wait(pair.poller, kStreamListener) == 0U);
+
+    // The slot a closed socket leaves takes a connection whose bytes wait before it is watched.
+    pair.poller.close(2U, false);
+    TcpSocket third = TcpSocket::connect(pair.net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(wait_for(pair.poller, kStreamListener, kStreamReadable) == kStreamReadable);
+    const u8 byte = 5U;
+    const auto sent_by = std::chrono::steady_clock::now() + kPrompt;
+    while (std::chrono::steady_clock::now() < sent_by && third.write(ConstSpan<u8>(&byte, 1U)).bytes == 0U)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(kLater);
+    REQUIRE(pair.poller.accept(2U, error) != nullptr);
+    CHECK(short_wait(pair.poller, 2U) == kStreamReadable);
+    CHECK(short_wait(pair.poller, 2U) == kStreamReadable);
 }
 
 // ---- The heap ----

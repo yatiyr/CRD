@@ -12,7 +12,8 @@
 //   memory    a TcpPoller's tables come from the injected allocator at construction; nothing is allocated after.
 //   cost      what is ready, not what is watched (queued()): epoll on Linux; on Windows a completion port, with
 //             socket notifications from build 20348 and AFD's poll before; elsewhere a dense poll set, O(live
-//             connections) per wait.
+//             connections) per look. Windows' wait under a timer tick looks only once its event is set or a socket a
+//             look saw ready has not been read, accepted or refused a send since.
 //   time      a wait ends within the host timer's precision of its time: ppoll() on Linux, the port or the poll set's
 //             event beside the thread's high-resolution timer on Windows; macOS's poll() waits whole milliseconds.
 //   threads   one thread at a time.
@@ -107,6 +108,13 @@ private:
     [[nodiscard]] bool watch(u32 token, u64 handle, u8 interests) noexcept;
     void forget(u32 token) noexcept;
     [[nodiscard]] u8& interests_of(u32 token) noexcept;
+#if CRD_OS_WINDOWS
+    // The poll set's bookkeeping of readiness its event will not signal (stream_poller.cpp).
+    [[nodiscard]] u8& unsignalled_of(u32 token) noexcept;
+    void owe(u32 token, u8 readiness) noexcept;
+    [[nodiscard]] bool owed() noexcept;
+    [[nodiscard]] int look(int timeout_ms) noexcept;
+#endif
 
     memory::IAllocator& m_allocator;
     TcpListener* m_listener = nullptr;

@@ -270,6 +270,9 @@ StreamResult TcpSocket::read(cont::Span<u8> out) noexcept
     {
         return result;
     }
+#if CRD_OS_WINDOWS
+    m_unsignalled = static_cast<u8>(m_unsignalled & ~kStreamReadable); // a recv, even a refused one, signals again
+#endif
     for (;;)
     {
 #if CRD_OS_WINDOWS
@@ -330,6 +333,12 @@ StreamResult TcpSocket::write(cont::ConstSpan<u8> bytes) noexcept
         {
             continue;
         }
+#if CRD_OS_WINDOWS
+        if (would_block(code))
+        {
+            m_unsignalled = static_cast<u8>(m_unsignalled & ~kStreamWritable); // FD_WRITE comes once room returns
+        }
+#endif
         if (result.bytes == 0U)
         {
             result.error = map_error(code, true);
@@ -468,6 +477,9 @@ TcpSocket TcpListener::accept(SocketError& error) noexcept
         error = SocketError::Closed;
         return socket;
     }
+#if CRD_OS_WINDOWS
+    m_unsignalled = static_cast<u8>(m_unsignalled & ~kStreamReadable); // an accept, even a refused one, signals again
+#endif
     for (;;)
     {
 #if CRD_OS_LINUX
