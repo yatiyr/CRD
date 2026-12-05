@@ -2032,8 +2032,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
             // So is the threshold the client takes the server to hold, which a lowering (the 4 ms path's 31 to 15;
             // after the loss, 7 to 3 on the 50 ms path and 3 to 1 on the 100 ms one) leaves larger until it arrives.
             // A run counts by whether its server held less than its peak while the client sent, not by where it
-            // ended: those lost runs lower and rise again. The 4 ms path's lost run dips 7 to 3 for 54 datagrams,
-            // which a client whose packets carry 61 more stream bytes skips, so it is not counted on.
+            // ended: those lost runs lower and rise again, and the 4 ms path's lost run dips 7 to 3 for 54 datagrams.
             CHECK(asked->threshold_covered);
             CHECK(asked->settled_threshold == asked->rule.threshold);
             lowered += (asked->lowerings != 0U) ? 1U : 0U;
@@ -2055,7 +2054,8 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         CHECK(lost.dropped == 1U);
         CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
     }
-    CHECK(lowered >= 3U);
+    // All four lowering runs, at every drop-tail buffer from 1,472 bytes below the case's to 1,472 above (2026-12-06).
+    CHECK(lowered >= 4U);
 
     // A real-time controller reads the queue from each ACK's timing, so its path wants the server's own RFC 9000 rule:
     // a SCReAM or GCC sender asks nothing, and a CUBIC one that asked and is swapped live to it asks for that rule
