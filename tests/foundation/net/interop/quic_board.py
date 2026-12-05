@@ -140,7 +140,7 @@ class Link:
             raise SystemExit(f'lo sends trains of {segments} datagrams whole: netem would take each as one packet')
         roots = {qdisc.get('dev'): qdisc['kind'] for qdisc in json.loads(qdiscs) if qdisc.get('root')}
         kinds = {qdisc['kind'] for qdisc in json.loads(qdiscs)}
-        if roots.get(cls.IFB, 'netem') != 'netem' or 'netem' not in kinds or 'ingress' not in kinds:
+        if roots.get(cls.IFB) != 'netem' or 'ingress' not in kinds:
             raise SystemExit(f"the link has no netem root on {cls.IFB} behind lo's ingress: {sorted(kinds)}")
         redirects = [action for rule in json.loads(filters) for action in rule.get('options', {}).get('actions', [])
                      if action.get('kind') == 'mirred' and action.get('mirred_action') == 'redirect' and

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
-installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
-the link whole, whose datagrams lo's ingress or its redirect dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
-loss's; --cross's pairs, each end run and checked as its own program, with the sleeps and system time columns;
---host-buffer's arm; and the arms' order reversed every other round. No build, no namespace. Run:
+"""What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the setup it
+installs and the setups install() refuses, a run's report without the client's work time refused, and Link.check()
+failing a run whose trains crossed the link whole, whose datagrams lo's ingress or its redirect dropped, whose
+datagrams missed netem, or whose drops are a queue's, not the random loss's; --cross's pairs, each end run and checked
+as its own program, with the sleeps and system time columns; --host-buffer's arm; and the arms' order reversed every
+other round. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -38,9 +39,11 @@ def reading(own_drops=0, packets=0, drops=0, qlen=0, redirect_drops=0):
 
 
 def setup(segments=1, ifb_root='netem', ingress=True, to_dev='ifb0'):
-    """What install() reads back: lo's link, every qdisc and lo's ingress filters."""
+    """What install() reads back: lo's link, every qdisc (a netem on another device among them) and lo's ingress
+    filters."""
     lo = [{'ifname': 'lo', 'mtu': 65536, 'gso_max_size': 65536, 'gso_max_segs': segments}]
-    qdiscs = [{'kind': 'noqueue', 'dev': 'lo', 'root': True}, {'kind': ifb_root, 'dev': 'ifb0', 'root': True}]
+    qdiscs = [{'kind': 'noqueue', 'dev': 'lo', 'root': True}, {'kind': 'netem', 'dev': 'ifb1', 'root': True}]
+    qdiscs += [{'kind': ifb_root, 'dev': 'ifb0', 'root': True}] if ifb_root else []
     qdiscs += [{'kind': 'ingress', 'dev': 'lo', 'parent': 'ffff:fff1'}] if ingress else []
     filters = [{'parent': 'ffff:', 'kind': 'matchall', 'options': {'actions': [
         {'kind': 'mirred', 'mirred_action': 'redirect', 'direction': 'egress', 'to_dev': to_dev}]}}]
@@ -82,6 +85,7 @@ class Spec(unittest.TestCase):
         for broken, cause in ((setup(segments=64), 'trains of 64 datagrams whole'),
                               (setup(ifb_root='tbf'), 'no netem root on ifb0'),
                               (setup(ingress=False), 'no netem root on ifb0'),
+                              (setup(ifb_root=None), 'no netem root on ifb0'),
                               (setup(to_dev='ifb1'), 'redirects nothing to ifb0')):
             with self.subTest(cause=cause), self.assertRaisesRegex(SystemExit, cause):
                 Link.prove(*broken)
