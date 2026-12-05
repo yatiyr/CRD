@@ -581,13 +581,13 @@ TEST_CASE("BBR: a relay row's recorded upload, replayed, queues the echo server'
     using crd::net::testing::Link;
     using crd::net::testing::RecordedSend;
     using crd::net::testing::run_flows;
-    static constexpr RecordedSend kUpload[] =
+    static constexpr RecordedSend kRecorded[] =
 #include "bbr_relay_upload.inc"
         ;
-    u64 upload_bytes = 0U;
-    for (const RecordedSend& send : kUpload)
+    u64 recorded_bytes = 0U;
+    for (const RecordedSend& send : kRecorded)
     {
-        upload_bytes += send.bytes;
+        recorded_bytes += send.bytes;
     }
     constexpr u64 relay_rate = 2500000U;
     constexpr u64 relay_one_way = 15U * kMs;
@@ -603,7 +603,7 @@ TEST_CASE("BBR: a relay row's recorded upload, replayed, queues the echo server'
         server.set_data(0U);
         server.set_timestamps(timestamps);
         client.set_timestamps(timestamps);
-        client.set_recorded(kUpload);
+        client.set_recorded(kRecorded);
         client.set_return_link(down, ack_bytes, &server, 2U);
         server.set_return_link(up, ack_bytes, nullptr, 2U);
         bool startup = true;
@@ -635,7 +635,7 @@ TEST_CASE("BBR: a relay row's recorded upload, replayed, queues the echo server'
                       startup_peak = (startup && server.in_flight > startup_peak) ? server.in_flight : startup_peak;
                   });
         CAPTURE(timestamps, startup_peak, startup_bw, frames, bunched, done_ns, server.dropped, client.dropped);
-        CHECK(client.sent_bytes == upload_bytes);
+        CHECK(client.sent_bytes == recorded_bytes);
         CHECK(client.acked_bytes + client.lost_bytes == client.sent_bytes);
         CHECK(client.dropped >= 22U);
         CHECK(client.dropped <= 32U);
