@@ -626,6 +626,9 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             REQUIRE(at - start < 60000U * kMs);
         }
         CHECK(pair.client.state() == QuicConnectionState::Established);
+        // No path here corrupts or copies a datagram, and the fixture delivers a turn's arrivals in order
+        // (take_due): every one the server reads opens.
+        CHECK(pair.server.counters().packets_dropped == 0U);
         const CongestionState state = pair.client.congestion().state();
         if (turn_ns >= kMs && shape.jitter == 0U)
         {

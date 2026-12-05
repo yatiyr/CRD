@@ -258,6 +258,32 @@ protected:
     Filter& operator=(Filter&&) noexcept = default;
 };
 
+// Takes out the earliest of `count` flights due by `now` (the first sent, `order`, at a tie) into `out`, the last
+// flight moving into its place; false when none is due. A link delivers in arrival order and a host reads its socket's
+// queue in that order. Taken in array order, a turn's arrivals after the first one moved came reversed, and a packet
+// with a 1-byte packet number read after 128 later ones decodes outside its window (RFC 9000 appendix A.3) and fails to
+// open: a loss no link made, a 60 Hz frame's sender's 16,192-byte train lesson (2026-12-05).
+template <typename Flight> [[nodiscard]] bool take_due(Flight* flights, usize& count, u64 now, Flight& out)
+{
+    usize first = count;
+    for (usize index = 0U; index < count; ++index)
+    {
+        const Flight& flight = flights[index];
+        if (flight.at <= now && (first == count || flight.at < flights[first].at ||
+                                 (flight.at == flights[first].at && flight.order < flights[first].order)))
+        {
+            first = index;
+        }
+    }
+    if (first == count)
+    {
+        return false;
+    }
+    out = flights[first];
+    flights[first] = flights[--count];
+    return true;
+}
+
 // A client and a server joined by two impaired paths on a virtual clock. The server accepts the first client datagram.
 class Net
 {
@@ -435,16 +461,10 @@ public:
         m_stalled = (at <= now && !arrives) ? m_stalled + 1U : 0U;
         REQUIRE(m_stalled < 64U);
         now = (at > now) ? at : now;
-        for (usize index = 0U; index < m_count;)
+        Flight flight;
+        while (take_due(m_flights, m_count, now, flight))
         {
-            if (m_flights[index].at <= now)
-            {
-                Flight flight = m_flights[index];
-                m_flights[index] = m_flights[--m_count];
-                deliver(flight);
-                continue;
-            }
-            ++index;
+            deliver(flight);
         }
         for (QuicConnection* const end : m_ends)
         {
@@ -504,6 +524,7 @@ private:
         Endpoint from; // a client datagram's source address as the server sees it
         u32 socket = 0U; // the client's socket it left or reaches
         u32 server_socket = 0U; // and the server's
+        u64 order = 0U;         // flights enqueued before it (take_due)
     };
 
     static constexpr u32 kNoSocket = ~u32{0};
@@ -607,6 +628,7 @@ private:
         Flight& flight = m_flights[m_count++];
         std::memcpy(flight.bytes, datagram.data(), datagram.size());
         flight.size = datagram.size();
+        flight.order = m_enqueued++;
         u64 jitter = (path[from].jitter_ns == 0U) ? 0U : rng.next() % path[from].jitter_ns;
         jitter += (socket < 4U && socket_jitter_ns[socket] != 0U) ? rng.next() % socket_jitter_ns[socket] : 0U;
         flight.at = departs + path[from].delay_ns + jitter + ((socket < 4U) ? socket_delay_ns[socket] : 0U);
@@ -700,6 +722,7 @@ private:
     u64 m_link_free[2] = {}; // when each direction's bottleneck finishes what it holds
     Flight m_flights[kFlights];
     usize m_count = 0U;
+    u64 m_enqueued = 0U; // flights enqueued so far
     usize m_stalled = 0U;
 };
 

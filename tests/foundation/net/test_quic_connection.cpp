@@ -71,6 +71,41 @@ void connect(QuicConnection& client, u64 now = kStartNs)
 }
 } // namespace
 
+TEST_CASE("QUIC connection: the paths deliver a turn's arrivals earliest first, the first sent at a tie",
+          "[net][4.2a][quic-connection]")
+{
+    // A 60 Hz frame's 140 datagrams arrive in one turn. Taken in array order, the turn read most of them reversed and
+    // a 1-byte packet number read after 128 later ones failed to open (take_due).
+    struct Flight
+    {
+        u64 at = 0U;
+        u64 order = 0U;
+    };
+    constexpr usize kTrain = 300U;
+    Flight flights[kTrain + 2U];
+    usize count = 0U;
+    for (u64 order = 0U; order < kTrain; ++order)
+    {
+        flights[count++] = Flight{2000U, order};
+    }
+    flights[count++] = Flight{1500U, kTrain};      // sent last, the earliest arrival (a jittered path)
+    flights[count++] = Flight{3000U, kTrain + 1U}; // due after the turn
+    Flight taken;
+    REQUIRE(take_due(flights, count, 2000U, taken));
+    CHECK(taken.order == kTrain);
+    bool ordered = true; // a Catch2 assertion each would print 300
+    u64 expected = 0U;
+    while (take_due(flights, count, 2000U, taken))
+    {
+        ordered = ordered && taken.at == 2000U && taken.order == expected;
+        ++expected;
+    }
+    CHECK(ordered);
+    CHECK(expected == kTrain);
+    REQUIRE(count == 1U);
+    CHECK(flights[0].order == kTrain + 1U);
+}
+
 TEST_CASE("QUIC connection: the handshake reaches confirmation in both versions over a clean path",
           "[net][4.2a][quic-connection]")
 {

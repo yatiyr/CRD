@@ -181,6 +181,7 @@ private:
         u64 at = 0U;
         usize to = 0U;
         Endpoint peer; // a datagram to the server: its source
+        u64 order = 0U; // flights enqueued before it (take_due)
     };
 
     void enqueue(usize to, ConstSpan<u8> datagram, const Endpoint& peer, u64 extra)
@@ -195,6 +196,7 @@ private:
             Flight& flight = m_flights[m_count++];
             std::memcpy(flight.bytes, datagram.data(), datagram.size());
             flight.size = datagram.size();
+            flight.order = m_enqueued++;
             const u64 jitter = (path.jitter_ns == 0U) ? 0U : rng.next() % path.jitter_ns;
             flight.at = now + path.delay_ns + jitter + extra;
             flight.to = to;
@@ -261,15 +263,9 @@ private:
         REQUIRE(m_stalled < 256U);
         now = (at > now) ? at : now;
         clock.now = now;
-        for (usize index = 0U; index < m_count;)
+        Flight flight;
+        while (take_due(m_flights, m_count, now, flight))
         {
-            if (m_flights[index].at > now)
-            {
-                ++index;
-                continue;
-            }
-            Flight flight = m_flights[index];
-            m_flights[index] = m_flights[--m_count];
             if (flight.to == kToServer)
             {
                 if (socket.pending() == VirtualSocket::kQueue)
@@ -302,6 +298,7 @@ private:
     usize m_clients = 0U;
     Flight m_flights[kFlights];
     usize m_count = 0U;
+    u64 m_enqueued = 0U; // flights enqueued so far
     usize m_stalled = 0U;
     u64 m_server_next = kNeverNs;
     bool m_turn = false;
