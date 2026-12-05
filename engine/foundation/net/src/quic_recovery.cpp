@@ -1503,7 +1503,11 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
         space.received.on_ack_acknowledged(carried);
     }
     compact(id, path, now_ns, false);
-    if (peer_validated())
+    // An ack-eliciting packet's acknowledgement is due within the peer's max_ack_delay, so it shows the path carried
+    // lately; an ACK-only packet's may wait any time (RFC 9000 section 13.2.1), and one sent before the path went
+    // dark, reported after its probe timeout, would take it for carrying again. RFC 9002 section 6.2.1 resets the
+    // backoff on any acknowledgement; this resets it on an ack-eliciting packet's, spurious losses' included.
+    if (peer_validated() && eliciting)
     {
         estimate.pto_count = 0U;
     }

@@ -1112,6 +1112,30 @@ TEST_CASE("quic recovery: the probe timeout, its backoff and its reset", "[net][
     CHECK(f.recovery.pto_count() == 0U);
 }
 
+TEST_CASE("quic recovery: an acknowledgement of ACK-only packets alone keeps the probe timeout's backoff, an "
+          "ack-eliciting packet's resets it",
+          "[net][quic][recovery][net-path]")
+{
+    // An ACK-only packet's acknowledgement may wait any time (RFC 9000 section 13.2.1): one sent before the path went
+    // dark and reported after the probe timeout says nothing of the path now. A multipath server took its dark
+    // path for carrying again on one and moved its PATH_ACKs back into the dark (2026-12-05).
+    Fixture f;
+    f.recovery.set_peer_parameters(kMaxAckDelay, 3U, 0U);
+    f.confirmed_with_rtt(100U * kMs);
+    f.send(QuicSpace::Application, 1U, 500U * kMs, false); // ACK-only
+    f.send(QuicSpace::Application, 2U, 500U * kMs);
+    const u64 period = 325U * kMs;
+    REQUIRE(f.recovery.on_timeout(500U * kMs + period, f.events).kind == QuicTimeoutKind::Probe);
+    REQUIRE(f.recovery.pto_count() == 1U);
+    CHECK(f.ack(QuicSpace::Application, 1U, 1U, 900U * kMs).acked_packets == 1U);
+    CHECK(f.recovery.pto_count() == 1U);
+    CHECK(f.recovery.loss_timer_ns() == 500U * kMs + 2U * period); // the backoff holds
+    f.send(QuicSpace::Application, 3U, 950U * kMs, false);
+    f.send(QuicSpace::Application, 4U, 950U * kMs); // the probe
+    CHECK(f.ack(QuicSpace::Application, 3U, 4U, 1000U * kMs).acked_packets == 2U);
+    CHECK(f.recovery.pto_count() == 0U);
+}
+
 TEST_CASE("quic recovery: a probe timeout served late probes once, as if it had fired on time",
           "[net][quic][recovery][net-path]")
 {

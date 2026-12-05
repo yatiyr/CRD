@@ -151,6 +151,7 @@ struct Log final : QuicRecoveryEvents
     Event events[kModelPackets * 3U];
     usize count = 0U;
     u64 carried = kQuicNoPacket; // the largest ACK frame that packets acknowledged by an ACK frame carried
+    bool eliciting = false;      // and whether one of them was ack-eliciting
 
     void on_acked(QuicSpace space, const QuicSentPacket& packet) noexcept override
     {
@@ -184,6 +185,7 @@ struct Log final : QuicRecoveryEvents
     }
     void carry(const QuicSentPacket& packet) noexcept
     {
+        eliciting = eliciting || packet.ack_eliciting;
         if (packet.carried_ack != kQuicNoPacket && (carried == kQuicNoPacket || packet.carried_ack > carried))
         {
             carried = packet.carried_ack;
@@ -665,6 +667,8 @@ void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more,
     QuicPathControl& control = w.controls[owner];
     control.on_ack_begin();
     w.log.carried = kQuicNoPacket;
+    w.log.eliciting = false;
+    const u32 pto_before = w.recovery.pto_count(owner);
     const QuicAckOutcome out = w.recovery.on_ack(id, frame.ack, w.now, w.log, path, via);
     if (out.error == QuicRecoveryError::None)
     {
@@ -690,6 +694,10 @@ void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more,
         return;
     }
     CRD_FUZZ_REQUIRE(out.spurious_packets <= candidates && out.spurious_bytes <= candidate_bytes);
+    // Only an ack-eliciting packet's acknowledgement (or spurious loss) resets the backoff: an ACK-only packet's may
+    // come any time later.
+    CRD_FUZZ_REQUIRE(w.log.eliciting || w.recovery.pto_count(owner) == pto_before);
+    CRD_FUZZ_REQUIRE(!w.log.eliciting || !w.confirmed || w.recovery.pto_count(owner) == 0U);
     if (out.rtt_sampled)
     {
         const bool restart = w.restart_due[owner] || (w.last_via[owner] != kQuicNoPath && w.last_via[owner] != via);
