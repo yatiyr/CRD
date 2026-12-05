@@ -130,7 +130,13 @@ public:
     void set_ce_queue(u64 bytes) { m_link->ce_queue = bytes; }
     // The host's turn: from now each ACK and each send waits for the next multiple of `period_ns` (an event loop
     // that a timer of that resolution wakes), and a turn settles every ACK due before it sends; 0 for exact times.
-    void set_turn(u64 period_ns) { m_turn_ns = period_ns; }
+    // The turns come at `phase_ns` past each multiple of the period (another host's timer), less than the period.
+    void set_turn(u64 period_ns, u64 phase_ns = 0U)
+    {
+        REQUIRE((phase_ns == 0U || phase_ns < period_ns));
+        m_turn_ns = period_ns;
+        m_turn_phase_ns = phase_ns;
+    }
     // An open-loop source: from now, each of `sends` enters the link at its recorded time, whatever the controller
     // holds, and the flow's data ends with the last; its far end still acknowledges and echoes what arrives. `sends`
     // outlives the flow.
@@ -397,7 +403,11 @@ private:
         {
             return at_ns;
         }
-        return (at_ns + m_turn_ns - 1U) / m_turn_ns * m_turn_ns;
+        if (at_ns <= m_turn_phase_ns)
+        {
+            return m_turn_phase_ns;
+        }
+        return (at_ns - m_turn_phase_ns + m_turn_ns - 1U) / m_turn_ns * m_turn_ns + m_turn_phase_ns;
     }
 
     [[nodiscard]] u64 next_send_ns()
@@ -544,6 +554,7 @@ private:
     bool m_timestamps = true;
     u64 m_clock_offset_ns = 0U;
     u64 m_turn_ns = 0U;
+    u64 m_turn_phase_ns = 0U;
     u64 m_return_first_ns = 0U;
     u64 m_return_period_ns = 0U;
     u64 m_return_rise_ns = 0U;

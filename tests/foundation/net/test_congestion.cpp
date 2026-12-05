@@ -2244,6 +2244,60 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
 // The window controllers' grid, the oracle a change to their trains, bursts or growth is judged on against the
 // commit before it: every row's link share, drops and reductions, printed one row a line for a diff of two builds.
 // Hidden (it runs 400 ten-second flows); run it with `crd-net-tests "[.grid]"`.
+TEST_CASE("congestion: a host on a 1 ms timer shares a drop-tail bottleneck evenly with another half a turn apart, and "
+          "beside an exact-timer host keeps at least version 7's share",
+          "[net][net-path][congestion]")
+{
+    // Two flows of one controller through 1 Gbit/s, 1 ms each way and a 256 KiB drop-tail queue for 10 s: the first
+    // flow's share of the bytes acknowledged and the link's use, in thousandths. A 1 ms host's turn bursts its whole
+    // datagrams, and a queue the other flow keeps full drops the burst's tail, so beside an exact-timer host it takes
+    // about three times the reductions and a fifth of the link (2026-12-05: the same with the train cap and its
+    // teaching switched off, so no cap rule moves it; version 7, which bursts the initial window a turn, takes 9.6%).
+    struct Share
+    {
+        u64 first = 0U;
+        u64 use = 0U;
+    };
+    const auto share = [](CongestionAlgorithm algorithm, u32 version, u64 turn_ns, u64 other_turn_ns, u64 phase_ns)
+    {
+        crd::net::testing::Link link{125000000U, 262144U};
+        CongestionPolicy policy = policy_of(algorithm, true);
+        policy.version = version;
+        crd::net::testing::Flow first(policy, link, kMs, 7U);
+        crd::net::testing::Flow other(policy_of(algorithm, true), link, kMs, 11U);
+        first.set_turn(turn_ns);
+        other.set_turn(other_turn_ns, phase_ns);
+        crd::net::testing::run_flows({&first, &other}, 10U * kSecond, [] {});
+        const u64 total = first.acked_bytes + other.acked_bytes;
+        REQUIRE(total != 0U);
+        return Share{first.acked_bytes * 1000U / total, total * 1000U / (125000000U * 10U)};
+    };
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const Share exact = share(algorithm, kCongestionInterfaceVersion, 0U, 0U, 0U);
+        const Share coarse = share(algorithm, kCongestionInterfaceVersion, kMs, kMs, kMs / 2U);
+        const Share mixed = share(algorithm, kCongestionInterfaceVersion, kMs, 0U, 0U);
+        const Share seven = share(algorithm, 7U, kMs, 0U, 0U);
+        INFO("exact " << exact.first << " coarse " << coarse.first << " mixed " << mixed.first << " seven "
+                      << seven.first);
+        // Two exact-timer hosts, and two 1 ms hosts whose turns come half a turn apart, split the link evenly.
+        CHECK(exact.first >= 450U);
+        CHECK(exact.first <= 550U);
+        CHECK(coarse.first >= 450U);
+        CHECK(coarse.first <= 550U);
+        // Beside an exact-timer host the 1 ms host keeps at least version 7's share and the 17% it took on 2026-12-05.
+        CHECK(mixed.first >= seven.first);
+        CHECK(mixed.first >= 170U);
+        // The link stays full; two NewReno 1 ms hosts' synchronised halvings leave it 97.6% used.
+        for (const Share& run : {exact, mixed, seven})
+        {
+            CHECK(run.use >= 990U);
+        }
+        CHECK(coarse.use >= 970U);
+    }
+}
+
 TEST_CASE("congestion: the window controllers' grid of rates, paths, queues and host turns", "[.grid]")
 {
     constexpr u64 rates[] = {12500000U, 125000000U};
