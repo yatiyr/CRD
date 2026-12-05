@@ -247,9 +247,11 @@ public:
         const bool restart = in_flight <= packet.bytes && !(m_turns && m_turn.holding());
         m_restarted = m_restarted || restart;
         m_restart_round = m_restart_round || restart;
+        m_flight_most = max_u64(m_flight_most, in_flight);
         if (in_flight + m_datagram > m_window)
         {
             m_limited = true;
+            m_window_held = true;
             m_restarted = false;
         }
         // A packet at or past the proven bytes of its train probes the path (teach_train), one train at a time. A
@@ -288,6 +290,10 @@ public:
         if (hold == CongestionHold::Pacer)
         {
             m_turn.held();
+        }
+        else
+        {
+            m_window_held = true;
         }
     }
 
@@ -346,6 +352,10 @@ public:
         {
             m_round_ended = false;
             m_window_end = m_next_number;
+            m_flight_most_before = m_flight_most;
+            m_flight_most = 0U;
+            m_window_held_before = m_window_held;
+            m_window_held = false;
             m_last_round_min_ns = m_round_min_ns;
             m_round_min_ns = kNeverNs;
             m_samples = 0U;
@@ -354,6 +364,7 @@ public:
             m_stored_before = m_stored;
             m_stored = false;
             m_dry = m_dry && m_dried; // a round in which the data never ran out ends the phase
+            m_dried_before = m_dried;
             m_dried = false;
             grow_train(rtt, now_ns);
             if (m_phase == CongestionPhase::ConservativeSlowStart && ++m_css_rounds >= kHystartCssRounds)
@@ -659,12 +670,17 @@ private:
         // acknowledgement of a 3 KB flight that ran dry after it (the congestion fuzzer, 2026-12-04).
         m_rounds = false;
         m_round_ended = false;
+        m_flight_most = 0U;
+        m_flight_most_before = 0U;
+        m_window_held = false;
+        m_window_held_before = false;
         m_limited = false;
         m_limited_before = false;
         m_stored = false;
         m_stored_before = false;
         m_dry = false;
         m_dried = false;
+        m_dried_before = false;
         m_restarted = false;
         m_restart_round = false;
         m_cold_round = false;
@@ -815,6 +831,18 @@ private:
     {
         m_prior = state();
         m_recovery_start_ns = now_ns;
+        // From version 12, a window that held no send this round or the one before, in which the data ran out (the
+        // application's, or the peer's credit) with a flight over half the window, is cut from the flight in use, the
+        // largest of those two rounds, and never under the initial window any flight may burst: RFC 9438 section 4.6
+        // and RFC 5681 reduce the flight, and section 7.8 of RFC 9002 counts no window the data left unused. A window
+        // the pacer alone held keeps its cut, as it would have been filled unpaced. A 1 ms host's CUBIC under a 1 MiB
+        // credit grew to 1.33 MB over an 833 KB flight on a 774 KB path; cut to 0.93 MB it kept sending into the full
+        // queue, and the loss of a packet sent after the cut cut it again (2026-12-05).
+        if (m_policy.version >= 12U && !(m_window_held || m_window_held_before) && (m_dried || m_dried_before) &&
+            !m_dry)
+        {
+            m_window = min_u64(m_window, max_u64(max_u64(m_flight_most, m_flight_most_before), m_initial));
+        }
         reduce(now_ns);
         m_window = min_u64(max_u64(m_window, m_minimum), kCongestionMaxWindow);
         m_threshold = max_u64(m_threshold, m_minimum);
@@ -887,12 +915,17 @@ private:
     u64 m_window_end = 0U;
     bool m_rounds = false;
     bool m_round_ended = false;
+    u64 m_flight_most = 0U;            // the largest flight this round (on_sent)
+    u64 m_flight_most_before = 0U;     // the round before
+    bool m_window_held = false;        // the window held a send this round
+    bool m_window_held_before = false; // the round before
     bool m_limited = false;        // this round
     bool m_limited_before = false; // the round before
     bool m_stored = false;         // the storage held sending back this round (CongestionHold::Storage)
     bool m_stored_before = false;  // the round before
     bool m_dry = false;            // the data ran out under half the window, and no flight reached half since
     bool m_dried = false;          // the data ran out this round (on_app_limited)
+    bool m_dried_before = false;   // the round before
     bool m_restarted = false;      // the flight started from nothing in flight and nothing has held it back since
     bool m_restart_round = false;  // the flight started from nothing in flight and nothing of it is acknowledged yet
     bool m_cold_round = false;     // so did it, with no acknowledgement just before (on_sent)

@@ -94,11 +94,13 @@ namespace crd::net
 // and their restart pacing; 9 added release_quantum(), which holds a pacer's release from debt; 10 has Prague measure
 // the host's turn, which its burst covers; 11 reads a host turn finer than a send quantum whose bytes at the rate pass
 // a train as coarse (congestion_turn_coarse), for a window controller's turn burst and the path's flight-burst bound
-// under every controller. A policy of an earlier version still runs (a GCC of version 5 does not
-// probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial window and restarts at its
-// pacing gain, a window controller of version 8 has no release quantum, a Prague of version 9 bursts 250 us of its
-// rate on any host, a window controller of version 10 one train a turn on a host turning finer than a millisecond).
-inline constexpr u32 kCongestionInterfaceVersion = 11U;
+// under every controller; 12 cuts a window controller's window from the flight in use when the data, not the window
+// or the pacer, left it unused (the application's, or the peer's credit). A policy of an earlier version still runs (a
+// GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial
+// window and restarts at its pacing gain, a window controller of version 8 has no release quantum, a Prague of version
+// 9 bursts 250 us of its rate on any host, a window controller of version 10 one train a turn on a host turning finer
+// than a millisecond, one of version 11 cuts a window its data left unused).
+inline constexpr u32 kCongestionInterfaceVersion = 12U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 // A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
 // whose turn (CongestionState::host_turn_ns) is a quantum or longer is a coarse one, which bursts its turn's datagrams.

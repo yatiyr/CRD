@@ -1124,6 +1124,78 @@ TEST_CASE("congestion: a window grows no more once the data runs out under half 
     }
 }
 
+TEST_CASE("congestion: from version 12 a window the data left unused is cut from the flight in use, never under the "
+          "initial window",
+          "[net][net-path][congestion]")
+{
+    // RFC 9438 section 4.6 and RFC 5681 reduce the flight, and RFC 9002 section 7.8 counts no window the data left
+    // unused: where the application or the peer's credit ran out over half the window and the window held no send
+    // that round or the one before, the cut starts from the largest flight of those rounds. The pacer's hold alone,
+    // the window's own hold and the non-validated phase keep version 11's cut from the window.
+    enum class Ending : crd::u8
+    {
+        RanOut, // the pacer held, then the data ran out over half the window
+        Paced,  // the pacer alone held, the data never ran out
+        Filled, // the window held its last send
+        Dry,    // the data ran out under half the window
+    };
+    // A first round of 8 datagrams grows the window from 10 datagrams to 18; the second sends `sent`, ends as `last`
+    // says, and loses its last packet.
+    const auto lose = [](CongestionAlgorithm algorithm, u32 version, Ending last, u64 sent)
+    {
+        CongestionPolicy policy = policy_of(algorithm);
+        policy.version = version;
+        const Controller c(policy);
+        c.send(0U, 7U, 0U);
+        c->on_limited(CongestionHold::Pacer, 0U);
+        if (last != Ending::Paced)
+        {
+            c->on_app_limited(8U * kMss); // the data ran out over half the window: it grows
+        }
+        for (u64 n = 0U; n <= 7U; ++n)
+        {
+            c.ack(n, 0U, 100U * kMs, 100U * kMs);
+        }
+        REQUIRE(c->window() == 18U * kMss);
+        c.send(8U, 7U + sent, 100U * kMs);
+        if (last != Ending::Filled)
+        {
+            c->on_limited(CongestionHold::Pacer, 100U * kMs);
+        }
+        if (last == Ending::RanOut)
+        {
+            c->on_app_limited(sent * kMss);
+        }
+        else if (last == Ending::Dry)
+        {
+            c->on_app_limited(kMss);
+        }
+        c->on_lost(packet(7U + sent, 100U * kMs), 150U * kMs);
+        CHECK(c->state().reductions == 1U);
+        CHECK(c->state().slow_start_threshold == c->window());
+        return c->window();
+    };
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        const auto cut = [&](u64 from)
+        {
+            return (algorithm == CongestionAlgorithm::Cubic) ? from * 7U / 10U : from / 2U;
+        };
+        const u64 window = 18U * kMss;
+        for (const Ending last : {Ending::RanOut, Ending::Paced, Ending::Filled, Ending::Dry})
+        {
+            INFO("ending " << static_cast<int>(last));
+            const u64 sent = (last == Ending::Filled) ? 18U : 14U;
+            CHECK(lose(algorithm, 11U, last, sent) == cut(window));
+            CHECK(lose(algorithm, 12U, last, sent) == cut((last == Ending::RanOut) ? sent * kMss : window));
+        }
+        // A flight of 9 datagrams is half the window, in use, but under the initial window of 10: the cut starts there.
+        CHECK(lose(algorithm, 12U, Ending::RanOut, 9U) == cut(10U * kMss));
+        CHECK(lose(algorithm, 11U, Ending::RanOut, 9U) == cut(window));
+    }
+}
+
 TEST_CASE("congestion: a Retry's reset starts the window controllers' rounds, holds and dry phase over",
           "[net][net-path][congestion]")
 {
