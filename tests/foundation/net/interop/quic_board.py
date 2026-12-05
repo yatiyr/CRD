@@ -518,7 +518,8 @@ def parser():
                         help="two arms that pair crd-net's program with msquic's (needs --msquic): each server with "
                         "the other's client")
     parser.add_argument('--ack-frequency', action='store_true',
-                        help="an arm whose crd-net ends ask each other for their acknowledgement frequency")
+                        help="an arm whose crd-net ends ask each other for their acknowledgement frequency (with "
+                        "--cross, also msquic's client against that asking server)")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -551,9 +552,10 @@ def main():
             Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent, fixed=fixed)]
     if arguments.baseline:
         arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent, fixed=fixed))
+    asking = Arm('crd-net, asking', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed,
+                 ack_frequency=True)
     if arguments.ack_frequency:
-        arms.insert(1, Arm('crd-net, asking', arguments.cerid, offload=True, trims=True, sent_packets=sent,
-                           fixed=fixed, ack_frequency=True))
+        arms.insert(1, asking)
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)
@@ -561,6 +563,9 @@ def main():
         arms += [Arm('msquic server, crd-net client', arguments.cerid, offload=True, trims=True, sent_packets=sent,
                      fixed=fixed, server=msquic),
                  Arm('crd-net server, msquic client', arguments.msquic, group=False, server=arms[0])]
+        if arguments.ack_frequency:
+            # Its server sends min_ack_delay, so msquic's client may ask it for its acknowledgement frequency.
+            arms.append(Arm('crd-net server asking, msquic client', arguments.msquic, group=False, server=asking))
     sizes = {workload: getattr(arguments, workload) for workload in WORKLOADS
              if arguments.workload in ('all', workload)}
     try:

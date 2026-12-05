@@ -189,6 +189,31 @@ class Crossed(unittest.TestCase):
             sys.argv = argv
         self.assertEqual(refused.exception.code, 2)
 
+    def test_cross_with_asking_pairs_the_asking_server(self):
+        argv = sys.argv
+        boards = []
+
+        def board(arms, *_):
+            boards.append(arms)
+            raise AssertionError('stop')
+
+        sys.argv = ['quic_board.py', '--cerid', 'crd', '--msquic', 'msq', '--cross', '--ack-frequency']
+        try:
+            with mock.patch.object(quic_board, 'board', board), contextlib.redirect_stdout(io.StringIO()):
+                quic_board.main()
+        finally:
+            sys.argv = argv
+        arms = {arm.name: arm for arm in boards[0]}
+        plain, asked = arms['crd-net server, msquic client'], arms['crd-net server asking, msquic client']
+        for arm, asks in ((plain, False), (asked, True)):
+            with self.subTest(arm=arm.name):
+                server = arm.command('server', 4433, 1, 1, 4096, 65536, False)
+                client = arm.command('client', 4433, 1, 1, 4096, 65536, False)
+                self.assertEqual((server[0], client[0]), ('crd', 'msq'))
+                self.assertEqual('--ack-frequency' in server, asks)
+                self.assertNotIn('--ack-frequency', client)
+                self.assertFalse(arm.own())
+
 
 class Check(unittest.TestCase):
     link = Link('delay 10ms loss 0.1% limit 100000')
