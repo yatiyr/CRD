@@ -785,19 +785,31 @@ u64 thread_cpu_ns()
     return (static_cast<u64>(now.tv_sec) * 1'000'000'000U) + static_cast<u64>(now.tv_nsec);
 }
 
-// A sender thread blasts `count` datagrams of 1200 bytes; this thread receives them 32 a call, lent from a ring or
-// into storage of its own: the receiver's CPU per datagram that arrived.
-void board_round(bool ring, u32 count)
+// The datagrams a receive slot holds: a train's whole ones and its shorter last, or one.
+u64 datagrams_in(const ReceivedDatagram& slot)
+{
+    return (slot.segment == 0U) ? 1U : (slot.size + slot.segment - 1U) / slot.segment;
+}
+
+// A sender thread blasts `count` datagrams of 1200 bytes, 32 a call (one train where the host segments); this thread
+// receives them 32 slots a call, lent from a ring or into storage of its own, each slot a datagram or, coalescing, a
+// train: the receiver's CPU per datagram that arrived, and the messages each side's host carried them in.
+void board_round(bool ring, bool trains, u32 count)
 {
     UdpOptions options;
     options.ring_buffers = ring ? 256U : 0U;
+    options.coalesce_receive = trains;
     options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
     options.receive_buffer_bytes = 8U << 20U;
     SocketError error = SocketError::Failed;
     UdpSocket receiver = UdpSocket::open(options, error);
     REQUIRE(receiver.features().lent_receive == ring);
+    if (trains && !receiver.features().coalesced_receive)
+    {
+        return; // a host without UDP_GRO has no train arm
+    }
     UdpSocket sender = open_with(UdpOptions{});
-    static u8 storage[32][1200];
+    static u8 storage[32][crd::net::kMaxTrainBytes];
     ReceivedDatagram slots[32];
     std::atomic<bool> done{false};
     std::thread blaster(
@@ -818,24 +830,38 @@ void board_round(bool ring, u32 count)
     const auto start = std::chrono::steady_clock::now();
     const u64 cpu_start = thread_cpu_ns();
     u64 received = 0U;
+    u64 messages = 0U;
+    const usize room = trains ? crd::net::kMaxTrainBytes : 1200U;
     while (received < count && (receiver.wait_readable(200'000'000U) || !done.load()))
     {
         for (usize index = 0U; index < 32U; ++index)
         {
-            slots[index].storage = ring ? Span<u8>() : Span<u8>(storage[index], sizeof(storage[index]));
+            slots[index].storage = ring ? Span<u8>() : Span<u8>(storage[index], room);
         }
-        received += receiver.receive(slots).count;
+        const usize got = receiver.receive(slots).count;
+        messages += got;
+        for (usize index = 0U; index < got; ++index)
+        {
+            received += datagrams_in(slots[index]);
+        }
     }
     const u64 cpu = thread_cpu_ns() - cpu_start;
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     blaster.join();
-    std::printf("%-9s received %7llu of %u in %.3f s, receiver %.0f ns CPU a datagram\n",
-                ring ? "io_uring" : "recvmmsg", static_cast<unsigned long long>(received), count, wall,
-                (received != 0U) ? static_cast<double>(cpu) / static_cast<double>(received) : 0.0);
+    const crd::net::OffloadCounters& sent = sender.offload_counters();
+    const u64 taken = sender.sends_taken();
+    const u64 sent_messages = taken - sent.train_datagrams_sent + sent.trains_sent;
+    std::printf("%-8s %-6s received %7llu of %u in %.3f s, receiver %.0f ns CPU a datagram, "
+                "%.1f datagrams a received message, %.1f a sent one\n",
+                ring ? "io_uring" : "recvmmsg", trains ? "GRO" : "single", static_cast<unsigned long long>(received),
+                count, wall, (received != 0U) ? static_cast<double>(cpu) / static_cast<double>(received) : 0.0,
+                (messages != 0U) ? static_cast<double>(received) / static_cast<double>(messages) : 0.0,
+                (sent_messages != 0U) ? static_cast<double>(taken) / static_cast<double>(sent_messages) : 0.0);
 }
 } // namespace
 
-TEST_CASE("board: the receiver's CPU a datagram through io_uring and through recvmmsg", "[.udp-board]")
+TEST_CASE("board: the receiver's CPU a datagram through io_uring and recvmmsg with and without coalescing",
+          "[.udp-board]")
 {
     if (!host_runs_ring())
     {
@@ -843,8 +869,10 @@ TEST_CASE("board: the receiver's CPU a datagram through io_uring and through rec
     }
     for (u32 round = 0U; round < 3U; ++round)
     {
-        board_round(true, 400000U);
-        board_round(false, 400000U);
+        board_round(true, false, 400000U);
+        board_round(false, false, 400000U);
+        board_round(true, true, 400000U);
+        board_round(false, true, 400000U);
     }
 }
 #endif
