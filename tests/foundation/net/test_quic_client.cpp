@@ -1550,19 +1550,24 @@ TEST_CASE("QUIC client: a client host is served over the host's loopback through
 TEST_CASE("QUIC hosts: streams over real UDP sockets leave in segmented trains and arrive as coalesced ones",
           "[net][net-path][quic-client]")
 {
-    const bool registered = GENERATE(false, true); // Windows' Registered I/O, a no-op elsewhere
+    // The trains read from lent buffers: Windows' Registered I/O, and Linux's io_uring where the host runs it.
+    const bool lent = GENERATE(false, true);
     UdpOptions options;
     options.bind = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
     options.coalesce_receive = true;
-    options.registered_io = registered;
+    options.registered_io = lent;
+    options.ring_trains = lent;
     SocketError error = SocketError::Failed;
     UdpSocket server_socket = UdpSocket::open(options, error);
     REQUIRE(error == SocketError::None);
     UdpSocket client_socket = UdpSocket::open(options, error);
     REQUIRE(error == SocketError::None);
 #if CRD_OS_WINDOWS
-    CHECK(server_socket.features().lent_receive == registered);
-    CHECK(client_socket.features().lent_receive == registered);
+    CHECK(server_socket.features().lent_receive == lent);
+    CHECK(client_socket.features().lent_receive == lent);
+#else
+    CHECK((lent || !server_socket.features().lent_receive));
+    CHECK((lent || !client_socket.features().lent_receive));
 #endif
     RealHosts hosts(server_socket, client_socket);
     QuicClientConnect request;

@@ -323,13 +323,25 @@ TEST_CASE("a UDP socket receives through io_uring exactly where the host runs it
             CHECK(reports_no_ring(features));
         }
     }
-    UdpOptions trains; // a coalescing socket's buffers each hold a whole train
+    // A coalescing socket reads its trains through recvmmsg, having asked for no ring, unless it asks for the ring;
+    // then each buffer holds a whole train.
+    UdpOptions trains;
     trains.coalesce_receive = true;
+    const UdpSocket plain_trains = open_with(trains);
+    if (plain_trains.features().coalesced_receive)
+    {
+        CHECK_FALSE(plain_trains.features().lent_receive);
+        CHECK(plain_trains.features().ring_refusal == RingRefusal::None);
+        CHECK(plain_trains.features().ring_buffers == 0U);
+        CHECK(plain_trains.features().receive_bytes == 0U);
+    }
+    trains.ring_trains = true;
     const UdpSocket coalescing = open_with(trains);
     CHECK(coalescing.features().lent_receive == (ring && coalescing.features().coalesced_receive));
     if (coalescing.features().lent_receive)
     {
         CHECK(coalescing.features().receive_bytes == crd::net::kMaxTrainBytes);
+        CHECK(coalescing.features().ring_buffers == 64U);
     }
 }
 
@@ -791,14 +803,58 @@ u64 datagrams_in(const ReceivedDatagram& slot)
     return (slot.segment == 0U) ? 1U : (slot.size + slot.segment - 1U) / slot.segment;
 }
 
-// A sender thread blasts `count` datagrams of 1200 bytes, 32 a call (one train where the host segments); this thread
-// receives them 32 slots a call, lent from a ring or into storage of its own, each slot a datagram or, coalescing, a
-// train: the receiver's CPU per datagram that arrived, and the messages each side's host carried them in.
-void board_round(bool ring, bool trains, u32 count)
+// The host's count of UDP datagrams its sockets dropped for a full receive buffer (/proc/net/snmp's RcvbufErrors,
+// IPv4), or 0 where it does not read.
+u64 receive_buffer_drops()
 {
+    std::FILE* const file = std::fopen("/proc/net/snmp", "r");
+    if (file == nullptr)
+    {
+        return 0U;
+    }
+    char names[1024];
+    char values[1024];
+    u64 drops = 0U;
+    while (std::fgets(names, sizeof(names), file) != nullptr && std::fgets(values, sizeof(values), file) != nullptr)
+    {
+        if (std::strncmp(names, "Udp:", 4U) != 0)
+        {
+            continue;
+        }
+        char* name_at = nullptr;
+        char* value_at = nullptr;
+        const char* const spaces = " \n";
+        char* name = ::strtok_r(names, spaces, &name_at);
+        char* value = ::strtok_r(values, spaces, &value_at);
+        while (name != nullptr && value != nullptr)
+        {
+            if (std::strcmp(name, "RcvbufErrors") == 0)
+            {
+                drops = std::strtoull(value, nullptr, 10);
+            }
+            name = ::strtok_r(nullptr, spaces, &name_at);
+            value = ::strtok_r(nullptr, spaces, &value_at);
+        }
+        break;
+    }
+    std::fclose(file);
+    return drops;
+}
+
+// A sender thread blasts `count` datagrams of 1200 bytes, 32 a call (one train where the host segments); this thread
+// receives them 32 slots a call, lent from a ring of `buffers` (0: recvmmsg into storage of its own), each slot a
+// datagram or, coalescing, a train. Printed: the buffers the host granted, the receiver's CPU per datagram that
+// arrived, the host's drops for a full receive buffer, the wall to the last datagram (not the closing wait), the
+// receive calls and waits the receiver made, and the messages each side's host carried the datagrams in. A host
+// clamps the 8 MiB receive buffer asked to its rmem_max (212,992 bytes on WSL2), so the board races the receiver's
+// drain against a short queue.
+void board_round(u32 buffers, bool trains, u32 count)
+{
+    const bool ring = buffers != 0U;
     UdpOptions options;
-    options.ring_buffers = ring ? 256U : 0U;
+    options.ring_buffers = buffers;
     options.coalesce_receive = trains;
+    options.ring_trains = ring;
     options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
     options.receive_buffer_bytes = 8U << 20U;
     SocketError error = SocketError::Failed;
@@ -812,6 +868,7 @@ void board_round(bool ring, bool trains, u32 count)
     static u8 storage[32][crd::net::kMaxTrainBytes];
     ReceivedDatagram slots[32];
     std::atomic<bool> done{false};
+    const u64 drops_before = receive_buffer_drops();
     std::thread blaster(
         [&]
         {
@@ -828,35 +885,53 @@ void board_round(bool ring, bool trains, u32 count)
             done.store(true);
         });
     const auto start = std::chrono::steady_clock::now();
+    auto last = start;
     const u64 cpu_start = thread_cpu_ns();
+    u64 cpu_last = cpu_start;
     u64 received = 0U;
     u64 messages = 0U;
+    u64 calls = 0U;
+    u64 waits = 0U;
     const usize room = trains ? crd::net::kMaxTrainBytes : 1200U;
-    while (received < count && (receiver.wait_readable(200'000'000U) || !done.load()))
+    while (received < count)
     {
+        ++waits;
+        if (!receiver.wait_readable(200'000'000U) && done.load())
+        {
+            break;
+        }
         for (usize index = 0U; index < 32U; ++index)
         {
             slots[index].storage = ring ? Span<u8>() : Span<u8>(storage[index], room);
         }
         const usize got = receiver.receive(slots).count;
+        ++calls;
         messages += got;
         for (usize index = 0U; index < got; ++index)
         {
             received += datagrams_in(slots[index]);
         }
+        if (got != 0U)
+        {
+            last = std::chrono::steady_clock::now();
+            cpu_last = thread_cpu_ns();
+        }
     }
-    const u64 cpu = thread_cpu_ns() - cpu_start;
-    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const double wall = std::chrono::duration<double>(last - start).count();
     blaster.join();
+    const u64 drops = receive_buffer_drops() - drops_before;
+    const u64 cpu = cpu_last - cpu_start;
     const crd::net::OffloadCounters& sent = sender.offload_counters();
     const u64 taken = sender.sends_taken();
     const u64 sent_messages = taken - sent.train_datagrams_sent + sent.trains_sent;
-    std::printf("%-8s %-6s received %7llu of %u in %.3f s, receiver %.0f ns CPU a datagram, "
-                "%.1f datagrams a received message, %.1f a sent one\n",
-                ring ? "io_uring" : "recvmmsg", trains ? "GRO" : "single", static_cast<unsigned long long>(received),
-                count, wall, (received != 0U) ? static_cast<double>(cpu) / static_cast<double>(received) : 0.0,
+    std::printf("%-8s %4u %-6s received %7llu of %u (host dropped %6llu) in %.3f s, receiver %.0f ns CPU a datagram, "
+                "%.1f datagrams a received message, %.1f a sent one, %llu receives, %llu waits\n",
+                ring ? "io_uring" : "recvmmsg", receiver.features().ring_buffers, trains ? "GRO" : "single",
+                static_cast<unsigned long long>(received), count, static_cast<unsigned long long>(drops), wall,
+                (received != 0U) ? static_cast<double>(cpu) / static_cast<double>(received) : 0.0,
                 (messages != 0U) ? static_cast<double>(received) / static_cast<double>(messages) : 0.0,
-                (sent_messages != 0U) ? static_cast<double>(taken) / static_cast<double>(sent_messages) : 0.0);
+                (sent_messages != 0U) ? static_cast<double>(taken) / static_cast<double>(sent_messages) : 0.0,
+                static_cast<unsigned long long>(calls), static_cast<unsigned long long>(waits));
 }
 } // namespace
 
@@ -869,10 +944,14 @@ TEST_CASE("board: the receiver's CPU a datagram through io_uring and recvmmsg wi
     }
     for (u32 round = 0U; round < 3U; ++round)
     {
-        board_round(true, false, 400000U);
-        board_round(false, false, 400000U);
-        board_round(true, true, 400000U);
-        board_round(false, true, 400000U);
+        for (const u32 buffers : {64U, 256U, 0U})
+        {
+            board_round(buffers, false, 400000U);
+        }
+        for (const u32 buffers : {8U, 64U, 256U, 0U})
+        {
+            board_round(buffers, true, 400000U);
+        }
     }
 }
 #endif

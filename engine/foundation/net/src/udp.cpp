@@ -755,16 +755,20 @@ UdpSocket UdpSocket::open(const UdpOptions& options, SocketError& error) noexcep
         socket.m_features.send_bytes = datagram_bytes;
     }
 #endif
+#if !CRD_OS_WINDOWS
+    // A coalescing socket reads its trains through recvmmsg unless it asks for the ring (UdpOptions::ring_trains).
+    const u32 ring_asked = (socket.m_features.coalesced_receive && !options.ring_trains) ? 0U : options.ring_buffers;
+#endif
 #if CRD_NET_RING
-    if (error == SocketError::None && options.ring_buffers != 0U && !rings_allowed())
+    if (error == SocketError::None && ring_asked != 0U && !rings_allowed())
     {
         socket.m_features.ring_refusal = RingRefusal::Off;
     }
-    else if (error == SocketError::None && options.ring_buffers != 0U)
+    else if (error == SocketError::None && ring_asked != 0U)
     {
         const u32 datagram_bytes = ring_datagram_bytes(options, socket.m_features.coalesced_receive);
         SocketFeatures& features = socket.m_features;
-        u32 buffers = options.ring_buffers;
+        u32 buffers = ring_asked;
         socket.m_ring = ring_open(handle, buffers, datagram_bytes, static_cast<u32>(kControlBytes),
                                   features.ring_refusal, features.ring_error);
         // Where the host's resources ran short, half the buffers again down to the fewest; the first refusal stays.
@@ -781,7 +785,7 @@ UdpSocket UdpSocket::open(const UdpOptions& options, SocketError& error) noexcep
         features.ring_buffers = (socket.m_ring != nullptr) ? buffers : 0U;
     }
 #elif !CRD_OS_WINDOWS
-    if (error == SocketError::None && options.ring_buffers != 0U)
+    if (error == SocketError::None && ring_asked != 0U)
     {
         socket.m_features.ring_refusal = RingRefusal::Off; // a host with neither io_uring nor Registered I/O
     }

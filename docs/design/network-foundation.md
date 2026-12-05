@@ -246,7 +246,11 @@ byte budgets, replay semantics (idempotent or not) and padding policy. Channel c
   multishot `recvmsg` over a ring of `UdpOptions::ring_buffers` buffers (64 by default) that the host selects itself,
   and `receive` reads the completions back without a call while they wait. Each buffer holds any datagram
   (`kMaxUdpPayloadV6`, or a train with `coalesce_receive`) and starts a page, so the memory a ring backs follows the
-  datagrams that arrive; `receive_bytes` reports the bound. A slot left empty is lent the buffer until that socket's
+  datagrams that arrive; `receive_bytes` reports the bound. A coalescing socket takes the ring only with
+  `ring_trains` and otherwise reads its trains through `recvmmsg` (2026-12-05): a train fills most of a buffer and the
+  host takes the buffers in turn, so its copies spread over the whole ring's colder memory (the blast board read 7%
+  more CPU a datagram at 64 buffers and 15% at 256, and more loss from 16 up), and the QUIC board's two ends ran 1 to
+  3% more MiB per CPU-second on `recvmmsg` in two interleaved runs at each window. A slot left empty is lent the buffer until that socket's
   next `receive` (`lent_receive`), so `IoLoop` keeps no storage for such a socket and hands datagrams on in place,
   cut to `slot_bytes` as a slot would cut them; a slot with storage takes a copy. The ring, its buffers, the request
   shape and 64 report buffers live in pages of their own (`crd::vm`), never in the movable socket. A one-shot poll

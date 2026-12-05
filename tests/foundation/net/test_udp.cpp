@@ -766,10 +766,13 @@ u64 receive_burst_coalesced(UdpSocket& to, const Endpoint& from_seen)
     return trains;
 }
 
-// Opens a loopback socket of `address`'s family with the offloads chosen; false when the host lacks the family.
-bool open_offloaded(UdpSocket& out, const IpAddress& address, bool segment_send, bool coalesce_receive)
+// Opens a loopback socket of `address`'s family with the offloads chosen, its trains read through the ring where
+// `ring_trains` asks and the host runs one; false when the host lacks the family.
+bool open_offloaded(UdpSocket& out, const IpAddress& address, bool segment_send, bool coalesce_receive,
+                    bool ring_trains = false)
 {
     UdpOptions options;
+    options.ring_trains = ring_trains;
     options.bind = Endpoint{address, 0U};
     options.receive_buffer_bytes = 1U << 22U;
     options.send_buffer_bytes = 1U << 22U;
@@ -947,28 +950,36 @@ TEST_CASE("a coalescing socket receives a sender's trains whole and each datagra
     {
         for (const bool segment : {true, false})
         {
-            UdpSocket from;
-            UdpSocket to;
-            if (!open_offloaded(from, family, segment, false) || !open_offloaded(to, family, true, true))
+            for (const bool ring_trains : {false, true})
             {
-                SKIP("the host has no IPv6 loopback");
-            }
-            INFO("IPv" << (family.family == crd::net::AddressFamily::V4 ? 4 : 6) << ", segmenting " << segment);
-#if CRD_OS_LINUX || CRD_OS_WINDOWS
-            REQUIRE(to.features().coalesced_receive);
-#else
-            CHECK_FALSE(to.features().coalesced_receive); // macOS's offloads are not taken yet
-#endif
-            send_burst(from, to.local_endpoint());
-            const u64 trains = receive_burst_coalesced(to, from.local_endpoint());
-            CHECK(to.offload_counters().trains_received == trains);
+                UdpSocket from;
+                UdpSocket to;
+                if (!open_offloaded(from, family, segment, false) ||
+                    !open_offloaded(to, family, true, true, ring_trains))
+                {
+                    SKIP("the host has no IPv6 loopback");
+                }
+                INFO("IPv" << (family.family == crd::net::AddressFamily::V4 ? 4 : 6) << ", segmenting " << segment
+                           << ", ring asked " << ring_trains);
 #if CRD_OS_LINUX
-            // On the loopback a segmented send reaches a coalescing socket whole; single datagrams stay single.
-            // Windows' loopback hands even a segmented send on a datagram at a time (no URO there).
-            CHECK(trains == (segment ? 5U : 0U));
-            CHECK(to.offload_counters().train_datagrams_received ==
-                  (segment ? burst_trains(to.local_endpoint()).train_datagrams_sent : 0U));
+                CHECK((ring_trains || !to.features().lent_receive)); // recvmmsg reads trains unless the ring is asked
 #endif
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+                REQUIRE(to.features().coalesced_receive);
+#else
+                CHECK_FALSE(to.features().coalesced_receive); // macOS's offloads are not taken yet
+#endif
+                send_burst(from, to.local_endpoint());
+                const u64 trains = receive_burst_coalesced(to, from.local_endpoint());
+                CHECK(to.offload_counters().trains_received == trains);
+#if CRD_OS_LINUX
+                // On the loopback a segmented send reaches a coalescing socket whole; single datagrams stay single.
+                // Windows' loopback hands even a segmented send on a datagram at a time (no URO there).
+                CHECK(trains == (segment ? 5U : 0U));
+                CHECK(to.offload_counters().train_datagrams_received ==
+                      (segment ? burst_trains(to.local_endpoint()).train_datagrams_sent : 0U));
+#endif
+            }
         }
     }
 }

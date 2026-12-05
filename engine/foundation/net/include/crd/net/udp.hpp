@@ -49,7 +49,7 @@ inline constexpr usize kMaxUdpPayloadV6 = 65527U;
 // ring receives through its plain path.
 enum class RingRefusal : u8
 {
-    None,     // the socket lends all it asked for, or asked for no ring (ring_buffers 0; Windows without registered_io)
+    None,     // it lends all it asked, or asked for none (ring_buffers 0, ring_trains unset, no registered_io)
     Count,    // ring_buffers is not a power of two from 4 to 32768
     Off,      // CRD_NET_UDP_RING=0, or a host with neither io_uring nor Registered I/O
     Memory,   // the pages of its buffers
@@ -92,6 +92,13 @@ struct UdpOptions
     // holds any; coalesce_receive's buffers hold kMaxTrainBytes whatever it says. A host that sends no datagram
     // longer than its path's MTU sets that here (SocketFeatures::receive_bytes and send_bytes report it).
     u32 ring_datagram_bytes = 0U;
+    // Whether a coalescing socket on Linux takes the io_uring receive; without it it reads its trains through
+    // recvmmsg. A train fills most of its buffer and the host takes the buffers in turn, so its copies spread over
+    // ring_buffers times 64 KiB of colder memory, where recvmmsg refills the caller's first few slots: on the blast
+    // board 64 buffers cost 7% more CPU a datagram and 256 cost 15%, losing more from 16 buffers up, and recvmmsg gave
+    // the QUIC board's two ends 1 to 3% more MiB per CPU-second (2026-12-05). A socket that does not coalesce gains
+    // from the ring, as each of its datagrams is a message of its own.
+    bool ring_trains = false;
     // Windows' Registered I/O for the receives and the sends, where the host has it. Its receives are the posted ring
     // buffers alone: a datagram that arrives while all of them are out is lost, whatever receive_buffer_bytes says,
     // so a host sizes ring_buffers for its bursts and ring_datagram_bytes for its path's MTU. Their pages, and 64
