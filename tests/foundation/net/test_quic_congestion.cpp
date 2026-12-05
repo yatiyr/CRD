@@ -2116,15 +2116,16 @@ TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks f
     CHECK(clocked.immediates * 100U <= clocked.server_datagrams);
     CHECK(clocked.server_acks * 5U <= clocked.server_datagrams);
     CHECK(clocked.goodput * 100U >= kRate * 96U);
-    // An 8 KiB buffer (6 packets) is a flight the peer may hold whole until its delay: each end asks.
+    // An 8 KiB buffer (6 packets) is a flight the peer may hold whole until its delay: its ends ask while the
+    // threshold is 6 or more (509 asks where asking at every end sent 649).
     const HeldRun whole = run(8U << 10U, 1U << 20U);
     INFO("whole: " << whole);
     CHECK(whole.threshold == 15U);
     CHECK(whole.immediates * 4U >= whole.server_acks * 3U);
     CHECK(whole.goodput * 100U >= kRate * 95U);
     // A 128 KiB buffer and window overflow the queue: while a repair's ACK, which frees the buffer's front, would wait
-    // for the threshold's packets after it, the end asks (not asking moved 1,189,491 B/s, asking at every end
-    // 1,197,306, as this does 1,199,035).
+    // for the threshold's packets after it, the end asks (asking at every end moved 1,197,306 B/s, this 1,199,035;
+    // without the repair clause the row falls under the bound below).
     const HeldRun repaired = run(128U << 10U, 1U << 20U);
     INFO("repaired: " << repaired);
     CHECK(repaired.overflowed >= 1U);
