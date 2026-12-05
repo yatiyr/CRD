@@ -1696,6 +1696,7 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
     m_event_ns = now_ns;
     QuicPathControl& acknowledged = control(slot);
     acknowledged.on_ack_begin();
+    const u32 timeouts = m_recovery->pto_count(slot);
     const QuicAckOutcome outcome = m_recovery->on_ack(space, frame.ack, now_ns, m_events, slot, via);
     m_peer_times.clear();
     ++m_counters.acks_received;
@@ -1713,6 +1714,7 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
     if (application)
     {
         m_protection.acknowledged(frame.ack.largest, slot);
+        owe_return_refresh(slot, timeouts);
     }
     if (m_keyed && !handshake_validated() && outcome.acked_packets != 0U)
     {
@@ -2316,6 +2318,19 @@ void QuicConnection::owe_refreshes(usize from, u64 now_ns) noexcept
         {
             numbers.refresh = kRefreshPackets;
         }
+    }
+}
+
+void QuicConnection::owe_return_refresh(usize slot, u32 timeouts) noexcept
+{
+    // Back from the dark: the acknowledgements the dark held count as path delay in its estimate (RFC 9002 section
+    // 5.3; a reported delay of 3.25 s took a 40 ms path's smoothed RTT to 469 ms), which ranks it behind every live
+    // path until it has idled a refresh period. Its PINGs measure it again at once.
+    if (timeouts != 0U && m_recovery->pto_count(slot) == 0U && m_config.path_refresh_ns != 0U &&
+        refreshable(slot) && fresher_path(slot, 1U))
+    {
+        m_numbers[number_space(QuicSpace::Application, slot)].refresh = kRefreshPackets;
+        m_recovery->renew_rtt(slot);
     }
 }
 

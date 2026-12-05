@@ -230,6 +230,8 @@ struct World
     usize         last_via[kQuicMaxPaths] = {};
     bool          restarted[kQuicMaxPaths] = {};
     bool          restart_due[kQuicMaxPaths] = {};
+    // QuicRecovery::renew_rtt(): the first number of each slot whose sample starts its estimate again.
+    u64           renew_from[kQuicMaxPaths] = {kQuicNoPacket, kQuicNoPacket, kQuicNoPacket, kQuicNoPacket};
     Log           log;
     QuicSide      side;
     u64           now = 0U;
@@ -705,6 +707,13 @@ void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more,
         w.restarted[owner] = w.restarted[owner] || restart;
         w.restart_due[owner] = false;
         w.last_via[owner] = via;
+        // A sample of a packet sent since renew_rtt() starts the estimate again, the ACK delay taken off.
+        const QuicRtt& rtt = w.recovery.rtt(owner);
+        if (id == QuicSpace::Application && frame.ack.largest >= w.renew_from[owner])
+        {
+            CRD_FUZZ_REQUIRE(rtt.smoothed_ns == rtt.adjusted_ns && rtt.variance_ns == rtt.adjusted_ns / 2U);
+            w.renew_from[owner] = kQuicNoPacket;
+        }
     }
     const u64 threshold_after = w.recovery.packet_threshold(owner);
     const u32 steps_after     = w.recovery.reorder_steps(owner);
@@ -1012,6 +1021,7 @@ void op_toggle(World& w, usize path, u8 p)
         w.last_via[path] = kQuicNoPath;
         w.restarted[path] = false;
         w.restart_due[path] = false;
+        w.renew_from[path] = kQuicNoPacket;
         return;
     }
     usize open = 0U;
@@ -1111,6 +1121,16 @@ void op_state(World& w, QuicSpace id, usize path, u8 p)
             w.recovery.expedite_ack(id, w.now, path);
             const u64 after = w.recovery.ack_deadline_ns(id, path);
             CRD_FUZZ_REQUIRE(before == kNeverNs ? after == kNeverNs : after == (before < w.now ? before : w.now));
+        }
+        else if ((p & 0x30U) == 0x10U && id == QuicSpace::Application)
+        {
+            // A path back from the dark: its estimate is untouched until a later packet's sample renews it.
+            const QuicRtt before = w.recovery.rtt(path);
+            w.recovery.renew_rtt(path);
+            const QuicRtt& after = w.recovery.rtt(path);
+            CRD_FUZZ_REQUIRE(after.smoothed_ns == before.smoothed_ns && after.variance_ns == before.variance_ns &&
+                             after.min_ns == before.min_ns && after.latest_ns == before.latest_ns);
+            w.renew_from[path] = w.open[path] ? w.spaces[model_index(id, path)].next : kQuicNoPacket;
         }
         else
         {
@@ -1239,6 +1259,28 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     put(0x05U, 0xFFU);
     put(0x06U, 0x00U);
     sink.add("server-application", application, at);
+    // The same server renewing its estimate halfway (renew_rtt(), operation 7 of the Application space with 0x13): a
+    // later packet's sample starts it again.
+    u8 renewed[2U + 2U * 30U] = {0x01U};
+    at = 1U;
+    const auto put_renewed = [&](u8 op, u8 p)
+    {
+        renewed[at++] = op;
+        renewed[at++] = p;
+    };
+    put_renewed(0x07U, 0x00U);
+    for (u8 i = 0U; i < 12U; ++i)
+    {
+        put_renewed(0x10U, static_cast<u8>(0x04U | (i % 3U)));
+        put_renewed(0x04U, 0x20U);
+        if (i == 5U)
+        {
+            put_renewed(0x17U, 0x13U);
+        }
+    }
+    put_renewed(0x11U, 0x02U);
+    put_renewed(0x11U, 0x24U);
+    sink.add("server-application-renewed", renewed, at);
     // With receive timestamps (four an ACK frame, units of 2 us): a server receives eight Application packets, two
     // out of order, writes an ACK frame reporting the four latest, sends four packets and reads a timed report.
     u8 timed[2U + 2U * 40U] = {0x2FU};

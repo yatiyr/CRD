@@ -549,6 +549,7 @@ void QuicRecovery::reset_estimate(Path& path) const noexcept
     path.reorder_steps = 0U;
     path.reorder_persist = 0U;
     path.pto_count = 0U;
+    path.renew_from = kQuicNoPacket;
 }
 
 bool QuicRecovery::open_path(usize path, QuicPathRecovery& state, cont::Span<QuicSentEntry> storage) noexcept
@@ -1474,8 +1475,11 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
             estimate.rtt.min_ns = kMaxRttNs;
         }
         const u64 latest = (now_ns > largest_sent) ? now_ns - largest_sent : 0U;
+        // A refresh's sample, or the first of a packet sent since renew_rtt(), starts the estimate again.
+        const bool renew = largest_refresh || (id == QuicSpace::Application && ack.largest >= estimate.renew_from);
+        estimate.renew_from = renew ? kQuicNoPacket : estimate.renew_from;
         estimate.rtt.sample(latest, decoded_ack_delay_ns(id, ack.delay), m_confirmed, m_peer_max_ack_delay_ns, now_ns,
-                            largest_refresh);
+                            renew);
         estimate.min_via = via;
         out.rtt_sampled = true;
         out.rtt_handover = largest_handover;
@@ -1533,6 +1537,14 @@ u64 QuicRecovery::next_timer_ns() const noexcept
         }
     }
     return time;
+}
+
+void QuicRecovery::renew_rtt(usize path) noexcept
+{
+    if (path_open(path))
+    {
+        m_paths[path]->renew_from = m_paths[path]->application.next_number;
+    }
 }
 
 QuicTimeout QuicRecovery::on_timeout(u64 now_ns, QuicRecoveryEvents& events) noexcept

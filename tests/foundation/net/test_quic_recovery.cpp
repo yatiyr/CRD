@@ -2220,6 +2220,50 @@ TEST_CASE("quic recovery: a path's minimum RTT starts again when its acknowledge
     CHECK_FALSE(f.recovery.rtt().sampled());
 }
 
+TEST_CASE("quic recovery: renew_rtt starts a stale estimate again from the first sample of a packet sent after it, "
+          "and a later rise is learned as RFC 9002 section 5.3 learns it",
+          "[net][quic][recovery][multipath]")
+{
+    // The multipath dark case's numbers (2026-12-05): over a 40 ms path, the acknowledgement of a packet sent just
+    // before the path went dark came back 3,313 ms later with a reported ACK delay of 3,254 ms. Confirmed, the delay is
+    // capped at max_ack_delay, so the held acknowledgements count as path delay: 446 ms smoothed.
+    const QuicSpace app = QuicSpace::Application;
+    Fixture f;
+    f.recovery.set_peer_parameters(kMaxAckDelay, 0U, 0U); // the delay in microseconds
+    f.confirmed_with_rtt(40U * kMs);
+    f.send(app, 1U, 100U * kMs);
+    REQUIRE(f.ack(app, 1U, 1U, 3413U * kMs, 3254000U).rtt_sampled);
+    const u64 held = (7U * 40U * kMs + 3288U * kMs) / 8U;
+    CHECK(f.recovery.rtt().smoothed_ns == held);
+
+    // Renewed: nothing changes until a sample comes, and packet 2, sent before, is an average's step still.
+    f.send(app, 2U, 3413U * kMs);
+    const QuicRtt before = f.recovery.rtt();
+    f.recovery.renew_rtt(0U);
+    CHECK(f.recovery.rtt().smoothed_ns == before.smoothed_ns);
+    CHECK(f.recovery.rtt().variance_ns == before.variance_ns);
+    REQUIRE(f.ack(app, 2U, 2U, 3453U * kMs).rtt_sampled);
+    CHECK(f.recovery.rtt().smoothed_ns == (7U * held + 40U * kMs) / 8U);
+
+    // Packet 3, sent after: its sample is the estimate, the ACK delay taken off against the kept minimum.
+    f.send(app, 3U, 3460U * kMs);
+    REQUIRE(f.ack(app, 3U, 3U, 3505U * kMs, 5000U).rtt_sampled);
+    CHECK(f.recovery.rtt().smoothed_ns == 40U * kMs);
+    CHECK(f.recovery.rtt().variance_ns == 20U * kMs);
+    CHECK(f.recovery.rtt().min_ns == 40U * kMs);
+
+    // Once: a real rise after it (the peer reports no delay) moves the average as any sample does.
+    f.send(app, 4U, 3510U * kMs);
+    REQUIRE(f.ack(app, 4U, 4U, 3610U * kMs).rtt_sampled);
+    CHECK(f.recovery.rtt().smoothed_ns == (7U * 40U * kMs + 100U * kMs) / 8U);
+
+    // A slot not open is ignored.
+    f.recovery.renew_rtt(1U);
+    f.recovery.renew_rtt(kQuicMaxPaths);
+    CHECK_FALSE(f.recovery.rtt(1U).sampled());
+    CHECK(f.recovery.rtt().smoothed_ns == (7U * 40U * kMs + 100U * kMs) / 8U);
+}
+
 TEST_CASE("quic recovery: a closed path's outstanding packets are lost outside every estimate, and its slot is free",
           "[net][quic][recovery][multipath]")
 {

@@ -427,6 +427,7 @@ class QuicPathRecovery
         u32     reorder_steps = 0U;
         u32     reorder_persist = 0U; // loss detections before the thresholds return to RFC 9002's
         u32     pto_count = 0U;
+        u64     renew_from = kQuicNoPacket; // QuicRecovery::renew_rtt(): the first number whose sample renews rtt
         usize   min_via = 0U; // the slot whose frames gave rtt.min_ns; kQuicNoPath once it closed
         bool    sending = true; // false once stop_path() left it receiving alone
     };
@@ -585,6 +586,10 @@ public:
     // Runs the loss detection timer if it is due at `now_ns` (appendix A.9) for the path whose timer it is; owed ACKs
     // are the connection's to send (ack_deadline_ns).
     [[nodiscard]] QuicTimeout on_timeout(u64 now_ns, QuicRecoveryEvents& events) noexcept;
+    // The first RTT sample of a packet slot `path` sends from now on starts its smoothed RTT and variance again, as a
+    // refresh's does: its estimate is stale (a multipath path back from the dark, whose held acknowledgements RFC 9002
+    // section 5.3 counted as path delay). An unopened slot is ignored.
+    void renew_rtt(usize path) noexcept;
 
     // ---- State, of slot `path` ----
 

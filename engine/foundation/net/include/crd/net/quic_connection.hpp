@@ -1154,6 +1154,9 @@ private:
     // Data left on slot `from` at `now_ns`: every other refreshable slot with nothing in flight whose last
     // ack-eliciting packet is path_refresh_ns old owes kRefreshPackets PINGs.
     void owe_refreshes(usize from, u64 now_ns) noexcept;
+    // An ACK frame ended the `timeouts` probe timeouts of `slot`, a path back from the dark: a refreshable one beside a
+    // live path owes kRefreshPackets PINGs at once, whatever its idle time.
+    void owe_return_refresh(usize slot, u32 timeouts) noexcept;
     // Whether slot `a` goes before slot `b` under QuicPathChoice::LowestRtt: the lower smoothed RTT, then the lower
     // slot.
     [[nodiscard]] bool ranks_before(usize a, usize b) const noexcept;

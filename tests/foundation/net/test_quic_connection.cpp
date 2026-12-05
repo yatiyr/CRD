@@ -7379,6 +7379,11 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
         CHECK(receiver.state() == QuicConnectionState::Established);
 
         // It returns: its probes are answered, the timeout clears and data rides it again; nothing more was resent.
+        // The acknowledgement that clears it was held through the dark and counts as path delay (RFC 9002 section
+        // 5.3), so the path owes its refresh's PINGs at once and their sample starts its estimate again: it ranks
+        // beside the live path, where the held delay (a smoothed 74 to 469 ms over these 40 ms paths) left it 7 to 42
+        // of about 450 packets (2026-12-05).
+        const u64 refreshes = sender.counters().path_refreshes;
         pair.net->down = 0U;
         REQUIRE(pair.net->run_until([&] { return recovery.pto_count(dark) == 0U; }));
         CHECK(sender.counters().pto_resends == resent);
@@ -7394,8 +7399,10 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
                 return receiver.streams().recv_state(again) != QuicRecvState::None &&
                        drain(receiver.streams(), again, read, again);
             }));
-        CHECK(sender.next_packet_number(QuicSpace::Application, dark) > before + 16U);
+        CHECK(sender.next_packet_number(QuicSpace::Application, dark) > before + 64U);
         CHECK(sender.counters().pto_resends == resent);
+        CHECK(sender.counters().path_refreshes > refreshes);
+        CHECK(recovery.rtt(dark).smoothed_ns * 8U <= recovery.rtt(live).smoothed_ns * 9U);
     }
 }
 
