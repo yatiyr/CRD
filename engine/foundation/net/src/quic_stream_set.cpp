@@ -182,6 +182,7 @@ void QuicStreamSet::reset_state() noexcept
     m_credit = QuicSendCredit{};
     m_window.reset(m_limits.connection_window, m_limits.connection_max_window);
     m_sent = 0U;
+    m_writers_waiting = 0U;
     m_received = 0U;
     m_consumed = 0U;
     m_peer_resets_at = false;
@@ -380,6 +381,12 @@ void QuicStreamSet::widen_out(Slot& slot, usize wanted) noexcept
     slot.send_held = false;
 }
 
+void QuicStreamSet::wait_for_room(Slot& slot, bool waiting) noexcept
+{
+    m_writers_waiting = m_writers_waiting + (waiting ? 1U : 0U) - (slot.want_writable ? 1U : 0U);
+    slot.want_writable = waiting;
+}
+
 QuicStreamSet::Lookup QuicStreamSet::reach(u64 id, Slot*& slot, QuicTransportError& error) noexcept
 {
     Type& type = type_of(id);
@@ -517,6 +524,7 @@ void QuicStreamSet::try_free(Slot& slot) noexcept
     }
     --type.open;
     type.free[type.free_count++] = index;
+    wait_for_room(slot, false);
     slot.active = false;
     m_closed_buffers = m_closed_buffers || m_stores[index].in.block != nullptr || m_stores[index].out.block != nullptr;
     if (!type.local)
@@ -715,7 +723,7 @@ void QuicStreamSet::reset_send(Slot& slot, u64 error, u64 reliable_size) noexcep
     slot.reset_error = error;
     slot.reset_final = slot.out.sent_end(); // the credit consumed (section 4.5); control_frame adds what follows
     slot.reset_owed = true;
-    slot.want_writable = false;
+    wait_for_room(slot, false);
     if (reliable_size != 0U)
     {
         slot.reset_at = true;
@@ -965,6 +973,23 @@ bool QuicStreamSet::has_unsent(const QuicStreamRoute& route) const noexcept
     return false;
 }
 
+bool QuicStreamSet::writer_waiting(const QuicStreamRoute& route) const noexcept
+{
+    if (m_writers_waiting == 0U)
+    {
+        return false;
+    }
+    for (u32 index = 0U; index < m_total_slots; ++index)
+    {
+        const Slot& slot = m_slots[index];
+        if (slot.active && slot.want_writable && routes(slot, route) && delivering(slot.send, slot.reset_at))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 u64 QuicStreamSet::ready_bytes(const QuicStreamRoute& route, u64 enough) const noexcept
 {
     const u64 credit = m_credit.available(m_sent);
@@ -1091,7 +1116,7 @@ bool QuicStreamSet::data_frame(Slot& slot, usize room, QuicFrame& frame, QuicStr
         // The buffer, not credit or congestion, holds the stream: the writer's next call widens it (not here, where
         // the frame's data still points into the buffer).
         slot.send_held = true;
-        slot.want_writable = false;
+        wait_for_room(slot, false);
         raise(slot, kQuicStreamWritable);
     }
     if (chunk.fin)
@@ -1254,7 +1279,7 @@ void QuicStreamSet::on_acked(const QuicStreamRecord& record) noexcept
         }
         if (slot->want_writable && slot->out.room() > 0U)
         {
-            slot->want_writable = false;
+            wait_for_room(*slot, false);
             raise(*slot, kQuicStreamWritable);
         }
     }
@@ -1400,7 +1425,7 @@ QuicStreamError QuicStreamSet::write(u64 id, cont::ConstSpan<u8> data, bool fin,
     taken = slot->out.write(data);
     if (taken < data.size())
     {
-        slot->want_writable = true;
+        wait_for_room(*slot, true);
     }
     else if (fin)
     {
@@ -1690,7 +1715,7 @@ usize QuicStreamSet::send_room(u64 id, usize wanted) noexcept
     const usize room = slot->out.room();
     if (room < wanted)
     {
-        slot->want_writable = true;
+        wait_for_room(*slot, true);
     }
     return room;
 }

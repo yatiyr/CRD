@@ -1898,6 +1898,23 @@ std::ostream& operator<<(std::ostream& out, const AskRun& run)
                << " threshold " << run.rule.threshold << " delay " << run.rule.max_ack_delay_ns << " reordering "
                << run.rule.reordering << " settled " << run.settled_delay_ns << " reductions " << run.state.reductions;
 }
+
+// One transfer of a writer its send buffer holds, asking for acknowledgements.
+struct HeldRun
+{
+    u64 goodput = 0U; // bytes per second
+    u64 immediates = 0U;
+    u64 server_acks = 0U;
+    u64 server_datagrams = 0U;
+    u64 threshold = 0U; // the server's
+    u64 overflowed = 0U;
+};
+
+std::ostream& operator<<(std::ostream& out, const HeldRun& run)
+{
+    return out << "goodput " << run.goodput << " immediates " << run.immediates << " server ACKs " << run.server_acks
+               << " of " << run.server_datagrams << " threshold " << run.threshold << " overflowed " << run.overflowed;
+}
 } // namespace
 
 TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter window or what its window queues, its "
@@ -2052,6 +2069,67 @@ TEST_CASE("QUIC acknowledgement frequency: the last data buffered draws an IMMED
     CHECK(done - held == 2U); // the first packet after idle and the last
     CHECK(pair.client.counters().ack_requests >= 1U);
     CHECK(pair.client.state() == QuicConnectionState::Established);
+}
+
+TEST_CASE("QUIC acknowledgement frequency: a writer its send buffer holds asks for no ACK its flight draws anyway, and "
+          "asks where the peer may hold the whole flight or a repair",
+          "[net][net-path][quic][ack-frequency]")
+{
+    // 10 Mbit/s, 2 ms each way and a 128 KiB queue, the window opened at 64 packets so that the asked threshold is
+    // 15 (an ACK each 16 packets): the writer always has more than the send buffer holds, so each burst ends with the
+    // buffer full and every byte sent (section 8.1.1's last data, though the writer is not idle).
+    static constexpr u64 kRate = 1250000U;
+    const auto run = [](u32 send_bytes, u64 total)
+    {
+        Windows windows;
+        windows.send = send_bytes;
+        CongestionPolicy policy;
+        policy.initial_packets = kCongestionMaxInitialPackets;
+        Pair pair(policy, 5U, true, 0U, 0U, {}, windows, 3U);
+        for (Path& path : pair.net->path)
+        {
+            path.delay_ns = 2U * kMs;
+        }
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = 128U << 10U;
+        pair.confirm();
+        const u64 start_ns = pair.net->now;
+        Bulk bulk{pair.client, pair.server, total};
+        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
+        HeldRun out;
+        out.goodput = bulk.read * 1000U * kMs / (pair.net->now - start_ns);
+        out.immediates = pair.client.counters().immediate_acks;
+        out.server_acks = pair.server.counters().acks_sent;
+        out.server_datagrams = pair.server.counters().datagrams_received;
+        out.threshold = pair.server.recovery().ack_rule().threshold;
+        out.overflowed = pair.net->overflowed[0];
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        return out;
+    };
+    // A 32 KiB buffer (26 packets) keeps more than the threshold in flight: each group of 16 draws its ACK, which
+    // frees the buffer, so no end asks. Asking at each end (2026-12-05) sent 1,952 IMMEDIATE_ACKs and drew 1,985 ACKs
+    // where 550 come, at 1,202,255 B/s where this moves 1,208,297.
+    const HeldRun clocked = run(32U << 10U, 4U << 20U);
+    INFO("clocked: " << clocked);
+    CHECK(clocked.threshold == 15U);
+    CHECK(clocked.overflowed == 0U);
+    CHECK(clocked.immediates * 100U <= clocked.server_datagrams);
+    CHECK(clocked.server_acks * 5U <= clocked.server_datagrams);
+    CHECK(clocked.goodput * 100U >= kRate * 96U);
+    // An 8 KiB buffer (6 packets) is a flight the peer may hold whole until its delay: each end asks.
+    const HeldRun whole = run(8U << 10U, 1U << 20U);
+    INFO("whole: " << whole);
+    CHECK(whole.threshold == 15U);
+    CHECK(whole.immediates * 4U >= whole.server_acks * 3U);
+    CHECK(whole.goodput * 100U >= kRate * 95U);
+    // A 128 KiB buffer and window overflow the queue: while a repair's ACK, which frees the buffer's front, would wait
+    // for the threshold's packets after it, the end asks (not asking moved 1,189,491 B/s, asking at every end
+    // 1,197,306, as this does 1,199,035).
+    const HeldRun repaired = run(128U << 10U, 1U << 20U);
+    INFO("repaired: " << repaired);
+    CHECK(repaired.overflowed >= 1U);
+    CHECK(repaired.immediates >= 3U);
+    CHECK(repaired.goodput * 1000U >= kRate * 955U);
 }
 
 TEST_CASE("QUIC SCReAM: a deep drop-tail queue held near the delay target at a full link, where CUBIC fills it",

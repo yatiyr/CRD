@@ -1802,6 +1802,55 @@ TEST_CASE("QUIC stream set: a send buffer that held its stream doubles its limit
     }
 }
 
+TEST_CASE("QUIC stream set: a writer refused room waits until an acknowledgement frees some, on its stream's route, "
+          "and no longer once its stream resets or closes",
+          "[net][net-path][quic-stream-set]")
+{
+    const QuicStreamRoute any;
+    QuicStreamRoute zero;
+    zero.any = false;
+    QuicStreamRoute one;
+    one.slot = 1U;
+    one.any = false;
+    Pair pair(tuned_limits(0U), tuned_limits(0U));
+    QuicStreamSet& c = pair.end[0];
+    u64 a = 0U;
+    u64 b = 0U;
+    REQUIRE(c.open(true, a) == QuicStreamError::None);
+    REQUIRE(c.open(true, b) == QuicStreamError::None);
+    u64 offset = 0U;
+    Flight flight;
+    CHECK_FALSE(c.writer_waiting(any));
+    CHECK(c.send_room(a, 8192U) == 8192U); // room enough: nobody waits
+    CHECK_FALSE(c.writer_waiting(any));
+    CHECK(write_more(c, a, offset) == 8192U); // the pattern wants more than the buffer holds
+    CHECK(c.writer_waiting(any));
+    send_all(pair, flight);
+    CHECK(c.writer_waiting(any)); // sent is not acknowledged: the buffer stays full
+    // Pinned to slot 1, the writer waits there alone.
+    c.open_path(1U, 7U);
+    REQUIRE(c.pin(a, 7U) == QuicStreamError::None);
+    CHECK(c.writer_waiting(one));
+    CHECK_FALSE(c.writer_waiting(zero));
+    CHECK_FALSE(c.writer_waiting(any));
+    // An acknowledgement frees room: the writer is told it may write and waits no more.
+    ack_all(pair, flight);
+    CHECK_FALSE(c.writer_waiting(one));
+    CHECK(writable(c, a));
+    // A second writer asks for more room than there is, then its stream resets.
+    u64 other = 0U;
+    CHECK(write_more(c, b, other) == 8192U);
+    CHECK(c.send_room(b, 1U) == 0U);
+    CHECK(c.writer_waiting(any));
+    REQUIRE(c.reset(b, 3U) == QuicStreamError::None);
+    CHECK_FALSE(c.writer_waiting(any));
+    // Refused again on slot 1, the first writer's stream resets too.
+    CHECK(write_more(c, a, offset) == 8192U);
+    CHECK(c.writer_waiting(one));
+    REQUIRE(c.reset(a, 4U) == QuicStreamError::None);
+    CHECK_FALSE(c.writer_waiting(one));
+}
+
 TEST_CASE("QUIC stream set: credit, a congestion window, a loss and an acknowledgement on taking leave the send "
           "limit; a refused growth takes less and doubles no further",
           "[net][path][quic-stream-set]")

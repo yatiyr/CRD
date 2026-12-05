@@ -228,6 +228,8 @@ public:
     // Whether a stream on `route` still has data to send, whatever the credit: lost data, data never sent (within
     // credit or waiting on it) or a FIN.
     [[nodiscard]] bool has_unsent(const QuicStreamRoute& route) const noexcept;
+    // Whether a writer of a stream on `route` was refused room its send buffer frees only as its data is acknowledged.
+    [[nodiscard]] bool writer_waiting(const QuicStreamRoute& route) const noexcept;
     // The stream data next_frame() on `route` would send before the application writes more or the peer grants more:
     // lost data, which goes again whatever the credit, and data never sent within both credits; counted up to
     // `enough`, past which it answers `enough`.
@@ -436,6 +438,8 @@ private:
     [[nodiscard]] bool out_held(const Slot& slot) const noexcept;
     // A writer wants `wanted` bytes: a buffer that held the stream doubles its limit first.
     void widen_out(Slot& slot, usize wanted) noexcept;
+    // Sets whether the slot's writer waits for room, keeping m_writers_waiting.
+    void wait_for_room(Slot& slot, bool waiting) noexcept;
     // Every slot free, every type's counters and both credits as init() leaves them.
     void reset_state() noexcept;
     void try_free(Slot& slot) noexcept;
@@ -497,6 +501,7 @@ private:
     QuicSendCredit m_credit;    // the peer's connection grant: initial_max_data, MAX_DATA
     QuicReceiveWindow m_window; // this side's
     u64 m_sent = 0U;            // every stream's fresh bytes sent
+    u32 m_writers_waiting = 0U; // slots whose writer waits for room (want_writable)
     u64 m_received = 0U;        // every stream's highest offset received (a reset's final size)
     u64 m_consumed = 0U;        // every stream's bytes read, dropped or reset away
     u64 m_path_ids[kQuicMaxPaths] = {}; // each open path slot's path ID

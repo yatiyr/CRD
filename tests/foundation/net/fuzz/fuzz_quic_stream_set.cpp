@@ -10,7 +10,8 @@
 // times, acknowledged or declared lost; and any frame bytes injected into either end as if from its peer.
 //
 // Oracles. has_frame() is exact on every route: next_frame() gives a frame exactly when it said so, so a connection
-// never spins on work it cannot do; has_unsent() holds wherever data is ready or a STREAM frame comes. A stream's data
+// never spins on work it cannot do; has_unsent() holds wherever data is ready or a STREAM frame comes, and
+// writer_waiting() on a stream's route after a write that took less than it was given. A stream's data
 // goes only on the route its pin allows (its own slot; any slot carrying data once unpinned or its path stopped), and a
 // route carrying no data gets nothing else; pin() refuses exactly the path IDs open in no slot, and a stream is pinned
 // exactly as the model says. Every frame given fits its room, is what write_quic_frame writes and reads back. Frames an
@@ -298,6 +299,18 @@ u64 write(World& w, Input& in, usize side, bool ask)
     const QuicStreamError error = w.end[side].write(id, ConstSpan<u8>(chunk, length), fin, taken);
     CRD_FUZZ_REQUIRE(error == QuicStreamError::None || taken == 0U);
     CRD_FUZZ_REQUIRE(taken <= length);
+    if (error == QuicStreamError::None && taken < length)
+    {
+        // Refused room, the writer waits on its stream's route until an acknowledgement frees some.
+        QuicStreamRoute route;
+        u64 path_id = 0U;
+        if (w.end[side].pinned(id, path_id))
+        {
+            route.slot = slot_of(w, side, path_id);
+            route.any = false;
+        }
+        CRD_FUZZ_REQUIRE(w.end[side].writer_waiting(route));
+    }
     offset += taken;
     return id;
 }

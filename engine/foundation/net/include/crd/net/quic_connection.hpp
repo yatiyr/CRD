@@ -1178,6 +1178,10 @@ private:
     usize write_ack_asks(cont::Span<u8> frames, usize used, u64 packet, u64 now_ns, Written& written) noexcept;
     // One IMMEDIATE_ACK frame at `used`, at most one a packet: whether it fit.
     bool put_immediate_ack(cont::Span<u8> frames, usize& used, Written& written) noexcept;
+    // Whether the peer's acknowledgements return to `slot` unasked after `packet`: a writer waits for room its send
+    // buffer frees as data is acknowledged, more packets than the asked threshold are in flight there, and the
+    // threshold's count of packets followed the last that resent stream data (its ACK frees the buffer's front).
+    [[nodiscard]] bool clocked_by_acks(usize slot, u64 packet) const noexcept;
     // `pad`: the datagram reaches 1200 bytes (section 14.1), by this packet when it is the `last` or when what it
     // leaves is too small for another.
     [[nodiscard]] usize write_packet(QuicSpace space, cont::Span<u8> room, usize datagram_used, bool pad, bool last,
@@ -1333,6 +1337,7 @@ private:
         u64 sent_ns = 0U;         // when the newest went
         bool owed = false;        // the newest was lost, or a migration was confirmed: ask at once
         bool immediate = false;   // an IMMEDIATE_ACK is owed by a move to another path (section 8.4)
+        u64 repaired[kQuicMaxPaths] = {}; // each path slot's packet number that last resent stream data, plus 1
     };
     AckAsk m_ack_ask;
     bool m_ledger_refused = false; // a record was refused the ledger's growth: write_packet closes

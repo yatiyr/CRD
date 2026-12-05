@@ -1568,6 +1568,18 @@ bool QuicConnection::put_immediate_ack(cont::Span<u8> frames, usize& used, Writt
     return bytes != 0U;
 }
 
+bool QuicConnection::clocked_by_acks(usize slot, u64 packet) const noexcept
+{
+    // Section 8.1.1 asks at the last data before an idle period. A writer the send buffer holds is not idle: like a
+    // sender the window holds (section 8.1), it resumes on the ACKs that the threshold draws from what is in flight.
+    const u64 packets = m_recovery->bytes_in_flight(slot) / max_u64(m_controls[slot]->datagram_bytes(), 1U);
+    // A repair's ACK is drawn once more than the threshold's packets reach the peer after it, this one the last.
+    const u64 repaired = m_ack_ask.repaired[slot];
+    const bool repair_held =
+        repaired != 0U && packet + 1U >= repaired && packet + 1U - repaired < m_ack_ask.sent.threshold;
+    return !repair_held && packets > m_ack_ask.sent.threshold && m_streams.writer_waiting(stream_route(m_data_open));
+}
+
 usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 packet, u64 now_ns,
                                      Written& written) noexcept
 {
@@ -3308,7 +3320,7 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
         // held by the peer's credit is still buffered (an acknowledgement frees none of it).
         if (!early && written.data && m_ack_ask.next != 0U && asks_acks() &&
             !m_streams.has_unsent(stream_route(m_data_open)) && !m_streams.has_frame(stream_route(m_data_open)) &&
-            !datagram_ready(now_ns, datagram_paths(false)))
+            !datagram_ready(now_ns, datagram_paths(false)) && !clocked_by_acks(slot, packet))
         {
             static_cast<void>(put_immediate_ack(frames, used, written));
         }
@@ -3339,9 +3351,14 @@ usize QuicConnection::write_streams(cont::Span<u8> frames, usize used, u64 packe
     const u64 rtt_ns = m_recovery->rtt(route.slot).smoothed_ns;
     QuicFrame frame;
     QuicStreamRecord taken;
+    u64 fresh = m_streams.connection_sent();
     while (m_frame_count < m_sent_limits.frames &&
            m_streams.next_frame(frames.size() - used, now_ns, rtt_ns, frame, taken, route))
     {
+        // Stream data whose bytes did not all take credit was sent before: a repair.
+        const bool repair =
+            frame.kind == QuicFrameKind::Stream && m_streams.connection_sent() - fresh < frame.data.size();
+        fresh = m_streams.connection_sent();
         const usize bytes = write_quic_frame(frame, frames.subspan(used));
         if (bytes == 0U)
         {
@@ -3353,6 +3370,7 @@ usize QuicConnection::write_streams(cont::Span<u8> frames, usize used, u64 packe
         written.data = written.data || frame.kind == QuicFrameKind::Stream;
         written.steers = true;
         static_cast<void>(record(QuicSpace::Application, packet, kRecordStream, taken, written));
+        m_ack_ask.repaired[route.slot] = repair ? packet + 1U : m_ack_ask.repaired[route.slot];
     }
     return used;
 }
