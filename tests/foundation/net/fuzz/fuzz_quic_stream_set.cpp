@@ -10,14 +10,15 @@
 // times, acknowledged or declared lost; and any frame bytes injected into either end as if from its peer.
 //
 // Oracles. has_frame() is exact on every route: next_frame() gives a frame exactly when it said so, so a connection
-// never spins on work it cannot do. A stream's data goes only on the route its pin allows (its own slot; any slot
-// carrying data once unpinned or its path stopped), and a route carrying no data gets nothing else; pin() refuses
-// exactly the path IDs open in no slot, and a stream is pinned exactly as the model says. Every frame given fits its
-// room, is what write_quic_frame writes and reads back. Frames an end wrote never make its peer close (unless that peer
-// was given injected frames), every byte read is the byte its writer wrote at that offset, the receiver never counts
-// more than the sender sent, open streams stay within the slots, and nothing allocates after init(). A stream's send
-// limit changes only in its writer's write() or send_room(), by one doubling at most, up to send_max_bytes (send_bytes
-// without one), and neither its bytes owed nor the room it reports pass it.
+// never spins on work it cannot do; has_unsent() holds wherever data is ready or a STREAM frame comes. A stream's data
+// goes only on the route its pin allows (its own slot; any slot carrying data once unpinned or its path stopped), and a
+// route carrying no data gets nothing else; pin() refuses exactly the path IDs open in no slot, and a stream is pinned
+// exactly as the model says. Every frame given fits its room, is what write_quic_frame writes and reads back. Frames an
+// end wrote never make its peer close (unless that peer was given injected frames), every byte read is the byte its
+// writer wrote at that offset, the receiver never counts more than the sender sent, open streams stay within the slots,
+// and nothing allocates after init(). A stream's send limit changes only in its writer's write() or send_room(), by one
+// doubling at most, up to send_max_bytes (send_bytes without one), and neither its bytes owed nor the room it reports
+// pass it.
 #include <crd/containers/wire_bytes.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/quic_stream_set.hpp>
@@ -128,6 +129,8 @@ void take(World& w, usize from, usize room, const QuicStreamRoute& route)
     }
     QuicStreamSet& set = w.end[from];
     const bool has = set.has_frame(route);
+    const bool unsent = set.has_unsent(route);
+    CRD_FUZZ_REQUIRE(set.ready_bytes(route, 1U) == 0U || unsent);
     Packet& packet = w.flight[w.in_flight];
     packet = Packet{};
     packet.from = from;
@@ -139,6 +142,7 @@ void take(World& w, usize from, usize room, const QuicStreamRoute& route)
         first = false;
         // The route: a stream's data on its pinned slot or, unpinned, on a slot carrying data; nothing else there.
         CRD_FUZZ_REQUIRE(route.any || frame.kind == QuicFrameKind::Stream);
+        CRD_FUZZ_REQUIRE(frame.kind != QuicFrameKind::Stream || unsent);
         if (frame.kind == QuicFrameKind::Stream && (frame.stream_id >> 2U) < kIds)
         {
             const u8 pin = w.pins[from][frame.stream_id & 3U][frame.stream_id >> 2U];

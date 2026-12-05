@@ -225,8 +225,8 @@ public:
     // Whether next_frame() on `route` would give a frame now: a credit or control frame owed, or data within both
     // credits.
     [[nodiscard]] bool has_frame(const QuicStreamRoute& route = QuicStreamRoute{}) const noexcept;
-    // Whether a stream on `route` holds data to send, sent or not: lost data, data never sent (within credit or
-    // waiting on it) or a FIN.
+    // Whether a stream on `route` still has data to send, whatever the credit: lost data, data never sent (within
+    // credit or waiting on it) or a FIN.
     [[nodiscard]] bool has_unsent(const QuicStreamRoute& route) const noexcept;
     // The stream data next_frame() on `route` would send before the application writes more or the peer grants more:
     // lost data, which goes again whatever the credit, and data never sent within both credits; counted up to
