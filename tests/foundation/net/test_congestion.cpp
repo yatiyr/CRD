@@ -2289,7 +2289,7 @@ TEST_CASE("congestion: a host on a 1 ms timer shares a drop-tail bottleneck even
         // Beside an exact-timer host the 1 ms host keeps at least version 7's share and the 17% it took on 2026-12-05.
         CHECK(mixed.first >= seven.first);
         CHECK(mixed.first >= 170U);
-        // The link stays full; two NewReno 1 ms hosts' synchronised halvings leave it 97.6% used.
+        // The link stays full (two NewReno 1 ms hosts half a turn apart use 97.6% of it).
         for (const Share& run : {exact, mixed, seven})
         {
             CHECK(run.use >= 990U);
