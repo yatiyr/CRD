@@ -9,8 +9,8 @@ PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no c
 **CI:** nothing to fix: 47510340585 (a74fa84b) has no failed job (11 running); 47514834890 is queued.
 
 **Cause (traced, loss and reduction prints in the window controller; executor case, 1 ms host, 1 MiB, CUBIC exact).**
-The step's three cuts all start from a window 1.6 to 2.2 times the flight in use (the largest of this round and the
-last): 1,876,320 over 834,624 at 1205 ms, 1,331,092 over 833,152 at 1322 ms. The pacer held every round (train cap,
+The step's first two cuts start from a window 2.25 and 1.6 times the flight in use (the largest of this round and
+the last): 1,876,320 over 834,624 at 1205 ms, 1,331,092 over 833,152 at 1322 ms. The pacer held every round (train cap,
 never the window), so the window grew past the 1 MiB credit. The 1322 ms cut to 931,764 left room over the 836,096
 flight on a 774 KB path: the sender kept filling the queue (drops 184 to 192), and one packet sent at 1323 ms, after
 the period's start, was lost at 1330 ms and opened the second period. RFC 9438 section 4.6 reduces from flight_size,
