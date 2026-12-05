@@ -3,8 +3,8 @@
 <!-- doc-role: evidence -->
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
-Correction (later the same day): the 100 ms asking run's -2.2% below is HEAD's own low mode, not an information
-effect; see [the asking row's modes](2026-12-05-net-path-ask-row-modes.md).
+Correction (later the same day): the 100 ms asking run's -2.2% below is not shown to be an information effect: HEAD is
+bimodal there; see [the asking row's modes](2026-12-05-net-path-ask-row-modes.md).
 
 Row: [NET-PATH](../ROADMAP.md#slice-net-path), bulk-gap batch one of two (the
 [split link note](2026-12-05-net-path-split-link-acks.md)'s item 3). User decision on record (2026-11-01): "I WANT NET
