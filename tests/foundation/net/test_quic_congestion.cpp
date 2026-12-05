@@ -669,15 +669,31 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         return out;
     };
     static constexpr u64 kGigabit = 125000000U;
-    static constexpr u64 kHolds = kGigabit / 1000U * 2U + 524288U;
-    const Transfer fits = transfer({kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk)});
+    // The window a path of that one-way delay holds: the link's round trip and the 512 KiB queue.
+    static constexpr auto kHoldsAt = [](u64 delay_ns)
+    {
+        return static_cast<u32>((kGigabit * 2U * delay_ns / kNanosPerSecond + 524288U) / kQuicStreamChunk *
+                                kQuicStreamChunk);
+    };
+    static constexpr u32 kHolds = kHoldsAt(kMs);
+    const Transfer fits = transfer({kMs, kGigabit, kHolds});
     CHECK(fits.reductions == 0U);
     CHECK(fits.drops == 0U);
     // A host on a 1 ms timer whose turns come up to 5% early or late measures its shortest turn, under a millisecond
     // (952 to 997 us). Before version 11 that held it to one train a turn: 62.4 MB/s with either window, where an
     // exact millisecond moved 105.3 (the window fits) and 119.7 (1 MiB). From 11 a turn's whole datagrams that pass a
     // train are its burst, as on an exact millisecond (2026-12-04).
-    for (const u32 window : {static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk), 1U << 20U})
+    // The exact host is pinned to one phase of its arrivals against its turns, and where the window fits that phase
+    // is a cliff: one-way delays of 0.99 and 1.01 ms, with the windows they hold, move it 119.7 and 99.1 MB/s about
+    // 105.3 at 1 ms. A turn 5% early or late moves an arrival up to 50 us against the turn that serves it, so the
+    // jittered host is held to the exact hosts on paths 50 us shorter to 50 us longer, each with the window it holds
+    // where the row's window fits (a trapezoid of five, 25 us apart). A transfer its window bounds moves the window a
+    // loop, and the jitter averages the loop, not the rate: the reference is the phases' harmonic mean, met within 10%
+    // (the jittered host's shortest turn and its phase's walk). HEAD (2026-12-06), where the window fits: 120.4, 120.2,
+    // 105.3, 99.6 and 99.6 MB/s, a bound of 97.2 against the jittered 100.6 (90% of the exact host was 94.8); version
+    // 10's 62.4 fails it. Swept over delays of 0.94 to 1.02 ms and the holds of 0.5 and 1.45 to 1.55 ms it holds at
+    // every delay but 0.97, where the jittered host falls by itself (103.4 against the exact 120.2).
+    for (const u32 window : {kHolds, 1U << 20U})
     {
         for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
         {
@@ -685,14 +701,28 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             policy.algorithm = algorithm;
             const Transfer exact = transfer({kMs, kGigabit, window, kMs, false, 0U, false, policy});
             const Transfer jittered = transfer({kMs, kGigabit, window, kMs, false, 5U, false, policy});
+            u64 loop = 0U; // the phases' mean nanoseconds a byte, times 8 * 10^9
+            for (const u64 step : {0U, 1U, 2U, 3U, 4U})
+            {
+                const u64 delay_ns = kMs - 50000U + step * 25000U;
+                const u32 held = (window == kHolds) ? kHoldsAt(delay_ns) : window;
+                const u64 rate = (step == 2U)
+                                     ? exact.rate
+                                     : transfer({kMs, kGigabit, held, delay_ns, false, 0U, false, policy}).rate;
+                REQUIRE(rate != 0U);
+                loop += ((step == 0U || step == 4U) ? 1U : 2U) * kNanosPerSecond * kNanosPerSecond / rate;
+            }
+            const u64 phases = 8U * kNanosPerSecond * kNanosPerSecond / loop;
             policy.version = 10U;
             const Transfer ten = transfer({kMs, kGigabit, window, kMs, false, 5U, false, policy});
             INFO("algorithm " << static_cast<int>(algorithm) << ", window " << window << ": exact " << exact.rate
-                              << " bytes a second, " << exact.drops << " drops; jittered " << jittered.rate << ", "
-                              << jittered.drops << " drops, turn " << jittered.turn_ns << "; version 10 " << ten.rate);
+                              << " bytes a second, " << exact.drops << " drops; the phases " << phases << "; jittered "
+                              << jittered.rate << ", " << jittered.drops << " drops, turn " << jittered.turn_ns
+                              << "; version 10 " << ten.rate);
             CHECK(jittered.turn_ns >= kMs * 95U / 100U);
             CHECK(jittered.turn_ns < kMs);
-            CHECK(jittered.rate * 10U >= exact.rate * 9U);
+            CHECK(jittered.rate * 10U >= phases * 9U);
+            CHECK(ten.rate * 10U < phases * 9U);
             CHECK(jittered.drops <= exact.drops);
             CHECK(jittered.reductions <= exact.reductions);
             CHECK(ten.rate * 3U < jittered.rate * 2U);
@@ -812,7 +842,7 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     CongestionPolicy prague;
     prague.algorithm = CongestionAlgorithm::Prague;
     const Transfer prague_fits = transfer(
-        {kMs, kGigabit, static_cast<u32>(kHolds / kQuicStreamChunk * kQuicStreamChunk), kMs, false, 0U, false, prague});
+        {kMs, kGigabit, kHolds, kMs, false, 0U, false, prague});
     CHECK(prague_fits.turn_ns == kMs);
     CHECK(prague_fits.reductions == 0U);
     CHECK(prague_fits.drops == 0U);
