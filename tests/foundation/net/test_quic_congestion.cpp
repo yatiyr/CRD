@@ -1949,7 +1949,11 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     };
     const auto run = [](Geometry geometry, u32 ack_frequency, u64 drop_at)
     {
-        Pair pair(CongestionPolicy{}, 5U, true, 0U, 0U, {}, {}, ack_frequency);
+        // Stream windows and a send buffer tuned from 1 MiB up to 16 MiB, as a connection's are: with the suite's fixed
+        // 1 MiB ones the 100 ms path's repairs, queued behind 400 ms, left the writer waiting up to 364 ms on credit,
+        // and where that wait fell split each run into two modes 2.2% apart as the buffer moved by bytes.
+        const Windows tuned{1U << 20U, 1U << 24U, 1U << 20U, 1U << 24U, 1U << 25U};
+        Pair pair(CongestionPolicy{}, 5U, true, 0U, 0U, {}, tuned, ack_frequency);
         for (Path& path : pair.net->path)
         {
             path.delay_ns = geometry.one_way_ns;
@@ -1987,7 +1991,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     // At 20 Mbit/s and 50 ms, then a short and a long path: each run with the extension against one without, the
     // second pair losing the datagram that carried the first ask in the run with it (the same datagram in both: the
     // runs are the same until then).
-    u64 lowered = 0U; // runs that ended below their peak threshold
+    u64 lowered = 0U; // runs whose server lowered its threshold while the client sent
     for (const Geometry geometry :
          {Geometry{2500000U, 25U * kMs, 31U}, Geometry{12500000U, 2U * kMs, 15U}, Geometry{1250000U, 100U * kMs, 31U}})
     {
@@ -2025,11 +2029,14 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
                 CHECK(asked->rule.max_ack_delay_ns >= geometry.one_way_ns / 2U);
             }
             CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
-            // So is the threshold the client takes the server to hold, which a lowering (the 4 ms path's 31 to 15, the
-            // 50 ms path's 15 to 7 after its loss) leaves larger until it arrives.
+            // So is the threshold the client takes the server to hold, which a lowering (the 4 ms path's 31 to 15;
+            // after the loss, 7 to 3 on the 50 ms path and 3 to 1 on the 100 ms one) leaves larger until it arrives.
+            // A run counts by whether its server held less than its peak while the client sent, not by where it
+            // ended: those lost runs lower and rise again. The 4 ms path's lost run dips 7 to 3 for 54 datagrams,
+            // which a client whose packets carry 61 more stream bytes skips, so it is not counted on.
             CHECK(asked->threshold_covered);
             CHECK(asked->settled_threshold == asked->rule.threshold);
-            lowered += (asked->peak_threshold > asked->rule.threshold) ? 1U : 0U;
+            lowered += (asked->lowerings != 0U) ? 1U : 0U;
             CHECK(asked->server_acks <= plain->server_acks);
             // At the rate without the extension. After the early loss CUBIC's window stays below the path's
             // bandwidth-delay product for the run and queues nothing, so the ask stays at an ACK every second packet:
@@ -2048,7 +2055,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         CHECK(lost.dropped == 1U);
         CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
     }
-    CHECK(lowered >= 2U);
+    CHECK(lowered >= 3U);
 
     // A real-time controller reads the queue from each ACK's timing, so its path wants the server's own RFC 9000 rule:
     // a SCReAM or GCC sender asks nothing, and a CUBIC one that asked and is swapped live to it asks for that rule
