@@ -81,7 +81,7 @@ TEST_CASE("QUIC connection: the paths deliver a turn's arrivals earliest first, 
         u64 at = 0U;
         u64 order = 0U;
     };
-    constexpr usize kTrain = 300U;
+    static constexpr usize kTrain = 300U;
     Flight flights[kTrain + 2U];
     usize count = 0U;
     for (u64 order = 0U; order < kTrain; ++order)
