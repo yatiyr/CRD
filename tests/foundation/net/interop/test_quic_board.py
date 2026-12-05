@@ -240,6 +240,44 @@ class Crossed(unittest.TestCase):
                     self.assertEqual(command[-2:] == ['--receive-buffer', '0'], keeps)
                     self.assertEqual('--receive-buffer' in command, keeps)
 
+    def arms_of(self, *flags):
+        argv = sys.argv
+        boards = []
+
+        def board(arms, *_):
+            boards.append(arms)
+            raise AssertionError('stop')
+
+        sys.argv = ['quic_board.py', '--cerid', 'crd'] + list(flags)
+        try:
+            with mock.patch.object(quic_board, 'board', board), contextlib.redirect_stdout(io.StringIO()):
+                quic_board.main()
+        finally:
+            sys.argv = argv
+        return {arm.name: arm for arm in boards[0]}
+
+    def version_of(self, arm, role):
+        command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+        return command[command.index('--congestion-version') + 1] if '--congestion-version' in command else None
+
+    def test_version_arms_pair_one_program(self):
+        arms = self.arms_of('--cerid-version', '13', '--baseline-version', '12')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net baseline', 'crd-net, no offload'])
+        for name, version in (('crd-net', '13'), ('crd-net baseline', '12'), ('crd-net, no offload', '13')):
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    self.assertEqual(self.version_of(arms[name], role), version)
+                    self.assertEqual(arms[name].command(role, 4433, 1, 1, 4096, 65536, False)[0], 'crd')
+        self.assertTrue(arms['crd-net baseline'].trims)
+
+    def test_version_arm_of_another_build_and_the_programs_own(self):
+        arms = self.arms_of('--baseline', 'old', '--baseline-version', '12')
+        self.assertIsNone(self.version_of(arms['crd-net'], 'client'))
+        self.assertEqual(self.version_of(arms['crd-net baseline'], 'client'), '12')
+        self.assertEqual(arms['crd-net baseline'].program, 'old')
+        self.assertFalse(arms['crd-net baseline'].trims)
+        self.assertNotIn('crd-net baseline', self.arms_of())
+
 
 class Check(unittest.TestCase):
     link = Link('delay 10ms loss 0.1% limit 100000')

@@ -51,7 +51,9 @@ run's qdisc counters prove.
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
 crd-net's ends alone. `--baseline` adds another build's crd-quic-board as its own offload arm, for a before and after on
-one host; `--ack-frequency` adds an offload arm whose ends ask each other for their acknowledgement frequency
+one host; `--cerid-version` and `--baseline-version` run crd-net's arms and the baseline's at a congestion interface
+version (CongestionPolicy::version; without --baseline the baseline arm is --cerid's own program), so one program's
+two versions pair with no build or layout between them; `--ack-frequency` adds an offload arm whose ends ask each other for their acknowledgement frequency
 (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each implementation's server with the other's
 client, which show how a pair's summed cost moves with each end; `--workload` runs one workload alone. The arms run
 interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
@@ -155,7 +157,7 @@ class Link:
 
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
-                 ack_frequency=False, server=None, host_buffer=False):
+                 ack_frequency=False, server=None, host_buffer=False, version=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -166,6 +168,7 @@ class Arm:
         self.ack_frequency = ack_frequency  # crd-net's ends ask each other (draft-ietf-quic-ack-frequency-14)
         self.server = server    # a crossed pair's server, another implementation's arm; None: this one's program
         self.host_buffer = host_buffer  # crd-net's sockets keep the host's default receive buffer, not its most
+        self.version = version  # crd-net's congestion interface version, 0 for the program's
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -194,6 +197,8 @@ class Arm:
             command += ['--ack-frequency', '1']
         if end.host_buffer:
             command += ['--receive-buffer', '0']
+        if end.version:
+            command += ['--congestion-version', str(end.version)]
         return command
 
 
@@ -509,6 +514,11 @@ def parser():
     parser.add_argument('--msquic', help='crd-msquic-quic-board')
     parser.add_argument('--baseline', help="another build's crd-quic-board, run interleaved as its own offload arm "
                         "(built with this tree's cerid_quic_board.cpp: an older program reports no exchanges)")
+    parser.add_argument('--cerid-version', type=int, default=0,
+                        help="crd-net's arms' congestion interface version (0: the program's)")
+    parser.add_argument('--baseline-version', type=int, default=0,
+                        help="the baseline arm's congestion interface version (0: the program's); without --baseline "
+                        "that arm is --cerid's program")
     parser.add_argument('--workload', choices=('all',) + WORKLOADS, default='all')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--handshakes', type=pair, default=(200, 2000), help='connections at the two sizes')
@@ -559,24 +569,28 @@ def main():
     if arguments.check:
         arguments.rounds, arguments.handshakes, arguments.bytes, arguments.memory = 1, (8, 24), (MIB, 4 * MIB), (8, 24)
         arguments.bursts = (2, 4)
-    sent, fixed = arguments.sent_packets, arguments.fixed_windows
-    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed),
-            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent, fixed=fixed)]
-    if arguments.baseline:
-        arms.insert(1, Arm('crd-net baseline', arguments.baseline, offload=True, sent_packets=sent, fixed=fixed))
+    sent, fixed, version = arguments.sent_packets, arguments.fixed_windows, arguments.cerid_version
+    arms = [Arm('crd-net', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed, version=version),
+            Arm('crd-net, no offload', arguments.cerid, offload=False, trims=True, sent_packets=sent, fixed=fixed,
+                version=version)]
+    if arguments.baseline or arguments.baseline_version:
+        # Another build may not report trims; --cerid's own program does.
+        arms.insert(1, Arm('crd-net baseline', arguments.baseline or arguments.cerid, offload=True,
+                           trims=not arguments.baseline, sent_packets=sent, fixed=fixed,
+                           version=arguments.baseline_version))
     asking = Arm('crd-net, asking', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed,
-                 ack_frequency=True)
+                 ack_frequency=True, version=version)
     if arguments.ack_frequency:
         arms.insert(1, asking)
     if arguments.host_buffer:
         arms.insert(1, Arm("crd-net, host's buffer", arguments.cerid, offload=True, trims=True, sent_packets=sent,
-                           fixed=fixed, host_buffer=True))
+                           fixed=fixed, host_buffer=True, version=version))
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)
     if arguments.cross:
         arms += [Arm('msquic server, crd-net client', arguments.cerid, offload=True, trims=True, sent_packets=sent,
-                     fixed=fixed, server=msquic),
+                     fixed=fixed, server=msquic, version=version),
                  Arm('crd-net server, msquic client', arguments.msquic, group=False, server=arms[0])]
         if arguments.ack_frequency:
             # Its server sends min_ack_delay, so msquic's client may ask it for its acknowledgement frequency.

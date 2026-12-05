@@ -115,6 +115,7 @@ struct Options
     bool tune = true;
     bool ack_frequency = false;
     u64 receive_buffer = kMostSocketBuffer;
+    u64 congestion_version = kCongestionInterfaceVersion; // an earlier one runs as a policy of that version would
 };
 
 // One live connection's place in the work, by its slot.
@@ -472,6 +473,7 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
         config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
     }
     config.ack_frequency = options.ack_frequency;
+    config.congestion.version = static_cast<u32>(options.congestion_version);
     return config;
 }
 
@@ -727,6 +729,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.receive_buffer = number;
         }
+        else if (std::strcmp(name, "--congestion-version") == 0)
+        {
+            options.congestion_version = number;
+        }
         else if (std::strcmp(name, "--tune") == 0)
         {
             options.tune = number != 0U;
@@ -748,12 +754,15 @@ bool parse(int argc, char** argv, Options& options)
             return false;
         }
     }
+    CongestionPolicy congestion; // the connection's, at the version asked
+    congestion.version = static_cast<u32>(options.congestion_version);
     return argc % 2 == 1 && role && seed && options.port <= 65535U && options.connections != 0U &&
            options.parallel != 0U && options.parallel <= kSlots && (!options.hold || options.connections <= kSlots) &&
            options.window >= 4096U && options.window <= kQuicMaxStreamBuffer &&
            (!options.client || options.port != 0U) && options.bursts != 0U &&
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
-           options.sent_packets <= kQuicMaxSentPackets;
+           options.sent_packets <= kQuicMaxSentPackets && options.congestion_version <= kCongestionInterfaceVersion &&
+           congestion_policy_valid(congestion);
 }
 } // namespace
 
