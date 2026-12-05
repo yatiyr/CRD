@@ -686,6 +686,70 @@ TEST_CASE("congestion: a short loss in the drain of a train cap's return to its 
     }
 }
 
+// A full queue's tail drop loses the rest of a train with its first lost packet. The next of those losses, at or past
+// the cap the first lowered, is taken as a probe's: the ceiling goes, so the cap regrows a datagram a wait and a
+// spurious drop's undo cannot give it back (2026-12-05: 13 of 14 ceilings a jittered 60 Hz host's reductions set went
+// at the next loss of the same train). Covering those losses by the first's lesson kept the ceiling and moved that
+// host's 128 MiB from 9.96 to 12.04 MB/s, but each return to a ceiling proven over an emptier queue cost drops (8,836
+// more over the 600-row grid, CUBIC at 60 Hz and 100 us 87.2% to 81.4% of the link over 60 s), so this answer stands.
+TEST_CASE("congestion: the rest of a train a short loss's tail drop lost is a probe's answer, which forgets the "
+          "ceiling, also for a spurious drop's undo",
+          "[net][net-path][congestion]")
+{
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        CongestionState grown;
+        grown.window = 400000U;
+        grown.limited = true;
+        grown.train_cap = 36000U;
+        {
+            // A loss at 13,200 bytes, the three datagrams after it and a later train's at 24,000, all sent before
+            // the lesson: one congestion event, the cap the bytes before the first.
+            const Controller c(policy_of(algorithm), kMss, &grown);
+            Trains s{c};
+            const u64 first = s.train(36000U);
+            const u64 later = s.train(36000U);
+            for (const u64 number : {first + 11U, first + 12U, first + 13U, first + 14U, later + 20U})
+            {
+                s.lose(number);
+            }
+            CHECK(c->state().reductions == 1U);
+            CHECK(c->state().train_cap == 13200U);
+            s.ack_all();
+            // No ceiling: where a single loss's cap doubles back to 36000 bytes in two rounds, this one waits the
+            // hold and grows a datagram.
+            for (u32 round = 0U; round < 9U; ++round)
+            {
+                CHECK(c->state().train_cap == 13200U);
+                s.round(13200U);
+            }
+            CHECK(c->state().train_cap == 14400U);
+        }
+        {
+            // Every loss of that period acknowledged after all undoes the reduction, but the cap stays lowered.
+            const Controller c(policy_of(algorithm), kMss, &grown);
+            Trains s{c};
+            const u64 first = s.train(36000U);
+            const u64 lost_ns = s.now + kMs / 10U;
+            for (const u64 number : {first + 20U, first + 21U, first + 22U})
+            {
+                s.lose(number);
+            }
+            REQUIRE(c->state().reductions == 1U);
+            REQUIRE(c->state().train_cap == 24000U);
+            for (const u64 number : {first + 20U, first + 21U, first + 22U})
+            {
+                CongestionPacket late = packet(number, s.sent_ns(number));
+                late.train = (number - first) * kMss;
+                c->on_spurious(late, lost_ns, s.now + kMs);
+            }
+            CHECK(c->state().undone == 1U);
+            CHECK(c->state().train_cap == 24000U);
+        }
+    }
+}
+
 TEST_CASE("congestion: neither a cold flight's first round (the first, or one after idle) nor trains short of the "
           "proven length grow the train cap, so an exact-timer host keeps the initial window's burst",
           "[net][net-path][congestion]")
