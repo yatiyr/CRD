@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
 installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
-the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
+the link whole, whose datagrams lo's ingress or its redirect dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
 loss's; --cross's pairs, each end run and checked as its own program, with the sleeps and system time columns;
 --host-buffer's arm; and the arms' order reversed every other round. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
@@ -22,12 +22,29 @@ import quic_board  # noqa: E402
 Link = quic_board.Link
 
 
-def reading(tbf_drops=0, packets=0, drops=0, qlen=0):
-    """`tc -s -j qdisc show dev lo` after the link's install, tbf's drops counting its child's too (the kernel's)."""
-    return Link.counters(json.dumps([
-        {'kind': 'tbf', 'handle': '1:', 'packets': packets, 'drops': tbf_drops + drops, 'qlen': qlen,
-         'options': {'rate': 1000000000, 'burst': 1000}},
-        {'kind': 'netem', 'handle': '10:', 'parent': '1:1', 'packets': packets, 'drops': drops, 'qlen': qlen}]))
+def reading(own_drops=0, packets=0, drops=0, qlen=0, redirect_drops=0):
+    """`tc -s -j qdisc show` and `tc -s -j filter show dev lo ingress` after the link's install: lo's ingress, its
+    redirect to the ifb and the ifb's netem, whose packets and drops the ingress and the redirect counted first."""
+    entered = packets + drops + qlen + own_drops + redirect_drops
+    qdiscs = [{'kind': 'noqueue', 'handle': '0:', 'dev': 'lo', 'root': True, 'packets': 0, 'drops': 0, 'qlen': 0},
+              {'kind': 'ingress', 'handle': 'ffff:', 'dev': 'lo', 'packets': entered, 'drops': own_drops, 'qlen': 0},
+              {'kind': 'netem', 'handle': '10:', 'dev': 'ifb0', 'root': True, 'packets': packets, 'drops': drops,
+               'qlen': qlen}]
+    filters = [{'parent': 'ffff:', 'kind': 'matchall'},
+               {'parent': 'ffff:', 'kind': 'matchall', 'options': {'handle': 1, 'actions': [
+                   {'order': 1, 'kind': 'mirred', 'mirred_action': 'redirect', 'to_dev': 'ifb0',
+                    'stats': {'packets': entered - own_drops, 'drops': redirect_drops, 'qlen': 0}}]}}]
+    return Link.counters(json.dumps(qdiscs), json.dumps(filters))
+
+
+def setup(segments=1, ifb_root='netem', ingress=True, to_dev='ifb0'):
+    """What install() reads back: lo's link, every qdisc and lo's ingress filters."""
+    lo = [{'ifname': 'lo', 'mtu': 65536, 'gso_max_size': 65536, 'gso_max_segs': segments}]
+    qdiscs = [{'kind': 'noqueue', 'dev': 'lo', 'root': True}, {'kind': ifb_root, 'dev': 'ifb0', 'root': True}]
+    qdiscs += [{'kind': 'ingress', 'dev': 'lo', 'parent': 'ffff:fff1'}] if ingress else []
+    filters = [{'parent': 'ffff:', 'kind': 'matchall', 'options': {'actions': [
+        {'kind': 'mirred', 'mirred_action': 'redirect', 'direction': 'egress', 'to_dev': to_dev}]}}]
+    return json.dumps(lo), json.dumps(qdiscs), json.dumps(filters if ingress else [])
 
 
 def ends(sent, received=None, messages=None):
@@ -54,9 +71,29 @@ class Spec(unittest.TestCase):
 
     def test_commands(self):
         commands = Link('rate 1gbit delay 10ms loss 0.1% limit 100000').commands()
-        self.assertEqual(commands[1][:9], ['tc', 'qdisc', 'replace', 'dev', 'lo', 'root', 'handle', '1:', 'tbf'])
-        self.assertEqual(commands[2][-8:], ['rate', '1gbit', 'delay', '10ms', 'loss', '0.1%', 'limit', '100000'])
-        self.assertEqual(commands[2][5:7], ['parent', '1:1'])
+        self.assertEqual(commands[0], ['ip', 'link', 'set', 'lo', 'up', 'gso_max_segs', '1'])
+        self.assertEqual(commands[1], ['ip', 'link', 'add', 'ifb0', 'type', 'ifb'])
+        self.assertEqual(commands[4][-4:], ['egress', 'redirect', 'dev', 'ifb0'])
+        self.assertEqual(commands[5][:9], ['tc', 'qdisc', 'add', 'dev', 'ifb0', 'root', 'handle', '10:', 'netem'])
+        self.assertEqual(commands[5][-8:], ['rate', '1gbit', 'delay', '10ms', 'loss', '0.1%', 'limit', '100000'])
+
+    def test_setup_proven(self):
+        Link.prove(*setup())
+        for broken, cause in ((setup(segments=64), 'trains of 64 datagrams whole'),
+                              (setup(ifb_root='tbf'), 'no netem root on ifb0'),
+                              (setup(ingress=False), 'no netem root on ifb0'),
+                              (setup(to_dev='ifb1'), 'redirects nothing to ifb0')):
+            with self.subTest(cause=cause), self.assertRaisesRegex(SystemExit, cause):
+                Link.prove(*broken)
+
+    def test_failed_command_named(self):
+        ran = mock.Mock(returncode=0, stderr='')
+        failed = mock.Mock(returncode=2, stderr='Error: Unknown device type.\n')
+        refused = '`ip link add ifb0 type ifb` failed: Error: Unknown device type.'
+        with mock.patch.object(quic_board.subprocess, 'run', side_effect=[ran, failed]) as run, \
+                self.assertRaisesRegex(SystemExit, refused):
+            Link('delay 10ms limit 100000').install()
+        self.assertEqual(run.call_count, 2)
 
 
 class Help(unittest.TestCase):
@@ -289,7 +326,7 @@ class Check(unittest.TestCase):
                         ends(750000, 749244), True)
 
     def test_whole_trains_fail(self):
-        # tbf passed trains of six whole: netem counts their datagrams, but a receiver reads each train in one message.
+        # Trains of six crossed whole: netem counts their datagrams, but a receiver reads each train in one message.
         with self.assertRaisesRegex(AssertionError, 'the client received .* trains crossed the link whole'):
             self.link.check('arm', self.before, reading(packets=500 + 749875, drops=3 + 125),
                             ends(750000, 749250, 124875), True)
@@ -297,10 +334,11 @@ class Check(unittest.TestCase):
         self.link.check('arm', self.before, reading(packets=500 + 749261, drops=3 + 744),
                         ends(750000, 749256, 124876), False)
 
-    def test_bucket_drops_fail(self):
-        with self.assertRaisesRegex(AssertionError, 'over its 2000-byte bucket'):
-            self.link.check('arm', self.before, reading(tbf_drops=4, packets=500 + 749256, drops=3 + 744),
-                            ends(750000, 749252), True)
+    def test_drops_before_netem_fail(self):
+        for drops in ({'own_drops': 4}, {'redirect_drops': 4}):
+            with self.subTest(**drops), self.assertRaisesRegex(AssertionError, 'dropped 4 datagrams before netem'):
+                self.link.check('arm', self.before, reading(packets=500 + 749252, drops=3 + 744, **drops),
+                                ends(750000, 749252), True)
 
     def test_missed_datagrams_fail(self):
         with self.assertRaisesRegex(AssertionError, 'datagrams that missed the link'):

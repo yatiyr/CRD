@@ -88,12 +88,13 @@ NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the 
 
 
 class Link:
-    """--netem's link, the namespace's loopback: a tbf root splits each segmented train (one GSO buffer, many
-    datagrams) into its datagrams, and its netem child shapes each one as a link does. netem alone takes a train as
-    one packet: its loss drops the whole train and its limit counts trains. The bucket passes the largest frame either
-    end sends and no train of two full datagrams; its rate is far above any netem rate the board runs. check() proves
-    every run's link from the qdiscs' counters and the ends' receive messages."""
-    RATE, BURST = '8gbit', 2000  # tc keeps the bucket in 64 ns ticks: 1,984 bytes at a byte a nanosecond
+    """--netem's link, the namespace's loopback. Its datagrams reach netem one by one: lo segments each train (one GSO
+    buffer, many datagrams) in software as it leaves (gso_max_segs 1), and its ingress redirects every datagram to an
+    ifb device whose root is the netem qdisc, which shapes each as a link does. netem on lo's egress would take a train
+    as one packet, ahead of segmentation: its loss would drop the whole train and its limit count trains (a token
+    bucket in front split only trains over its bucket, so a pair of small probes crossed whole, 2026-12-06). install()
+    proves the setup as the host holds it and check() every run from the counters and the ends' receive messages."""
+    IFB = 'ifb0'
     SIGMAS = 6  # netem's drops stay this many standard deviations of a binomial draw from its random loss
 
     def __init__(self, spec):
@@ -112,27 +113,65 @@ class Link:
             self.loss = float(value[0].rstrip('%')) / 100
 
     def commands(self):
-        return [['ip', 'link', 'set', 'lo', 'up'],
-                ['tc', 'qdisc', 'replace', 'dev', 'lo', 'root', 'handle', '1:', 'tbf', 'rate', self.RATE, 'burst',
-                 str(self.BURST), 'limit', str(self.BURST)],  # tbf's limit sizes the bfifo netem replaces
-                ['tc', 'qdisc', 'add', 'dev', 'lo', 'parent', '1:1', 'handle', '10:', 'netem'] + self.spec.split()]
+        ifb = self.IFB
+        return [['ip', 'link', 'set', 'lo', 'up', 'gso_max_segs', '1'],
+                ['ip', 'link', 'add', ifb, 'type', 'ifb'],
+                ['ip', 'link', 'set', ifb, 'up', 'mtu', '65536'],  # lo's: the ifb refuses no frame lo carries
+                ['tc', 'qdisc', 'add', 'dev', 'lo', 'handle', 'ffff:', 'ingress'],
+                ['tc', 'filter', 'add', 'dev', 'lo', 'parent', 'ffff:', 'matchall', 'action', 'mirred', 'egress',
+                 'redirect', 'dev', ifb],
+                ['tc', 'qdisc', 'add', 'dev', ifb, 'root', 'handle', '10:', 'netem'] + self.spec.split()]
+
+    def install(self):
+        for command in self.commands():
+            done = subprocess.run(command, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise SystemExit(f"the link's `{' '.join(command)}` failed: {done.stderr.strip()}")
+        show = lambda *command: subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        self.prove(show('ip', '-d', '-j', 'link', 'show', 'dev', 'lo'), show('tc', '-j', 'qdisc', 'show'),
+                   show('tc', '-j', 'filter', 'show', 'dev', 'lo', 'ingress'))
+
+    @classmethod
+    def prove(cls, lo, qdiscs, filters):
+        """The setup as `ip -d -j link show dev lo`, `tc -j qdisc show` and `tc -j filter show dev lo ingress` read
+        it: lo segments every train, its ingress redirects every datagram to the ifb, and the ifb's root is netem."""
+        segments = json.loads(lo)[0].get('gso_max_segs')
+        if segments != 1:
+            raise SystemExit(f'lo sends trains of {segments} datagrams whole: netem would take each as one packet')
+        roots = {qdisc.get('dev'): qdisc['kind'] for qdisc in json.loads(qdiscs) if qdisc.get('root')}
+        kinds = {qdisc['kind'] for qdisc in json.loads(qdiscs)}
+        if roots.get(cls.IFB, 'netem') != 'netem' or 'netem' not in kinds or 'ingress' not in kinds:
+            raise SystemExit(f"the link has no netem root on {cls.IFB} behind lo's ingress: {sorted(kinds)}")
+        redirects = [action for rule in json.loads(filters) for action in rule.get('options', {}).get('actions', [])
+                     if action.get('kind') == 'mirred' and action.get('mirred_action') == 'redirect' and
+                     action.get('to_dev') == cls.IFB]
+        if not redirects:
+            raise SystemExit(f"lo's ingress redirects nothing to {cls.IFB}")
 
     @staticmethod
-    def counters(text):
-        """`tc -s -j qdisc show dev lo`'s counters by qdisc kind."""
-        return {qdisc['kind']: {key: qdisc[key] for key in ('packets', 'drops', 'qlen')} for qdisc in json.loads(text)}
+    def counters(qdiscs, filters):
+        """`tc -s -j qdisc show`'s counters by qdisc kind, and its redirect's (`tc -s -j filter show dev lo
+        ingress`) as `mirred`."""
+        keys = ('packets', 'drops', 'qlen')
+        found = {qdisc['kind']: {key: qdisc[key] for key in keys} for qdisc in json.loads(qdiscs)}
+        for rule in json.loads(filters):
+            for action in rule.get('options', {}).get('actions', []):
+                if action.get('kind') == 'mirred':
+                    found['mirred'] = {key: action['stats'][key] for key in keys}
+        return found
 
     def read(self):
-        return self.counters(subprocess.run(['tc', '-s', '-j', 'qdisc', 'show', 'dev', 'lo'], check=True,
-                                            capture_output=True, text=True).stdout)
+        show = lambda *command: subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        return self.counters(show('tc', '-s', '-j', 'qdisc', 'show'),
+                             show('tc', '-s', '-j', 'filter', 'show', 'dev', 'lo', 'ingress'))
 
     def check(self, name, before, after, reports, messages):
         """The run between two readings, whose ends reported `reports`: where their receive messages are the host's
         (`messages`: crd-net's program; an msquic receive event may join several), each end received every datagram on
         its own (the loopback has no GRO, so a message of several datagrams is a train that crossed the link whole;
         netem's packet counter counts a train's datagrams, its drop counter the train), netem took every datagram the
-        ends sent (packets sent, dropped or still queued), tbf dropped none itself (a frame over its bucket), and
-        netem's drops are its random loss's, not its limit's. A few packets more may come: the kernel's
+        ends sent (packets sent, dropped or still queued), nothing before it dropped any (lo's ingress, the redirect),
+        and netem's drops are its random loss's, not its limit's. A few packets more may come: the kernel's
         port-unreachable answers to datagrams that arrive after an end exited."""
         for role, report in zip(('client', 'server'), reports if messages else ()):
             datagrams, received = int(report['datagrams_received']), int(report['receive_messages'])
@@ -140,11 +179,12 @@ class Link:
                 raise AssertionError(f'{name}: the {role} received {datagrams} datagrams in {received} messages: '
                                      'trains crossed the link whole')
         delta = {kind: {key: after[kind][key] - before[kind][key] for key in after[kind]} for kind in after}
-        netem, own = delta['netem'], delta['tbf']['drops'] - delta['netem']['drops']
+        netem, own = delta['netem'], delta['ingress']['drops'] + delta['mirred']['drops']
         packets = netem['packets'] + netem['drops'] + netem['qlen']
         datagrams = sum(int(report['datagrams_sent']) for report in reports)
         if own:
-            raise AssertionError(f'{name}: the link dropped {own} frames over its {self.BURST}-byte bucket')
+            raise AssertionError(f"{name}: the link dropped {own} datagrams before netem (lo's ingress or its "
+                                 f'redirect to {self.IFB})')
         if not datagrams <= packets <= datagrams + 64 + datagrams // 1000:
             cause = 'datagrams that missed the link' if packets < datagrams else 'packets the ends did not send'
             raise AssertionError(f'{name}: netem took {packets} packets for {datagrams} datagrams: {cause}')
@@ -563,9 +603,8 @@ def main():
         environment = dict(os.environ, **{NETNS: '1'})
         return subprocess.run(['unshare', '-Urn', sys.executable] + sys.argv, env=environment).returncode
     if arguments.netem:
-        for command in arguments.netem.commands():
-            subprocess.run(command, check=True)
-        print(f'loopback: tbf {Link.RATE} burst {Link.BURST} (splits trains), netem {arguments.netem.spec}')
+        arguments.netem.install()
+        print(f'loopback: trains segmented as they leave, each datagram to {Link.IFB}: netem {arguments.netem.spec}')
     if arguments.check:
         arguments.rounds, arguments.handshakes, arguments.bytes, arguments.memory = 1, (8, 24), (MIB, 4 * MIB), (8, 24)
         arguments.bursts = (2, 4)
