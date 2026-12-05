@@ -721,6 +721,40 @@ TEST_CASE("TcpPoller: short waits report what is still ready and what a new inte
         pair.poller.interest(1U, kStreamReadable);
         CHECK(short_wait(pair.poller, 1U) == 0U);
     }
+    SECTION("the peer's end, before and after its bytes are read")
+    {
+        REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        pair.poller.close(0U, false);
+        std::this_thread::sleep_for(kLater);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CHECK((short_wait(pair.poller, 1U) & kStreamReadable) != 0U);
+        }
+        REQUIRE(pair.server->read(Span<u8>(sink, 4U)).bytes == 1U);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CHECK((short_wait(pair.poller, 1U) & kStreamReadable) != 0U);
+        }
+        CHECK(pair.server->read(Span<u8>(sink, 4U)).ended);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CHECK((short_wait(pair.poller, 1U) & kStreamReadable) != 0U);
+        }
+    }
+    SECTION("a reset, before and after it is read")
+    {
+        pair.poller.close(0U, true);
+        std::this_thread::sleep_for(kLater);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CHECK((short_wait(pair.poller, 1U) & kStreamReadable) != 0U);
+        }
+        CHECK(pair.server->read(Span<u8>(sink, 4U)).error == SocketError::Reset);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CHECK((short_wait(pair.poller, 1U) & kStreamReadable) != 0U);
+        }
+    }
     SECTION("a socket watched again with an interest it meets, which no look saw")
     {
         pair.poller.interest(1U, 0U);
