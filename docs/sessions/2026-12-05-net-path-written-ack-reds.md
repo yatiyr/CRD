@@ -23,8 +23,9 @@ red is a packing effect of the fuller packets. "HEAD's sizes" below is the contr
    (the window is what the 1 ms path holds). The cliff explains the exact row's rise, not the jittered row's fall:
    that falls monotonically with fuller packets (100.56, 100.53, 100.22, 100.18, 99.01 and 98.98 MB/s at 64, 48,
    40, 24, 16 and 0), every second-half turn is credit-bound, the half takes 169 turns against 166 with 4% fewer wire
-   bytes in flight, and the measured host turn flips between 955,737 and 965,921 ns as the rate steps. Over the eight delays the arm's jittered
-   mean is 103.87 against 104.02 MB/s at HEAD's sizes (-0.14%; per delay -1.6% to +0.8%).
+   bytes in flight, and the measured host turn flips between 955,737 and 965,921 ns as the rate steps. Over the
+   eight delays the arm's jittered mean is 103.87 against 104.02 MB/s at HEAD's sizes (-0.14%; per delay -1.6% to
+   +0.8%).
 2. Asking, 10 Mbit/s and 100 ms: `lowered >= 2` fails at every padding but 64 and 66, and at 72, 80 and 96 too: a
    knife edge on both sides. The 98% goodput check fails at 0 and 8 (1,048,988 against the plain run's 1,073,031 at
    0), and `asked->immediates >= 1` fails at 40.
