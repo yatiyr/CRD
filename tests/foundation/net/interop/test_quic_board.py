@@ -4,7 +4,7 @@ installs and the setups install() refuses, a run's report without the client's w
 failing a run whose trains crossed the link whole, whose datagrams lo's ingress or its redirect dropped, whose
 datagrams missed netem, or whose drops are a queue's, not the random loss's; --cross's pairs, each end run and checked
 as its own program, with the sleeps and system time columns; --host-buffer's arm; and the arms' order reversed every
-other round. No build, no namespace. Run:
+other round; a lossy link's table, read from each run. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -66,9 +66,17 @@ class Spec(unittest.TestCase):
         self.assertAlmostEqual(Link('delay 10ms loss 0.1% limit 100000').loss, 0.001)
         self.assertAlmostEqual(Link('loss random 2% 25% limit 9000 rate 1gbit').loss, 0.02)
 
+    def test_delay_forms(self):
+        self.assertEqual(Link('loss 1% limit 9000').delay, 0.0)
+        for spec, delay in (('delay 10ms limit 9000', 0.01), ('delay 250us 50us limit 9000', 250e-6),
+                            ('limit 9000 delay 1.5s', 1.5)):
+            with self.subTest(spec=spec):
+                self.assertAlmostEqual(Link(spec).delay, delay)
+
     def test_refusals(self):
         for spec in ('delay 10ms loss 0.1%', 'loss 1% duplicate 1% limit 9000', 'loss state 1% 10% limit 9000',
-                     'loss gemodel 1% limit 9000', 'limit 9000 loss'):
+                     'loss gemodel 1% limit 9000', 'limit 9000 loss', 'delay 10msec limit 9000', 'delay ms limit 9000',
+                     'limit 9000 delay'):
             with self.subTest(spec=spec), self.assertRaises(argparse.ArgumentTypeError):
                 Link(spec)
 
@@ -326,8 +334,8 @@ class Check(unittest.TestCase):
 
     def test_split_link_passes(self):
         # 750,000 datagrams, 744 dropped at random, 12 still queued, 5 port-unreachable answers after an end exited.
-        self.link.check('arm', self.before, reading(packets=500 + 749261, drops=3 + 744, qlen=12),
-                        ends(750000, 749244), True)
+        self.assertEqual(self.link.check('arm', self.before, reading(packets=500 + 749261, drops=3 + 744, qlen=12),
+                                         ends(750000, 749244), True), 744)
 
     def test_whole_trains_fail(self):
         # Trains of six crossed whole: netem counts their datagrams, but a receiver reads each train in one message.
@@ -368,6 +376,52 @@ class Check(unittest.TestCase):
     def test_too_many_packets_fail(self):
         with self.assertRaisesRegex(AssertionError, 'packets the ends did not send'):
             self.link.check('arm', self.before, reading(packets=500 + 1500, drops=3), ends(1000), True)
+
+
+class Lossy(unittest.TestCase):
+    # sqrt(1.5 / 1.5%) = 10 data datagrams a 20 ms round trip: 500 datagrams a second, 1 MiB/s at 2,097 bytes each.
+    link = Link('rate 1gbit delay 10ms loss 1.5% limit 100000')
+    cerid = quic_board.Arm('crd-net', 'crd', offload=True, trims=True)
+    msquic = quic_board.Arm('msquic', 'msq', group=False)
+
+    @staticmethod
+    def results(arm, walls):
+        """Three rounds at 4 and 32 MiB, each run's datagrams 2,097 bytes of data, the server's a quarter of the
+        client's at the larger size; there netem drops 300 and the sender reduces 180 times."""
+        rows = []
+        for small, large in walls:
+            runs = []
+            for amount, wall, sent, acks, drops, reductions in ((4 * quic_board.MIB, small, 2000, 500, 40, 30),
+                                                                (32 * quic_board.MIB, large, 16000, 4000, 300, 180)):
+                counts = {('client', 'datagrams_sent'): sent, ('server', 'datagrams_sent'): acks,
+                          ('link', 'drops'): drops, ('client', 'reductions'): reductions}
+                runs.append((amount, wall, counts))
+            rows.append(row(arm.own(), arm.own(), {'server': 1, 'client': 1}, {'server': 1e-6, 'client': 1e-6}) +
+                        (tuple(runs),))
+        return rows
+
+    def test_each_run_read_on_its_own(self):
+        arms = [self.cerid, self.msquic]
+        # The middle round's slope would read 7 MiB/s (28 MiB in 4 s); the table reads each run's own rate.
+        results = {(self.cerid.name, 'bytes'): self.results(self.cerid, ((2, 16), (4, 8), (8, 32))),
+                   (self.msquic.name, 'bytes'): self.results(self.msquic, ((1, 4), (0.5, 8), (1, 8)))}
+        text = quic_board.table(arms, results, {'bytes': (4 * quic_board.MIB, 32 * quic_board.MIB)}, self.link)
+        self.assertIn('| arm, per run (median of rounds) | MiB per wall second at 4 MiB | at 32 MiB | over the '
+                      'response function, smaller | larger | data losses, larger | sender reductions per data loss, '
+                      'larger |', text)
+        # 240 of the 300 drops are data (the client's 16,000 of 20,000 datagrams), and 180 reductions 0.75 a loss.
+        self.assertIn('| crd-net | 1.00 | 2.00 | 1.00 | 2.00 | 240 | 0.75 |', text)
+        self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | n/a |', text)
+        lossless = Link('rate 1gbit delay 10ms limit 100000')
+        for link in (None, lossless):
+            with self.subTest(link=link and link.spec):
+                self.assertNotIn('per run', quic_board.table(arms, results, {'bytes': (1, 2)}, link))
+
+    def test_no_delay_no_response(self):
+        rate, over, losses, reductions = quic_board.lossy(self.cerid, quic_board.MIB, 0.5, {
+            ('client', 'datagrams_sent'): 900, ('server', 'datagrams_sent'): 100, ('link', 'drops'): 10,
+            ('client', 'reductions'): 9}, Link('loss 1% limit 9000'))
+        self.assertEqual((rate, over, losses, reductions), (2.0, None, 9.0, 1.0))
 
 
 if __name__ == '__main__':

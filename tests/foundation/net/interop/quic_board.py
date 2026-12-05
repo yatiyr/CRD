@@ -46,20 +46,22 @@ table: an end idle while the other works is wall time the CPU columns do not sho
 congestion controller as it closed at the larger size: the host turn it measured and the train cap it learned.
 `--netem` shapes the loopback with a tc netem qdisc (rate, delay, loss, limit) in a network namespace of the board's
 own, a real kernel path of that rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each
-run's qdisc counters prove.
+run's qdisc counters prove. Over a lossy link one more table reads each bulk run on its own (a run sees too few losses
+for the slope's difference of two runs): its wall rate at each size, over the AIMD response function, its losses of
+data and its sender's reductions per data loss, each the median of the rounds.
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
 crd-net's ends alone. `--baseline` adds another build's crd-quic-board as its own offload arm, for a before and after on
 one host; `--cerid-version` and `--baseline-version` run crd-net's arms and the baseline's at a congestion interface
 version (CongestionPolicy::version; without --baseline the baseline arm is --cerid's own program), so one program's
-two versions pair with no build or layout between them; `--ack-frequency` adds an offload arm whose ends ask each other for their acknowledgement frequency
-(draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each implementation's server with the other's
-client, which show how a pair's summed cost moves with each end; `--workload` runs one workload alone. The arms run
-interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
-median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on every
-connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL list puts
-secp256r1 first).
+two versions pair with no build or layout between them; `--ack-frequency` adds an offload arm whose ends ask each
+other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each
+implementation's server with the other's client, which show how a pair's summed cost moves with each end; `--workload`
+runs one workload alone. The arms run interleaved, `rounds` times, every other round in reverse order, and the board
+keeps each arm's best round and its median. Every run must report every connection established, every byte
+delivered, and AES-128-GCM and version 1 on every connection; crd-net also reports its group (msquic's handshake
+information leaves the group out; its OpenSSL list puts secp256r1 first).
 """
 WORKLOADS = ('handshakes', 'bytes', 'memory', 'bursts')
 import argparse
@@ -104,7 +106,15 @@ class Link:
             raise refuse("give netem's limit: on this link it counts datagrams, so set it above the path's flight")
         if 'duplicate' in words:
             raise refuse('the link check counts each datagram once: netem duplicate is not supported')
-        self.spec, self.loss = spec, 0.0
+        self.spec, self.loss, self.delay = spec, 0.0, 0.0
+        if 'delay' in words:
+            # Each way: the ifb's netem takes both directions' datagrams.
+            value = ''.join(words[words.index('delay') + 1:][:1])
+            unit = next((unit for unit in ('us', 'ms', 's') if value.endswith(unit)), '')
+            number = value[:len(value) - len(unit)]
+            if not unit or not number.replace('.', '', 1).isdigit():
+                raise refuse(f"give netem's delay in s, ms or us, not delay {value}")
+            self.delay = float(number) * {'us': 1e-6, 'ms': 1e-3, 's': 1.0}[unit]
         if 'loss' in words:
             value = words[words.index('loss') + 1:][:2]
             value = value[1:] if value[:1] == ['random'] else value
@@ -172,7 +182,7 @@ class Link:
         netem's packet counter counts a train's datagrams, its drop counter the train), netem took every datagram the
         ends sent (packets sent, dropped or still queued), nothing before it dropped any (lo's ingress, the redirect),
         and netem's drops are its random loss's, not its limit's. A few packets more may come: the kernel's
-        port-unreachable answers to datagrams that arrive after an end exited."""
+        port-unreachable answers to datagrams that arrive after an end exited. Returns netem's drops."""
         for role, report in zip(('client', 'server'), reports if messages else ()):
             datagrams, received = int(report['datagrams_received']), int(report['receive_messages'])
             if received != datagrams:
@@ -193,6 +203,7 @@ class Link:
             cause = 'its limit overflowed; raise it' if netem['drops'] > expected else 'too few for its loss'
             raise AssertionError(f'{name}: netem dropped {netem["drops"]} of {packets} packets, not about '
                                  f'{expected:.0f} ({self.loss:.4%}): {cause}')
+        return netem['drops']
 
 
 class Arm:
@@ -253,7 +264,7 @@ def cpu_of(usage):
 def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, link=None):
     """One server and one client of `arm`: (client CPU, server CPU, client work seconds, counts), the counts by
     (role, COUNTS or OWN name, or `peak_kib`: the end's peak resident set in KiB). Over a `link`, its counters prove
-    it."""
+    it, and netem's drops are the counts' ('link', 'drops')."""
     before = link.read() if link else None
     with tempfile.TemporaryFile() as server_err, tempfile.TemporaryFile() as client_err:
         server = subprocess.Popen(arm.command('server', 0, connections, parallel, size, window, hold, bursts, gap),
@@ -283,10 +294,10 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
             detail += f'{name}: {stream.read().decode(errors="replace").strip()} '
         reports = (report_of(client_out), report_of(server_out))
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
-        if link:
-            link.check(arm.name, before, link.read(), reports, messages=arm.own())
+        drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
                   for key in COUNTS + OWN + TRIMS + LEVELS}
+        counts[('link', 'drops')] = drops
         for role, usage in (('client', client_usage), ('server', server_usage)):
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
             counts[(role, 'sleeps')] = usage.ru_nvcsw  # waits that blocked, every thread's
@@ -330,7 +341,7 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
 def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0, link=None):
     """Per unit of work between the two sizes: (CPU both ends, server CPU, client CPU, wall) in seconds, the counts
     per unit, then each end's peak resident set at the larger size in KiB (server, client), then the LEVELS the
-    larger size's ends reported by (role, name)."""
+    larger size's ends reported by (role, name), then the two runs themselves, each (amount, wall seconds, counts)."""
     points = []
     for amount in (small, large):
         if workload == 'bytes':
@@ -345,7 +356,8 @@ def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0, l
             (wall1 - wall0) / units,
             {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS},
             (counts1[('server', 'peak_kib')], counts1[('client', 'peak_kib')]),
-            {key: counts1[key] for key in counts1 if key[1] in LEVELS})
+            {key: counts1[key] for key in counts1 if key[1] in LEVELS},
+            ((small, wall0, counts0), (large, wall1, counts1)))
 
 
 def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps, link=None):
@@ -421,7 +433,7 @@ def per(numerator, denominator):
     return f'{numerator / denominator:.1f}' if denominator > 0 else 'n/a'
 
 
-def table(arms, results, sizes):
+def table(arms, results, sizes, link=None):
     base = arms[0].name
     lines = []
     if 'handshakes' in sizes:
@@ -480,6 +492,8 @@ def table(arms, results, sizes):
                       f'{levels[("client", "reductions")]:,}', f'{levels[("client", "smoothed_rtt_ns")] / 1e6:,.1f}']
             lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
         lines.append('')
+        if link is not None and link.loss > 0:
+            lines += lossy_table(arms, results, link)
     if 'memory' in sizes:
         held = sizes['memory'][1]
         lines += [f'| arm | KiB per held connection (both ends) | median | server | client | server peak MiB at '
@@ -500,6 +514,45 @@ def table(arms, results, sizes):
     if 'bursts' in sizes:
         lines += bursts_table(arms, results, sizes['bursts'])
     return '\n'.join(lines).rstrip()
+
+
+def lossy(arm, amount, wall, counts, link):
+    """One bulk run over a lossy `link`: its wall rate in MiB/s, that over the AIMD response function (sqrt(3 / (2p))
+    data datagrams a round trip, the link's delay both ways, each datagram the run's bytes over its client's
+    datagrams), its losses of data (netem's random loss takes every datagram alike, so its drops in the client's share
+    of the datagrams sent) and its sender's reductions per data loss, None where the client does not report them
+    (crd-net's program does)."""
+    sent, acks = counts[('client', 'datagrams_sent')], counts[('server', 'datagrams_sent')]
+    rate = amount / wall / MIB
+    response = math.sqrt(1.5 / link.loss) * amount / sent / (2 * link.delay) / MIB if link.delay > 0 else 0
+    losses = counts[('link', 'drops')] * sent / (sent + acks)
+    reductions = counts[('client', 'reductions')] / losses if arm.offload is not None and losses > 0 else None
+    return rate, rate / response if response > 0 else None, losses, reductions
+
+
+def lossy_table(arms, results, link):
+    """A lossy link's bulk rows from each run, not the slope: a run sees few losses, so the difference of two runs'
+    wall times is mostly their losses' noise (2026-12-07). Each cell is the median over the rounds."""
+    def median(values):
+        values = [value for value in values if value is not None]
+        return statistics.median(values) if values else None
+
+    def cell(value, digits):
+        return 'n/a' if value is None else f'{value:,.{digits}f}'
+
+    runs = {arm.name: [row[7] for row in results[(arm.name, 'bytes')]] for arm in arms}
+    small, large = (amount for amount, _, _ in next(iter(runs.values()))[0])
+    lines = [f'| arm, per run (median of rounds) | MiB per wall second at {small / MIB:g} MiB | at {large / MIB:g} '
+             'MiB | over the response function, smaller | larger | data losses, larger | sender reductions per data '
+             'loss, larger |', '|---|---|---|---|---|---|---|']
+    for arm in arms:
+        points = [[lossy(arm, amount, wall, counts, link) for amount, wall, counts in pair] for pair in runs[arm.name]]
+        first, second = ([point[index] for point in points] for index in (0, 1))
+        cells = [cell(median(value[0] for value in first), 2), cell(median(value[0] for value in second), 2),
+                 cell(median(value[1] for value in first), 2), cell(median(value[1] for value in second), 2),
+                 cell(median(value[2] for value in second), 0), cell(median(value[3] for value in second), 2)]
+        lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
+    return lines + ['']
 
 
 def bursts_table(arms, results, bursts):
@@ -642,7 +695,7 @@ def main():
     except AssertionError as error:
         print(f'FAIL {error}')
         return 1
-    print(table(arms, results, sizes))
+    print(table(arms, results, sizes, arguments.netem))
     return 0
 
 
