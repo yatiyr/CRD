@@ -2016,6 +2016,44 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     }
 }
 
+TEST_CASE("QUIC acknowledgement frequency: the last data buffered draws an IMMEDIATE_ACK, data that flow control "
+          "holds does not (draft-ietf-quic-ack-frequency-14 section 8.1.1)",
+          "[net][net-path][quic][ack-frequency]")
+{
+    // Section 8.1.1 asks for one "if no further data is buffered to be sent". A sender stopped by the peer's credit
+    // has data buffered: an acknowledgement frees none of it, the peer's next update does.
+    static constexpr u64 kWindow = 64U << 10U;
+    Windows windows;
+    windows.first = static_cast<u32>(kWindow);
+    windows.most = static_cast<u32>(kWindow);
+    Pair pair(CongestionPolicy{}, 5U, true, 0U, 0U, {}, windows, 3U);
+    pair.confirm();
+    QuicStreamSet& out = pair.client.streams();
+    QuicStreamSet& in = pair.server.streams();
+    u64 written = 0U;
+    u64 read = 0U;
+    const auto settle = [&](u64 received)
+    {
+        REQUIRE(pair.net->run_until(
+            [&] { return in.received_end(kStream) == received && pair.client.recovery().bytes_in_flight() == 0U; }));
+        return pair.client.counters().immediate_acks;
+    };
+    // Half the window, all of it sent: the last data packet asks for its ACK at once.
+    static_cast<void>(write_pattern(out, kStream, written, kWindow / 2U, kStream, false));
+    const u64 empty = settle(kWindow / 2U);
+    CHECK(empty >= 1U);
+    // The window and half again: the credit stops it with half a window buffered.
+    static_cast<void>(write_pattern(out, kStream, written, kWindow * 3U / 2U, kStream, false));
+    const u64 held = settle(kWindow);
+    CHECK(held - empty == 1U); // the first packet after idle (the section's third paragraph), none at the credit's end
+    // Read: the update lets the rest go, and its last packet asks again.
+    static_cast<void>(drain(in, kStream, read, kStream));
+    const u64 done = settle(kWindow * 3U / 2U);
+    CHECK(done - held == 2U); // the first packet after idle and the last
+    CHECK(pair.client.counters().ack_requests >= 1U);
+    CHECK(pair.client.state() == QuicConnectionState::Established);
+}
+
 TEST_CASE("QUIC SCReAM: a deep drop-tail queue held near the delay target at a full link, where CUBIC fills it",
           "[net][net-path][quic-connection][scream]")
 {

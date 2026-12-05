@@ -653,7 +653,7 @@ TEST_CASE("QUIC stream set: a peer blocked at an older limit is owed no update b
 }
 
 TEST_CASE("QUIC stream set: the ready bytes are lost data whatever the credit and data never sent within both "
-          "credits, on the route, up to enough",
+          "credits, on the route, up to enough; unsent data is any of it, credit or not",
           "[net][net-path][quic-stream-set]")
 {
     QuicStreamLimits server = limits(2U, 1U, 1024U);
@@ -667,6 +667,7 @@ TEST_CASE("QUIC stream set: the ready bytes are lost data whatever the credit an
     REQUIRE(c.open(true, a) == QuicStreamError::None);
     REQUIRE(c.open(true, b) == QuicStreamError::None);
     CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // nothing written
+    CHECK_FALSE(c.has_unsent(any));
     u64 written_a = 0U;
     u64 written_b = 0U;
     static_cast<void>(write_pattern(c, a, written_a, 600U, a));
@@ -700,6 +701,7 @@ TEST_CASE("QUIC stream set: the ready bytes are lost data whatever the credit an
         }
     }
     CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // the rest of b waits on credit
+    CHECK(c.has_unsent(any));                        // and is still unsent
     const u64 last_bytes = stream_bytes(last);
     REQUIRE(last_bytes != 0U);
     pair.lost(last);
@@ -716,6 +718,23 @@ TEST_CASE("QUIC stream set: the ready bytes are lost data whatever the credit an
     CHECK(c.ready_bytes(zero, kQuicMaxVarint) == 0U);
     CHECK(c.ready_bytes(one, kQuicMaxVarint) == last_bytes);
     CHECK(c.ready_bytes(any, kQuicMaxVarint) == 0U); // pinned data goes only on its slot
+    CHECK_FALSE(c.has_unsent(zero));
+    CHECK(c.has_unsent(one));
+    CHECK_FALSE(c.has_unsent(any));
+
+    // Everything sent, the FIN with it: nothing is unsent until a loss.
+    Pair small(limits(2U, 1U, 1024U), limits(2U, 1U, 1024U));
+    QuicStreamSet& e = small.end[0];
+    u64 id = 0U;
+    REQUIRE(e.open(true, id) == QuicStreamError::None);
+    u64 written = 0U;
+    static_cast<void>(write_pattern(e, id, written, 100U, id));
+    CHECK(e.has_unsent(any));
+    const Packet all = small.take(0U);
+    REQUIRE(all.count != 0U);
+    CHECK_FALSE(e.has_unsent(any));
+    small.lost(all);
+    CHECK(e.has_unsent(any));
 }
 
 TEST_CASE("QUIC stream set: lost credit frames go again as section 13.3 says", "[net][4.2a][quic-stream-set]")

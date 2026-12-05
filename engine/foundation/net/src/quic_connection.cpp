@@ -3304,9 +3304,11 @@ usize QuicConnection::write_frames(QuicSpace space, bool early, cont::Span<u8> f
             used = write_ack_asks(frames, used, packet, now_ns, written);
         }
         used = write_streams(frames, used, packet, now_ns, written);
-        // Section 8.1.1: the last data queued is acknowledged without the delay asked for, when it leaves room.
+        // Section 8.1.1: the last data buffered is acknowledged without the delay asked for, when it leaves room; data
+        // held by the peer's credit is still buffered (an acknowledgement frees none of it).
         if (!early && written.data && m_ack_ask.next != 0U && asks_acks() &&
-            !m_streams.has_frame(stream_route(m_data_open)) && !datagram_ready(now_ns, datagram_paths(false)))
+            !m_streams.has_unsent(stream_route(m_data_open)) && !m_streams.has_frame(stream_route(m_data_open)) &&
+            !datagram_ready(now_ns, datagram_paths(false)))
         {
             static_cast<void>(put_immediate_ack(frames, used, written));
         }

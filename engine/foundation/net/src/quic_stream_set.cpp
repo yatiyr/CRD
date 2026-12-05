@@ -947,6 +947,24 @@ bool QuicStreamSet::has_frame(const QuicStreamRoute& route) const noexcept
     return m_credit.blocked_owed(m_sent, data_waiting_on_connection());
 }
 
+bool QuicStreamSet::has_unsent(const QuicStreamRoute& route) const noexcept
+{
+    // A stream with data to send is listed (relist), whatever its credit.
+    for (u32 urgency = 0U; urgency < kQuicStreamUrgencies; ++urgency)
+    {
+        u32 at = m_heads[urgency];
+        for (u32 walked = 0U; walked < m_listed[urgency]; ++walked, at = m_slots[at].send_next)
+        {
+            const Slot& slot = m_slots[at];
+            if (routes(slot, route) && delivering(slot.send, slot.reset_at) && slot.out.pending())
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 u64 QuicStreamSet::ready_bytes(const QuicStreamRoute& route, u64 enough) const noexcept
 {
     const u64 credit = m_credit.available(m_sent);
