@@ -111,13 +111,15 @@
 //              reordering; QuicAckRule), and at once for a packet with an IMMEDIATE_ACK frame. A Requested Max Ack
 //              Delay below this side's min_ack_delay or at 2^14 ms is PROTOCOL_VIOLATION; either frame in a 0-RTT
 //              packet is too, and without ack_frequency either is an unknown frame: FRAME_ENCODING_ERROR. Asking
-//              (sections 7 to 9), to a peer that sent min_ack_delay: an ACK_FREQUENCY frame (quic_ack_request, from
-//              the tightest sending path) rides a packet carrying data whenever the request changed and a smoothed
-//              RTT passed since the last, again when the newest is lost and once a migration is confirmed; until the
-//              newest is acknowledged, the probe timeout, RTT samples and persistent congestion take the largest delay
-//              asked and not yet superseded. Once it asked, IMMEDIATE_ACK replaces a probe's PING (section 7), goes
-//              in a PMTU probe (8.3), in the first eliciting packet sent with nothing in flight or after a move to
-//              another path (8.1.1, 8.4), and in the last packet of data when nothing more is queued (8.1.1).
+//              (sections 7 to 9), to a peer that sent min_ack_delay: an ACK_FREQUENCY frame (quic_ack_request, from the
+//              tightest sending path; a real-time controller's path, congestion_real_time, wants the peer's own RFC
+//              9000 rule: an ACK every second packet, at once on reordering, within its max_ack_delay) rides a packet
+//              carrying data whenever the request changed and a smoothed RTT passed since the last, again when the
+//              newest is lost and once a migration is confirmed; until the newest is acknowledged, the probe timeout,
+//              RTT samples and persistent congestion take the largest delay asked and not yet superseded. Once it
+//              asked, IMMEDIATE_ACK replaces a probe's PING (section 7), goes in a PMTU probe (8.3), in the first
+//              eliciting packet sent with nothing in flight or after a move to another path (8.1.1, 8.4), and in the
+//              last packet of data when nothing more is queued (8.1.1).
 //   IDs        both ends' IDs are held in QuicCids (quic_connection_ids.hpp), one sequence space per path ID; this
 //              side's come from the host (QuicConnectionIds), which routes them and derives their stateless reset
 //              tokens from its QuicResetKey: after confirmation the peer is kept at its
@@ -1077,8 +1079,12 @@ private:
     // Whether this side asks the peer for its acknowledgement frequency: ack_frequency on and the peer's min_ack_delay
     // read (draft-ietf-quic-ack-frequency-14 section 3).
     [[nodiscard]] bool asks_acks() const noexcept;
-    // The request this side wants from its tightest sending path now (quic_ack_request).
+    // The request this side wants from its tightest sending path now (quic_ack_request, or peer_ack_rule() for a
+    // real-time controller's path).
     [[nodiscard]] QuicAckFrequency wanted_ack_request() const noexcept;
+    // RFC 9000's acknowledgement as the peer's transport parameters set it: an ACK every second packet, at once on
+    // reordering, within its max_ack_delay; what it holds until asked.
+    [[nodiscard]] QuicAckFrequency peer_ack_rule() const noexcept;
     // The peer's max_ack_delay as the frames asked so far leave it (section 7): the newest acknowledged frame's
     // delay, or the larger of every newer one's; the transport parameter until this side asked.
     [[nodiscard]] u64 peer_ack_delay_ns() const noexcept;

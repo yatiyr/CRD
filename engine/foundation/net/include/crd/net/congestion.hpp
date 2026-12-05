@@ -210,6 +210,13 @@ struct CongestionPolicy
     return scalable ? Ecn::Ect1 : Ecn::Ect0;
 }
 
+// Whether `algorithm` is a real-time controller (SCReAM v2, GCC): it reads the queue from each acknowledgement's
+// timing as it comes, so its path keeps RFC 9000's acknowledgements (quic_connection.hpp's `acks`).
+[[nodiscard]] constexpr bool congestion_real_time(CongestionAlgorithm algorithm) noexcept
+{
+    return algorithm == CongestionAlgorithm::Scream || algorithm == CongestionAlgorithm::Gcc;
+}
+
 // Whether a host whose turn (CongestionState::host_turn_ns) is `turn_ns` sends coarser than its pacer at `rate` bytes
 // a second: from version 11 when that turn's whole datagrams of `max_datagram` bytes at that rate pass the ones one
 // host train carries (one train a wake under-fills the rate), before it when the turn is a send quantum or longer. An

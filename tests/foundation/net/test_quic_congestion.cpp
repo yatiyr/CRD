@@ -2050,6 +2050,50 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     }
     CHECK(lowered >= 2U);
 
+    // A real-time controller reads the queue from each ACK's timing, so its path wants the server's own RFC 9000 rule:
+    // a SCReAM or GCC sender asks nothing, and a CUBIC one that asked and is swapped live to it asks for that rule
+    // again (2026-12-05, both ends asking: a quarter window cost SCReAM 4 of 5 of its ACKs and twice its overflows over
+    // a LEO handover, and the threshold, the quarter-RTT delay and the reordering threshold each moved GCC's handover
+    // runs, by up to 8 s).
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Scream, CongestionAlgorithm::Gcc})
+    {
+        INFO("algorithm " << static_cast<u32>(algorithm));
+        CongestionPolicy real_time;
+        real_time.algorithm = algorithm;
+        const auto transfer = [](const CongestionPolicy& policy)
+        {
+            auto pair = std::make_unique<Pair>(policy, 5U, true, 0U, 0U, Storage{}, Windows{}, 3U);
+            pair->net->path[0].rate = 2500000U;
+            pair->net->path[0].buffer = 250000U;
+            pair->confirm();
+            return pair;
+        };
+        const auto pair = transfer(real_time);
+        Bulk bulk{pair->client, pair->server, 4U << 20U};
+        REQUIRE(pair->net->run_until([&] { return bulk.step(); }));
+        CHECK(pair->client.counters().ack_requests == 0U);
+        CHECK(pair->client.counters().immediate_acks == 0U);
+        CHECK(pair->server.recovery().ack_rule().threshold == 1U);
+        CHECK(pair->server.recovery().ack_rule().reordering == 1U);
+        CHECK(pair->server.counters().acks_sent * 3U >= pair->server.counters().datagrams_received);
+
+        const auto swapped = transfer(CongestionPolicy{});
+        Bulk more{swapped->client, swapped->server, 4U << 20U};
+        REQUIRE(swapped->net->run_until([&] { return more.step(); }));
+        const u64 asked = swapped->client.counters().ack_requests;
+        CHECK(asked >= 1U);
+        CHECK(swapped->server.recovery().ack_rule().threshold > 1U);
+        REQUIRE(swapped->client.set_congestion(real_time));
+        more.total += 4U << 20U;
+        REQUIRE(swapped->net->run_until([&] { return more.step(); }));
+        const QuicAckRule& rule = swapped->server.recovery().ack_rule();
+        CHECK(swapped->client.counters().ack_requests > asked);
+        CHECK(rule.threshold == 1U);
+        CHECK(rule.reordering == 1U);
+        CHECK(rule.max_ack_delay_ns == kQuicDefaultMaxAckDelay * kMs);
+        CHECK(swapped->client.peer_ack_threshold() == 1U);
+    }
+
     // A side that did not send min_ack_delay is asked nothing; a side with the extension off asks nothing.
     for (const u32 ends : {1U, 2U})
     {
@@ -3501,10 +3545,11 @@ bool reads_more_after(const LeoRun& a, const LeoRun& b)
 
 // The client sends `total` bytes over a 10 Mbit/s link with 40 ms round trips and a queue of one bandwidth-delay
 // product, its handovers the link's (by default the first 3 s after confirmation and then every 15 s, Starlink's
-// period); both ends ask for `times` receive timestamps an ACK frame.
-LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& link, Aware aware, u64 times = 0U)
+// period); both ends ask for `times` receive timestamps an ACK frame, and `ack_frequency` is the Pair's.
+LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& link, Aware aware, u64 times = 0U,
+                    u32 ack_frequency = 0U)
 {
-    Pair pair(policy, link.seed, false, times, times);
+    Pair pair(policy, link.seed, false, times, times, Storage{}, Windows{}, ack_frequency);
     for (Path& path : pair.net->path)
     {
         path.delay_ns = kLeoOneWay;
@@ -3837,6 +3882,13 @@ TEST_CASE("QUIC handover: SCReAM and GCC hold their target rates through a hando
             // aware run's (SCReAM 21 to 23 datagrams against 39 to 40, GCC none). SCReAM's losses hidden behind its
             // reductions for the queue delay left seed 0's blind run overflowing for 6 s, 509 dropped.
             CHECK(blind.overflowed <= aware.overflowed);
+            // Both ends asking changes nothing: a real-time controller's path asks for the server's own rule.
+            const LeoRun asking = leo_transfer(policy, total, spike, Aware::None, 0U, 3U);
+            CHECK(asking.elapsed_ns == blind.elapsed_ns);
+            CHECK(asking.state.reductions == blind.state.reductions);
+            CHECK(asking.after_bytes == blind.after_bytes);
+            CHECK(asking.min_target_rate == blind.min_target_rate);
+            CHECK(asking.overflowed == blind.overflowed);
             blind_ns += blind.elapsed_ns;
             aware_ns += aware.elapsed_ns;
         }

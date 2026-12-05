@@ -1523,11 +1523,11 @@ bool QuicConnection::asks_acks() const noexcept
 QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
 {
     // One rule covers every path ID (section 4), so the tightest sending path sets it: its window, the packets its
-    // window queues, smoothed RTT and packet threshold.
-    u64 window_packets = kNeverNs;
-    u64 queued_packets = kNeverNs;
-    u64 rtt_ns = kNeverNs;
-    u64 threshold = kQuicMaxPacketThreshold;
+    // window queues, smoothed RTT and packet threshold. A real-time controller reads the queue from each ACK's timing:
+    // with both ends asking, a threshold, a quarter-RTT delay or a reordering threshold each moved GCC's LEO handover
+    // runs by up to 8 s, and a quarter window cost SCReAM 4 of 5 of its ACKs and twice its overflows (2026-12-05).
+    QuicAckFrequency wanted =
+        quic_ack_request(kNeverNs, kNeverNs, kNeverNs, kQuicMaxPacketThreshold, m_peer.min_ack_delay);
     for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)
     {
         if (!m_recovery->path_sending(slot) || stopped(slot))
@@ -1537,12 +1537,21 @@ QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
         const QuicPathControl& path = *m_controls[slot];
         const QuicRtt& rtt = m_recovery->rtt(slot);
         const u64 window = path.congestion().window() / max_u64(path.datagram_bytes(), 1U);
-        window_packets = min_u64(window_packets, window);
-        queued_packets = min_u64(queued_packets, quic_queued_packets(window, rtt.smoothed_ns, rtt.min_ns));
-        rtt_ns = min_u64(rtt_ns, rtt.smoothed_ns);
-        threshold = min_u64(threshold, m_recovery->packet_threshold(slot));
+        const QuicAckFrequency own =
+            congestion_real_time(path.congestion().algorithm())
+                ? peer_ack_rule()
+                : quic_ack_request(window, quic_queued_packets(window, rtt.smoothed_ns, rtt.min_ns), rtt.smoothed_ns,
+                                   m_recovery->packet_threshold(slot), m_peer.min_ack_delay);
+        wanted.threshold = min_u64(wanted.threshold, own.threshold);
+        wanted.max_ack_delay_us = min_u64(wanted.max_ack_delay_us, own.max_ack_delay_us);
+        wanted.reordering = min_u64(wanted.reordering, own.reordering);
     }
-    return quic_ack_request(window_packets, queued_packets, rtt_ns, threshold, m_peer.min_ack_delay);
+    return wanted;
+}
+
+QuicAckFrequency QuicConnection::peer_ack_rule() const noexcept
+{
+    return QuicAckFrequency{.threshold = 1U, .max_ack_delay_us = m_peer.max_ack_delay * 1000U, .reordering = 1U};
 }
 
 u64 QuicConnection::peer_ack_delay_ns() const noexcept
@@ -1602,7 +1611,7 @@ usize QuicConnection::write_ack_asks(cont::Span<u8> frames, usize used, u64 pack
     if (m_ack_ask.next == 0U)
     {
         // Nothing asked yet: the peer acknowledges by its own transport parameters and RFC 9000's rule.
-        m_ack_ask.sent = {.threshold = 1U, .max_ack_delay_us = m_peer.max_ack_delay * 1000U, .reordering = 1U};
+        m_ack_ask.sent = peer_ack_rule();
         m_ack_ask.acked_delay_ns = m_peer.max_ack_delay * kNsPerMs;
         m_ack_ask.acked_threshold = 1U;
     }
