@@ -1521,9 +1521,10 @@ bool QuicConnection::asks_acks() const noexcept
 
 QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
 {
-    // One rule covers every path ID (section 4), so the tightest sending path sets it: its window, smoothed RTT and
-    // packet threshold.
+    // One rule covers every path ID (section 4), so the tightest sending path sets it: its window, the packets its
+    // window queues, smoothed RTT and packet threshold.
     u64 window_packets = kNeverNs;
+    u64 queued_packets = kNeverNs;
     u64 rtt_ns = kNeverNs;
     u64 threshold = kQuicMaxPacketThreshold;
     for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)
@@ -1533,11 +1534,14 @@ QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
             continue;
         }
         const QuicPathControl& path = *m_controls[slot];
-        window_packets = min_u64(window_packets, path.congestion().window() / max_u64(path.datagram_bytes(), 1U));
-        rtt_ns = min_u64(rtt_ns, m_recovery->rtt(slot).smoothed_ns);
+        const QuicRtt& rtt = m_recovery->rtt(slot);
+        const u64 window = path.congestion().window() / max_u64(path.datagram_bytes(), 1U);
+        window_packets = min_u64(window_packets, window);
+        queued_packets = min_u64(queued_packets, quic_queued_packets(window, rtt.smoothed_ns, rtt.min_ns));
+        rtt_ns = min_u64(rtt_ns, rtt.smoothed_ns);
         threshold = min_u64(threshold, m_recovery->packet_threshold(slot));
     }
-    return quic_ack_request(window_packets, rtt_ns, threshold, m_peer.min_ack_delay);
+    return quic_ack_request(window_packets, queued_packets, rtt_ns, threshold, m_peer.min_ack_delay);
 }
 
 u64 QuicConnection::peer_ack_delay_ns() const noexcept

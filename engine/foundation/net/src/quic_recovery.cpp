@@ -1,6 +1,8 @@
 // crd-net -- QUIC acknowledgements and loss recovery (4.2a; contract: docs/design/network-foundation.md#quic-recovery).
 #include <crd/net/quic_recovery.hpp>
 
+#include <crd/core/wide_multiply.hpp>
+
 namespace crd::net
 {
 void QuicRecoveryEvents::on_spurious(QuicSpace /*space*/, const QuicSentPacket& /*packet*/, u64 /*lost_ns*/) noexcept
@@ -94,11 +96,11 @@ void settle_acked(QuicSentEntry& slot) noexcept
 
 // ---- Asking for acknowledgements (draft-ietf-quic-ack-frequency-14 sections 8 and 9) ----
 
-QuicAckFrequency quic_ack_request(u64 window_packets, u64 smoothed_rtt_ns, u64 packet_threshold,
+QuicAckFrequency quic_ack_request(u64 window_packets, u64 queued_packets, u64 smoothed_rtt_ns, u64 packet_threshold,
                                   u64 min_ack_delay_us) noexcept
 {
     u64 packets = 2U;
-    while (packets < kQuicAckRequestPackets && packets * 2U <= window_packets / 4U)
+    while (packets < kQuicAckRequestPackets && packets * 2U <= window_packets / 4U && packets * 2U <= queued_packets)
     {
         packets *= 2U;
     }
@@ -108,6 +110,15 @@ QuicAckFrequency quic_ack_request(u64 window_packets, u64 smoothed_rtt_ns, u64 p
         .max_ack_delay_us = max_u64(min_u64(delay_us, kQuicDefaultMaxAckDelay * 1000U), max_u64(min_ack_delay_us, 1U)),
         .reordering = packet_threshold,
     };
+}
+
+u64 quic_queued_packets(u64 window_packets, u64 smoothed_rtt_ns, u64 min_rtt_ns) noexcept
+{
+    if (min_rtt_ns >= smoothed_rtt_ns)
+    {
+        return 0U;
+    }
+    return multiply_divide(window_packets, smoothed_rtt_ns - min_rtt_ns, smoothed_rtt_ns);
 }
 
 bool quic_ack_request_changed(const QuicAckFrequency& sent, const QuicAckFrequency& wanted) noexcept

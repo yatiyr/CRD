@@ -300,7 +300,42 @@ TEST_CASE("quic recovery: what a data sender asks for, and when it asks again (d
           Window{64U, 15U}, Window{127U, 15U}, Window{128U, 31U}, Window{100000U, 31U}, Window{~u64{0}, 31U}})
     {
         INFO("window " << window.packets);
-        CHECK(quic_ack_request(window.packets, 40U * kMs, 3U, 1000U).threshold == window.threshold);
+        CHECK(quic_ack_request(window.packets, ~u64{0}, 40U * kMs, 3U, 1000U).threshold == window.threshold);
+    }
+    // No more than the window queues past the path: a window the path drains at once asks for RFC 9000's ACK every
+    // second packet, whatever its size.
+    struct Queued
+    {
+        u64 window;
+        u64 queued;
+        u64 threshold;
+    };
+    for (const Queued& queued :
+         {Queued{128U, 0U, 1U}, Queued{128U, 1U, 1U}, Queued{128U, 3U, 1U}, Queued{128U, 4U, 3U}, Queued{128U, 7U, 3U},
+          Queued{128U, 8U, 7U}, Queued{128U, 16U, 15U}, Queued{128U, 31U, 15U}, Queued{128U, 32U, 31U},
+          Queued{128U, 128U, 31U}, Queued{32U, 32U, 7U}, Queued{~u64{0}, 0U, 1U}, Queued{~u64{0}, 9U, 7U}})
+    {
+        INFO("window " << queued.window << " queued " << queued.queued);
+        CHECK(quic_ack_request(queued.window, queued.queued, 40U * kMs, 3U, 1000U).threshold == queued.threshold);
+    }
+    // The queued packets: the window's share of the smoothed RTT above the minimum, rounded down, exact at any size.
+    struct Share
+    {
+        u64 window;
+        u64 smoothed_ns;
+        u64 min_ns;
+        u64 packets;
+    };
+    for (const Share& share :
+         {Share{100U, 50U * kMs, 50U * kMs, 0U}, Share{100U, 50U * kMs, 60U * kMs, 0U}, Share{100U, 0U, 0U, 0U},
+          Share{100U, 100U * kMs, 50U * kMs, 50U}, Share{100U, 100U * kMs, 75U * kMs, 25U},
+          Share{128U, 100U * kMs, 25U * kMs, 96U}, Share{100U, 100U * kMs, 0U, 100U}, Share{0U, 100U * kMs, 0U, 0U},
+          Share{100U, 50U * kMs + 390000U, 50U * kMs, 0U}, Share{999U, 1000U * kMs, 999U * kMs, 0U},
+          Share{100U, 3U * kMs, kMs, 66U}, Share{~u64{0}, ~u64{0}, 0U, ~u64{0}},
+          Share{~u64{0}, ~u64{0}, 1U, ~u64{0} - 1U}, Share{~u64{0}, 2U * kMs, kMs, ~u64{0} / 2U}})
+    {
+        INFO("window " << share.window << " smoothed " << share.smoothed_ns << " min " << share.min_ns);
+        CHECK(quic_queued_packets(share.window, share.smoothed_ns, share.min_ns) == share.packets);
     }
     // A quarter of the smoothed RTT in microseconds, at least the peer's min_ack_delay (and 1) and at most 25 ms.
     struct Delay
@@ -315,11 +350,11 @@ TEST_CASE("quic recovery: what a data sender asks for, and when it asks again (d
           Delay{40U * kMs, 30000U, 30000U}})
     {
         INFO("rtt " << delay.rtt_ns << " min " << delay.min_us);
-        CHECK(quic_ack_request(64U, delay.rtt_ns, 3U, delay.min_us).max_ack_delay_us == delay.delay_us);
+        CHECK(quic_ack_request(64U, 64U, delay.rtt_ns, 3U, delay.min_us).max_ack_delay_us == delay.delay_us);
     }
     // The loss detection's packet threshold is the reordering threshold (section 9), raised as it adapts.
-    CHECK(quic_ack_request(64U, 40U * kMs, kQuicPacketThreshold, 1000U).reordering == kQuicPacketThreshold);
-    CHECK(quic_ack_request(64U, 40U * kMs, kQuicMaxPacketThreshold, 1000U).reordering == kQuicMaxPacketThreshold);
+    CHECK(quic_ack_request(64U, 64U, 40U * kMs, kQuicPacketThreshold, 1000U).reordering == kQuicPacketThreshold);
+    CHECK(quic_ack_request(64U, 64U, 40U * kMs, kQuicMaxPacketThreshold, 1000U).reordering == kQuicMaxPacketThreshold);
 
     // Asked again for another threshold or reordering threshold, or a delay outside half to twice the one sent.
     const QuicAckFrequency sent{.threshold = 15U, .max_ack_delay_us = 10000U, .reordering = 3U};
@@ -339,7 +374,7 @@ TEST_CASE("quic recovery: what a data sender asks for, and when it asks again (d
     CHECK(quic_ack_request_changed(sent, {.threshold = 15U, .max_ack_delay_us = 10000U, .reordering = 4U}));
     // The peer's own defaults (threshold 1, its max_ack_delay, reordering 1) differ from any request on a real path.
     const QuicAckFrequency defaults{.threshold = 1U, .max_ack_delay_us = 25000U, .reordering = 1U};
-    CHECK(quic_ack_request_changed(defaults, quic_ack_request(8U, 100U * kMs, 3U, 1000U)));
+    CHECK(quic_ack_request_changed(defaults, quic_ack_request(8U, 8U, 100U * kMs, 3U, 1000U)));
 }
 
 TEST_CASE("quic recovery: a Reordering Threshold above 1 follows the draft's tables 1 and 2 (section 6.2.1)",

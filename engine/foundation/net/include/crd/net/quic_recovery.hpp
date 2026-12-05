@@ -142,11 +142,18 @@ inline constexpr u64 kQuicAckRequestPackets = 32U;
 
 // What a data sender asks of a peer that sent min_ack_delay (draft-ietf-quic-ack-frequency-14 sections 8.1 and 9,
 // design S79), from its tightest sending path: one ACK for a quarter of the congestion window in full-sized packets
-// (`window_packets`), as a power of two from 2 to kQuicAckRequestPackets (a threshold one below it), so a window that
-// wavers changes nothing; a quarter of the smoothed RTT, at least the peer's `min_ack_delay_us` and at most
-// kQuicDefaultMaxAckDelay; and the loss detection's packet threshold as the reordering threshold.
-[[nodiscard]] QuicAckFrequency quic_ack_request(u64 window_packets, u64 smoothed_rtt_ns, u64 packet_threshold,
-                                                u64 min_ack_delay_us) noexcept;
+// (`window_packets`) and for no more than the window holds queued past the path (`queued_packets`, the window's share
+// of the smoothed RTT above the minimum), as a power of two from 2 to kQuicAckRequestPackets (a threshold one below
+// it), so a window that wavers changes nothing; a quarter of the smoothed RTT, at least the peer's `min_ack_delay_us`
+// and at most kQuicDefaultMaxAckDelay; and the loss detection's packet threshold as the reordering threshold. The
+// queued bound keeps a window the path drains at once fed: a packet the ACK holds back is one the path does not get,
+// unless the queue covers it (a 20 Mbit/s 50 ms CUBIC below its path's 125 KB moved 7.4% less asking for 8).
+[[nodiscard]] QuicAckFrequency quic_ack_request(u64 window_packets, u64 queued_packets, u64 smoothed_rtt_ns,
+                                                u64 packet_threshold, u64 min_ack_delay_us) noexcept;
+
+// The packets of a `window_packets` window queued past the path: the window's share of the smoothed RTT above the
+// minimum, rounded down (0 when the minimum is not below it).
+[[nodiscard]] u64 quic_queued_packets(u64 window_packets, u64 smoothed_rtt_ns, u64 min_rtt_ns) noexcept;
 
 // Whether `wanted` differs from what was `sent` enough to ask again (section 8.1: only a relevant change): another
 // threshold or reordering threshold, or a delay outside half to twice the one sent.

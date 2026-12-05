@@ -1897,17 +1897,26 @@ std::ostream& operator<<(std::ostream& out, const AskRun& run)
 }
 } // namespace
 
-TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter window, its probe timeout never assumes "
-          "less delay than its peer takes, a lost ask goes again, and the transfer keeps its rate",
+TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter window or what its window queues, its "
+          "probe timeout never assumes less delay than its peer takes, a lost ask goes again, and the transfer keeps "
+          "its rate",
           "[net][net-path][quic-connection][ack-frequency]")
 {
-    static constexpr u64 kRate = 2500000U;             // 20 Mbit/s
-    static constexpr usize kBdp = kRate / 1000U * 50U; // the Pair's 50 ms round trip: 125 KB
-    const auto run = [](u32 ack_frequency, u64 drop_at)
+    // A path's rate and each way's delay; its buffer holds twice the bandwidth-delay product.
+    struct Geometry
+    {
+        u64 rate;
+        u64 one_way_ns;
+    };
+    const auto run = [](Geometry geometry, u32 ack_frequency, u64 drop_at)
     {
         Pair pair(CongestionPolicy{}, 5U, true, 0U, 0U, {}, {}, ack_frequency);
-        pair.net->path[0].rate = kRate;
-        pair.net->path[0].buffer = 2U * kBdp;
+        for (Path& path : pair.net->path)
+        {
+            path.delay_ns = geometry.one_way_ns;
+        }
+        pair.net->path[0].rate = geometry.rate;
+        pair.net->path[0].buffer = static_cast<usize>(geometry.rate * 4U * geometry.one_way_ns / kNanosPerSecond);
         AskWatch watch(pair.client, pair.server, drop_at);
         pair.net->filter = &watch;
         pair.confirm();
@@ -1932,54 +1941,64 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         CHECK(pair.server.state() == QuicConnectionState::Established);
         return out;
     };
-    // Each run with the extension against one without, the second pair losing the datagram that carried the first ask
-    // in the run with it (the same datagram in both: the runs are the same until then).
-    const AskRun off = run(0U, AskWatch::kNone);
-    const AskRun on = run(3U, AskWatch::kNone);
-    REQUIRE(on.first_ask != AskWatch::kNone);
-    const AskRun off_lost = run(0U, on.first_ask);
-    const AskRun lost = run(3U, on.first_ask);
-    INFO("off: " << off << "\non: " << on << "\noff, lost: " << off_lost << "\nlost: " << lost);
+    // At 20 Mbit/s and 50 ms, then a short and a long path: each run with the extension against one without, the
+    // second pair losing the datagram that carried the first ask in the run with it (the same datagram in both: the
+    // runs are the same until then).
+    for (const Geometry geometry :
+         {Geometry{2500000U, 25U * kMs}, Geometry{12500000U, 2U * kMs}, Geometry{1250000U, 100U * kMs}})
+    {
+        INFO("rate " << geometry.rate << ", one way " << geometry.one_way_ns);
+        const AskRun off = run(geometry, 0U, AskWatch::kNone);
+        const AskRun on = run(geometry, 3U, AskWatch::kNone);
+        REQUIRE(on.first_ask != AskWatch::kNone);
+        const AskRun off_lost = run(geometry, 0U, on.first_ask);
+        const AskRun lost = run(geometry, 3U, on.first_ask);
+        INFO("off: " << off << "\non: " << on << "\noff, lost: " << off_lost << "\nlost: " << lost);
 
-    // Without the extension nothing is asked and the server keeps RFC 9000's rule: an ACK every second packet.
-    for (const AskRun* plain : {&off, &off_lost})
-    {
-        CHECK(plain->asks == 0U);
-        CHECK(plain->immediates == 0U);
-        CHECK(plain->rule.threshold == 1U);
-        CHECK(plain->server_acks * 3U >= plain->server_datagrams);
+        // Without the extension nothing is asked and the server keeps RFC 9000's rule: an ACK every second packet.
+        for (const AskRun* plain : {&off, &off_lost})
+        {
+            CHECK(plain->asks == 0U);
+            CHECK(plain->immediates == 0U);
+            CHECK(plain->rule.threshold == 1U);
+            CHECK(plain->server_acks * 3U >= plain->server_datagrams);
+        }
+        for (const auto& [asked, plain] : {std::pair{&on, &off}, std::pair{&lost, &off_lost}})
+        {
+            CHECK(asked->covered);
+            CHECK(asked->asks >= 1U);
+            CHECK(asked->immediates >= 1U);
+            // The newest ask is the server's rule (a quarter of the round trip, at most 25 ms), and once it is
+            // acknowledged the probe timeout takes its delay alone; asking never adds an ACK.
+            CHECK(asked->rule.reordering == kQuicPacketThreshold);
+            CHECK(asked->rule.max_ack_delay_ns <= kQuicDefaultMaxAckDelay * kMs);
+            CHECK((asked->rule.max_ack_delay_ns >= geometry.one_way_ns / 2U ||
+                   asked->rule.max_ack_delay_ns == kQuicDefaultMaxAckDelay * kMs));
+            CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
+            CHECK(asked->server_acks <= plain->server_acks);
+            // At the rate without the extension. After the early loss CUBIC's window stays below the path's
+            // bandwidth-delay product for the run and queues nothing, so the ask stays at an ACK every second packet:
+            // asking for 8, a packet held the window until the ACK of its group, a byte's round trip read 58.8
+            // against 54.6 ms at 20 Mbit/s and 50 ms, and that pair moved 7.4% less (1.35 against 1.46 MB/s).
+            CHECK(asked->goodput * 100U >= plain->goodput * 98U);
+        }
+        // Where the window fills the buffer, a quarter of it or more is queued: an ACK for a quarter window (16
+        // packets at 4 ms, 32 on the longer paths), a fourth of the ACKs or fewer.
+        CHECK(on.rule.threshold >= 15U);
+        CHECK(on.server_acks * 4U <= off.server_acks);
+        CHECK(lost.server_acks > on.server_acks); // the window that queues less asks for fewer packets an ACK
+        CHECK(on.dropped == 0U);
+        CHECK(on.taken <= on.asks);
+        CHECK(off_lost.dropped == 1U);
+        CHECK(lost.dropped == 1U);
+        CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
     }
-    for (const auto& [asked, plain] : {std::pair{&on, &off}, std::pair{&lost, &off_lost}})
-    {
-        CHECK(asked->covered);
-        CHECK(asked->asks >= 1U);
-        CHECK(asked->immediates >= 1U);
-        // The newest ask is the server's rule, and once it is acknowledged the probe timeout takes its delay alone.
-        CHECK(asked->rule.threshold >= 7U);
-        CHECK(asked->rule.reordering == kQuicPacketThreshold);
-        CHECK(asked->rule.max_ack_delay_ns < kQuicDefaultMaxAckDelay * kMs);
-        CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
-        // A fourth of the ACKs or fewer.
-        CHECK(asked->server_acks * 4U <= plain->server_acks);
-    }
-    // At the rate without the extension. After the early loss CUBIC's window stays below the path's 125 KB, so a
-    // packet holds it until the ACK of its group of eight: a byte's round trip reads 58.8 against 54.6 ms (the mean
-    // peak queue each 10 ms 10.1 against 4.8 kB, with similar windows), and that pair moves 7.4% less (1.35 against
-    // 1.46 MB/s); NET-PATH holds the default off for it.
-    CHECK(on.goodput * 100U >= off.goodput * 98U);
-    CHECK(lost.goodput * 100U >= off_lost.goodput * 90U);
-    CHECK(on.rule.threshold == kQuicAckRequestPackets - 1U);
-    CHECK(on.dropped == 0U);
-    CHECK(on.taken <= on.asks);
-    CHECK(off_lost.dropped == 1U);
-    CHECK(lost.dropped == 1U);
-    CHECK(lost.taken < lost.asks); // the lost one went again with the next Sequence Number, which the rule shows
 
     // A side that did not send min_ack_delay is asked nothing; a side with the extension off asks nothing.
     for (const u32 ends : {1U, 2U})
     {
         INFO("ends " << ends);
-        const AskRun one = run(ends, AskWatch::kNone);
+        const AskRun one = run(Geometry{2500000U, 25U * kMs}, ends, AskWatch::kNone);
         CHECK(one.asks == 0U);
         CHECK(one.immediates == 0U);
         CHECK(one.rule.threshold == 1U);
