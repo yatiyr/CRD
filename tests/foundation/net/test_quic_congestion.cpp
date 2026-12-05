@@ -3501,6 +3501,8 @@ struct LeoRun
     u64 elapsed_ns = 0U;
     u64 handovers_lost = 0U;  // datagrams the handovers took
     u64 handover_losses = 0U; // the client's losses it kept from congestion control
+    u64 outages = 0U;         // the handovers that began before the transfer ended
+    u64 outages_taking = 0U;  // the handovers' outages that took a client datagram
     u64 overflowed = 0U;      // client datagrams the bottleneck queue dropped
     u64 covered_dropped = 0U; // datagrams its schedule covered that the queue dropped
     u64 covered_taken = 0U;   // and those the handovers took
@@ -3526,7 +3528,8 @@ std::ostream& operator<<(std::ostream& out, const LeoRun& run)
 {
     return out << run.elapsed_ns / kMs << " ms, reductions " << run.state.reductions << ", undone " << run.state.undone
                << ", least window " << run.min_window << "; least target " << run.min_target_rate << ", least MTU "
-               << run.min_mtu << ", taken " << run.handovers_lost << ", kept " << run.handover_losses << ", overflowed "
+               << run.min_mtu << ", taken " << run.handovers_lost << " (client datagrams by " << run.outages_taking
+               << " of " << run.outages << " outages), kept " << run.handover_losses << ", overflowed "
                << run.overflowed << " (covered: " << run.covered_dropped << " queue drops, " << run.covered_taken
                << " taken)"
                << "; from measuring: kept " << run.after_kept << ", client datagrams taken " << run.after_taken
@@ -3619,6 +3622,7 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
                 read_at = bulk.read;
                 const bool measured = next_event >= start + link.measure_from_ns && next_event < handovers.stop_at;
                 window_end = measured ? next_event + link.after_ns : kNeverNs;
+                run.outages += (next_event < handovers.stop_at) ? 1U : 0U;
                 next_event += link.period_ns;
             }
             if (pair.net->now >= window_end)
@@ -3643,6 +3647,7 @@ LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& li
     run.elapsed_ns = pair.net->now - start;
     run.handovers_lost = handovers.taken();
     run.handover_losses = pair.client.counters().handover_losses;
+    run.outages_taking = pair.net->outages_taking[0];
     run.overflowed = pair.net->overflowed[0];
     handovers.settle();
     run.covered_dropped = handovers.covered_dropped;
@@ -3692,9 +3697,15 @@ TEST_CASE("QUIC handover: CUBIC and BBR keep a LEO link's handovers 15 s apart f
             INFO("blind: " << blind);
             INFO("aware: " << aware);
             INFO("off: " << off);
-            CHECK(blind.handovers_lost >= 80U);
+            // Both outages took client datagrams, and the schedule covered every one taken. How many is the ACK
+            // rule's: CUBIC sends only as ACKs come, so an outage takes the queue standing when it cuts them, 27 to 32
+            // datagrams under an ACK every second packet and 21 to 28 under a quarter window's (the server holding up
+            // to 10 unacknowledged). BBR paces into the outage up to its window: 23 or 24, and 26 to 33 asking.
+            CHECK(blind.outages == 2U);
+            CHECK(blind.outages_taking == blind.outages);
             CHECK(blind.handover_losses == 0U);
-            CHECK(aware.handover_losses >= 40U);
+            CHECK(aware.outages_taking == aware.outages);
+            CHECK(aware.after_covered == aware.after_taken);
             CHECK(off.covered_taken == 0U);
             // Every covered loss and nothing else: no handover's delay spike passed a covered packet for lost.
             CHECK(aware.handover_losses == aware.covered_taken + aware.covered_dropped);

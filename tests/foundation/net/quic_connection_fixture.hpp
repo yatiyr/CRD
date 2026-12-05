@@ -358,6 +358,8 @@ public:
     usize dropped[2] = {};
     usize overflowed[2] = {}; // of those, dropped by a full bottleneck queue
     usize outaged[2] = {};    // and by a hop down (Path::down_at)
+    // The outages that took one or more of them, each counted once.
+    usize outages_taking[2] = {};
     usize too_big[2] = {}; // Packet Too Big messages each end was handed, and those it matched
     usize too_big_matched[2] = {};
     usize marked[2] = {};                       // datagrams each end sent with a codepoint
@@ -680,6 +682,11 @@ private:
         {
             ++dropped[from];
             ++outaged[from];
+            // A direction's datagrams leave its bottleneck in order, so each outage is counted by the first it takes.
+            const Path& hop = path[from];
+            const u64 outage = (departs + hop.outage_after_ns - hop.outage_first_ns) / hop.outage_period_ns + 1U;
+            outages_taking[from] += (outage != m_last_outage[from]) ? 1U : 0U;
+            m_last_outage[from] = outage;
             return;
         }
         REQUIRE(m_count < kFlights);
@@ -782,6 +789,8 @@ private:
 
     QuicConnection* m_ends[2] = {};
     u64 m_link_free[2] = {}; // when each direction's bottleneck finishes what it holds
+    // The last outage that took a datagram, numbered from 1 (0: none yet).
+    u64 m_last_outage[2] = {};
     Flight m_flights[kFlights];
     usize m_count = 0U;
     u64 m_enqueued = 0U; // flights enqueued so far
