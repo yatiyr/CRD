@@ -40,8 +40,9 @@ their drains twice more (five events against three: 362 drops). The 60 Hz jitter
 collapse lesson (a cap of 16,192 bytes) is a loss declared at an empty queue with no drop at the bottleneck, so a
 spurious loss, and version 14's run never reaches it (its trajectory differs from 2.6 s on). The first event (186
 drops) needs the drain rule's congestion reading too, a second variant not run. This is the fourth held startup-loss
-batch in a row (the drain, ceiling-return and tail-drop batches of 2026-12-05 held theirs). Kept in `~/cerid-track-c-build/arms/`:
-`2026-12-05-v14-short-loss-cap-to-turn-drain-and-queue-trace.diff` and the join, `2026-12-05-queue-join-qan.py`.
+batch in a row (the drain, ceiling-return and tail-drop batches of 2026-12-05 held theirs). Kept in
+`~/cerid-track-c-build/arms/`: `2026-12-05-v14-short-loss-cap-to-turn-drain-and-queue-trace.diff` and the join,
+`2026-12-05-queue-join-qan.py`.
 
 ## Next
 
