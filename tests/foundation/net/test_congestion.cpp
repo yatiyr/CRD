@@ -1139,9 +1139,15 @@ TEST_CASE("congestion: from version 12 a window the data left unused is cut from
         Filled, // the window held its last send
         Dry,    // the data ran out under half the window
     };
+    enum class Event : crd::u8
+    {
+        Loss,   // the second round's last packet is lost
+        Mark,   // a CE mark arrives instead
+        Undone, // the loss, then its packet acknowledged after all
+    };
     // A first round of 8 datagrams grows the window from 10 datagrams to 18; the second sends `sent`, ends as `last`
-    // says, and loses its last packet.
-    const auto lose = [](CongestionAlgorithm algorithm, u32 version, Ending last, u64 sent)
+    // says, and meets `event`.
+    const auto lose = [](CongestionAlgorithm algorithm, u32 version, Ending last, u64 sent, Event event = Event::Loss)
     {
         CongestionPolicy policy = policy_of(algorithm);
         policy.version = version;
@@ -1170,12 +1176,25 @@ TEST_CASE("congestion: from version 12 a window the data left unused is cut from
         {
             c->on_app_limited(kMss);
         }
-        c->on_lost(packet(7U + sent, 100U * kMs), 150U * kMs);
+        if (event == Event::Mark)
+        {
+            c->on_ecn(1U, 1U, 100U * kMs, 150U * kMs);
+        }
+        else
+        {
+            c->on_lost(packet(7U + sent, 100U * kMs), 150U * kMs);
+        }
         CHECK(c->state().reductions == 1U);
         CHECK(c->state().slow_start_threshold == c->window());
+        if (event == Event::Undone)
+        {
+            c->on_spurious(packet(7U + sent, 100U * kMs), 150U * kMs, 160U * kMs);
+            CHECK(c->state().undone == 1U);
+        }
         return c->window();
     };
-    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    for (const CongestionAlgorithm algorithm :
+         {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic, CongestionAlgorithm::Prague})
     {
         INFO("algorithm " << static_cast<int>(algorithm));
         const auto cut = [&](u64 from)
@@ -1193,6 +1212,59 @@ TEST_CASE("congestion: from version 12 a window the data left unused is cut from
         // A flight of 9 datagrams is half the window, in use, but under the initial window of 10: the cut starts there.
         CHECK(lose(algorithm, 12U, Ending::RanOut, 9U) == cut(10U * kMss));
         CHECK(lose(algorithm, 11U, Ending::RanOut, 9U) == cut(window));
+        // An undo gives back the window before the cut, not the flight it started from.
+        CHECK(lose(algorithm, 12U, Ending::RanOut, 14U, Event::Undone) == window);
+        if (algorithm != CongestionAlgorithm::Prague) // Prague answers a mark by its own alpha
+        {
+            // A CE mark is a congestion event as a loss is (RFC 9002 appendix B.7): the same cut.
+            CHECK(lose(algorithm, 12U, Ending::RanOut, 14U, Event::Mark) == cut(14U * kMss));
+            CHECK(lose(algorithm, 11U, Ending::RanOut, 14U, Event::Mark) == cut(window));
+        }
+    }
+    // A live swap carries no word of which hold the rounds before it saw: the first round after one keeps the cut
+    // from the window, and a round of its own in which the data ran out cuts from the flight again.
+    for (const bool own_round : {false, true})
+    {
+        INFO("own round " << own_round);
+        CongestionState held;
+        {
+            const Controller from(policy_of(CongestionAlgorithm::Cubic));
+            from.send(0U, 7U, 0U);
+            from->on_limited(CongestionHold::Pacer, 0U);
+            from->on_app_limited(8U * kMss);
+            for (u64 n = 0U; n <= 7U; ++n)
+            {
+                from.ack(n, 0U, 100U * kMs, 100U * kMs);
+            }
+            from.send(8U, 21U, 100U * kMs);
+            from->on_limited(CongestionHold::Pacer, 100U * kMs);
+            from->on_app_limited(14U * kMss);
+            held = from->state();
+        }
+        REQUIRE(held.window == 18U * kMss);
+        const Controller c(policy_of(CongestionAlgorithm::NewReno), kMss, &held);
+        u64 in_use = 0U;
+        if (own_round)
+        {
+            for (u64 n = 8U; n <= 21U; ++n)
+            {
+                c.ack(n, 100U * kMs, 200U * kMs, 100U * kMs); // the held rounds grow it: 32 datagrams
+            }
+            REQUIRE(c->window() == 32U * kMss);
+            c.send(22U, 38U, 200U * kMs); // 17 datagrams, over half of it
+            in_use = 17U * kMss;
+            c->on_limited(CongestionHold::Pacer, 200U * kMs);
+            c->on_app_limited(in_use);
+            c.ack(22U, 200U * kMs, 300U * kMs, 100U * kMs); // ends its first round
+        }
+        else
+        {
+            c->on_limited(CongestionHold::Pacer, 100U * kMs);
+            c->on_app_limited(14U * kMss); // the swapped flight, over half the window
+        }
+        const u64 window = c->window();
+        c->on_lost(packet(39U, 300U * kMs), 350U * kMs);
+        CHECK(c->window() == (own_round ? in_use : window) / 2U);
     }
 }
 

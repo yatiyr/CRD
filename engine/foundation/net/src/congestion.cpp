@@ -223,6 +223,7 @@ public:
         // own round's, and dropped the storage and the phase, grew a dry flight's window two rounds on from a flight
         // that had filled it long before.
         m_limited_before = from.limited;
+        m_window_held_before = from.limited; // the state names no hold: a window's keeps the cut from the window
         m_stored_before = from.stored;
         m_dry = from.dry;
         m_phase = (from.phase == CongestionPhase::Recovery) ? CongestionPhase::Recovery : grown_phase();

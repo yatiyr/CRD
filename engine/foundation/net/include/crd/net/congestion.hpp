@@ -99,7 +99,7 @@ namespace crd::net
 // GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a CUBIC of version 7 bursts its initial
 // window and restarts at its pacing gain, a window controller of version 8 has no release quantum, a Prague of version
 // 9 bursts 250 us of its rate on any host, a window controller of version 10 one train a turn on a host turning finer
-// than a millisecond, one of version 11 cuts a window its data left unused).
+// than a millisecond, one of version 11 cuts from the window a window its data left unused).
 inline constexpr u32 kCongestionInterfaceVersion = 12U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 // A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
