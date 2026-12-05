@@ -2052,9 +2052,9 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
 
     // A real-time controller reads the queue from each ACK's timing, so its path wants the server's own RFC 9000 rule:
     // a SCReAM or GCC sender asks nothing, and a CUBIC one that asked and is swapped live to it asks for that rule
-    // again (2026-12-05, both ends asking: a quarter window cost SCReAM 4 of 5 of its ACKs and twice its overflows over
-    // a LEO handover, and the threshold, the quarter-RTT delay and the reordering threshold each moved GCC's handover
-    // runs, by up to 8 s).
+    // again (2026-12-05, both ends asking over a LEO handover: SCReAM kept 1,210 to 1,521 of about 5,975 ACKs and
+    // overflowed up to 59 datagrams where 24, and a GCC run took 23.4 s where 15.3, 17.0 with only the quarter-RTT
+    // delay asked and 19.0 with only the reordering threshold).
     for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Scream, CongestionAlgorithm::Gcc})
     {
         INFO("algorithm " << static_cast<u32>(algorithm));

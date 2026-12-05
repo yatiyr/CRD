@@ -1524,8 +1524,9 @@ QuicAckFrequency QuicConnection::wanted_ack_request() const noexcept
 {
     // One rule covers every path ID (section 4), so the tightest sending path sets it: its window, the packets its
     // window queues, smoothed RTT and packet threshold. A real-time controller reads the queue from each ACK's timing:
-    // with both ends asking, a threshold, a quarter-RTT delay or a reordering threshold each moved GCC's LEO handover
-    // runs by up to 8 s, and a quarter window cost SCReAM 4 of 5 of its ACKs and twice its overflows (2026-12-05).
+    // with both ends asking, a GCC LEO handover run took 23.4 s where 15.3 (17.0 with only the quarter-RTT delay
+    // asked, 19.0 with only the reordering threshold), and SCReAM kept 1,210 to 1,521 of about 5,975 ACKs and
+    // overflowed up to 59 datagrams where 24 (2026-12-05).
     QuicAckFrequency wanted =
         quic_ack_request(kNeverNs, kNeverNs, kNeverNs, kQuicMaxPacketThreshold, m_peer.min_ack_delay);
     for (usize slot = 0U; slot < kQuicMaxPaths; ++slot)
