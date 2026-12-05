@@ -54,8 +54,8 @@ header states no limit; it does not mean any value works.
 |---|---|---|---|---|
 | `bind` | The local address and port. Port 0 asks the operating system for a free one; the address picks IPv4 or IPv6 | endpoint | none | any local address |
 | `dual_stack` | An IPv6 socket also carries IPv4; IPv4 peers are reported as IPv4, never as `::ffff:a.b.c.d` | bool | true | |
-| `receive_buffer_bytes` | The kernel's receive buffer | bytes | 0 (the host's default) | no bound stated |
-| `send_buffer_bytes` | The kernel's send buffer | bytes | 0 (the host's default) | no bound stated |
+| `receive_buffer_bytes` | The kernel's receive buffer: a datagram that arrives while it is full is lost. The host caps the request at its limit (Linux's `net.core.rmem_max`; BSD and macOS refuse past theirs, so it is halved until taken) and `features().receive_buffer_bytes` reports what it granted (Linux reports twice the figure, its bookkeeping). The default asks for the host's most, as msquic does: on the QUIC board it gave both ends 7% more MiB per CPU-second than the host's default | bytes | `kMostSocketBuffer` (INT_MAX: the host's most); 0 keeps the host's default | 0 to INT_MAX (larger is asked as INT_MAX) |
+| `send_buffer_bytes` | The kernel's send buffer, capped and reported the same way (`wmem_max`, `features().send_buffer_bytes`) | bytes | 0 (the host's default) | 0 to INT_MAX |
 
 `IoLoopConfig` ([io_loop.hpp](../../engine/foundation/net/include/crd/net/io_loop.hpp)): the loop that reads the socket.
 

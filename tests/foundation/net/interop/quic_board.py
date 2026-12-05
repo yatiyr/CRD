@@ -153,7 +153,7 @@ class Link:
 
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
-                 ack_frequency=False, server=None):
+                 ack_frequency=False, server=None, host_buffer=False):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -163,6 +163,7 @@ class Arm:
         self.fixed = fixed      # crd-net's stream window and send buffer stay at --window
         self.ack_frequency = ack_frequency  # crd-net's ends ask each other (draft-ietf-quic-ack-frequency-14)
         self.server = server    # a crossed pair's server, another implementation's arm; None: this one's program
+        self.host_buffer = host_buffer  # crd-net's sockets keep the host's default receive buffer, not its most
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -189,6 +190,8 @@ class Arm:
             command += ['--tune', '0']
         if end.ack_frequency:
             command += ['--ack-frequency', '1']
+        if end.host_buffer:
+            command += ['--receive-buffer', '0']
         return command
 
 
@@ -520,6 +523,9 @@ def parser():
     parser.add_argument('--ack-frequency', action='store_true',
                         help="an arm whose crd-net ends ask each other for their acknowledgement frequency (with "
                         "--cross, also msquic's client against that asking server)")
+    parser.add_argument('--host-buffer', action='store_true',
+                        help="an arm whose crd-net sockets keep the host's default receive buffer (its other arms take "
+                        "the engine's, the most the host grants, as msquic's socket asks)")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -556,6 +562,9 @@ def main():
                  ack_frequency=True)
     if arguments.ack_frequency:
         arms.insert(1, asking)
+    if arguments.host_buffer:
+        arms.insert(1, Arm("crd-net, host's buffer", arguments.cerid, offload=True, trims=True, sent_packets=sent,
+                           fixed=fixed, host_buffer=True))
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)

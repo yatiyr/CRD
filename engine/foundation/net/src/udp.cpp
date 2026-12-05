@@ -198,10 +198,8 @@ using TrainSegment = DWORD;
     {
         return map_error(last_error(), false);
     }
-    if ((options.receive_buffer_bytes != 0U &&
-         !set_option(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(options.receive_buffer_bytes))) ||
-        (options.send_buffer_bytes != 0U &&
-         !set_option(handle, SOL_SOCKET, SO_SNDBUF, static_cast<int>(options.send_buffer_bytes))))
+    if (!size_buffer(handle, SO_RCVBUF, options.receive_buffer_bytes) ||
+        !size_buffer(handle, SO_SNDBUF, options.send_buffer_bytes))
     {
         return map_error(last_error(), false);
     }
@@ -720,6 +718,11 @@ UdpSocket UdpSocket::open(const UdpOptions& options, SocketError& error) noexcep
         socket.m_features.segmented_send = options.segment_send && segments_trains(handle);
     }
 #endif
+    if (error == SocketError::None)
+    {
+        socket.m_features.receive_buffer_bytes = option_value(handle, SOL_SOCKET, SO_RCVBUF);
+        socket.m_features.send_buffer_bytes = option_value(handle, SOL_SOCKET, SO_SNDBUF);
+    }
 #if CRD_OS_WINDOWS
     if (rio_asked && registered == kInvalidSocket)
     {

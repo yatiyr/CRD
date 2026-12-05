@@ -4,7 +4,7 @@
 //
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
-//                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1]
+//                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -30,6 +30,8 @@
 //                records a packet): 0, the default, keeps the engine's for the controller (quic_sent_limits())
 //   ack-frequency  1: each end sends min_ack_delay, so each asks the other for its acknowledgement frequency
 //                (QuicConnectionConfig::ack_frequency, draft-ietf-quic-ack-frequency-14); 0, the default, neither
+//   receive-buffer the socket's receive buffer asked of the host (UdpOptions::receive_buffer_bytes): by default the
+//                engine's, the most the host grants, as msquic's socket asks (INT32_MAX); 0 keeps the host's default
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -43,12 +45,13 @@
 // measures none), what every established connection negotiated (`group`, `cipher`, `version`; `mixed` when two
 // differed), `peak_live`, the most connections live at once (a client's started, a server's accepted, and not yet
 // closed), a client's `work_ns` (from its loop's start to its last connection's work done, the closing periods after it
-// not counted), a server's Initials it `refused`, and what the socket handed the host and took from it: `datagrams_sent` and `send_messages`,
-// `datagrams_received` and `receive_messages`, a message being one datagram or one segmented or coalesced train (one
-// buffer the host's stack carries whole on Linux), and the loop's `waits` for its next event, the `wait_timeouts` among
-// them that no datagram ended, and the time they asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while
-// the other works. Why a connection ended unestablished goes to standard error. The CPU time and memory are the
-// driver's to measure.
+// not counted), a server's Initials it `refused`, the socket's `receive_buffer` as the host granted it
+// (SocketFeatures::receive_buffer_bytes), and what the socket handed the host and took from it: `datagrams_sent` and
+// `send_messages`, `datagrams_received` and `receive_messages`, a message being one datagram or one segmented or
+// coalesced train (one buffer the host's stack carries whole on Linux), and the loop's `waits` for its next event, the
+// `wait_timeouts` among them that no datagram ended, and the time they asked for (`wait_asked_ns`) and took
+// (`wait_ns`): an end idle while the other works. Why a connection ended unestablished goes to standard error. The CPU
+// time and memory are the driver's to measure.
 
 #include <crd/containers/span.hpp>
 #include <crd/containers/string_view.hpp>
@@ -111,6 +114,7 @@ struct Options
     u64 sent_packets = 0U; // 0: QuicConnectionConfig's
     bool tune = true;
     bool ack_frequency = false;
+    u64 receive_buffer = kMostSocketBuffer;
 };
 
 // One live connection's place in the work, by its slot.
@@ -522,6 +526,7 @@ void report_loop(const UdpSocket& socket, const IoLoop& loop, const Waits& waits
     const u64 received = loop.counters().received;
     const u64 sent_messages = sent - offloads.train_datagrams_sent + offloads.trains_sent;
     const u64 received_messages = received - offloads.train_datagrams_received + offloads.trains_received;
+    std::printf("receive_buffer=%u\n", static_cast<unsigned>(socket.features().receive_buffer_bytes));
     std::printf("datagrams_sent=%llu\nsend_messages=%llu\ndatagrams_received=%llu\nreceive_messages=%llu\n",
                 static_cast<unsigned long long>(sent), static_cast<unsigned long long>(sent_messages),
                 static_cast<unsigned long long>(received), static_cast<unsigned long long>(received_messages));
@@ -534,6 +539,8 @@ bool open_socket(const Options& options, u64 port, UdpSocket& socket) noexcept
     udp.bind = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(port)};
     udp.segment_send = options.offload;
     udp.coalesce_receive = options.offload;
+    udp.receive_buffer_bytes =
+        static_cast<u32>(options.receive_buffer < kMostSocketBuffer ? options.receive_buffer : kMostSocketBuffer);
     SocketError error = SocketError::Failed;
     socket = UdpSocket::open(udp, error);
     return error == SocketError::None;
@@ -651,7 +658,7 @@ int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
-               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1]\n",
+               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N]\n",
                stderr);
     return 2;
 }
@@ -712,6 +719,10 @@ bool parse(int argc, char** argv, Options& options)
         else if (std::strcmp(name, "--ack-frequency") == 0)
         {
             options.ack_frequency = number != 0U;
+        }
+        else if (std::strcmp(name, "--receive-buffer") == 0)
+        {
+            options.receive_buffer = number;
         }
         else if (std::strcmp(name, "--tune") == 0)
         {

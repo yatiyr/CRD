@@ -11,6 +11,8 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <climits>
+#include <cstdio>
 #include <cstring>
 
 #if CRD_OS_LINUX
@@ -222,6 +224,73 @@ TEST_CASE("a UDP socket carries each datagram's ECN codepoint over IPv4, IPv6 an
     const Endpoint dual_v6 = reach(dual, IpAddress::v6_loopback());
     CHECK(carries_every_codepoint(v6a, dual, dual_v6, v6a.local_endpoint()));
     CHECK(carries_every_codepoint(dual, v6a, v6a.local_endpoint(), dual_v6));
+}
+
+#if CRD_OS_LINUX
+// A net.core sysctl's value (rmem_max, wmem_max), or 0 where it cannot be read.
+u64 core_limit(const char* path)
+{
+    std::FILE* const file = std::fopen(path, "r");
+    unsigned long long value = 0U;
+    if (file != nullptr)
+    {
+        if (std::fscanf(file, "%llu", &value) != 1)
+        {
+            value = 0U;
+        }
+        std::fclose(file);
+    }
+    return value;
+}
+#endif
+
+UdpSocket open_asking(u32 receive_bytes, u32 send_bytes)
+{
+    UdpOptions options;
+    options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
+    options.receive_buffer_bytes = receive_bytes;
+    options.send_buffer_bytes = send_bytes;
+    SocketError error = SocketError::Failed;
+    UdpSocket socket = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    return socket;
+}
+
+TEST_CASE("a UDP socket reports the buffers the host granted, and a size past its limit opens capped",
+          "[net][udp][net-path]")
+{
+    const SocketFeatures defaults = open_asking(0U, 0U).features();
+    REQUIRE(defaults.receive_buffer_bytes != 0U);
+    REQUIRE(defaults.send_buffer_bytes != 0U);
+    // A small size is granted (Linux doubles it), so the report is the socket's own and not the host's default.
+    const SocketFeatures tight = open_asking(4096U, 4096U).features();
+    CHECK(tight.receive_buffer_bytes >= 4096U);
+    CHECK(tight.receive_buffer_bytes < defaults.receive_buffer_bytes);
+    CHECK(tight.send_buffer_bytes >= 4096U);
+    // Every size opens, u32's largest too: past INT_MAX it is asked as INT_MAX, and past the host's limit it is capped
+    // (Linux, Windows) or halved until the host takes it (BSD, macOS).
+    const SocketFeatures most = open_asking(~u32{0}, ~u32{0}).features();
+    CHECK(most.receive_buffer_bytes >= defaults.receive_buffer_bytes);
+    CHECK(most.send_buffer_bytes >= defaults.send_buffer_bytes);
+    // By default a socket asks for the host's most receive buffer, and keeps the host's send buffer.
+    const UdpOptions engine_options;
+    const SocketFeatures engine =
+        open_asking(engine_options.receive_buffer_bytes, engine_options.send_buffer_bytes).features();
+    CHECK(engine.receive_buffer_bytes == most.receive_buffer_bytes);
+    CHECK(engine.send_buffer_bytes == defaults.send_buffer_bytes);
+#if CRD_OS_LINUX
+    // Linux caps an unprivileged request at net.core.rmem_max (wmem_max) and reports twice it.
+    const u64 receive_limit = core_limit("/proc/sys/net/core/rmem_max");
+    const u64 send_limit = core_limit("/proc/sys/net/core/wmem_max");
+    if (receive_limit != 0U && receive_limit <= INT_MAX / 2)
+    {
+        CHECK(most.receive_buffer_bytes == 2U * receive_limit);
+    }
+    if (send_limit != 0U && send_limit <= INT_MAX / 2)
+    {
+        CHECK(most.send_buffer_bytes == 2U * send_limit);
+    }
+#endif
 }
 
 TEST_CASE("a UDP socket forbids fragmentation in every family, so PMTU probes see the path", "[net][udp][net-path]")

@@ -156,6 +156,29 @@ TEST_CASE("a TCP write past the host's buffers is Busy, and every byte arrives i
     CHECK(received == offered);
 }
 
+TEST_CASE("a TCP connection asking for buffers past the host's limit opens with the host's most", "[net][tcp]")
+{
+    // u32's largest is asked as INT_MAX and capped at the host's limit (or halved until taken on BSD and macOS).
+    SocketError error = SocketError::None;
+    TcpListenOptions options;
+    options.bind.address = IpAddress::v4_loopback();
+    options.connection.receive_buffer_bytes = ~u32{0};
+    options.connection.send_buffer_bytes = ~u32{0};
+    TcpListener listener = TcpListener::open(options, error);
+    REQUIRE(error == SocketError::None);
+    TcpSocket client = TcpSocket::connect(listener.local_endpoint(), options.connection, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(listener.wait_readable(kPatience));
+    TcpSocket server = listener.accept(error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(client.wait(kStreamWritable, kPatience) != 0U);
+    REQUIRE(client.connected() == SocketError::None);
+    const u8 sent[] = {1U, 2U, 3U};
+    REQUIRE(client.write(ConstSpan<u8>(sent, sizeof(sent))).bytes == sizeof(sent));
+    u8 received[sizeof(sent)] = {};
+    CHECK(read_some(server, Span<u8>(received, sizeof(received))).bytes == sizeof(sent));
+}
+
 TEST_CASE("a TCP peer's shutdown is a clean end, and the other direction stays open", "[net][tcp]")
 {
     Connected pair;

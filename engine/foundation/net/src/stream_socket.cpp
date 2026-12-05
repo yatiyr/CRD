@@ -91,10 +91,8 @@ void stop_host() noexcept
 
 [[nodiscard]] SocketError apply_options(NativeSocket handle, const TcpOptions& options) noexcept
 {
-    if ((options.receive_buffer_bytes != 0U &&
-         !set_option(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(options.receive_buffer_bytes))) ||
-        (options.send_buffer_bytes != 0U &&
-         !set_option(handle, SOL_SOCKET, SO_SNDBUF, static_cast<int>(options.send_buffer_bytes))))
+    if (!size_buffer(handle, SO_RCVBUF, options.receive_buffer_bytes) ||
+        !size_buffer(handle, SO_SNDBUF, options.send_buffer_bytes))
     {
         return map_error(last_error(), false);
     }

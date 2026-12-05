@@ -2,8 +2,8 @@
 """What quic_board.py's --netem link refuses and what its checks prove (NET-PATH): the spec it accepts, the qdiscs it
 installs, a run's report without the client's work time refused, and Link.check() failing a run whose trains crossed
 the link whole, whose frames tbf dropped, whose datagrams missed netem, or whose drops are a queue's, not the random
-loss's; --cross's pairs, each end run and checked as its own program, with the sleeps column; and the arms'
-order reversed every other round. No build, no namespace. Run:
+loss's; --cross's pairs, each end run and checked as its own program, with the sleeps column; --host-buffer's arm;
+and the arms' order reversed every other round. No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -213,6 +213,28 @@ class Crossed(unittest.TestCase):
                 self.assertEqual('--ack-frequency' in server, asks)
                 self.assertNotIn('--ack-frequency', client)
                 self.assertFalse(arm.own())
+
+    def test_host_buffer_arm_keeps_the_hosts_default(self):
+        argv = sys.argv
+        boards = []
+
+        def board(arms, *_):
+            boards.append(arms)
+            raise AssertionError('stop')
+
+        sys.argv = ['quic_board.py', '--cerid', 'crd', '--host-buffer']
+        try:
+            with mock.patch.object(quic_board, 'board', board), contextlib.redirect_stdout(io.StringIO()):
+                quic_board.main()
+        finally:
+            sys.argv = argv
+        arms = {arm.name: arm for arm in boards[0]}
+        for name, keeps in (('crd-net', False), ("crd-net, host's buffer", True)):
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arms[name].command(role, 4433, 1, 1, 4096, 65536, False)
+                    self.assertEqual(command[-2:] == ['--receive-buffer', '0'], keeps)
+                    self.assertEqual('--receive-buffer' in command, keeps)
 
 
 class Check(unittest.TestCase):

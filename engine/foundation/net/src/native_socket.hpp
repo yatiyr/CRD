@@ -236,6 +236,35 @@ struct NativeAddress
     return ::setsockopt(handle, level, name, reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
 }
 
+// An int option's value as the host reports it, or 0 where it reports none.
+[[nodiscard]] inline u32 option_value(NativeSocket handle, int level, int name) noexcept
+{
+    int value = 0;
+#if CRD_OS_WINDOWS
+    int size = sizeof(value);
+#else
+    socklen_t size = sizeof(value);
+#endif
+    const bool read = ::getsockopt(handle, level, name, reinterpret_cast<char*>(&value), &size) == 0;
+    return (read && value > 0) ? static_cast<u32>(value) : 0U;
+}
+
+// Asks for a socket buffer (SO_RCVBUF, SO_SNDBUF) of `bytes`, at most INT_MAX; 0 keeps the host's default. Linux and
+// Windows take any request and cap it at their limit (Linux's net.core.rmem_max and wmem_max, which a host's operator
+// sets), where BSD and macOS refuse one past kern.ipc.maxsockbuf: a refused request is halved until one is taken, so
+// asking for the most a host grants opens everywhere. False where the host refuses every size, its error left.
+[[nodiscard]] inline bool size_buffer(NativeSocket handle, int option, u32 bytes) noexcept
+{
+    for (u32 asked = bytes < static_cast<u32>(INT_MAX) ? bytes : static_cast<u32>(INT_MAX); asked != 0U; asked /= 2U)
+    {
+        if (set_option(handle, SOL_SOCKET, option, static_cast<int>(asked)))
+        {
+            return true;
+        }
+    }
+    return bytes == 0U;
+}
+
 // The poll events a socket waits for: data (or a connection to accept) and room to write.
 #if CRD_OS_WINDOWS
 inline constexpr short kPollReadable = POLLRDNORM;

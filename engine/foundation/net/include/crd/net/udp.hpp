@@ -68,13 +68,22 @@ inline constexpr u32 kMaxSetSockets = 4U;
 // family's UDP payload; a receive slot of kMaxTrainBytes holds the longest train a host joins.
 inline constexpr usize kMaxTrainDatagrams = 64U;
 inline constexpr usize kMaxTrainBytes = 65535U;
+// A socket buffer size that asks for the most the host grants (INT_MAX, as msquic's sockets ask).
+inline constexpr u32 kMostSocketBuffer = 0x7FFFFFFFU;
 
 struct UdpOptions
 {
-    Endpoint bind;                 // port 0 takes an ephemeral port; the address picks the socket's family
-    bool dual_stack = true;        // an IPv6 socket also carries IPv4, its peers reported as IPv4 endpoints
-    u32 receive_buffer_bytes = 0U; // 0 keeps the host's default
-    u32 send_buffer_bytes = 0U;    // 0 keeps the host's default
+    Endpoint bind;          // port 0 takes an ephemeral port; the address picks the socket's family
+    bool dual_stack = true; // an IPv6 socket also carries IPv4, its peers reported as IPv4 endpoints
+    // The host's socket buffers: 0 keeps its default; any other size, up to INT_MAX, is asked of the host, which may
+    // grant less (its limit, read in SocketFeatures::receive_buffer_bytes and send_buffer_bytes), and a host that
+    // refuses a size past its limit (BSD, macOS) is asked half as much until it takes one. A datagram that arrives
+    // while the receive buffer is full is lost, so it asks for the host's most by default: on the QUIC board that
+    // doubled a WSL2 server's buffer (425,984 bytes against the default 212,992), cut its sender's reductions from 35
+    // to 39 a GiB to 6 to 12 and its sleeps from 8 a MiB to 4, and gave both ends 7% more MiB per CPU-second
+    // (2026-12-05). The host's limit (Linux's net.core.rmem_max) bounds what one socket may hold.
+    u32 receive_buffer_bytes = kMostSocketBuffer;
+    u32 send_buffer_bytes = 0U;
     // A send hands the host each train in one call where it segments them (SocketFeatures::segmented_send); false
     // keeps the portable path, one datagram a call.
     bool segment_send = true;
@@ -178,6 +187,12 @@ struct SocketFeatures
     // send_stable() may leave a datagram's bytes to the host after it returns (Linux's io_uring zero-copy send),
     // until sends_released() passes it; a host that turns out to take no zero-copy send turns this off for good.
     bool lent_send = false;
+    // The socket's buffers as the host granted them (UdpOptions::receive_buffer_bytes and send_buffer_bytes), which a
+    // host caps at its own limit: Linux grants at most net.core.rmem_max (wmem_max), doubled for its bookkeeping, and
+    // reports that doubled figure. A datagram that arrives while the receive buffer is full is lost, so a host that
+    // takes bursts reads here what it got. A Registered I/O socket receives into its ring buffers alone.
+    u32 receive_buffer_bytes = 0U;
+    u32 send_buffer_bytes = 0U;
 };
 
 // What a socket's offloads did since it opened.

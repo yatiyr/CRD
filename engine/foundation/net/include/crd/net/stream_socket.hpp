@@ -53,8 +53,10 @@ protected:
 
 struct TcpOptions
 {
-    u32 receive_buffer_bytes = 0U; // 0 keeps the host's default
-    u32 send_buffer_bytes = 0U;    // 0 keeps the host's default
+    // 0 keeps the host's default; any other size, up to INT_MAX, is asked of the host, which may cap it at its limit,
+    // and a host that refuses a size past its limit (BSD, macOS) is asked half as much until it takes one.
+    u32 receive_buffer_bytes = 0U;
+    u32 send_buffer_bytes = 0U;
 };
 
 // A connection of the host's TCP. Non-blocking and not inherited by child processes, TCP_NODELAY set (the transport
