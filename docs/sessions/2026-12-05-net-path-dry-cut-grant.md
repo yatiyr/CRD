@@ -14,26 +14,20 @@ window once, and a canary due then does not shrink it to 1,200 bytes. NewReno's 
 arm is held. Trace (every controlled send, cut and detection) and arm:
 `~/cerid-track-c-build/arms/2026-12-05-dry-cut-{large-grant.diff,trace-base.txt,trace-large-grant.txt}`.
 
-**Why one packet cannot do it (traced).** The black-hole rule needs a detection whose oldest large loss left a round
-trip (40 ms) after the first one's (about 1399.5 ms; the fall at 1394.3). Flow control stops new data at 1433.9 ms.
-The granted 1,500-byte packet leaves at 1439.045 ms, but nothing acknowledged leaves after it until the flight drains
-under the window at 1467.77 ms (the 96-loss detection), so its loss is declared at 1507.77 ms in one detection with the
-packets of 1433.9 ms: span 34.4 ms, too short. HEAD passes (85 ms) because its cut window (278,022 bytes, over the
-flight the first detection left) sends a train at the cut; inferred, not traced on HEAD: its canaries (one after
-every three large packets, as the arm's later trains show) come back at about 1479 ms, each acknowledgement a
-detection of its own, so the cut's large packets are declared apart from the older ones. Without
-the grant the dry cut's first send after it is a 50-byte probe at 1464.045 ms (flight 138,004, window 136,339).
+**Why one packet is not enough (traced).** The black-hole rule needs a detection whose oldest large loss left a
+round trip (40 ms) after the first detection's oldest, at about 1395.3 ms (the fall at 1394.3; 1429.699 less the
+later span of 34.434). The last large send before the cut is at 1433.897 ms. The granted 1,500-byte packet leaves at
+1439.045 ms; nothing that is acknowledged leaves after it until the flight drains under the window at 1467.77 ms, so
+its loss is declared at 1507.77 ms in one detection with the large packet of 1429.699 ms: span 34.4 ms. HEAD (85 ms)
+cuts to 278,022 bytes, over the flight left, and sends a train at the cut; that its canaries' acknowledgements split
+the cut's losses into detections of their own is inferred, not traced on HEAD. Without the grant the arm's first send
+after the cut is a 50-byte packet at 1464.045 ms (flight 138,004, window 136,339).
 
-**A recovery that sends under the flight, estimated on paper.** RFC 9937's proportional reduction sends in proportion
-to data delivered while the flight exceeds the threshold. Between 1439.045 and 1467.77 ms nothing is delivered (the
-black hole drops every large packet and no canary is in flight), so it sends nothing until the flight falls under the
-threshold at 1467.77 ms, the arm's own time. It is not built and not added to the standards register.
-
-**Conclusion.** The dry cut finds the black hole late because it sends no train at the cut, and neither a single
-granted packet nor a proportional reduction sends one. RFC 7661 section 4.4.1 sets `cwnd = (Max(pipeACK,
-LossFlightSize))/2` when the loss is detected, which is the arm's rule, so a variant would have to send under the cut
-window for a reason other than congestion. That is a new design, not a third variant. The dry cut stays held; the
-row's Remaining keeps it with these facts.
+**RFC 9937's proportional reduction, estimated, not built.** Small packets of 42 to 716 bytes left between 1395.2 and
+1427.8 ms and are delivered in the gap; at the cut's ratio (136,339 over 272,679) they earn a few hundred bytes, under
+one datagram, until the flight falls under the threshold at 1467.77 ms, the arm's own time. Not in the standards
+register. RFC 7661 section 4.4.1 (read through a summariser) cuts to max(pipeACK, LossFlightSize)/2 at detection,
+the arm's rule. The dry cut stays held until something acknowledged leaves after a large send at the cut.
 
 ## Next
 
@@ -44,7 +38,7 @@ row's Remaining keeps it with these facts.
    (one in three, with a new oracle) and the macOS waits.
 3. Bulk gap after it: the discriminator; the step (five cases, `fuzz_quic_stream`, PMTU one-end 1114); the
    drain-excuse note's Next 4; the 4-turn ramp after a stall; single-datagram loss; the served 60 Hz rows' RTT; the
-   asking row and the held writer. The dry cut returns only with a rule that sends a train at the cut.
+   asking row and the held writer. Dry cut candidate, unmeasured: one small acknowledged datagram after the grant.
 4. The startup chain: the in-phase pair under P (which cap, at what drain, whether standing persists); the estimator
    on the jittered 1 ms host; the send-gap turn alone; P with a guarded return; the unit draft, debug, fuzz, interop,
    boards, version 13. Carried: RFC 9002 7.8's rule with the 2196 `Flow` row, b without it; untraced: the 500 us
