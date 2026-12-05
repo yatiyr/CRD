@@ -1902,11 +1902,13 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
           "its rate",
           "[net][net-path][quic-connection][ack-frequency]")
 {
-    // A path's rate and each way's delay; its buffer holds twice the bandwidth-delay product.
+    // A path's rate and each way's delay, its buffer twice the bandwidth-delay product, and the threshold a full
+    // buffer's transfer ends asking for.
     struct Geometry
     {
         u64 rate;
         u64 one_way_ns;
+        u64 threshold;
     };
     const auto run = [](Geometry geometry, u32 ack_frequency, u64 drop_at)
     {
@@ -1945,7 +1947,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     // second pair losing the datagram that carried the first ask in the run with it (the same datagram in both: the
     // runs are the same until then).
     for (const Geometry geometry :
-         {Geometry{2500000U, 25U * kMs}, Geometry{12500000U, 2U * kMs}, Geometry{1250000U, 100U * kMs}})
+         {Geometry{2500000U, 25U * kMs, 31U}, Geometry{12500000U, 2U * kMs, 15U}, Geometry{1250000U, 100U * kMs, 31U}})
     {
         INFO("rate " << geometry.rate << ", one way " << geometry.one_way_ns);
         const AskRun off = run(geometry, 0U, AskWatch::kNone);
@@ -1968,12 +1970,18 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
             CHECK(asked->covered);
             CHECK(asked->asks >= 1U);
             CHECK(asked->immediates >= 1U);
-            // The newest ask is the server's rule (a quarter of the round trip, at most 25 ms), and once it is
-            // acknowledged the probe timeout takes its delay alone; asking never adds an ACK.
+            // The newest ask is the server's rule (a quarter of the round trip, at most 25 ms: the 200 ms path's),
+            // and once it is acknowledged the probe timeout takes its delay alone; asking never adds an ACK.
             CHECK(asked->rule.reordering == kQuicPacketThreshold);
-            CHECK(asked->rule.max_ack_delay_ns <= kQuicDefaultMaxAckDelay * kMs);
-            CHECK((asked->rule.max_ack_delay_ns >= geometry.one_way_ns / 2U ||
-                   asked->rule.max_ack_delay_ns == kQuicDefaultMaxAckDelay * kMs));
+            if (geometry.one_way_ns >= 50U * kMs)
+            {
+                CHECK(asked->rule.max_ack_delay_ns == kQuicDefaultMaxAckDelay * kMs);
+            }
+            else
+            {
+                CHECK(asked->rule.max_ack_delay_ns < kQuicDefaultMaxAckDelay * kMs);
+                CHECK(asked->rule.max_ack_delay_ns >= geometry.one_way_ns / 2U);
+            }
             CHECK(asked->settled_delay_ns == asked->rule.max_ack_delay_ns);
             CHECK(asked->server_acks <= plain->server_acks);
             // At the rate without the extension. After the early loss CUBIC's window stays below the path's
@@ -1984,7 +1992,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
         }
         // Where the window fills the buffer, a quarter of it or more is queued: an ACK for a quarter window (16
         // packets at 4 ms, 32 on the longer paths), a fourth of the ACKs or fewer.
-        CHECK(on.rule.threshold >= 15U);
+        CHECK(on.rule.threshold == geometry.threshold);
         CHECK(on.server_acks * 4U <= off.server_acks);
         CHECK(lost.server_acks > on.server_acks); // the window that queues less asks for fewer packets an ACK
         CHECK(on.dropped == 0U);
@@ -1998,7 +2006,7 @@ TEST_CASE("QUIC acknowledgement frequency: a sender asks for an ACK a quarter wi
     for (const u32 ends : {1U, 2U})
     {
         INFO("ends " << ends);
-        const AskRun one = run(Geometry{2500000U, 25U * kMs}, ends, AskWatch::kNone);
+        const AskRun one = run(Geometry{2500000U, 25U * kMs, 1U}, ends, AskWatch::kNone);
         CHECK(one.asks == 0U);
         CHECK(one.immediates == 0U);
         CHECK(one.rule.threshold == 1U);
