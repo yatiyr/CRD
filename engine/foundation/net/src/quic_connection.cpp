@@ -2260,9 +2260,18 @@ bool QuicConnection::data_path(usize slot) const noexcept
 
 bool QuicConnection::fresher_path(usize slot, u32 timeouts) const noexcept
 {
+    // Of two with as many timeouts pending as the slot's own, the one known to have carried later: a live path's tail
+    // loss beside a path gone dark ties them at one, and the dark one's probes then carried data (2026-12-06).
+    const bool own = timeouts == m_recovery->pto_count(slot);
     for (usize other = 0U; other < kQuicMaxPaths; ++other)
     {
-        if (other != slot && data_path(other) && m_recovery->pto_count(other) < timeouts)
+        if (other == slot || !data_path(other))
+        {
+            continue;
+        }
+        const u32 pending = m_recovery->pto_count(other);
+        if (pending < timeouts ||
+            (own && pending == timeouts && m_recovery->carried_ns(other) > m_recovery->carried_ns(slot)))
         {
             return true;
         }
@@ -2387,7 +2396,8 @@ bool QuicConnection::yields_data(usize slot, usize out_bytes, u64 now_ns, u32 he
 bool QuicConnection::held_dark(usize slot) const noexcept
 {
     // Ranked, not live or not: a path dark for long stays held while the path carrying its data takes a timeout of
-    // its own, and the path with the fewest timeouts pending sends as RFC 9002's single path does.
+    // its own, and the path with the fewest timeouts pending (of as many, the one known to have carried later) sends
+    // as RFC 9002's single path does.
     const u32 timeouts = m_recovery->pto_count(slot);
     return timeouts != 0U && fresher_path(slot, timeouts);
 }

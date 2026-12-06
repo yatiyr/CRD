@@ -7006,16 +7006,18 @@ struct MultipathPair
     std::unique_ptr<Net> net;
 
     // `sent_frames` sizes each end's frame ledger; `datagrams` offers DATAGRAM frames, with their outcomes unless
-    // `outcomes` is false, and `redundant` that many redundant ones followed at once; `streams` sizes both ends'.
+    // `outcomes` is false, and `redundant` that many redundant ones followed at once; `streams` sizes both ends';
+    // `ack_frequency` has both ends ask for their acknowledgements (QuicConnectionConfig::ack_frequency).
     explicit MultipathPair(u64 client_limit = 2U, u64 server_limit = 2U, bool disable_migration = false,
                            bool server_offers = true, u32 sent_frames = 1024U, bool datagrams = false,
-                           u32 redundant = 0U, bool outcomes = true, const QuicStreamLimits& streams = stream_limits())
+                           u32 redundant = 0U, bool outcomes = true, const QuicStreamLimits& streams = stream_limits(),
+                           bool ack_frequency = false)
         : client_host(allocator, 0U, ConstSpan<u8>(kClientCid, sizeof(kClientCid))),
           server_host(allocator, 1U, ConstSpan<u8>(kServerCid, sizeof(kServerCid))),
           client(allocator, made(QuicSide::Client, client_limit, true, false, client_host, sent_frames, datagrams,
-                                 redundant, outcomes, streams)),
+                                 redundant, outcomes, streams, ack_frequency)),
           server(allocator, made(QuicSide::Server, server_limit, server_offers, disable_migration, server_host,
-                                 sent_frames, datagrams, redundant, outcomes, streams))
+                                 sent_frames, datagrams, redundant, outcomes, streams, ack_frequency))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -7032,13 +7034,14 @@ struct MultipathPair
 
     QuicConnectionConfig made(QuicSide side, u64 limit, bool offers, bool disable_migration, Host& host,
                               u32 sent_frames, bool datagrams, u32 redundant, bool outcomes,
-                              const QuicStreamLimits& streams) const
+                              const QuicStreamLimits& streams, bool ack_frequency = false) const
     {
         const usize seed = (side == QuicSide::Server) ? 1U : 0U;
         QuicConnectionConfig config = hosted(config_for(side, identity, QuicVersion::V1, seed), host, 4U);
         config.streams = streams;
         config.sent_packets = 128U; // slow start on these paths, which no rate bounds, stays inside the Net's wire
         config.sent_frames = sent_frames;
+        config.ack_frequency = ack_frequency;
         if (datagrams)
         {
             config.datagrams = datagram_limits(outcomes);
@@ -7306,13 +7309,20 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
 {
     // RFC 10069 section 5.7: no packet of a dark path is declared lost before an acknowledgement on it, so without the
     // resend its stream data would hold the stream, its datagrams their outcomes and its records the 64-record ledger
-    // until the idle timeout. Either end sends; path ID 1 or path ID 0 goes dark, both ways.
-    for (usize run = 0U; run < 4U; ++run)
+    // until the idle timeout. Either end sends; path ID 1 or path ID 0 goes dark, both ways; both ends ask for their
+    // acknowledgements or neither does. Asking, the live path's own tail loss at the bottleneck times out first in
+    // one run, and the dark path's first timeout ties it at one each: by count neither ranks first, so the dark
+    // path's two probes went as 1,200-byte packets of data (2026-12-06); the path known to have carried later holds
+    // it now (QuicRecovery::carried_ns()).
+    usize ties = 0U;
+    for (usize run = 0U; run < 8U; ++run)
     {
         const bool by_client = (run % 2U) == 0U;
-        const usize dark = (run < 2U) ? 1U : 0U; // its slot, and the client's socket it leaves from
-        INFO((by_client ? "the client sends" : "the server sends") << ", path ID " << dark << " goes dark");
-        MultipathPair pair(2U, 2U, false, true, 64U, true);
+        const usize dark = ((run % 4U) < 2U) ? 1U : 0U; // its slot, and the client's socket it leaves from
+        const bool asked = run >= 4U;
+        INFO((by_client ? "the client sends" : "the server sends")
+             << ", path ID " << dark << " goes dark, " << (asked ? "asking" : "not asking"));
+        MultipathPair pair(2U, 2U, false, true, 64U, true, 0U, true, stream_limits(), asked);
         QuicConnection& sender = by_client ? pair.client : pair.server;
         QuicConnection& receiver = by_client ? pair.server : pair.client;
         // Each path acknowledged on itself, so the dark path's loss is the sender's alone (shortest-path PATH_ACKs
@@ -7335,7 +7345,7 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
         u64 stream = 0U;
         REQUIRE(sender.streams().open(true, stream) == QuicStreamError::None);
         constexpr u64 total = 256U * 1024U;
-        DatagramFlow datagrams(sender, receiver, run + 1U, false);
+        DatagramFlow datagrams(sender, receiver, (run % 4U) + 1U, false); // asking or not, the same seeds
         u64 written = 0U;
         u64 read = 0U;
         u64 dark_ns = kNeverNs;
@@ -7358,6 +7368,7 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
             {
                 dark_number = sender.next_packet_number(QuicSpace::Application, dark);
                 dark_flight = recovery.bytes_in_flight(dark);
+                ties += (recovery.pto_count(live) == recovery.pto_count(dark)) ? 1U : 0U;
             }
             return all_read && reported;
         };
@@ -7410,6 +7421,7 @@ TEST_CASE("QUIC connection: a path that goes dark holds no data back: its probe 
         CHECK(sender.counters().pto_resends == resent);
         CHECK(recovery.rtt(dark).smoothed_ns * 8U <= recovery.rtt(live).smoothed_ns * 9U);
     }
+    CHECK(ties != 0U); // the tie was taken
 }
 
 TEST_CASE("QUIC connection: a path's probe timeout whose probe is acknowledged on time owes no refresh and keeps its "

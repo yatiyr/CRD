@@ -430,6 +430,7 @@ class QuicPathRecovery
         u32     reorder_steps = 0U;
         u32     reorder_persist = 0U; // loss detections before the thresholds return to RFC 9002's
         u32     pto_count = 0U;
+        u64     carried_ns = 0U; // QuicRecovery::carried_ns()
         u64     renew_from = kQuicNoPacket; // QuicRecovery::renew_rtt(): the first number whose sample renews rtt
         usize   min_via = 0U; // the slot whose frames gave rtt.min_ns; kQuicNoPath once it closed
         bool    sending = true; // false once stop_path() left it receiving alone
@@ -599,6 +600,10 @@ public:
     [[nodiscard]] const QuicRtt& rtt(usize path = 0U) const noexcept { return view(path).rtt; }
     [[nodiscard]] u64 bytes_in_flight(usize path = 0U) const noexcept { return view(path).bytes_in_flight; }
     [[nodiscard]] u32 pto_count(usize path = 0U) const noexcept { return view(path).pto_count; }
+    // When the newest ack-eliciting packet of the path that the peer acknowledged was sent (0 for none since its
+    // estimate began): the latest the path is known to have carried, whatever an ACK-only packet or a late report
+    // shows.
+    [[nodiscard]] u64 carried_ns(usize path = 0U) const noexcept { return view(path).carried_ns; }
     [[nodiscard]] u64 largest_acked(QuicSpace space, usize path = 0U) const noexcept;
     [[nodiscard]] u64 ack_deadline_ns(QuicSpace space, usize path = 0U) const noexcept;
     [[nodiscard]] const QuicAckTracker& received(QuicSpace space, usize path = 0U) const noexcept;

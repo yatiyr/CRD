@@ -1128,13 +1128,24 @@ TEST_CASE("quic recovery: an acknowledgement of ACK-only packets alone keeps the
     const u64 period = 325U * kMs;
     REQUIRE(f.recovery.on_timeout(500U * kMs + period, f.events).kind == QuicTimeoutKind::Probe);
     REQUIRE(f.recovery.pto_count() == 1U);
+    const u64 carried = f.recovery.carried_ns();
+    REQUIRE(carried < 500U * kMs);
     CHECK(f.ack(QuicSpace::Application, 1U, 1U, 900U * kMs).acked_packets == 1U);
     CHECK(f.recovery.pto_count() == 1U);
     CHECK(f.recovery.loss_timer_ns() == 500U * kMs + 2U * period); // the backoff holds
+    CHECK(f.recovery.carried_ns() == carried); // nor does it show the path carried later (multipath's rank)
     f.send(QuicSpace::Application, 3U, 950U * kMs, false);
-    f.send(QuicSpace::Application, 4U, 950U * kMs); // the probe
+    f.send(QuicSpace::Application, 4U, 960U * kMs); // the probe
     CHECK(f.ack(QuicSpace::Application, 3U, 4U, 1000U * kMs).acked_packets == 2U);
     CHECK(f.recovery.pto_count() == 0U);
+    CHECK(f.recovery.carried_ns() == 960U * kMs); // the ack-eliciting one's sending
+    // An older packet's acknowledgement after a newer one's leaves it.
+    f.send(QuicSpace::Application, 5U, 1010U * kMs);
+    f.send(QuicSpace::Application, 6U, 1020U * kMs);
+    CHECK(f.ack(QuicSpace::Application, 6U, 6U, 1060U * kMs).acked_packets == 1U);
+    CHECK(f.recovery.carried_ns() == 1020U * kMs);
+    CHECK(f.ack(QuicSpace::Application, 5U, 6U, 1070U * kMs).acked_packets == 1U);
+    CHECK(f.recovery.carried_ns() == 1020U * kMs);
 }
 
 TEST_CASE("quic recovery: a probe timeout served late probes once, as if it had fired on time",
@@ -1936,6 +1947,7 @@ TEST_CASE("quic recovery: a new path starts the estimate again and keeps what th
     CHECK_FALSE(f.recovery.rtt().sampled());
     CHECK(f.recovery.rtt().smoothed_ns == kQuicInitialRttNs);
     CHECK(f.recovery.packet_threshold() == kQuicPacketThreshold);
+    CHECK(f.recovery.carried_ns() == 0U);
     CHECK(f.recovery.loss_timer_ns() != kNeverNs); // the old packets still have a probe timeout: their frames
     // A packet on the new path counts; one sent off the path (a validation elsewhere) does not.
     f.send(app, 4U, 80U * kMs);
@@ -1957,11 +1969,13 @@ TEST_CASE("quic recovery: a new path starts the estimate again and keeps what th
     old = f.ack(app, 5U, 5U, 95U * kMs);
     CHECK_FALSE(old.rtt_sampled);
     CHECK(old.acked_bytes == 0U);
+    CHECK(f.recovery.carried_ns() == 0U); // neither says the new path carried
     // The new path's packet: its sample and its bytes. Packet 3, outstanding below it, is lost by the threshold
     // later, and its bytes count in no loss.
     const QuicAckOutcome fresh = f.ack(app, 4U, 4U, 100U * kMs);
     CHECK(fresh.rtt_sampled);
     CHECK(fresh.acked_bytes == 1200U);
+    CHECK(f.recovery.carried_ns() == 80U * kMs);
     CHECK(f.recovery.rtt().latest_ns == 20U * kMs);
     CHECK(f.recovery.bytes_in_flight() == 0U);
     const QuicTimeout timeout = f.recovery.on_timeout(f.recovery.loss_timer_ns(), f.events);

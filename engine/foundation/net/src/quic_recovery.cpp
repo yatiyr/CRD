@@ -549,6 +549,7 @@ void QuicRecovery::reset_estimate(Path& path) const noexcept
     path.reorder_steps = 0U;
     path.reorder_persist = 0U;
     path.pto_count = 0U;
+    path.carried_ns = 0U;
     path.renew_from = kQuicNoPacket;
 }
 
@@ -1397,6 +1398,7 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
     u64  carried       = kQuicNoPacket; // the largest of the ACK frames those packets carried
     bool by_time       = false;
     bool eliciting     = false;
+    u64  carried_ns    = 0U; // the newest sending of an ack-eliciting packet of the path
     {
         QuicAckRanges walk(ack);
         QuicAckRange  range;
@@ -1431,6 +1433,8 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
                     continue;
                 }
                 eliciting = eliciting || slot.packet.ack_eliciting;
+                carried_ns =
+                    (counted && slot.packet.ack_eliciting) ? max_u64(carried_ns, slot.packet.sent_ns) : carried_ns;
                 out.ect0_packets += (counted && slot.packet.ecn == Ecn::Ect0) ? 1U : 0U;
                 out.ect1_packets += (counted && slot.packet.ecn == Ecn::Ect1) ? 1U : 0U;
                 if (largest_newly == kQuicNoPacket || slot.packet.number > largest_newly)
@@ -1517,6 +1521,7 @@ QuicAckOutcome QuicRecovery::on_ack(QuicSpace id, const QuicAck& ack, u64 now_ns
     {
         estimate.pto_count = 0U;
     }
+    estimate.carried_ns = max_u64(estimate.carried_ns, carried_ns);
     arm(now_ns);
     return out;
 }

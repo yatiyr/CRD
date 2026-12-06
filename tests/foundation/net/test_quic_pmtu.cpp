@@ -968,6 +968,25 @@ private:
     usize m_from = 0U;
 };
 
+// The datagrams of at most QUIC's floor end `from` sends: its canaries, while its data is larger and no probe timeout
+// is pending (QuicPathMtu::on_sent()).
+class Floors final : public Filter
+{
+public:
+    explicit Floors(usize from) : m_from(from) {}
+
+    void sent(usize from, ConstSpan<u8> datagram) override
+    {
+        count += (from == m_from && datagram.size() <= kQuicPmtuFloor) ? 1U : 0U;
+    }
+    bool drop(usize /*from*/, ConstSpan<u8> /*datagram*/) override { return false; }
+
+    usize count = 0U;
+
+private:
+    usize m_from = 0U;
+};
+
 } // namespace
 
 TEST_CASE("QUIC PMTU: both ends find the path's MTU exactly while a transfer runs", "[net][net-path][quic-pmtu]")
@@ -1299,14 +1318,21 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
     // sooner, by the server's own probe timeout where one fires, else by the silence (kServerProbeFallFoundNs). The
     // server probes once it has a PING outstanding whose acknowledgement rides the client's next write, which the path
     // drops: on the even seeds it sends one kServerPingNs after the fall (a receiver PINGs only once a round trip, so
-    // no seed leaves one outstanding by chance), and both ways are taken by construction.
+    // no seed leaves one outstanding by chance), and both ways are taken by construction. A silence asks at most once
+    // a probe timeout, each answered by a canary before the next: with both ends asking for their acknowledgements
+    // the timeout is 51 ms against 66 (a quarter-RTT delay asked in place of 25 ms), under two of the 30 ms sends,
+    // so after a canary the silence asks again where a suspicion would (3 silences against 1, found at 339 ms
+    // against 369, seed 0's datagrams, 2026-12-06).
     usize probed_streams = 0U;
     for (usize seed = 0U; seed < 4U; ++seed)
     {
-        for (const bool stream : {false, true})
+        for (usize arm = 0U; arm < 4U; ++arm)
         {
-            INFO("seed " << seed << ", " << (stream ? "stream writes" : "datagrams"));
-            Pair pair(1500U, seed);
+            const bool stream = (arm % 2U) != 0U;
+            const bool asked = arm >= 2U;
+            INFO("seed " << seed << ", " << (stream ? "stream writes" : "datagrams") << ", "
+                         << (asked ? "asking" : "not asking"));
+            Pair pair(1500U, [asked](QuicSide, QuicConnectionConfig& config) { config.ack_frequency = asked; }, seed);
             pair.confirm();
             // A transfer first, so the window holds the 2 s of packets that follow.
             Bulk bulk{pair.client, pair.server, 1U << 19U};
@@ -1329,6 +1355,14 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
                         QuicDatagramError::None);
             };
             const u64 fell = pair.net->now;
+            const u64 period = pair.client.recovery().probe_period_ns(QuicSpace::Application);
+            Floors canaries(0U);
+            pair.net->filter = &canaries;
+            u64 silences = 0U;
+            u64 silent_ns = kNeverNs; // the last silence, the canaries sent by then and the closest two silences
+            usize answered = 0U;
+            usize unanswered = 0U;
+            u64 closest = kNeverNs;
             const bool pinged = stream && (seed % 2U) == 0U;
             usize held_most = 0U;
             u32 probe_timeouts = 0U;
@@ -1351,7 +1385,19 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
                 const u32 count = pair.client.recovery().pto_count();
                 probe_timeouts = (count > probe_timeouts) ? count : probe_timeouts;
                 server_probed = server_probed || pair.server.recovery().pto_count() != 0U;
+                if (pair.client.path_mtu().counters().silences != silences)
+                {
+                    silences = pair.client.path_mtu().counters().silences;
+                    if (silent_ns != kNeverNs)
+                    {
+                        closest = (pair.net->now - silent_ns < closest) ? pair.net->now - silent_ns : closest;
+                        unanswered += (canaries.count == answered) ? 1U : 0U;
+                    }
+                    silent_ns = pair.net->now;
+                    answered = canaries.count;
+                }
             }
+            pair.net->filter = nullptr;
             INFO("found " << (pair.net->now - fell) / kMs << " ms after the fall");
             CHECK(pair.client.path_mtu().counters().black_holes == 1U);
             INFO("the server " << (server_probed ? "probed" : "did not probe"));
@@ -1363,7 +1409,15 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             }
             CHECK(pair.net->now - fell <= bound);
             probed_streams += (stream && server_probed) ? 1U : 0U;
-            CHECK(pair.client.path_mtu().counters().silences == (server_probed ? 0U : 1U));
+            INFO(silences << " silences, the closest two " << closest / kMs << " ms apart, a probe timeout "
+                          << period / kMs << " ms");
+            CHECK((silences == 0U) == server_probed);
+            if (!asked)
+            {
+                CHECK(silences == (server_probed ? 0U : 1U));
+            }
+            CHECK(unanswered == 0U);
+            CHECK((closest == kNeverNs || closest > period));
             CHECK(probe_timeouts == 0U);
             CHECK(held_most <= 1U);
             CHECK(pair.client.path_mtu().size() == kQuicPmtuFloor);
@@ -1371,8 +1425,8 @@ TEST_CASE("QUIC PMTU: large packets alone, sent more often than a probe timeout,
             CHECK(pair.client.state() == QuicConnectionState::Established);
         }
     }
-    // Both ways to the fall were taken: the server probed on the two seeds it pinged on.
-    CHECK(probed_streams == 2U);
+    // Both ways to the fall were taken: the server probed on the two seeds it pinged on, asking or not.
+    CHECK(probed_streams == 4U);
 }
 
 TEST_CASE("QUIC PMTU: large packets that arrive while their acknowledgements come late are no black hole",
