@@ -674,12 +674,9 @@ protected:
         // From version 15 a turn of a send quantum or longer bursts its whole reach though it is under a train: a
         // millisecond of the rate, floored at the initial window, held a 60 Hz host to 10 datagrams a turn, 58,880
         // bytes a round where its 118,752-byte window paced 148,440 (2026-12-06).
-        const u64 most = turn_most(rate);
-        u64 whole = (most > m_quantum_max) ? most : 0U;
-        if (m_policy.version >= 15U)
-        {
-            whole = turn_reach(m_policy, m_turn.ns(), rate, m_datagram);
-        }
+        const u64 reach = turn_reach(m_policy, m_turn.ns(), rate, m_datagram);
+        const u64 most = max_u64(reach, m_quantum_max); // turn_most(rate), from the one division
+        const u64 whole = (reach > m_quantum_max || m_policy.version >= 15U) ? reach : 0U;
         const u64 quantum = max_u64(whole, quantum_bytes(rate));
         const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
         return min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most);
