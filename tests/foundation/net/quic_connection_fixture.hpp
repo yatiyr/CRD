@@ -342,7 +342,8 @@ template <typename Flight> [[nodiscard]] bool take_due(Flight* flights, usize& c
 class Net
 {
 public:
-    static constexpr usize kFlights = 512U;
+    // Datagrams in transit at once: a 10 Mbit/s path's 50 ms round trip into a buffer of 16 times it holds 900.
+    static constexpr usize kFlights = 4096U;
 
     Net(QuicConnection& client, QuicConnection& server)
     {

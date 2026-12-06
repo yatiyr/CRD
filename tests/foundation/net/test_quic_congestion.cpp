@@ -1267,6 +1267,81 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
     }
 }
 
+TEST_CASE("QUIC congestion: a sender its tuned receive window holds over a path whose ACK frames are jittered keeps "
+          "version 13's rate at version 14 and drops no more, in the same run",
+          "[net][net-path][quic-connection]")
+{
+    // From interface version 14 a round whose data ran out (here the peer's credit, a window tuned from 16 KiB) does
+    // not resume slow start from HyStart++'s cautious phase (congestion.cpp, RFC 9406 section 4.3). With ACK frames
+    // jittered by up to 20 ms a round's least RTT swings by more than the 4 ms threshold, and version 13 resumes slow
+    // start in each row below, from a credit-held round too. The rule is the standing two-run 2%: the resume version 14
+    // no longer takes may cost no more than 2% of version 13's rate in the same run (same seed), and no drops; both
+    // versions were read in one sweep before it was written. The buffer is the link's round trip. An application's
+    // data running out reaches the controller through the same call as the credit's (nothing waiting to send), and no
+    // 60 Hz writer of 144 runs (a first burst of up to two BDPs or none, jitter on the ACK path or both) entered the
+    // cautious phase before its frames gave way to a bulk tail.
+    //
+    // Measured (2026-12-06, HEAD 6525f887; MSVC debug reads the same): version 14 resumes never and keeps 99.85 to
+    // 100.6% of version 13's rate; 10 Mbit/s CUBIC drops 66 and 28 against 70 and 62, NewReno 53 and 25 against 53
+    // and 39; 100 Mbit/s 45 against 178 (CUBIC) and 163 (NewReno).
+    struct Run
+    {
+        u64 rate = 0U;
+        u64 dropped = 0U;
+        u64 returns = 0U; // HyStart++'s cautious phase handed back to slow start
+    };
+    const auto run = [](const CongestionPolicy& policy, u64 link, usize seed)
+    {
+        Pair pair(policy, seed, true, 0U, 0U, Storage{}, Windows{16U << 10U, 16U << 20U, 16U << 20U, 0U, 32U << 20U});
+        pair.net->path[0].rate = link;
+        pair.net->path[0].buffer = link / 1000U * 50U;
+        pair.net->path[1].jitter_ns = 20U * kMs;
+        pair.confirm();
+        const u64 start_ns = pair.net->now;
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        Run out;
+        CongestionPhase phase = CongestionPhase::SlowStart;
+        const auto step = [&]
+        {
+            const CongestionPhase now_phase = pair.client.congestion().state().phase;
+            out.returns +=
+                (phase == CongestionPhase::ConservativeSlowStart && now_phase == CongestionPhase::SlowStart) ? 1U : 0U;
+            phase = now_phase;
+            return bulk.step();
+        };
+        REQUIRE(pair.net->run_until(step));
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        out.rate = bulk.read * 1000U * kMs / (pair.net->now - start_ns);
+        out.dropped = pair.net->dropped[0];
+        return out;
+    };
+    struct Row
+    {
+        u64 link;
+        usize seed;
+    };
+    for (const Row row : {Row{1250000U, 0U}, Row{1250000U, 7U}, Row{12500000U, 14U}})
+    {
+        for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno})
+        {
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            CongestionPolicy earlier = policy;
+            earlier.version = 13U;
+            const Run before = run(earlier, row.link, row.seed);
+            const Run after = run(policy, row.link, row.seed);
+            INFO("link " << row.link << ", seed " << row.seed << ", algorithm " << static_cast<u32>(algorithm)
+                         << "\nversion 13: rate " << before.rate << ", drops " << before.dropped << ", returns "
+                         << before.returns << "\nversion 14: rate " << after.rate << ", drops " << after.dropped
+                         << ", returns " << after.returns);
+            CHECK(before.returns >= 1U);
+            CHECK(after.returns == 0U);
+            CHECK(after.rate * 100U >= before.rate * 98U);
+            CHECK(after.dropped <= before.dropped);
+        }
+    }
+}
+
 TEST_CASE("QUIC congestion: a peer that never says it is blocked keeps a fixed stream or connection window fed, seven "
           "eighths of it a round trip",
           "[net][net-path][quic-connection]")
