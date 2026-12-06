@@ -33,3 +33,20 @@ A probe's loss, a drain probe's judgment and every loss of a packet sent after t
   HEAD's; `[congestion]`, the executor case and the grid (`[.grid]`) pass, grid rows identical or better in both.
 - Predictions: jittered 60 Hz 11.92 or more with 99 drops (the episode's drops come before the lesson); exact 60 Hz
   rows and the 1 ms and 750 us controls byte-identical; served 500 us at most 164 drops.
+
+## Arm F result (`CRD_ROW_SPEC` with a version field; one binary, versions 17 and 18)
+
+F misses: jittered 60 Hz 11.78 (99), 2,006 bytes a second under version 17; served 500 us 120.455 (150) against
+120.471 (164); every other row and the grid's 400 rows identical, `[congestion]` and the executor case pass. Traced
+(`T` per train loss, `L` per lesson): F holds the pre-lesson losses at 204,608, but a packet sent at the lesson's own
+instant, 198,720 bytes into its train and before the reduction (2.992 s), is lost at 3.025 s and cuts to 198,720 as
+version 17's did. On the 500 us host the lesson is v16's one train (64,768) over a turn that drains 62,500: F's floor
+there sat above the link's drain and delayed two real cuts (63,296 and 61,824).
+
+## Arm G (committed before its run)
+
+A non-probe loss of a packet sent before the first reduction after a drain lesson cuts the cap no lower than what the
+link drained a turn at that lesson, in whole datagrams (TurnDrain's reading, not the lesson's cap): the queue the
+lesson answers stands until that reduction drains it, and a train of the drain keeps it level. Same rows and gates.
+Predictions: jittered 60 Hz keeps 204,608 from 2.957 s, rate 11.92 or more with 99 drops; served 500 us identical to
+version 17 (its floor 61,824 lets both cuts through); every other row and the grid identical.
