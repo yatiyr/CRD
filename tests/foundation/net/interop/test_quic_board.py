@@ -383,45 +383,55 @@ class Lossy(unittest.TestCase):
     link = Link('rate 1gbit delay 10ms loss 1.5% limit 100000')
     cerid = quic_board.Arm('crd-net', 'crd', offload=True, trims=True)
     msquic = quic_board.Arm('msquic', 'msq', group=False)
+    other = quic_board.Arm('a client reporting no sender', 'msq', group=False)
 
     @staticmethod
-    def results(arm, walls):
+    def results(arm, walls, sender):
         """Three rounds at 4 and 32 MiB, each run's datagrams 2,097 bytes of data, the server's a quarter of the
-        client's at the larger size; there netem drops 300 and the sender reduces 180 times."""
+        client's; at the larger size netem drops 300, and the client reports `sender` (its reductions, declared and
+        spurious losses: a fifth of each at the smaller size)."""
         rows = []
         for small, large in walls:
             runs = []
-            for amount, wall, sent, acks, drops, reductions in ((4 * quic_board.MIB, small, 2000, 500, 40, 30),
-                                                                (32 * quic_board.MIB, large, 16000, 4000, 300, 180)):
-                counts = {('client', 'datagrams_sent'): sent, ('server', 'datagrams_sent'): acks,
-                          ('link', 'drops'): drops, ('client', 'reductions'): reductions}
+            for amount, wall, sent, drops, scale in ((4 * quic_board.MIB, small, 2000, 40, 5),
+                                                     (32 * quic_board.MIB, large, 16000, 300, 1)):
+                counts = {('client', 'datagrams_sent'): sent, ('server', 'datagrams_sent'): sent // 4,
+                          ('link', 'drops'): drops}
+                counts.update({('client', key): value // scale for key, value in sender.items()})
                 runs.append((amount, wall, counts))
             rows.append(row(arm.own(), arm.own(), {'server': 1, 'client': 1}, {'server': 1e-6, 'client': 1e-6}) +
                         (tuple(runs),))
         return rows
 
     def test_each_run_read_on_its_own(self):
-        arms = [self.cerid, self.msquic]
+        arms = [self.cerid, self.msquic, self.other]
         # The middle round's slope would read 7 MiB/s (28 MiB in 4 s); the table reads each run's own rate.
-        results = {(self.cerid.name, 'bytes'): self.results(self.cerid, ((2, 16), (4, 8), (8, 32))),
-                   (self.msquic.name, 'bytes'): self.results(self.msquic, ((1, 4), (0.5, 8), (1, 8)))}
+        results = {(self.cerid.name, 'bytes'): self.results(self.cerid, ((2, 16), (4, 8), (8, 32)),
+                                                            {'reductions': 180, 'window': 30720}),
+                   (self.msquic.name, 'bytes'): self.results(self.msquic, ((1, 4), (0.5, 8), (1, 8)),
+                                                             {'reductions': 120, 'lost': 236, 'spurious': 3,
+                                                              'window': 102400}),
+                   (self.other.name, 'bytes'): self.results(self.other, ((4, 32),) * 3, {})}
         text = quic_board.table(arms, results, {'bytes': (4 * quic_board.MIB, 32 * quic_board.MIB)}, self.link)
         self.assertIn('| arm, per run (median of rounds) | MiB per wall second at 4 MiB | at 32 MiB | over the '
                       'response function, smaller | larger | data losses, larger | sender reductions per data loss, '
+                      "larger | sender's declared losses, larger | spurious, larger | sender window at the close, KiB, "
                       'larger |', text)
-        # 240 of the 300 drops are data (the client's 16,000 of 20,000 datagrams), and 180 reductions 0.75 a loss.
-        self.assertIn('| crd-net | 1.00 | 2.00 | 1.00 | 2.00 | 240 | 0.75 |', text)
-        self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | n/a |', text)
+        # 240 of the 300 drops are data (the client's 16,000 of 20,000 datagrams): 180 reductions are 0.75 a loss.
+        self.assertIn('| crd-net | 1.00 | 2.00 | 1.00 | 2.00 | 240 | 0.75 | n/a | n/a | 30.0 |', text)
+        self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | 0.50 | 236 | 3 | 100.0 |', text)
+        self.assertIn('| a client reporting no sender | 1.00 | 1.00 | 1.00 | 1.00 | 240 | n/a | n/a | n/a | n/a |',
+                      text)
         lossless = Link('rate 1gbit delay 10ms limit 100000')
         for link in (None, lossless):
             with self.subTest(link=link and link.spec):
                 self.assertNotIn('per run', quic_board.table(arms, results, {'bytes': (1, 2)}, link))
 
     def test_no_delay_no_response(self):
-        rate, over, losses, reductions = quic_board.lossy(self.cerid, quic_board.MIB, 0.5, {
-            ('client', 'datagrams_sent'): 900, ('server', 'datagrams_sent'): 100, ('link', 'drops'): 10,
-            ('client', 'reductions'): 9}, Link('loss 1% limit 9000'))
-        self.assertEqual((rate, over, losses, reductions), (2.0, None, 9.0, 1.0))
+        counts = {('client', 'datagrams_sent'): 900, ('server', 'datagrams_sent'): 100, ('link', 'drops'): 10,
+                  ('client', 'reductions'): 9}
+        self.assertEqual(quic_board.lossy(quic_board.MIB, 0.5, counts, Link('loss 1% limit 9000')),
+                         (2.0, None, 9.0, 1.0, None, None, None))
 
 
 if __name__ == '__main__':

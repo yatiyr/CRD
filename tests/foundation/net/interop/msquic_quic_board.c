@@ -19,6 +19,11 @@
  *     UDP_RECV are `datagrams_sent` and `datagrams_received`; UDP_SEND_CALLS (one per send it hands its datapath, a
  *     segmented train or a datagram) is `send_messages`, and UDP_RECV_EVENTS (one per receive it delivers, which may
  *     join several of the host's messages) is `receive_messages`.
+ *   - a client's sender is msquic's own connection statistics (QUIC_STATISTICS_V2) as each connection shut down, the
+ *     largest: SendCongestionCount is `reductions`, SendCongestionWindow `window`, Rtt `smoothed_rtt_ns`; it also
+ *     reports `lost` (SendSuspectedLostPackets less SendSpuriousLostPackets) and `spurious` (SendSpuriousLostPackets:
+ *     packets declared lost that an ACK then acknowledged, whose congestion event msquic's CUBIC may undo). No host
+ *     turn, train cap or slow start threshold: crd-net's alone.
  *
  * msquic runs its own worker threads and calls back on them, one connection's events in turn; the main thread starts a
  * client's first connections and waits until `connections` have shut down, and shuts a holding client's connections
@@ -73,6 +78,12 @@ typedef struct
     int      mixed;
     uint32_t suite;
     uint32_t version;
+    /* A client's sender as its connections shut down, each the largest (QUIC_STATISTICS_V2). */
+    uint64_t reductions;        /* SendCongestionCount */
+    uint64_t congestion_window; /* SendCongestionWindow */
+    uint64_t smoothed_rtt_ns;
+    uint64_t lost;     /* SendSuspectedLostPackets less SendSpuriousLostPackets */
+    uint64_t spurious; /* SendSpuriousLostPackets: declared lost, then acknowledged */
 } board_t;
 
 /* One connection's work, touched on its own worker thread alone (its place in the board's live list under the lock);
@@ -256,13 +267,31 @@ static void unlink_work(work_t* work)
     }
 }
 
-/* The connection's counts join the board's, it leaves the live list, and the main thread hears of it (a client's starts
- * the next one). */
-static void shut_down(work_t* work)
+static uint64_t larger(uint64_t a, uint64_t b)
 {
-    board_t* board = work->board;
+    return a > b ? a : b;
+}
+
+/* The connection's counts join the board's (a client's sender statistics too, read from `handle` while it is open), it
+ * leaves the live list, and the main thread hears of it (a client's starts the next one). */
+static void shut_down(work_t* work, HQUIC handle)
+{
+    board_t*           board = work->board;
+    QUIC_STATISTICS_V2 stats;
+    uint32_t           size = sizeof(stats);
+    memset(&stats, 0, sizeof(stats));
+    const int sender = board->client && handle != NULL &&
+                       QUIC_SUCCEEDED(board->api->GetParam(handle, QUIC_PARAM_CONN_STATISTICS_V2, &size, &stats));
     finish(work);
     pthread_mutex_lock(&board->lock);
+    if (sender)
+    {
+        board->reductions        = larger(board->reductions, stats.SendCongestionCount);
+        board->congestion_window = larger(board->congestion_window, stats.SendCongestionWindow);
+        board->smoothed_rtt_ns   = larger(board->smoothed_rtt_ns, (uint64_t)stats.Rtt * 1000U);
+        board->lost     = larger(board->lost, stats.SendSuspectedLostPackets - stats.SendSpuriousLostPackets);
+        board->spurious = larger(board->spurious, stats.SendSpuriousLostPackets);
+    }
     unlink_work(work);
     ++board->closed;
     board->received += work->received;
@@ -304,7 +333,7 @@ static QUIC_STATUS QUIC_API on_connection(HQUIC handle, void* context, QUIC_CONN
     {
         /* Out of the live list before its handle closes: the main thread shuts down what the list holds. */
         const BOOLEAN closing = event->SHUTDOWN_COMPLETE.AppCloseInProgress;
-        shut_down(work);
+        shut_down(work, closing ? NULL : handle);
         if (!closing)
         {
             board->api->ConnectionClose(handle);
@@ -512,7 +541,10 @@ static void report(board_t* board)
            board->mixed ? "mixed" : (board->version == 1U ? "1" : "other"), (unsigned long long)board->peak_live);
     if (board->client)
     {
-        printf("work_ns=%llu\n", (unsigned long long)board->work_ns);
+        printf("work_ns=%llu\nreductions=%llu\nwindow=%llu\nsmoothed_rtt_ns=%llu\nlost=%llu\nspurious=%llu\n",
+               (unsigned long long)board->work_ns, (unsigned long long)board->reductions,
+               (unsigned long long)board->congestion_window, (unsigned long long)board->smoothed_rtt_ns,
+               (unsigned long long)board->lost, (unsigned long long)board->spurious);
     }
     pthread_mutex_unlock(&board->lock);
     uint64_t counters[QUIC_PERF_COUNTER_MAX];

@@ -48,7 +48,8 @@ congestion controller as it closed at the larger size: the host turn it measured
 own, a real kernel path of that rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each
 run's qdisc counters prove. Over a lossy link one more table reads each bulk run on its own (a run sees too few losses
 for the slope's difference of two runs): its wall rate at each size, over the AIMD response function, its losses of
-data and its sender's reductions per data loss, each the median of the rounds.
+data, its sender's reductions per data loss and window at the close (msquic's client also reports the packets it
+declared lost and the spurious ones, from its connection statistics), each the median of the rounds.
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
@@ -85,6 +86,9 @@ TRIMS = ('due', 'missed')  # crd-net's program from this tree (Arm.trims)
 MEASURES = 3  # runs a bursts row may take for each end to begin a burst with its trim due
 # crd-net's controller as it closed, read at the larger size, not a slope
 LEVELS = ('host_turn_ns', 'train_cap', 'window', 'slow_start_threshold', 'reductions', 'smoothed_rtt_ns')
+# msquic's client also reports its sender's packets declared lost (less the spurious) and the spurious ones, as it
+# reports `reductions`, `window` and `smoothed_rtt_ns`: levels, counted where an end reports them
+SENDER = ('lost', 'spurious')
 MAX_WINDOW = 1 << 32  # kCongestionMaxWindow: a slow start threshold that slow start has not set
 NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
@@ -296,7 +300,9 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
         drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
-                  for key in COUNTS + OWN + TRIMS + LEVELS}
+                  for key in COUNTS + OWN + TRIMS}
+        counts.update({(role, key): int(report[key]) for role, report in zip(('client', 'server'), reports)
+                       for key in LEVELS + SENDER if key in report})
         counts[('link', 'drops')] = drops
         for role, usage in (('client', client_usage), ('server', server_usage)):
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
@@ -340,7 +346,7 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
 
 def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0, link=None):
     """Per unit of work between the two sizes: (CPU both ends, server CPU, client CPU, wall) in seconds, the counts
-    per unit, then each end's peak resident set at the larger size in KiB (server, client), then the LEVELS the
+    per unit, then each end's peak resident set at the larger size in KiB (server, client), then the levels the
     larger size's ends reported by (role, name), then the two runs themselves, each (amount, wall seconds, counts)."""
     points = []
     for amount in (small, large):
@@ -354,9 +360,9 @@ def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0, l
     units = large - small
     return ((client1 + server1 - client0 - server0) / units, (server1 - server0) / units, (client1 - client0) / units,
             (wall1 - wall0) / units,
-            {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS},
+            {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS + SENDER},
             (counts1[('server', 'peak_kib')], counts1[('client', 'peak_kib')]),
-            {key: counts1[key] for key in counts1 if key[1] in LEVELS},
+            {key: counts1[key] for key in counts1 if key[1] in LEVELS + SENDER},
             ((small, wall0, counts0), (large, wall1, counts1)))
 
 
@@ -516,18 +522,21 @@ def table(arms, results, sizes, link=None):
     return '\n'.join(lines).rstrip()
 
 
-def lossy(arm, amount, wall, counts, link):
+def lossy(amount, wall, counts, link):
     """One bulk run over a lossy `link`: its wall rate in MiB/s, that over the AIMD response function (sqrt(3 / (2p))
     data datagrams a round trip, the link's delay both ways, each datagram the run's bytes over its client's
     datagrams), its losses of data (netem's random loss takes every datagram alike, so its drops in the client's share
-    of the datagrams sent) and its sender's reductions per data loss, None where the client does not report them
-    (crd-net's program does)."""
+    of the datagrams sent), its sender's reductions per data loss, the packets its sender declared lost and the
+    spurious ones, and its congestion window at the close in KiB; None where the client does not report them (crd-net's
+    program reports no losses)."""
     sent, acks = counts[('client', 'datagrams_sent')], counts[('server', 'datagrams_sent')]
     rate = amount / wall / MIB
     response = math.sqrt(1.5 / link.loss) * amount / sent / (2 * link.delay) / MIB if link.delay > 0 else 0
     losses = counts[('link', 'drops')] * sent / (sent + acks)
-    reductions = counts[('client', 'reductions')] / losses if arm.offload is not None and losses > 0 else None
-    return rate, rate / response if response > 0 else None, losses, reductions
+    reductions, window = counts.get(('client', 'reductions')), counts.get(('client', 'window'))
+    return (rate, rate / response if response > 0 else None, losses,
+            reductions / losses if reductions is not None and losses > 0 else None, counts.get(('client', 'lost')),
+            counts.get(('client', 'spurious')), window / 1024 if window is not None else None)
 
 
 def lossy_table(arms, results, link):
@@ -537,20 +546,23 @@ def lossy_table(arms, results, link):
         values = [value for value in values if value is not None]
         return statistics.median(values) if values else None
 
-    def cell(value, digits):
+    def cell(values, digits):
+        value = median(values)
         return 'n/a' if value is None else f'{value:,.{digits}f}'
 
     runs = {arm.name: [row[7] for row in results[(arm.name, 'bytes')]] for arm in arms}
     small, large = (amount for amount, _, _ in next(iter(runs.values()))[0])
     lines = [f'| arm, per run (median of rounds) | MiB per wall second at {small / MIB:g} MiB | at {large / MIB:g} '
              'MiB | over the response function, smaller | larger | data losses, larger | sender reductions per data '
-             'loss, larger |', '|---|---|---|---|---|---|---|']
+             "loss, larger | sender's declared losses, larger | spurious, larger | sender window at the close, KiB, "
+             'larger |', '|---' * 10 + '|']
     for arm in arms:
-        points = [[lossy(arm, amount, wall, counts, link) for amount, wall, counts in pair] for pair in runs[arm.name]]
-        first, second = ([point[index] for point in points] for index in (0, 1))
-        cells = [cell(median(value[0] for value in first), 2), cell(median(value[0] for value in second), 2),
-                 cell(median(value[1] for value in first), 2), cell(median(value[1] for value in second), 2),
-                 cell(median(value[2] for value in second), 0), cell(median(value[3] for value in second), 2)]
+        first, second = zip(*([lossy(amount, wall, counts, link) for amount, wall, counts in pair]
+                              for pair in runs[arm.name]))
+        cells = [cell((point[0] for point in first), 2), cell((point[0] for point in second), 2),
+                 cell((point[1] for point in first), 2), cell((point[1] for point in second), 2)]
+        cells += [cell((point[index] for point in second), digits)
+                  for index, digits in ((2, 0), (3, 2), (4, 0), (5, 0), (6, 1))]
         lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
     return lines + ['']
 
