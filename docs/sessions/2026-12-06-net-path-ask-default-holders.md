@@ -50,3 +50,17 @@ leaving the frame, the receiver's idle ACK (section 6.1) and the sender's asked 
 A7 is A1 without it; A8 is A without it. The 750 us served row's lever is the idle ACK if A6 and A7 return to U's 186
 first drops and A5 stays at 251; if A6 stays at 251 the cause is the frame or the sender's side.
 Prediction: the idle ACK (A6 and A7 at 186; A8 still fails the jittered rows by the threshold).
+
+## Result, step 2
+
+U and A reproduce to the digit. A5 sends no ACK_FREQUENCY frame (the rule it wants is the peer's own, so nothing
+changes and the receiver is never asked): A5 and A6 are U, which isolates nothing. A7 (threshold 1, no idle ACK) drops
+251 first on the served 750 us row as A1 does: the idle ACK is not its lever (prediction missed). Without the idle ACK
+A8 makes the unserved 750 us row's first slow start 186 against 130.
+
+## Step 3 (rule and prediction, committed before its run)
+
+What A1 still asks is the quarter-RTT delay and reordering 3. A9: threshold 1 and the peer's 25 ms (reordering 3);
+A10: threshold 1 and reordering 1 (the quarter-RTT delay). The lever is the one whose arm returns the served 750 us
+row to 186 first drops; both at 251 names the frame's presence or the pair. Prediction: reordering (A10 at 186): the
+first slow start's drops leave gaps, and reordering 3 holds a gap's ACK until three packets pass it.
