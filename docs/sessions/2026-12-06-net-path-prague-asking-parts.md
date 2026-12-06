@@ -57,6 +57,18 @@ A's 10 tall cycles does (expected 0.64, bound 2.2). It perturbs a run's trajecto
 different instant), as a 3.5 us longer path does; no tall cycle follows it inside the cycle. Engine unchanged; tree
 restored.
 
+## Step 3 (rule and prediction, committed before its run)
+
+Steps 1 and 2 over-read. Step 1's non-difference is a weak test: asking ran about twice unasked in every set (2 against
+7 on the earlier two, 5 against 10 here), and A32 differs from A by step 1's own rule. Step 2 only cleared the idle ACK
+inside a cycle: in the 75 runs where it fires it also fires in the first half (untraced), and 4 of the 5 tall cycles in
+runs with a measured-half idle ACK come before it. That the trigger is a credit update leaving as an ACK-only datagram
+is inferred, not traced. Fresh set: 128 lengths, +110 to +554.5 us 3.5 us apart, by seeds 0 to 3 (512 runs an arm),
+arms U, A and A64, neighbour check repeated. If 2:1 is real, about 20 against 40 tall cycles, which the sign test
+detects (20 over a bound of 15.5). Rule: if A differs from U, the creep stays a holder, and the client's idle ACK is
+its cause when A64 differs from A and not from U. The creep leaves the holders only if A differs from U neither on
+this set nor on every distinct run pooled (the earlier sets, step 1 and this, by their totals).
+
 ## Next
 
 1. CI: 47639041061's last 6 jobs, 47668094613's macOS lane (the kqueue set's first run), 47651431097.
