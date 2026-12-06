@@ -4,9 +4,10 @@
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
 Row: [NET-PATH](../ROADMAP.md#slice-net-path), the regression (the
-[credit-step note](2026-12-06-net-path-credit-step-trap.md)'s Next 3: arm H's misses, a new oracle each). User decision (2026-11-01): "I WANT NET DONE PROPERLY AND GOLD STANDARD
-AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine. **CI:** nothing to fix: 47639041061 has 23 jobs
-passed and 9 running, none failed; 47651431097 and 47668094613 wait in preflight.
+[credit-step note](2026-12-06-net-path-credit-step-trap.md)'s Next 3: arm H's misses, a new oracle each). User
+decision (2026-11-01): "I WANT NET DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no
+cloud machine. **No engine code landed; version 13's regression is still live on main.** **CI:** nothing to fix:
+47639041061 has 23 jobs passed and 9 running, none failed; 47651431097 and 47668094613 wait in preflight.
 
 **Reproduced first.** One binary with arm H behind a switch gives the held note's numbers to the digit (HEAD: 2 ms fits
 jittered 91.80, 1 ms fits jittered 118.93, exact 1 ms 1 MiB 120.54 with 128 drops, served jittered 500 us turn 484,197
@@ -35,3 +36,35 @@ second lesson goes), exact 1 ms 1 MiB at least 120.54 with at most 128 drops (th
 jittered at least 82.1; 1 ms fits jittered stays 118.80 (a miss R does not touch, so H stays held). Gates for any
 landing (a version 17 rule): every grid row R moves at 98% of HEAD's rate or more with no more drops, and
 `[congestion],[net-path],[quic-connection]` pass on release.
+
+## Arm R's result: refuted (held as `build/track-c-arm-r-trace.diff`, with the trace and H's switch)
+
+- Rows (MB/s; HEAD, R, H, H with R): 2 ms fits jittered 91.80, 91.80, 90.38, 91.86 (met: H's second lesson goes);
+  exact 1 ms 1 MiB 120.54, 120.54, 119.99, 119.99, 128 drops each (missed: a 123,648 reading stays, now against a train
+  two datagrams past it); 1 ms fits jittered 118.93, 118.93, 118.80, 118.80 (as predicted); served jittered 500 us
+  unchanged by R. 3 ms fits jittered 82.15, 84.19, 82.15, 84.19: HEAD itself taught a one-datagram lesson there
+  (85,376 / 86,848), so the prediction of HEAD with R identical missed on that row.
+- Grid: 20 rows move, every one with more drops (1 Gbit/s, 20 ms, 512 KiB, 1 ms NewReno: 92.6% and 0 drops to 74.3%
+  and 188; 100 us 256 KiB: 437 to 538 drops, 1 to 36 reductions). Cases: the version 13 lesson case fails 17
+  assertions (its exact simulator reads the drain exactly, and a train one MSS past it is a real outrun: cap 127,200
+  against 125,000 + 1,000, reductions 32 against version 12's 9), plus H's two (tie, turn premise).
+- So a train one datagram past the reading is a real outrun where the reading is exact; the defect is the reading. A
+  1 Gbit/s link drains 84.92 datagrams of 1,472 bytes a 1 ms turn, and an ACK instant reads whole datagrams: 84 or 85.
+  The lesson needs the drain at a resolution under a datagram (bytes over a busy span), rounded up to whole
+  datagrams for the cap.
+- Tree restored; track release tree rebuilt from HEAD; the executor case passes (3,521,320 assertions).
+
+## Next
+
+1. CI: 47639041061's last 9 jobs, then 47668094613's macOS lane (the kqueue set's first run) and 47651431097.
+2. Regression (first priority), rule first: the drain read over a busy span at sub-datagram resolution, rounded up to
+   whole datagrams (the carried "span rate over a proven-busy span"); predicted to keep the version 13 case's exact
+   reading and remove H's 1 MiB 1 ms misses. Then H's 1 ms fits jittered 0.1% (its lessons are identical: trace its
+   cap growth rounds), the dark-path tie and the served 500 us turn premise (which turn and sample set each).
+3. Carried from the runaway note's Next 3 to 5, every item: the window runaway (peaks unwrapped, a growth rule for
+   every host the cap or pacer holds, 250 us included); ACK_FREQUENCY on by default with its four connection tests;
+   the 2 ms and 3 ms 1 MiB rows' lesson, the 1 MiB 1 ms row's 130,000 to 140,000, the grid, the stamped 1 ms row,
+   the trace's `A` events, the DS trace's short instants, the jittered 1 ms estimator, version 12's mislabel, the
+   in-phase tie, the 60 Hz short cap, 750 us 119.33, the cap band's credit resonance, a standing-queue proof, the
+   frame-host note's Next 3, the version 14 guard note's Next 2-4, the coarse share's host interleave, random-loss 1%
+   and 0.01% rounds, BBR one in three.
