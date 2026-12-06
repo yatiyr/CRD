@@ -42,9 +42,12 @@ MB/s (drops), 60 Hz exact unserved, exact served, jittered served; first lesson 
   879 against 881 and 453 against 472 with one reduction fewer, NewReno's 20 ms row 91.33% against 86.81%.
   `[congestion]` and the executor case pass under E.
 
-**E meets every gate** (drops at most HEAD's, rates 99.8, 100.0 and 98.8% of HEAD's); its prediction missed on the
-jittered row (99, not 20 or fewer: its stands begin after the loss). **E x H misses** (exact rates 95.2%, served exact
-125 drops against 107); H stays held. E lands as congestion version 17.
+E meets this note's gates (drops at most HEAD's, rates 99.8, 100.0 and 98.8% of HEAD's), but not the held cross
+gate's 11.92 on the jittered row: -1.18%. Its prediction missed there (99 drops, not 20 or fewer). Traced after the
+run: the jittered reading (2.740 s) and lesson (2.957 s) land inside the loss episode, and a cut after the lesson
+leaves the cap at 198,720 where HEAD's later lesson keeps 204,608, regrown a datagram a round (corrected: first
+written as stands only after the loss). **E x H misses** (exact rates 95.2%, served exact 125 drops against 107); H
+stays held. E lands as congestion version 17 with that jittered rate cost open, first in Next.
 
 ## Landed: congestion version 17
 
@@ -61,9 +64,12 @@ fewer drops and reductions.
 
 1. CI: a complete run for 1a370d031 onward (the macOS fix's first hosted proof), the run that carries win-tidy and
    MSVC on `kAsksByDefault`, 47639041061's required-result job, 47668094613 and 47651431097. Fix any red first.
-2. Regression, rule first: H beside version 17 (95.2% exact 60 Hz rate, 125 served drops against 107); the jittered
+2. Regression, rule first: the jittered 60 Hz row's 11.78 against 11.92 MB/s (the cut after its lesson, from the
+   held `scratch/e1` traces) before anything else; H beside version 17 (95.2% exact 60 Hz rate, 125 served drops against 107); the jittered
    60 Hz host's stands only after its loss (99 against the 50 us host's 70); H under S x H's gates plus the 1.5 ms
    rows; H's 1.12% pinned 60 Hz jittered cost; cause (2) under H on a 2.5 ms jittered row. Carried: the served
-   500 us premise, jittered 1 ms 1 MiB's late first lesson, S x H's unrun gates.
+   500 us premise, jittered 1 ms 1 MiB's late first lesson, S x H's unrun gates. Owed by version 17: exact and
+   jittered 2, 4 and 8 ms hosts on a path where the lesson fires (the controller case's 2 and 4 ms runs may never be
+   taught) and Prague 60 Hz, version 16 against 17.
 3. Rotation (next slot): the startup chain, then the coarse host's fair share on a shared bottleneck; ACK_FREQUENCY's
    default items as the ask-default note's Next 4.
