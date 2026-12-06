@@ -319,7 +319,8 @@ void check(const World& w)
         // out or a recovery period lasts). The cap stays within that window and the whole datagrams one host train
         // carries (or is that window, when larger) until a host turn is measured; before version 8 neither is kept.
         // On a host whose turn at this rate passes a train, the burst is that turn's whole datagrams at most (before
-        // version 11 only a turn of a millisecond or more counts).
+        // version 11 only a turn of a millisecond or more counts); from version 15 any turn's whole datagrams, or a
+        // millisecond of the rate when more, though under a train.
         const u64 initial = congestion_initial_window(w.policy, w.datagram);
         const u64 cap = (w.policy.version >= 8U) ? state.train_cap : initial;
         const u64 train = (u64{crd::net::kMaxUdpPayloadV4} / w.datagram) * w.datagram;
@@ -331,7 +332,9 @@ void check(const World& w)
                        : 0U;
         turn = (turn < crd::net::kCongestionMaxWindow) ? turn : crd::net::kCongestionMaxWindow;
         const u64 turn_most = turn / w.datagram * w.datagram;
-        const u64 quantum = (turn_most > train) ? turn_most : w.ctl->pacing_rate(rtt) / 1000U;
+        const u64 whole = (turn_most > train || w.policy.version >= 15U) ? turn_most : 0U;
+        const u64 millisecond = w.ctl->pacing_rate(rtt) / 1000U;
+        const u64 quantum = (whole > millisecond) ? whole : millisecond;
         const u64 most_cap = (turn_most > train) ? turn_most : train;
         const u64 within = (cap < most_cap) ? cap : most_cap;
         const u64 capped = (quantum < within) ? quantum : within;
