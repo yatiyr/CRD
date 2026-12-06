@@ -46,10 +46,12 @@ table: an end idle while the other works is wall time the CPU columns do not sho
 congestion controller as it closed at the larger size: the host turn it measured and the train cap it learned.
 `--netem` shapes the loopback with a tc netem qdisc (rate, delay, loss, limit) in a network namespace of the board's
 own, a real kernel path of that rate and round trip, whose loss and limit act on datagrams, not trains (Link), as each
-run's qdisc counters prove. Over a lossy link one more table reads each bulk run on its own (a run sees too few losses
-for the slope's difference of two runs): its wall rate at each size, over the AIMD response function, its losses of
-data, its sender's reductions per data loss and window at the close (msquic's client also reports the packets it
-declared lost and the spurious ones, from its connection statistics), each the median of the rounds.
+run's qdisc counters prove. Over a link one more table reads each bulk run on its own (a lossy run sees too few
+losses for the slope's difference of two runs): its wall rate at each size, over the AIMD response function (a lossy
+link's), its losses of data, its sender's reductions per data loss, window and smoothed RTT at the close (msquic's
+client also reports the packets it declared lost and the spurious ones, from its connection statistics), each the
+median of the rounds; on a lossless link the window and RTT at the close are each sender's slow start exit and the
+queue it left (2026-12-06).
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
@@ -467,7 +469,7 @@ def table(arms, results, sizes, link=None):
             rows = results[(arm.name, 'bytes')]
             best = min(rows, key=lambda r: r[0])
             median = statistics.median(r[0] for r in rows)
-            # Over a lossy link the slope's wall time is its two runs' losses' noise: the lossy table reads each run.
+            # Over a lossy link the slope's wall time is its two runs' losses' noise: the link table reads each run.
             wall = 'n/a' if link is not None and link.loss > 0 else rate(best[3], MIB)
             lines.append(f'| {arm.name} | {rate(best[0], MIB)} | {rate(median, MIB)} | {rate(best[1], MIB)} | '
                          f'{rate(best[2], MIB)} | {wall} | {ratio(best_base, best[0])} |')
@@ -506,8 +508,8 @@ def table(arms, results, sizes, link=None):
                       f'{levels[("client", "reductions")]:,}', f'{levels[("client", "smoothed_rtt_ns")] / 1e6:,.1f}']
             lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
         lines.append('')
-        if link is not None and link.loss > 0:
-            lines += lossy_table(arms, results, link)
+        if link is not None:
+            lines += link_table(arms, results, link)
     if 'memory' in sizes:
         held = sizes['memory'][1]
         lines += [f'| arm | KiB per held connection (both ends) | median | server | client | server peak MiB at '
@@ -530,26 +532,29 @@ def table(arms, results, sizes, link=None):
     return '\n'.join(lines).rstrip()
 
 
-def lossy(amount, wall, counts, link):
-    """One bulk run over a lossy `link`: its wall rate in MiB/s, that over the AIMD response function (sqrt(3 / (2p))
-    data datagrams a round trip, the link's delay both ways, each datagram the run's bytes over its client's
-    datagrams), its losses of data (netem's random loss takes every datagram alike, so its drops in the client's share
-    of the datagrams sent), its sender's reductions per data loss, the packets its sender declared lost and the
-    spurious ones, and its congestion window at the close in KiB; None where the client does not report them (crd-net's
-    program reports no losses)."""
+def link_run(amount, wall, counts, link):
+    """One bulk run over `link`: its wall rate in MiB/s, that over the AIMD response function on a lossy link
+    (sqrt(3 / (2p)) data datagrams a round trip, the link's delay both ways, each datagram the run's bytes over its
+    client's datagrams), its losses of data (netem's random loss takes every datagram alike, so its drops in the
+    client's share of the datagrams sent), its sender's reductions per data loss, the packets its sender declared lost
+    and the spurious ones, its congestion window at the close in KiB and its smoothed RTT then in ms; None where the
+    client does not report them (crd-net's program reports no losses) or the link has no loss or delay."""
     sent, acks = counts[('client', 'datagrams_sent')], counts[('server', 'datagrams_sent')]
     rate = amount / wall / MIB
-    response = math.sqrt(1.5 / link.loss) * amount / sent / (2 * link.delay) / MIB if link.delay > 0 else 0
+    response = math.sqrt(1.5 / link.loss) * amount / sent / (2 * link.delay) / MIB if link.delay * link.loss > 0 else 0
     losses = counts[('link', 'drops')] * sent / (sent + acks)
     reductions, window = counts.get(('client', 'reductions')), counts.get(('client', 'window'))
+    smoothed = counts.get(('client', 'smoothed_rtt_ns'))
     return (rate, rate / response if response > 0 else None, losses,
             reductions / losses if reductions is not None and losses > 0 else None, counts.get(('client', 'lost')),
-            counts.get(('client', 'spurious')), window / 1024 if window is not None else None)
+            counts.get(('client', 'spurious')), window / 1024 if window is not None else None,
+            smoothed / 1e6 if smoothed is not None else None)
 
 
-def lossy_table(arms, results, link):
-    """A lossy link's bulk rows from each run, not the slope: a run sees few losses, so the difference of two runs'
-    wall times is mostly their losses' noise (2026-12-06). Each cell is the median over the rounds."""
+def link_table(arms, results, link):
+    """A link's bulk rows from each run, not the slope: a lossy run sees few losses, so the difference of two runs'
+    wall times is mostly their losses' noise (2026-12-06), and a lossless one ends where each sender's slow start left
+    its window and queue. Each cell is the median over the rounds."""
     def median(values):
         values = [value for value in values if value is not None]
         return statistics.median(values) if values else None
@@ -563,14 +568,14 @@ def lossy_table(arms, results, link):
     lines = [f'| arm, per run (median of rounds) | MiB per wall second at {small / MIB:g} MiB | at {large / MIB:g} '
              'MiB | over the response function, smaller | larger | data losses, larger | sender reductions per data '
              "loss, larger | sender's declared losses, larger | spurious, larger | sender window at the close, KiB, "
-             'larger |', '|---' * 10 + '|']
+             'larger | sender smoothed RTT at the close, ms, larger |', '|---' * 11 + '|']
     for arm in arms:
-        first, second = zip(*([lossy(amount, wall, counts, link) for amount, wall, counts in pair]
+        first, second = zip(*([link_run(amount, wall, counts, link) for amount, wall, counts in pair]
                               for pair in runs[arm.name]))
         cells = [cell((point[0] for point in first), 2), cell((point[0] for point in second), 2),
                  cell((point[1] for point in first), 2), cell((point[1] for point in second), 2)]
         cells += [cell((point[index] for point in second), digits)
-                  for index, digits in ((2, 0), (3, 2), (4, 0), (5, 0), (6, 1))]
+                  for index, digits in ((2, 0), (3, 2), (4, 0), (5, 0), (6, 1), (7, 1))]
         lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
     return lines + ['']
 

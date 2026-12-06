@@ -1489,6 +1489,76 @@ TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the 
     }
 }
 
+TEST_CASE("congestion: on a deep queue that never drops HyStart++ alone ends slow start, entering its conservative "
+          "phase the round after a window stands 4 ms of queue and leaving it at most 1.25^5 above",
+          "[net][net-path][congestion]")
+{
+    // The QUIC board's lossless netem row (1 Gbit/s, 10 ms each way, 100,000 datagrams of queue: over a second) at a
+    // tenth and two fifths of its rate, the same 20 ms path, a 64 MiB queue. No loss ends slow start, so RFC 9406
+    // does: its rise is max(20 ms / 8, 4 ms) over the last round's minimum. A round's first packet leaves as the
+    // round before's first is acknowledged and queues behind the rest of it, so a round's minimum is the queue the
+    // round before left, its window less the path's bytes in flight (BDP). The rise shows in the round after the first
+    // whose window passes the BDP plus 4 ms of the link (W), and that round starts at twice its window: the phase
+    // begins between 2W and 4W (a doubling's step), plus the eight samples' growth. One doubling (at most 2W) was this
+    // case's first bound, written before the run and wrong by that round: HEAD (d0d43e3b) entered at 3.07 and 2.81
+    // BDPs. The queue only grows while the window is past the BDP, so the rise lasts (no return to slow start), and the
+    // phase grows a quarter of what a round acknowledges (at most a quarter of the window) for the rest of its first
+    // round and four more: at most 1.25^5 of its entry, in at least four round trips of the path. The board's crd-net
+    // closed at 1 Gbit/s with a 15.3 MB threshold and a 69.5 ms smoothed RTT, 20.6 MB without offload (2026-12-06):
+    // entries of at least 5.0 and 6.8 MB, against 6 to 12 MB for 2W to 4W there: the second inside, the first under it
+    // by at most a sixth, where the host's trains leave queues that a fluid link's do not.
+    constexpr u64 one_way_ns = 10U * kMs;
+    constexpr u64 rise_ns = 4U * kMs;
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const u64 rate : {u64{12500000U}, u64{50000000U}})
+        {
+            const u64 bdp = rate * 2U * one_way_ns / kSecond;
+            crd::net::testing::Flow flow(policy_of(algorithm, true), rate, one_way_ns, u64{64} << 20U);
+            u64 entered = 0U;
+            u64 entered_ns = 0U;
+            u64 left = 0U;
+            u64 left_ns = 0U;
+            u64 resumed = 0U;
+            const auto watch = [&]
+            {
+                const CongestionPhase phase = flow.ctl->state().phase;
+                if (entered == 0U && phase == CongestionPhase::ConservativeSlowStart)
+                {
+                    entered = flow.ctl->window();
+                    entered_ns = flow.now;
+                }
+                else if (entered != 0U && left == 0U && phase == CongestionPhase::SlowStart)
+                {
+                    ++resumed;
+                }
+                else if (left == 0U && phase == CongestionPhase::Avoidance)
+                {
+                    left = flow.ctl->state().slow_start_threshold;
+                    left_ns = flow.now;
+                }
+            };
+            for (u64 until = 100U * kMs; left == 0U && until <= 10U * kSecond; until += 100U * kMs)
+            {
+                flow.run(until, watch);
+            }
+            INFO("algorithm " << static_cast<int>(algorithm) << ", " << rate << " bytes a second: BDP " << bdp
+                              << ", entry " << entered << " at " << entered_ns << " ns, exit " << left << " at "
+                              << left_ns << " ns, " << resumed << " ACKs back in slow start, queue at most "
+                              << flow.max_queue);
+            const u64 standing = bdp + rate * rise_ns / kSecond;
+            CHECK(entered >= 2U * standing);
+            CHECK(entered <= 4U * standing + 8U * kMss);
+            CHECK(resumed == 0U);
+            CHECK(left > entered);
+            CHECK(left * 1024U <= entered * 3125U);
+            CHECK(left_ns >= entered_ns + 4U * 2U * one_way_ns);
+            CHECK(flow.dropped == 0U);
+            CHECK(flow.ctl->state().reductions == 0U);
+        }
+    }
+}
+
 TEST_CASE("congestion: CUBIC follows RFC 9438's curve from W_max, in the integers every platform computes alike",
           "[net][net-path][congestion]")
 {

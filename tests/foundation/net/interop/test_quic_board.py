@@ -4,7 +4,7 @@ installs and the setups install() refuses, a run's report without the client's w
 failing a run whose trains crossed the link whole, whose datagrams lo's ingress or its redirect dropped, whose
 datagrams missed netem, or whose drops are a queue's, not the random loss's; --cross's pairs, each end run and checked
 as its own program, with the sleeps and system time columns; --host-buffer's arm; and the arms' order reversed every
-other round; a lossy link's table, read from each run. No build, no namespace. Run:
+other round; a link's table, read from each run (a lossless one's too). No build, no namespace. Run:
 python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
@@ -407,30 +407,36 @@ class Lossy(unittest.TestCase):
         arms = [self.cerid, self.msquic, self.other]
         # The middle round's slope would read 7 MiB/s (28 MiB in 4 s); the table reads each run's own rate.
         results = {(self.cerid.name, 'bytes'): self.results(self.cerid, ((2, 16), (4, 8), (8, 32)),
-                                                            {'reductions': 180, 'window': 30720}),
+                                                            {'reductions': 180, 'window': 30720,
+                                                             'smoothed_rtt_ns': 21500000}),
                    (self.msquic.name, 'bytes'): self.results(self.msquic, ((1, 4), (0.5, 8), (1, 8)),
                                                              {'reductions': 120, 'lost': 236, 'spurious': 3,
-                                                              'window': 102400}),
+                                                              'window': 102400, 'smoothed_rtt_ns': 24000000}),
                    (self.other.name, 'bytes'): self.results(self.other, ((4, 32),) * 3, {})}
         text = quic_board.table(arms, results, {'bytes': (4 * quic_board.MIB, 32 * quic_board.MIB)}, self.link)
         self.assertIn('| arm, per run (median of rounds) | MiB per wall second at 4 MiB | at 32 MiB | over the '
                       'response function, smaller | larger | data losses, larger | sender reductions per data loss, '
                       "larger | sender's declared losses, larger | spurious, larger | sender window at the close, KiB, "
-                      'larger |', text)
+                      'larger | sender smoothed RTT at the close, ms, larger |', text)
         # 240 of the 300 drops are data (the client's 16,000 of 20,000 datagrams): 180 reductions are 0.75 a loss.
-        self.assertIn('| crd-net | 1.00 | 2.00 | 1.00 | 2.00 | 240 | 0.75 | n/a | n/a | 30.0 |', text)
-        self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | 0.50 | 236 | 3 | 100.0 |', text)
-        self.assertIn('| a client reporting no sender | 1.00 | 1.00 | 1.00 | 1.00 | 240 | n/a | n/a | n/a | n/a |',
-                      text)
+        self.assertIn('| crd-net | 1.00 | 2.00 | 1.00 | 2.00 | 240 | 0.75 | n/a | n/a | 30.0 | 21.5 |', text)
+        self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | 0.50 | 236 | 3 | 100.0 | 24.0 |', text)
+        self.assertIn('| a client reporting no sender | 1.00 | 1.00 | 1.00 | 1.00 | 240 | n/a | n/a | n/a | n/a | '
+                      'n/a |', text)
         # The bulk table's wall cell, the least-CPU round's slope, reads n/a over a lossy link.
         bulk = r'\| crd-net \|(?: [^|\n]+ \|){4} (\S+) \| 1\.00 \|'
         self.assertEqual(re.search(bulk, text)[1], 'n/a')
+        # A lossless link keeps the slope and reads each sender's window and RTT at the close, where its slow start
+        # left them, against no response function (its drops, which the link check fails on a real board, still
+        # count); no link has no such table.
+        text = quic_board.table(arms, results, {'bytes': (1, 2)}, None)
+        self.assertNotIn('per run', text)
+        self.assertNotEqual(re.search(bulk, text)[1], 'n/a')
         lossless = Link('rate 1gbit delay 10ms limit 100000')
-        for link in (None, lossless):
-            with self.subTest(link=link and link.spec):
-                text = quic_board.table(arms, results, {'bytes': (1, 2)}, link)
-                self.assertNotIn('per run', text)
-                self.assertNotEqual(re.search(bulk, text)[1], 'n/a')
+        text = quic_board.table(arms, results, {'bytes': (1, 2)}, lossless)
+        self.assertNotEqual(re.search(bulk, text)[1], 'n/a')
+        self.assertIn('| crd-net | 1.00 | 2.00 | n/a | n/a | 240 | 0.75 | n/a | n/a | 30.0 | 21.5 |', text)
+        self.assertIn('| msquic | 4.00 | 4.00 | n/a | n/a | 240 | 0.50 | 236 | 3 | 100.0 | 24.0 |', text)
 
     def test_levels_kept_where_reported(self):
         # msquic's server reports no levels and a client of another build no `spurious`: absent, not 0.
@@ -441,8 +447,8 @@ class Lossy(unittest.TestCase):
     def test_no_delay_no_response(self):
         counts = {('client', 'datagrams_sent'): 900, ('server', 'datagrams_sent'): 100, ('link', 'drops'): 10,
                   ('client', 'reductions'): 9}
-        self.assertEqual(quic_board.lossy(quic_board.MIB, 0.5, counts, Link('loss 1% limit 9000')),
-                         (2.0, None, 9.0, 1.0, None, None, None))
+        self.assertEqual(quic_board.link_run(quic_board.MIB, 0.5, counts, Link('loss 1% limit 9000')),
+                         (2.0, None, 9.0, 1.0, None, None, None, None))
 
 
 if __name__ == '__main__':
