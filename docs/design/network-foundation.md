@@ -1378,7 +1378,7 @@ waits).
   a dense `WSAPoll` set, O(live connections) per wait. A paused slot (no interests) reports nothing, its error or end included,
   until it resumes: it leaves epoll's set (which reports an error or hang-up whatever a registration asks, so it would end every
   wait at once) and kqueue disables its filters (2026-12-06). A wait ends within the host timer's precision of its time on Linux (the epoll
-  descriptor in `ppoll`) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for
+  descriptor in `ppoll`), macOS (the kqueue's uncoalesced timer) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for
   the rest every watched socket's network events set one event (`WSAEventSelect`), the wait sleeps on it beside the thread's high-resolution
   timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that takes it (`recv`, a
   `send` refused for room, `accept`), so it is auto-reset and taken before the look, and a wake that finds nothing waits for the time left;

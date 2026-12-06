@@ -26,12 +26,13 @@ active knote, and `poll` registers no filter for an entry with no events, so it 
 the old note's "entry of no interest woken by its hang-up" is not a macOS behaviour, and `sleep_native`'s comment that
 claimed it is corrected.
 
-**Evidence.** A new case (every host): a wait a socket woke leaves the next a one-report look's room once its timer is
-due, and a later idle 60 ms wait its full time. linux-gcc-debug: poller, QMux and stream socket cases 91 of 91 twice;
-win-debug: 76 of 76 twice on each arm (notifications, `afd`, `CRD_NET_STREAM_QUEUE=0`); the 20 ctest guards pass.
+**Evidence.** A new case (every host): a wait a socket woke leaves a later look that does not wait, with room for one
+report, that report once its timer is due, and a later idle 60 ms wait its full time (its teeth on macOS unshown).
+linux-gcc-debug: poller, QMux and stream socket cases 91 of 91 twice; win-debug: 76 of 76 twice on each arm
+(notifications, `afd`, `CRD_NET_STREAM_QUEUE=0`); the 20 ctest guards pass.
 macOS: the four touched sources syntax-checked as Darwin (clang 18, `-Wsign-conversion`, a stub `sys/event.h` with
-Darwin's `struct kevent`), the kqueue branch confirmed preprocessed in. The macOS runner's first run holding 61e6e109
-is the proof of the set; it is read first next batch.
+Darwin's `struct kevent`), the kqueue branch confirmed preprocessed in. The macOS runner is the set's only proof:
+the complete run dispatched on this note's commit, read first next batch.
 
 ## Next
 

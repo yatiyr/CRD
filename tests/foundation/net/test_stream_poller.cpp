@@ -439,7 +439,7 @@ TEST_CASE("TcpPoller: a wait a socket woke leaves the next ones their room and t
     // A set whose wait sleeps beside a timer of its own (macOS's kqueue) is left that timer when a socket wakes it: it
     // must neither take a later look's only room once it is due nor end a later wait early.
     constexpr auto clock_floor = std::chrono::microseconds(250);
-    constexpr u64 woken_ns = 200'000'000U;
+    constexpr u64 woken_ns = 1'000'000'000U; // a writer late by most of it still wakes it
     constexpr u64 idle_ns = 60'000'000U;
     Accepted pair;
     const u8 byte = 3U;
@@ -456,11 +456,12 @@ TEST_CASE("TcpPoller: a wait a socket woke leaves the next ones their room and t
     CHECK(reports[0].token == 1U);
     u8 got = 0U;
     REQUIRE(pair.server->read(Span<u8>(&got, 1U)).bytes == 1U);
-    // The first wait's time passes; then a look with room for one report sees the slot's bytes.
+    // The first wait's time passes; then a look that does not wait, with room for one report, sees the slot's bytes.
     std::this_thread::sleep_for(std::chrono::nanoseconds(woken_ns));
     REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
     std::this_thread::sleep_for(kLater);
-    CHECK(short_wait(pair.poller, 1U, 1U) == kStreamReadable);
+    CHECK(pair.poller.wait(Span<StreamReady>(reports, 1U), 0U) == 1U);
+    CHECK(reports[0].token == 1U);
     REQUIRE(pair.server->read(Span<u8>(&got, 1U)).bytes == 1U);
     const auto start = std::chrono::steady_clock::now();
     CHECK(pair.poller.wait(Span<StreamReady>(reports, kReports), idle_ns) == 0U);

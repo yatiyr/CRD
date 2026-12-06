@@ -259,8 +259,8 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
             // the socket holds (a reset, a refused connection) reports every interest, for the next call to name.
             const auto token = static_cast<u32>(reinterpret_cast<uintptr_t>(event.udata));
             const bool failed = (event.flags & EV_EOF) != 0 && event.fflags != 0U;
-            const u8 ready = failed ? interests_of(token)
-                                    : ((event.filter == EVFILT_READ) ? kStreamReadable : kStreamWritable);
+            const u8 ready =
+                failed ? interests_of(token) : ((event.filter == EVFILT_READ) ? kStreamReadable : kStreamWritable);
             filled = add_report(out, filled, token, ready);
         }
         return filled;
