@@ -51,16 +51,22 @@ not measured. A second variant of G on the same rows would not answer it.
   host 50.80%).
 - **P, peaks unwrapped.** HEAD peaks: 750 us 0.51 to 1.17 GB, 1,000 us 16.9 MB to 1.16 GB, 250 us 101 to 202 MB, 500 us
   22.5 to 40.2 MB, exact and 50 us 5.4 to 10.7 MB. G: 500 us 6.3 to 11.5 MB, 750 us 7.6 to 15.3, 1,000 us 6.0 to
-  11.0; 250 us unchanged (met; their peaks, 101 to 202 MB, missed the predicted 1 GB). G's largest losses: 500 us rows (NewReno 20 ms 84.43 to 57.59 and 94.16
-  to 59.61), the 750 us 20 ms 256 KiB pair (86.07 to 76.74 and 83.38) and NewReno 1,000 us 10 ms 256 KiB (87.95 to
-  66.30); gains: 500 us 10 ms 256 KiB (NewReno 67.24 to 71.47, CUBIC 88.91 to 95.56), CUBIC 500 us 20 ms 512 KiB (86.95
-  to 88.77). Drops fall on all twelve rows whose rate moves.
+  11.0; 250 us unchanged (met; their peaks, 101 to 202 MB, missed the predicted 1 GB). G's largest losses: 500 us
+  rows (NewReno 20 ms 84.43 to 57.59 and 94.16 to 59.61), the 750 us 20 ms 256 KiB pair (86.07 to 76.74 and 83.38) and
+  NewReno 1,000 us 10 ms 256 KiB (87.95 to 66.30); gains: 500 us 10 ms 256 KiB (NewReno 67.24 to 71.47, CUBIC 88.91
+  to 95.56), CUBIC 500 us 20 ms 512 KiB (86.95 to 88.77). Drops fall on all twelve rows whose rate moves.
 - **L (added after the results, rule before its run).** On the traced row both arms end window-bound after the first
   slow start (HEAD at 4.32 MB, G at 2.77 MB), and NewReno's climb back takes about 33 and 85 s, so a 10 s run reads
   where the halvings land. Rerun at 120 s the rows G moved most (NewReno 500 us 20 ms 256 and 512 KiB, NewReno and
   CUBIC 750 us 20 ms 256 KiB, NewReno 1,000 us 10 ms 256 KiB), HEAD, G and the exact host on each path. Rule: a row
   where G reads at least 98% of HEAD at 120 s lost only the first climb's timing; under 98% G loses steady rate.
   Prediction: G stays under 98% of HEAD on the NewReno 500 us rows; every HEAD row stays above the exact host's.
+- **L's result (120 s; percent of the link, HEAD, G, exact host).** NewReno 500 us 20 ms 256 KiB 81.54, 74.04 (90.8%),
+  73.23; 512 KiB 82.51, 77.42 (93.8%), 76.54; NewReno 750 us 20 ms 79.86, 77.98 (97.6%), 73.23; CUBIC 750 us 20 ms
+  90.13, 89.70 (99.5%), 88.89; NewReno 1 ms 10 ms 79.24, 79.23, 81.25. G loses steady rate on three NewReno rows
+  (prediction met) and keeps the exact host's on all five; HEAD's 1 ms row is under the exact host at 120 s (prediction
+  missed), so the whole-turn case's 85% on that row (10 s) reads its first climb, not its steady rate. G's drops are at
+  or under HEAD's on every row. A first scratch run's 32-bit denominator overflowed; the numbers are the rerun's.
 - The 64 KiB 500 us executor case was not traced (G refuted). Tree restored; release tree rebuilt from HEAD; the
   executor case passes.
 
@@ -69,8 +75,13 @@ not measured. A second variant of G on the same rows would not answer it.
 1. CI: 47639041061's last 4 jobs, 47668094613's macOS lane, 47651431097, 47681583044, and this push's run.
 2. Regression (first priority): the fits-trap note's Next 3 (M's spans joined to the link on an L-with-eighths trace,
    DS's fits under-read inside the trap, an eighth-step rule at 60 Hz's HEAD drops, L's licence latched to irregular
-   hosts with exact 1 ms 1 MiB at 120.5/128), and its carried items.
-3. Startup chain, next rotation: the runaway's harm, measured before any rule: a 750 us host that turns exact mid-flow
-   (and one whose credit opens), its burst and drops after the switch against an exact host's; a growth bound only
-   with a cut response that keeps HEAD's rate and S's shares. Carried: the 64 KiB 500 us case, 250 us hosts.
-4. Rotation after it: ACK_FREQUENCY on by default; the runaway note's Next 5 items stay carried.
+   hosts with exact 1 ms 1 MiB at 120.5/128); carried: L's second executor-case failure, unserved 500 us, the grid,
+   the drain note's Next 3 and the arm H note's Next 2 and 3.
+3. Rotation next (the other item's slot): ACK_FREQUENCY on by default with its four connection tests; then the coarse
+   host's fair share on a shared bottleneck, from S (212 to 355 beside an exact host). The runaway note's Next 5 stays
+   carried.
+4. Startup chain, the rotation after: the runaway's harm, measured before any rule: a 750 us host that turns exact
+   mid-flow (and one whose credit opens), its burst and drops after the switch against an exact host's; a growth
+   bound only with a cut response that keeps HEAD's 120 s rates and S's shares; the whole-turn case's 85% (10 s) read
+   against the 120 s exact host. Carried: the 64 KiB 500 us case, 250 us hosts, the 1 ms same-turn pairs' 556 to 594
+   split.
