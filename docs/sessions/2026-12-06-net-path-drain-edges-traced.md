@@ -38,3 +38,29 @@ the instant before and at the instant after all stood past both ends' turn waits
 a small drain). Predicted: exact 2 ms fits' lesson reads at least 122,000 or none is taught; the jittered rows' lessons
 come only from a real queue; 3 ms fits jittered still misses 101.0 (95 at best, the pinned ceiling). Gates unchanged
 from the pair-drain note: 99.3, 105.1, 101.0, 89.6 MB/s with at most 67, 18, 0, 0 drops, and version 13's two kept rows.
+
+**Result: missed, held** (`build/track-c-drain-edges-held.diff`). Arm S taught no lesson on the exact rows and only
+a late one on 2 ms fits jittered (122,176, after the half), so it read as no lesson: jittered 98.2 (69 drops), 99.6
+(69), 113.4, 106.9 MB/s, version 12's figures; exact 2 ms 103.3 and 106.1 against HEAD's 111.7 and 117.3; the kept 1 ms
+rows 100.6 against 118.9, and 53 drops against 0 at 1 MiB; 19 of test_congestion's version 13 checks fail. The
+prediction missed 3 ms fits (113.4, not 95): uncapped it passes, yet a cap pinned anywhere from 125,000 to 160,000
+holds it to 95, so a cap there costs more than the link's turn (inferred, not traced: credit binds 41 turns and comes
+back in lumps a turn's cap cannot refill). Exact 2 ms fits under no lesson loses its rate after the first slow
+start's 67 drops and reduction, where every pinned cap loses none. Release tree rebuilt clean from HEAD.
+
+## Next
+
+1. CI: 47639041061's macOS lane (Apple Clang's first crd-net tests; fine-wait times), then the first finished run
+   holding a48f31604 (version 16). Fix every red first.
+2. The regression, each arm with its rule and prediction committed first: (a) arm E, the edge rule alone (a turn
+   counts when the heads before, at and after it stood, the standing test unchanged) for the exact rows' under-read;
+   (b) a proof of a standing queue the jittered turns cannot fake (the heads stand from the turns alone); (c) why a
+   cap of 125,000 to 160,000 holds 3 ms fits jittered to 95 where none reaches 113.4 (trace credit lumps per turn);
+   (d) the first slow start's drops that a pinned cap avoids; then the stamped 1 ms fits row, a stamped `past_waits`
+   bound and the turn-wait bound for a peer without the extension.
+3. ACK_FREQUENCY default (rotation): why asking starts Prague's creep earlier (7 of 442 against 2 of 448); BBR's
+   larger window asking; the grid's `ack_every` arm; a late-reported mark's datagram; a `--ack-frequency` board round;
+   the CPU clause at msquic's ACK rate; then the version 13 note's Next 3.
+4. macOS, once green: the stream host's ready set on kqueue; an entry of no interest woken by its hang-up.
+5. Carried: the growth rule; the frame-host note's Next 3; the version 14 guard note's Next 2-4; the coarse share's
+   host interleave; the random-loss 1% row and 0.01% rounds; BBR (one in three, the replay's 225 KB Startup).
