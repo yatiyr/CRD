@@ -23,21 +23,23 @@ change. **CI:** nothing to fix (47583801356 has no failed job, 19 running; 47590
 
 **Trace** (an env-gated print per round and at each CSS entry, in the WSL mirror only, removed; its run not measured):
 - Both crd-net senders enter CSS at 6.03 and 6.08 MB (round minimum 28.9 against 20.7 ms): inside 2W to 4W.
-- From a 1.39 MB window on the data runs out every round: the stream credit, not the window, bounds the flight. The
-  queue then drains, the next round's minimum (22.5, 23.4 ms) falls under the baseline and slow start resumes, as
-  RFC 9406 section 4.3 expects of an application-limited sender.
-- The second entry (9.3, 9.5 MB) flips back to slow start at 11 and 12 ACKs of its own round: each sample that lowers
-  the round's running minimum falls under the baseline that same round set, so half the round grows at full rate.
-- The window reaches 21 to 23 MB, still in slow start or CSS, while the flight peaks at 15.4 and 17.7 MB (the pacer's
-  holds keep growth on, RFC 9002 section 7.8). The earlier reading, a CSS exit from a 5 MB entry, is withdrawn.
+- From a 1.39 MB window on the data runs out every round (stream credit or send buffer: `on_app_limited` does not
+  separate them). The queue then drains, the next round's minimum (22.5, 23.4 ms) falls under the baseline and slow
+  start resumes, as RFC 9406 section 4.3 expects of an application-limited sender.
+- The second entry (9.3, 9.5 MB) flips back to slow start 11 and 10 times within 0.4 ms of its own round (each sample
+  that lowers the round's running minimum is under the baseline that round set), 0.10 to 0.13 MB of a 2.3 MB round's
+  growth; the round then stays in CSS.
+- The window reaches 21 to 23 MB in the resumed slow-start rounds whose data ran out, the flight peaking at 15.4 and
+  17.7 MB (the pacer's holds keep growth on, RFC 9002 section 7.8). The earlier reading, a CSS exit from a 5 MB entry,
+  is withdrawn.
 
 ## Next
 
-1. The entry round's flips: the resume check against a baseline its own round set (RFC 9406's "CSS rounds" read as the
-   rounds after entry, the baseline the entry round's minimum), then the window grown past a flight the stream credit
-   bounds; each with a simulator case from HEAD and the mechanism first, then the board.
-2. CI: 47583801356's last jobs, 47590404106 and the run holding e17289d9 (the asking `lowered >= 4` bound has no
-   margin).
+1. The window grown in rounds whose data ran out: first which limit ran it out (stream credit or send buffer), then
+   the growth against RFC 9002 section 7.8; second the entry round's small flips (the baseline its own round set).
+   Each with a simulator case from HEAD and the mechanism first, then the board.
+2. CI: 47583801356's last jobs and 47592136804, the run holding e17289d9 (win-tidy for the new case, not run
+   locally; the asking `lowered >= 4` bound has no margin).
 3. Bulk gap: the jittered host's onset at 0.97 ms; SCReAM's low mode; the repair row from 108 KiB; the 0.95 ms fits
    row's 68 drops; then the written-ACK arm against the fixed bounds, with its gates and flag deleted, and a lost-report
    case only the ride repairs. Carried: HEAD's 787 ACKs, the 4 ms lost dip, `immediates` at padding 40, the feed-trace
