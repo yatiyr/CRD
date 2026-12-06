@@ -35,3 +35,34 @@ not measured. A second variant of G on the same rows would not answer it.
   reduces does not yield), G's take 450 to 550; the controls stay in 450 to 550. P: HEAD's 250 us rows peak over
   1 GB, G leaves them unchanged (outside `drained_turn()`). T: under G every cut binds the next round's flight (the
   window held a send within two rounds of each cut), under HEAD none does.
+
+## Results (one binary, `build/track-c-runaway-oracle.diff`; arm G behind `CRD_ARM=G`)
+
+- **S refutes the runaway as unfairness (prediction missed); G is refuted.** Beside an exact-timer host HEAD's coarse
+  flows take 212 to 355 thousandths (500, 750 and 1,000 us; both controllers; 10 and 20 ms one way), G's 135 to 300.
+  The exact competitor's own use is the same under both (NewReno 10 ms 500 us: 548 and 554 of 1,000), so HEAD's rate
+  comes from link the competitor leaves, not from it. By the rule, HEAD's solo rates stand and G's loss is a
+  regression. Controls: two exact hosts 494 to 511; same-turn pairs 466 to 594; G cuts the pairs' use (NewReno 20 ms
+  1,000 us 867 to 599, 750 us 761 to 630).
+- **T met for G, missed for HEAD.** NewReno 500 us, 20 ms, 256 KiB: HEAD's first two cuts (34.2 to 17.3 MB, then
+  8.6 MB) leave the 5.3 MB flight unbound and the third (4.3 MB) binds; under G the first (5.52 MB) meets the flight and
+  the second (2.77 MB) halves it, which a datagram a 40 ms round takes about 85 s to regain: 84.43% to 57.59% (exact
+  host 50.80%).
+- **P, peaks unwrapped.** HEAD peaks: 750 us 0.51 to 1.17 GB, 1,000 us 16.9 MB to 1.16 GB, 250 us 101 to 202 MB, 500 us
+  22.5 to 40.2 MB, exact and 50 us 5.4 to 10.7 MB. G: 500 us 6.3 to 11.5 MB, 750 us 7.6 to 15.3, 1,000 us 6.0 to
+  11.0; 250 us unchanged (prediction met). G's largest rate moves: 500 us rows (NewReno 20 ms 84.43 to 57.59 and
+  94.16 to 59.61), the 750 us 20 ms 256 KiB pair (86.07 to 76.74 and 83.38) and NewReno 1,000 us 10 ms 256 KiB (87.95
+  to 66.30).
+- The 64 KiB 500 us executor case was not traced (G refuted). Tree restored; release tree rebuilt from HEAD; the
+  executor case passes.
+
+## Next
+
+1. CI: 47639041061's last 4 jobs, 47668094613's macOS lane, 47651431097, 47681583044, and this push's run.
+2. Regression (first priority): the fits-trap note's Next 3 (M's spans joined to the link on an L-with-eighths trace,
+   DS's fits under-read inside the trap, an eighth-step rule at 60 Hz's HEAD drops, L's licence latched to irregular
+   hosts with exact 1 ms 1 MiB at 120.5/128), and its carried items.
+3. Startup chain, next rotation: the runaway's harm, measured before any rule: a 750 us host that turns exact mid-flow
+   (and one whose credit opens), its burst and drops after the switch against an exact host's; a growth bound only
+   with a cut response that keeps HEAD's rate and S's shares. Carried: the 64 KiB 500 us case, 250 us hosts.
+4. Rotation after it: ACK_FREQUENCY on by default; the runaway note's Next 5 items stay carried.
