@@ -1,0 +1,35 @@
+# 2026-12-06: NET-PATH, a loss sent before a drain lesson cuts the train cap no lower than the lesson
+
+<!-- doc-role: evidence -->
+> Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
+
+Row: [NET-PATH](../ROADMAP.md#slice-net-path), version 17's live regression (the
+[span-reading note](2026-12-06-net-path-sixty-hz-span-reading.md)'s Next 2, first). User decision (2026-11-01): "I WANT
+NET DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine.
+**CI:** no red from this track: 47668094613 and 47651431097 hold only the macOS red 1a370d031 fixed; 47639041061 waits
+on its required-result job; 47696320507 (version 17's complete run) is queued.
+
+## Cause (version 17's `scratch/e1` traces, jittered 60 Hz served row)
+
+The first reading (2.740 s) and the drain lesson (2.957 s, cap 259,072 to 204,608) land before the first loss is
+declared (2.992 s). The lost packet left before the lesson, 198,720 bytes into a 259,072-byte train, so
+`teach_train` cuts the cap to 198,720; the ceiling never doubles it back (inferred, untraced: a post-lesson train's
+loss past 198,720 reads as a probe's, which clears the ceiling and doubles the hold), and the cap regrows a datagram at a time to 204,608 only at 4.159 s. Version 16's lesson came after
+the loss (cut to 232,576, lesson 204,608 at 3.059 s). The served 500 us control shows the same cut (lesson 64,768 at
+1.028 s, a pre-lesson loss to 61,824), there undone by the ceiling a round later.
+
+## Rule, gates and predictions (committed before the run)
+
+Arm F (congestion version 18): a non-probe loss of a packet sent before the drain lesson cuts the cap to the bytes
+before it but no lower than the lesson's cap: the lesson already answers the queue the earlier, longer trains filled
+(the reduction that follows answers its standing part), and a train the link drains a turn keeps that queue level.
+A probe's loss, a drain probe's judgment and every loss of a packet sent after the lesson are unchanged.
+- Rows (one binary, `CRD_ROW_SPEC` hook only, no trace): the three 60 Hz rows and the 50 us host on that path; the
+  controls jittered 1 ms fits and 1 MiB, exact 1 ms 1 MiB, the 750 us served and unserved rows, 500 us served and
+  unserved; against version 17's held figures (e1, reproduced by the landed build).
+- Gates fixed from HEAD before the run: jittered 60 Hz rate 11.92 MB/s or more with at most 99 drops (the operator's
+  gate); exact unserved and served 60 Hz at least 11.95 and 11.96 with at most 8 drops each; every control row
+  byte-identical, or, where a pre-lesson loss follows a lesson (500 us served), drops at most and rate at least
+  HEAD's; `[congestion]`, the executor case and the grid (`[.grid]`) pass, grid rows identical or better in both.
+- Predictions: jittered 60 Hz 11.92 or more with 99 drops (the episode's drops come before the lesson); exact 60 Hz
+  rows and the 1 ms and 750 us controls byte-identical; served 500 us at most 164 drops.
