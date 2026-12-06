@@ -1,0 +1,31 @@
+# 2026-12-06: NET-PATH, which part of asking starts Prague's creep earlier
+
+<!-- doc-role: evidence -->
+> Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
+
+Row: [NET-PATH](../ROADMAP.md#slice-net-path), the rotation slot (ACK_FREQUENCY on by default, the
+[Prague cycles note](2026-12-06-net-path-prague-creep-cycles.md)'s Next 3). User decision (2026-11-01): "I WANT NET
+DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine. **CI:** nothing to
+fix: 47639041061 has 26 jobs passed and 6 running; 47668094613 and 47651431097 wait in preflight.
+
+## Rule and prediction (committed before the run)
+
+On the L4S step case's path asking keeps the threshold at 1 (the window queues one packet) and changes the delay
+(12.8 ms against 25), the reordering threshold (3 against 1), an ACK owed after a smoothed RTT idle, and IMMEDIATE_ACK
+at the last data before an idle writer. Arms, one switch each on HEAD's asking run, one process an arm
+(`build/track-c-prague-asking-parts.diff`): U unasked; A asking; A1 the receiver ignores ACK_FREQUENCY; A2 its own
+25 ms kept; A4 reordering kept at 1; A16 IMMEDIATE_ACK not expedited; A32 no idle ACK; A17 (1 and 16) leaves the
+sender's side: frame bytes and the asked delay in its RTT samples and probe timeout (in A1 and A17 the client assumes
+12.8 ms against the server's 25, a state neither U nor A has: named, not removed).
+
+First the case's own set reproduces (2 lengths 7 us apart: 1 of 90 unasked, 2 of 88 asking). Set: 32 lengths 3.5 us
+apart by seeds 0 to 3, 128 runs an arm; if more than half of U's same-seed neighbours give the same cycles and peak,
+7 us apart instead. Unit: the run, paired by (seed, length). Two arms differ when the runs with more tall cycles on one
+side, n+ against n-, satisfy |n+ - n-| > 2 sqrt(n+ + n-) (sign test). A component is the lever only when its arm
+differs from A and not from U; otherwise inconclusive. If A does not differ from U, and its tall total is within
+2 sqrt(sum) of U's, Prague's creep leaves the default's holders (the case's per-arm check stays as written). If A17
+differs from U the cause is on the sender's side. If `imm` is 0 in the measured half, no IMMEDIATE_ACK arm can be it.
+
+Prediction: delay and reordering act only on a lone packet or a gap, neither on this lossless, unreordered path at
+0.6 ms a datagram: A2, A4 and A32 stay with A. A16 returns to U if IMMEDIATE_ACK is sent in the measured half;
+otherwise A17 stays with A (the sender's side).
