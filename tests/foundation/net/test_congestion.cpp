@@ -369,6 +369,48 @@ TEST_CASE("congestion: a held flight's burst is a millisecond of its pacing rate
     }
 }
 
+TEST_CASE("congestion: from version 15 a host turning every send quantum or longer bursts its turn's whole datagrams "
+          "though they are under a train, where version 14 burst a millisecond of the rate",
+          "[net][net-path][congestion]")
+{
+    // A held flight's pacing rate is 1.25 * 200000 bytes / 100 ms, 2.5 MB a second: a 60 Hz turn carries 34 whole
+    // datagrams (40,800 bytes), under one train. Version 14 burst a millisecond of the rate there, floored at the
+    // initial window, so a host served once a frame sent 10 datagrams a turn where its window paced more (2026-12-06).
+    constexpr u64 train = 54U * kMss;
+    struct Turn
+    {
+        u64 ns;
+        u64 fifteen; // the burst from version 15
+        u64 fourteen;
+    };
+    const Turn turns[] = {{16666667U, 34U * kMss, 12000U}, // a 60 Hz frame
+                          {10U * kMs, 20U * kMss, 12000U}, // 25,000 bytes: 20 datagrams
+                          {4U * kMs, 12000U, 12000U},      // 8 datagrams: the initial window is the floor
+                          {kMs, 12000U, 12000U},           // a quantum: a millisecond either way
+                          {500000U, 12000U, 12000U},       // a finer host: a millisecond of the rate
+                          {50U * kMs, train, train}};      // past a train: the train cap, either version
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        for (const Turn& turn : turns)
+        {
+            INFO("algorithm " << static_cast<int>(algorithm) << " turn " << turn.ns);
+            CongestionState host;
+            host.window = 200000U;
+            host.limited = true;
+            host.train_cap = train;
+            host.host_turn_ns = turn.ns;
+            CongestionPolicy fourteen = policy_of(algorithm);
+            fourteen.version = 14U;
+            const Controller now(policy_of(algorithm), kMss, &host);
+            const Controller before(fourteen, kMss, &host);
+            REQUIRE(now->state().host_turn_ns == turn.ns);
+            REQUIRE(now->pacing_rate(rtt_of(100U * kMs, 100U * kMs)) == 2500000U);
+            CHECK(now->burst(rtt_of(100U * kMs, 100U * kMs)) == turn.fifteen);
+            CHECK(before->burst(rtt_of(100U * kMs, 100U * kMs)) == turn.fourteen);
+        }
+    }
+}
+
 TEST_CASE("congestion: a send quantum is at most the whole datagrams one host train carries, at every datagram size, "
           "for the window controllers and BBR",
           "[net][net-path][congestion]")
@@ -2612,8 +2654,8 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
     }
 }
 
-TEST_CASE("congestion: a 1 ms host's NewReno over 1 Gbit/s, 20 ms and a 256 KiB queue keeps an exact-timer host's share "
-          "of the link, and version 14 grows its window past twice its flight there",
+TEST_CASE("congestion: a 1 ms host's NewReno over 1 Gbit/s, 20 ms and a 256 KiB queue keeps an exact-timer host's "
+          "share of the link, and version 14 grows its window past twice its flight there",
           "[net][net-path][congestion]")
 {
     // NewReno halved under the path's 2.5 MB bandwidth-delay product regains a datagram a round trip, so a sender its
