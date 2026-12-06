@@ -27,3 +27,27 @@ The 1 MiB rows demote 1 to 6 times.
   64 KiB 50 ms `paced_peer` case; the asking row's `server_acks * 4 <= off`; version 13's kept rows; a deterministic
   model of this row (1,274,240 window, 125 MB/s, 3 ms each way, at most 125,000 a 1 ms turn) that reproduces HEAD's
   cycle and fails on HEAD. Without that model the arm is held.
+
+## Baselines and D8 (held trace; MB/s, drops; gaps are sender send gaps of 3 ms or more after 50 ms)
+
+- D8 at 125,000 met its prediction: 3 ms fits jittered 116.4, 0 drops, 0 gaps (HEAD at the pin 95.0, 23 gaps).
+  D8 at 125,000 also lifts the 1 MiB 1 ms jittered row to 120.0 (gate 117.3); 2 ms rows 120.2, 3 ms 1 MiB 108.3.
+- Exact rows demote on HEAD (1 ms fits 15, 2 ms fits 7, 1 ms 1 MiB 48, 2 ms 1 MiB 6; both 3 ms rows 0), so a rule
+  that judges pace differently cannot keep them byte-identical. Restated before the arm: the 3 ms exact rows stay
+  byte-identical; every other exact row keeps its HEAD rate within 0.5% and drops at most HEAD's (HEAD: 1 ms fits
+  108.8/0, 2 ms fits 111.7/67, 1 ms 1 MiB 120.5/128, 2 ms 1 MiB 117.3/18).
+- Unpinned jittered rows on HEAD: 1 ms fits 118.9 (2 demotions), 2 ms fits 91.8 (3), 3 ms fits 82.1 (0),
+  1 ms 1 MiB 117.3 (45).
+
+## Arm H (rule and prediction committed before the run)
+
+Rule: at eighth steps the reader's pace is judged as at half steps, over half the window: a window at its maximum
+told each eighth keeps that step until half of it has been read since the update that last judged the pace, and
+drops to half steps only if that half took two round trips or more (the same doubling pace, W/4 a round trip, read
+over four eighths instead of one). Half steps and windows under the maximum keep HEAD's rule exactly.
+Predictions: a deterministic unit model of this row (python sketch: one 5 ms writer pause) holds HEAD in the cycle
+(58 stalled turns after 200 ms, 104.1 of 125 bytes a microsecond) and the arm at 0 and 125.0; the in-tree model must
+fail on HEAD. Traced rows: 3 ms fits jittered at 125,000 at most 1 gap, at least 101.0, 0 drops; unpinned 3 and 2 ms
+jittered rows within 1% of HEAD (the cap holds them); 1 ms fits jittered at least 118.9 and 1 MiB 1 ms jittered at
+least 117.3; exact rows as restated above; the 64 KiB `paced_peer` case, the 50 Mbit/s windows case and the whole
+crd-net-tests pass unchanged.
