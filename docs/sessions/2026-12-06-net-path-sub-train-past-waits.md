@@ -33,6 +33,8 @@ served 500 us host over the 50 us host's drops (teeth: 207 against 194); the uni
 the Flow at 500 us (its trains stay one train, 64,800 to 67,200 bytes, so nothing moves) and at 2 ms.
 Evidence: release crd-net-tests 1,314 passed (8 skipped); debug `[congestion]` 48 cases; the 19 guards; interop with
 ngtcp2, picoquic, msquic and the board check 4 of 4; tidy clean on the three files.
+The window controllers' `[.grid]` (400 rows, versions 15 and 16 in one binary) is byte-identical. The executor turns
+both ends at one turn, so a peer turning coarser than this host is not yet tested (the Remaining item).
 
 **Fuzz red found and fixed:** the congestion fuzzer's 240 s run (seed 4242) failed the window controllers' burst oracle
 on HEAD too: the oracle still used version 14's burst, a millisecond of the rate under a train, where version 15 bursts
