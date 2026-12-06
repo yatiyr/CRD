@@ -603,7 +603,8 @@ void check_datagram(const Shape& shape, const u8* data, usize size)
             usize padded = static_cast<usize>(taken);
             u64 count = 0U;
             taken = restated_number(data + padded, size - padded, 0xFFFFFFFFU, count);
-            bool holds = block != 0U && taken > 0 && count < 2U * block && count <= size - padded - taken;
+            bool holds = block != 0U && taken > 0 && count < 2U * block &&
+                         count <= size - padded - static_cast<usize>(taken);
             if (holds)
             {
                 padded += static_cast<usize>(taken);

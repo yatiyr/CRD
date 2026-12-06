@@ -665,7 +665,8 @@ Datagram retry_of(QuicVersion version, ConstSpan<u8> dcid, ConstSpan<u8> scid, C
 {
     Datagram out;
     crd::containers::WireWriter writer(Span<u8>(out.bytes, sizeof(out.bytes)));
-    writer.put_u8(static_cast<u8>(0xC0U | (quic_long_type_bits(version, QuicPacketType::Retry) << 4U)));
+    const u32 type_bits = quic_long_type_bits(version, QuicPacketType::Retry);
+    writer.put_u8(static_cast<u8>(0xC0U | (type_bits << 4U)));
     writer.put_u32(static_cast<u32>(version));
     writer.put_u8(static_cast<u8>(dcid.size()));
     writer.put_bytes(dcid);

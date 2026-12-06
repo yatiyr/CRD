@@ -284,7 +284,7 @@ crypto::CryptoError write_retry(crypto::QuicVersion version, cont::ConstSpan<u8>
     }
     cont::WireWriter writer(out);
     const u8 type_bits = quic_long_type_bits(version, QuicPacketType::Retry);
-    writer.put_u8(static_cast<u8>(kLongForm | kFixedBit | (type_bits << 4U) | (entropy & 0x0FU)));
+    writer.put_u8(static_cast<u8>(kLongForm | kFixedBit | (static_cast<u32>(type_bits) << 4U) | (entropy & 0x0FU)));
     writer.put_u32(static_cast<u32>(version));
     writer.put_u8(static_cast<u8>(client_scid.size()));
     writer.put_bytes(client_scid);

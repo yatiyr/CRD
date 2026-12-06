@@ -97,8 +97,9 @@ struct Datagram
     [[nodiscard]] cont::ConstSpan<u8> view() const noexcept { return cont::ConstSpan<u8>(bytes, size); }
 };
 
-// The long packet type codes of RFC 9000 section 17.2 and RFC 9369 section 3.2.
-inline u8 long_type_bits(u32 version, QuicPacketType type)
+// The long packet type codes of RFC 9000 section 17.2 and RFC 9369 section 3.2, unsigned for the shift into the
+// first byte.
+inline u32 long_type_bits(u32 version, QuicPacketType type)
 {
     const bool v2 = version == static_cast<u32>(crypto::QuicVersion::V2);
     switch (type)
