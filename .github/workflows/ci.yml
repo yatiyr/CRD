@@ -2073,7 +2073,8 @@ jobs:
           if-no-files-found: warn
 
   # The macOS runner lane (NET.2 decision K16): crd-crypto and its tests on Apple Clang, the Keychain protector's cases in
-  # a scratch keychain of their own (the crd-crypto-keychain CTests). The x86-64 image, because crd-jobs' fiber
+  # a scratch keychain of their own (the crd-crypto-keychain CTests), and crd-net with its tests (NET-PATH: the sockets'
+  # and stream host's waits finer than a millisecond on kqueue's timer). The x86-64 image, because crd-jobs' fiber
   # context on ARM64 is JOBS-PORT.2's; a virtual machine has no Secure Enclave, so its key cases skip here.
   macos:
     needs: preflight

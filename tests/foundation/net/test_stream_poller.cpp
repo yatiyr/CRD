@@ -179,11 +179,11 @@ TEST_CASE("TcpPoller: a wait with nothing ready returns nothing, in time", "[net
     CHECK(poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
 }
 
-#if CRD_OS_LINUX || CRD_OS_WINDOWS
-TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux and Windows", "[net][tcp][poller]")
+TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one", "[net][tcp][poller]")
 {
-    // epoll_wait() and WSAPoll() wait whole milliseconds (WSAPoll to the timer tick, ending some waits early): Linux
-    // waits for the set's own descriptor in ppoll(), Windows for the set's event on the thread's high-resolution timer.
+    // epoll_wait(), WSAPoll() and macOS's poll() wait whole milliseconds (WSAPoll to the timer tick, ending some waits
+    // early): Linux waits for the set's own descriptor in ppoll(), Windows for the set's event on the thread's
+    // high-resolution timer, macOS for the set's sockets on a kqueue beside its uncoalesced timer (NOTE_CRITICAL).
     // No wait ends early, and the 16th shortest of 64 ends within the host timer's own 16th shortest of 64 interleaved
     // waits and the wait's work, and within a millisecond unless the host's timer took one (busy host).
     constexpr u64 fine_ns = 300'000U;
@@ -214,7 +214,6 @@ TEST_CASE("TcpPoller: a wait finer than a millisecond ends within one on Linux a
     INFO("the host timer's 16th shortest " << std::chrono::nanoseconds(host[quarter]).count() << " ns");
     CHECK(spans[quarter] < crd::net::testing::fine_wait_bound(host[quarter], fine_ns));
 }
-#endif
 
 TEST_CASE("TcpPoller: a host that only connects waits with an empty set", "[net][tcp][poller]")
 {

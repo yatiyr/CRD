@@ -26,6 +26,10 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if CRD_OS_MAC
+#include <cstdint>
+#include <sys/event.h>
+#endif
 #endif
 
 namespace crd::net
@@ -298,12 +302,96 @@ using NativePoll = WSAPOLLFD;
 using NativePoll = pollfd;
 #endif
 
+#if CRD_OS_MAC
+// The filters a timed wait registers in one kevent() call.
+constexpr usize kKqueueChanges = 16U;
+
+[[nodiscard]] inline struct kevent kqueue_change(uintptr_t ident, i16 filter, u16 flags, u32 fflags,
+                                                 intptr_t data) noexcept
+{
+    struct kevent change{};
+    change.ident = ident;
+    change.filter = filter;
+    change.flags = flags;
+    change.fflags = fflags;
+    change.data = data;
+    return change;
+}
+
+// Sleeps until one of the `count` entries may have its `events` or `timeout_ns` passes. macOS has no ppoll(), its
+// poll() counts whole milliseconds, and the timeouts of poll(), select() and kevent() are timers the host coalesces:
+// the sleep is on a kqueue of the wait's own holding the entries' filters, beside a timer of `timeout_ns` that the host
+// does not coalesce (NOTE_CRITICAL, to the nanosecond). The caller then reads the entries with poll() without waiting,
+// so their `revents` stay poll()'s; a filter the kqueue refuses (a closed descriptor) ends the sleep at once for poll()
+// to report. An entry with no `events` registers no filter, so its hang-up or error, which poll() reports unasked, is
+// seen at the next look (another entry's wake or the time). False where the kqueue or its timer could not be made: the
+// caller then waits in poll().
+[[nodiscard]] inline bool sleep_native(const NativePoll* entries, usize count, u64 timeout_ns) noexcept
+{
+    const int queue = ::kqueue();
+    if (queue < 0)
+    {
+        return false;
+    }
+    struct kevent changes[kKqueueChanges] = {};
+    struct kevent receipts[kKqueueChanges] = {};
+    constexpr auto kAdd = static_cast<u16>(EV_ADD | EV_RECEIPT); // a receipt each: no pending event is taken
+    bool refused = false;
+    for (usize index = 0U; index < count && !refused;)
+    {
+        int filled = 0;
+        for (; index < count && filled + 2 <= static_cast<int>(kKqueueChanges); ++index)
+        {
+            const NativePoll& entry = entries[index];
+            if (entry.fd < 0)
+            {
+                continue; // poll() skips it too
+            }
+            const auto ident = static_cast<uintptr_t>(entry.fd);
+            if ((entry.events & POLLIN) != 0)
+            {
+                changes[filled++] = kqueue_change(ident, static_cast<i16>(EVFILT_READ), kAdd, 0U, 0);
+            }
+            if ((entry.events & POLLOUT) != 0)
+            {
+                changes[filled++] = kqueue_change(ident, static_cast<i16>(EVFILT_WRITE), kAdd, 0U, 0);
+            }
+        }
+        if (filled == 0)
+        {
+            continue;
+        }
+        const int taken = ::kevent(queue, changes, filled, receipts, filled, nullptr);
+        refused = taken < 0;
+        for (int at = 0; at < taken; ++at)
+        {
+            refused = refused || receipts[at].data != 0;
+        }
+    }
+    bool slept = true;
+    if (!refused)
+    {
+        constexpr auto kMostData = static_cast<u64>(INTPTR_MAX);
+        const struct kevent timer =
+            kqueue_change(0U, static_cast<i16>(EVFILT_TIMER), static_cast<u16>(EV_ADD | EV_ONESHOT),
+                          static_cast<u32>(NOTE_NSECONDS | NOTE_CRITICAL),
+                          static_cast<intptr_t>((timeout_ns < kMostData) ? timeout_ns : kMostData));
+        struct kevent fired{};
+        const int woken = ::kevent(queue, &timer, 1, &fired, 1, nullptr);
+        const bool timer_refused = woken == 1 && fired.filter == EVFILT_TIMER && (fired.flags & EV_ERROR) != 0;
+        slept = !timer_refused && (woken >= 0 || interrupted(last_error()));
+    }
+    ::close(queue);
+    return slept;
+}
+#endif
+
 // Waits until one of the `count` entries has its `events` (or an error the next call reports) or `timeout_ns` passes;
 // how many are ready, their `revents` set, 0 when the time passed. A failed wait reports every entry ready with its
 // events, so the next calls report what went wrong. A signal that interrupts the wait, or a host timer that fires
 // early (Windows ends a timed wait up to one timer tick before its time), waits again for what is left. Linux waits
-// to the nanosecond (ppoll, within the thread's timer slack, 50 us by default); WSAPoll and macOS's poll() wait whole
-// milliseconds, rounded up.
+// to the nanosecond (ppoll, within the thread's timer slack, 50 us by default); macOS looks, then sleeps on kqueue's
+// uncoalesced timer (sleep_native) and looks again; WSAPoll waits whole milliseconds, rounded up.
 [[nodiscard]] inline usize wait_native(NativePoll* entries, usize count, u64 timeout_ns) noexcept
 {
     const i64 start = time::TickClock::now_ns();
@@ -315,7 +403,12 @@ using NativePoll = pollfd;
         const timespec wait = wait_timespec(left);
         const int ready = ::ppoll(entries, static_cast<nfds_t>(count), &wait, nullptr);
 #else
-        const int ready = ::poll(entries, static_cast<nfds_t>(count), wait_milliseconds(left));
+        int ready = ::poll(entries, static_cast<nfds_t>(count), 0);
+        if (ready == 0 && left != 0U)
+        {
+            ready = ::poll(entries, static_cast<nfds_t>(count),
+                           sleep_native(entries, count, left) ? 0 : wait_milliseconds(left));
+        }
 #endif
         if (ready > 0)
         {

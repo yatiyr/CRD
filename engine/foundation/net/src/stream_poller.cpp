@@ -829,8 +829,8 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
         }
     }
 #else
-    const int fired = ::poll(set.entries, set.count, wait_milliseconds(timeout_ns));
-    if (fired <= 0 || set.count == 0U)
+    // macOS: wait_native's look, then its sleep on kqueue's uncoalesced timer (poll() counts whole milliseconds).
+    if (wait_native(set.entries, set.count, timeout_ns) == 0U || set.count == 0U)
     {
         return 0U;
     }

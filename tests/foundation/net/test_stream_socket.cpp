@@ -314,11 +314,11 @@ template <typename Wait> std::chrono::steady_clock::duration timed(Wait wait)
     return std::chrono::steady_clock::now() - start;
 }
 
-#if CRD_OS_LINUX || CRD_OS_WINDOWS
-TEST_CASE("a TCP wait finer than a millisecond ends within one on Linux and Windows", "[net][tcp]")
+TEST_CASE("a TCP wait finer than a millisecond ends within one", "[net][tcp]")
 {
-    // WSAPoll() waits whole milliseconds to the timer tick, ending some waits early (a 300 us wait took 1.5 ms):
-    // Linux waits in ppoll(), Windows on AFD's poll beside the thread's high-resolution timer. No wait ends early, and
+    // WSAPoll() waits whole milliseconds to the timer tick, ending some waits early (a 300 us wait took 1.5 ms), and
+    // macOS's poll() whole milliseconds: Linux waits in ppoll(), Windows on AFD's poll beside the thread's
+    // high-resolution timer, macOS on a kqueue beside its uncoalesced timer (NOTE_CRITICAL). No wait ends early, and
     // the 16th shortest of 64 ends within the host timer's own 16th shortest of 64 interleaved waits and the wait's
     // work, and within a millisecond unless the host's timer took one (busy host): a socket's wait for bytes and a
     // listener's for a connection.
@@ -366,7 +366,6 @@ TEST_CASE("a TCP wait finer than a millisecond ends within one on Linux and Wind
         CHECK(listener_spans[quarter] < crd::net::testing::fine_wait_bound(host[quarter], fine_ns));
     }
 }
-#endif
 
 TEST_CASE("a TCP wait wakes for bytes, a connection and room that come while it waits", "[net][tcp]")
 {

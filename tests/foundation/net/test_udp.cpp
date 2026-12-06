@@ -592,8 +592,9 @@ TEST_CASE("a UDP socket waits until a datagram arrives or its time passes", "[ne
 
 TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer time", "[net][udp]")
 {
-    // Linux waits in ppoll() and Windows on the thread's high-resolution timer; a wait rounded up to whole
-    // milliseconds, or one ended on Windows' timer tick, takes a millisecond at least. The shortest of 64 waits each
+    // Linux waits in ppoll(), Windows on the thread's high-resolution timer and macOS on a kqueue beside its
+    // uncoalesced timer (NOTE_CRITICAL); a wait rounded up to whole milliseconds, or one ended on Windows' timer tick,
+    // takes a millisecond at least. The shortest of 64 waits each
     // ends within the host timer's own shortest of 64 interleaved waits and the wait's work, and within a millisecond
     // unless the host's timer took one (busy host).
     constexpr u64 fine_ns = 300'000U;
@@ -624,11 +625,9 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     }
     CHECK(one >= clock_floor);
     CHECK(two >= clock_floor);
-#if CRD_OS_LINUX || CRD_OS_WINDOWS
     INFO("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns");
     CHECK(one < crd::net::testing::fine_wait_bound(host, fine_ns));
     CHECK(two < crd::net::testing::fine_wait_bound(host, fine_ns));
-#endif
 }
 
 TEST_CASE("a closed or moved-from UDP socket refuses every call", "[net][udp]")
@@ -1158,6 +1157,10 @@ TEST_CASE("a CE train goes as the host takes CE, and segmenting and marking stay
 #elif CRD_OS_LINUX
     CHECK(sent.trains_sent == 1U);
     CHECK(sent.train_datagrams_sent == 4U);
+    CHECK(sent.trains_refused == 0U);
+#else
+    // macOS segments no train yet (MAC.1): the train goes a datagram a call, none of them a train.
+    CHECK(sent.trains_sent == 0U);
     CHECK(sent.trains_refused == 0U);
 #endif
     CHECK(from.features().segmented_send == (CRD_OS_LINUX != 0 || CRD_OS_WINDOWS != 0));

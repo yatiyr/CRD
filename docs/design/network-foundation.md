@@ -1392,8 +1392,14 @@ waits).
   handle with the thread's event and sleeps on it beside the high-resolution timer (a timeout cancels the poll and takes
   it back); it registers nothing, so a set watching that socket keeps its own, and a look, a host that refuses the
   device and `CRD_NET_STREAM_QUEUE=0` wait in `WSAPoll` (2026-12-06: a 300 us wait's 16th shortest of 64 at 0.66 to 0.77 ms beside the host
-  timer's 0.57 to 0.67, where `WSAPoll` took 1.03 ms and the listener 1.28 to 1.37). macOS's
-  `poll` waits whole milliseconds. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  timer's 0.57 to 0.67, where `WSAPoll` took 1.03 ms and the listener 1.28 to 1.37). macOS has no `ppoll`, its
+  `poll` counts whole milliseconds and the host coalesces the timeouts of `poll`, `select` and `kevent`: every timed wait
+  there (one socket's, a datagram set's, the stream host's poll set) looks with `poll` first, then sleeps on a kqueue of
+  the wait's own holding the entries' read and write filters beside a timer of the time left that the host does not
+  coalesce (`EVFILT_TIMER`, `NOTE_NSECONDS | NOTE_CRITICAL`), and looks again, so readiness stays `poll`'s; a
+  descriptor the kqueue refuses ends the sleep for that look to report, and a host that refuses the kqueue or its timer
+  waits in `poll` (2026-12-06; the macOS runner lane builds crd-net and its tests from then, and its fine-wait cases
+  are the proof). NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report

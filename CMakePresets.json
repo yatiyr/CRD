@@ -527,7 +527,7 @@
         },
         {
             "name": "macos-x64-debug",
-            "displayName": "macOS x64 Debug (Apple Clang; crd-crypto and its tests)",
+            "displayName": "macOS x64 Debug (Apple Clang; crd-crypto, crd-net and their tests)",
             "inherits": "base",
             "generator": "Ninja",
             "condition": {
@@ -540,7 +540,7 @@
                 "CMAKE_OSX_DEPLOYMENT_TARGET": "14.4",
                 "CMAKE_BUILD_TYPE": "Debug",
                 "CRD_ENABLE_ASSERTS": "ON",
-                "CRD_MODULES": "crypto",
+                "CRD_MODULES": "crypto,net",
                 "CRD_REPOSITORY_CHECKS": "OFF",
                 "CRD_BUILD_BENCHMARKS": "OFF",
                 "CRD_BUILD_SANDBOX": "OFF"
