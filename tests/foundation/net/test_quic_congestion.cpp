@@ -786,6 +786,12 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // (congestion_turn_coarse): a 750 us host sent one train a turn under version 10, 83.5 MB/s, and a 500 us one whose
     // controller burst its turn kept a recovery's dry flight of two 41 KB bursts as its bound, 82.6 MB/s, until the
     // path read the turn as the controller does (2026-12-04). A 500 us host's turns 5% early or late too.
+    // A coarse host's first slow start drops no more than one polled every 50 us over the same path drops before
+    // its first reduction (194): its trains a turn outran the link, so the queue they left grew until a probe
+    // overflowed it, where version 12 learnt that from the losses alone (750 us: 338). From version 13 the cap learns
+    // what a turn drains (750 us: 130; 500 us 175 and 177, which read the handshake's Initial ACK gap of 9.6 us as
+    // their turn for 3 ms under version 12: 163 and 164, 2026-12-06).
+    const Transfer fifty = transfer({50000U, kGigabit, 1U << 20U, 50000U});
     for (const Shape& shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
                                Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 5U, true},
                                Shape{750000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
@@ -804,6 +810,11 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         CHECK((polled.idle_ns < kCongestionSendQuantumNs) == (shape.turn_ns == 50000U)); // both sides of a quantum
         CHECK(polled.again * 10U >= shape.rate * 9U);
         CHECK(polled.again_lost <= 1000U);
+        if (shape.rate == kGigabit)
+        {
+            INFO("first slow start: " << polled.first << " drops against the 50 us host's " << fifty.first);
+            CHECK(polled.first <= fifty.first);
+        }
     }
     CongestionPolicy ten;
     ten.version = 10U;

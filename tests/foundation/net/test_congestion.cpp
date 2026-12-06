@@ -1269,6 +1269,92 @@ TEST_CASE("congestion: from version 12 a window the data left unused is cut from
     }
 }
 
+TEST_CASE("congestion: from version 13 a coarse host's train cap learns what a turn drains while a queue stands",
+          "[net][net-path][congestion]")
+{
+    // A host whose 1 ms or 750 us turn sends a train past what its 1 Gbit/s link drains in a turn (125,000 and 93,750
+    // bytes) queues the excess each turn until a probe overflows the 256 KiB buffer; version 12 learns that from the
+    // losses, version 13 from the queue under the train heads' RTT before them. A 500 us host's trains are a send
+    // quantum (64,800 bytes, which the turn's 62,500 never passes) and a 2 ms host's never outrun its 250,000: both
+    // teach nothing, and run as version 12.
+    struct Run
+    {
+        u64 acked = 0U;
+        u64 dropped = 0U;
+        u64 reductions = 0U;
+        u64 cap = 0U;
+    };
+    const auto run = [](CongestionAlgorithm algorithm, u32 version, u64 one_way, u64 turn, u32 swap_to = 0U)
+    {
+        CongestionPolicy policy = policy_of(algorithm, true);
+        policy.version = version;
+        crd::net::testing::Flow flow(policy, 125000000U, one_way, 262144U);
+        flow.set_turn(turn);
+        if (swap_to == 0U)
+        {
+            flow.run(4U * kSecond);
+        }
+        else
+        {
+            // A live swap at 2 s carries the cap and the turn (CongestionState) but not what a turn drains, which the
+            // new controller reads again over its first standing turns.
+            flow.run(2U * kSecond);
+            policy.version = swap_to;
+            flow.swap(policy);
+            flow.run(4U * kSecond);
+        }
+        return Run{flow.acked_bytes, flow.dropped, flow.ctl->state().reductions, flow.ctl->state().train_cap};
+    };
+    for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic})
+    {
+        INFO("algorithm " << static_cast<int>(algorithm));
+        for (const u64 turn : {kMs, 3U * kMs / 4U})
+        {
+            INFO("turn " << turn);
+            const Run twelve = run(algorithm, 12U, kMs, turn);
+            const Run thirteen = run(algorithm, 13U, kMs, turn);
+            CHECK(thirteen.reductions * 4U <= twelve.reductions); // 1 or 2 against 8 to 10
+            CHECK(thirteen.dropped < twelve.dropped);
+            CHECK(thirteen.acked >= twelve.acked);
+            // Swapped in at 2 s, from version 12 or from itself, it learns the drain again within the run.
+            for (const u32 from : {12U, 13U})
+            {
+                INFO("swapped from " << from);
+                const Run swapped = run(algorithm, from, kMs, turn, 13U);
+                CHECK(swapped.reductions < twelve.reductions);
+                CHECK((from == 12U || swapped.reductions <= thirteen.reductions + 1U));
+                CHECK(swapped.cap + 3U * kMss >= ((turn == kMs) ? 125000U : 93750U));
+                CHECK(swapped.cap <= ((turn == kMs) ? 125000U : 93750U) + 3U * kMss);
+            }
+        }
+        // The cap a 1 ms host learns is the link's 125,000 bytes a turn, to a datagram.
+        const Run taught = run(algorithm, 13U, kMs, kMs);
+        CHECK(taught.cap + kMss >= 125000U);
+        CHECK(taught.cap <= 125000U + kMss);
+        // Over a 20 ms path the lesson judges a loss of a train sent before it by the length proven then, and drops
+        // no more than version 12 (224 against 234 at 1 ms; one that judged it by the length taught dropped 359).
+        for (const u64 turn : {kMs, 3U * kMs / 4U})
+        {
+            INFO("20 ms path, turn " << turn);
+            const Run twelve = run(algorithm, 12U, 10U * kMs, turn);
+            const Run thirteen = run(algorithm, 13U, 10U * kMs, turn);
+            CHECK(thirteen.dropped < twelve.dropped);
+            CHECK(thirteen.reductions <= twelve.reductions);
+            CHECK(thirteen.acked * 1000U >= twelve.acked * 999U);
+        }
+        for (const u64 turn : {kMs / 2U, 2U * kMs})
+        {
+            INFO("untaught turn " << turn);
+            const Run twelve = run(algorithm, 12U, kMs, turn);
+            const Run thirteen = run(algorithm, 13U, kMs, turn);
+            CHECK(thirteen.acked == twelve.acked);
+            CHECK(thirteen.dropped == twelve.dropped);
+            CHECK(thirteen.reductions == twelve.reductions);
+            CHECK(thirteen.cap == twelve.cap);
+        }
+    }
+}
+
 TEST_CASE("congestion: a Retry's reset starts the window controllers' rounds, holds and dry phase over",
           "[net][net-path][congestion]")
 {

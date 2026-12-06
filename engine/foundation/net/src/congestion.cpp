@@ -131,7 +131,8 @@ private:
 // once a turn whatever the pacer asks, so one train a turn held a host waking once a millisecond to 52% of 1 Gbit/s.
 // The shortest of the last kHostTurnGaps such gaps, so one stall of a host that wakes on time teaches nothing, and at
 // most the shortest gap between its ACK frames' instants, which a host that turns finer shows while the window holds
-// its flight and the pacer never does (a coarse host reads every ACK frame of a turn at that turn's instant).
+// its flight and the pacer never does (a coarse host reads every ACK frame of a turn at that turn's instant). From
+// version 13 the window controller notes only the frames that acknowledge its data (on_ack_end).
 class HostTurn
 {
 public:
@@ -164,6 +165,79 @@ private:
     ShortestGap m_paced;
     ShortestGap m_acks;
     bool m_held = false;
+};
+
+// What the link drains in one of a coarse host's turns, read while a queue stands. A train's first packet (its head)
+// waits behind no packet of its own train, so its RTT over the least head RTT since the host's turn was measured (a
+// base kept for the connection's life, as RFC 9002 section 5.2 keeps the minimum RTT) is the queue the trains before
+// it left: half a turn or more of it, and a queue stands. While one stands the link never idles, so what a turn's ACK
+// frames acknowledge came over the gap since the turn before at the link's rate: over kHostTurnGaps such turns, a
+// queue standing at both ends of each gap, their bytes over their gaps (the rate) times their mean gap (the turn) is
+// their mean, the bytes a turn drains. Bunched ACK frames bias neither, where the largest single turn read 239.6 MB/s
+// on a 125 MB/s link whose host turns came 5% early or late: a turn that reads two turns' frames has a gap of two
+// (2026-12-05).
+class TurnDrain
+{
+public:
+    // `bytes` acknowledged at `now_ns` by a host turning every `turn_ns`; `head_ns` is the RTT of a train head among
+    // them, 0 for none.
+    void on_acked(u64 bytes, u64 head_ns, u64 turn_ns, u64 now_ns) noexcept
+    {
+        if (now_ns != m_at_ns)
+        {
+            next_turn(now_ns);
+        }
+        m_bytes += bytes;
+        if (head_ns != 0U)
+        {
+            m_base_ns = min_u64(m_base_ns, head_ns);
+            m_standing = head_ns >= m_base_ns + turn_ns / 2U;
+        }
+    }
+    // Persistent congestion: the base is the next head's (RFC 9002 section 5.2 takes the next sample as the minimum).
+    void forget_base() noexcept
+    {
+        m_base_ns = kNeverNs;
+        m_standing = false;
+    }
+    // The bytes a turn drains in whole `datagram`s while a queue stands; kCongestionMaxWindow while none does or
+    // before kHostTurnGaps standing turns were measured.
+    [[nodiscard]] u64 bytes(u64 datagram) const noexcept
+    {
+        if (!m_standing || m_drain == 0U)
+        {
+            return kCongestionMaxWindow;
+        }
+        return min_u64(m_drain, kCongestionMaxWindow) / datagram * datagram;
+    }
+
+private:
+    // The ACK instant m_at_ns ends at `now_ns`: its bytes count when a queue stood at it and at the one before.
+    void next_turn(u64 now_ns) noexcept
+    {
+        if (m_standing_before && m_standing)
+        {
+            m_sum_bytes += m_bytes;
+            if (++m_turns == kHostTurnGaps)
+            {
+                m_drain = m_sum_bytes / kHostTurnGaps;
+                m_sum_bytes = 0U;
+                m_turns = 0U;
+            }
+        }
+        m_standing_before = m_at_ns != kNeverNs && m_standing;
+        m_at_ns = now_ns;
+        m_bytes = 0U;
+    }
+
+    u64 m_base_ns = kNeverNs;       // the least head RTT
+    u64 m_at_ns = kNeverNs;         // the ACK instant being counted
+    u64 m_bytes = 0U;               // what it acknowledged
+    u64 m_sum_bytes = 0U;           // the standing turns' bytes so far
+    u64 m_drain = 0U;               // the last kHostTurnGaps' mean, 0 before one
+    u32 m_turns = 0U;               // counted, to kHostTurnGaps
+    bool m_standing = false;        // the last head's stood half a turn or more over the base
+    bool m_standing_before = false; // as of the ACK instant before m_at_ns
 };
 
 // The integer cube root, rounded down (Hacker's Delight, figure 11-5).
@@ -314,6 +388,12 @@ public:
 
     void on_acked(const CongestionPacket& packet, u64 now_ns) noexcept override
     {
+        m_data_acked = m_data_acked || packet.space == QuicSpace::Application;
+        if (drained_turn() && packet.space == QuicSpace::Application)
+        {
+            const bool head = packet.train == 0U && now_ns > packet.sent_ns;
+            m_drain.on_acked(packet.bytes, head ? now_ns - packet.sent_ns : 0U, m_turn.ns(), now_ns);
+        }
         m_restart_round = false; // the restarted flight's ACK clock runs again
         m_cold_round = false;
         m_acked_ns = now_ns;
@@ -335,10 +415,16 @@ public:
     void on_ack_end(const QuicRtt& rtt, bool sampled, u64 in_flight, u64 now_ns) noexcept override
     {
         ack_ended(rtt, in_flight);
-        if (m_turns)
+        // From version 13 only the frames that acknowledge the data show the turn. A handshake its host ran on exact
+        // timers before a coarse loop served the connection ends two Initial ACK frames one 1,200-byte datagram
+        // apart, and that 9.6 us gap read as the turn of a 1 ms host 5% early or late for its first 6 ms of data (the
+        // turn drain's lesson came after 16 drops; 0 once the data's frames alone measure it) and of a 500 us host
+        // for 3 ms (2026-12-06).
+        if (m_turns && (m_data_acked || m_policy.version < 13U))
         {
             m_turn.on_ack(now_ns);
         }
+        m_data_acked = false;
         if (sampled && hystart_running())
         {
             m_round_min_ns = min_u64(m_round_min_ns, rtt.latest_ns);
@@ -411,6 +497,7 @@ public:
         m_recovery_start_ns = kNeverNs; // RFC 9002 appendix B.8: the recovery period ends
         m_undoable = false;
         m_phase = grown_phase();
+        m_drain.forget_base();
         collapse();
     }
 
@@ -687,6 +774,7 @@ private:
         m_cold_round = false;
         m_acked_ns = kNeverNs;
         m_turn.forget_hold();
+        m_drain = TurnDrain{};
         forget_trains();
     }
 
@@ -710,6 +798,8 @@ private:
         m_probe_sent = false;
         m_probe_sent_before = false;
         m_probe_out = false;
+        m_drain_taught_ns = 0U;
+        m_drain_proven = 0U;
     }
 
     // The train cap is what the path's losses teach (RFC 9002 section 7.7: a sender may burst past the initial window
@@ -740,9 +830,13 @@ private:
             return true; // the period of a probe whose loss already taught the cap
         }
         const bool drained = m_train_drain != 0U && packet.sent_ns >= m_probe_since_ns;
-        const bool probe = drained || packet.train >= m_train_proven;
+        // A packet that left before the link's drain taught the cap is judged by the length proven when it left.
+        const u64 proven =
+            (packet.sent_ns < m_drain_taught_ns) ? max_u64(m_train_proven, m_drain_proven) : m_train_proven;
+        const bool probe = drained || packet.train >= proven;
         m_train_ceiling = probe ? 0U : max_u64(m_train_ceiling, m_train_proven);
-        m_train_cap = drained ? m_train_before : max_u64(min_u64(m_train_cap, packet.train), m_initial);
+        m_train_cap = drained ? max_u64(min_u64(m_train_before, turn_drain()), m_initial)
+                              : max_u64(min_u64(m_train_cap, packet.train), m_initial);
         m_train_proven = m_train_cap;
         if (probe)
         {
@@ -791,6 +885,26 @@ private:
         {
             return;
         }
+        if (longest > turn_drain())
+        {
+            // From version 13 the trains outran the link: each turn queued what it could not drain, and the queue
+            // grew until the probe after them overflowed it, as a 750 us host's 129,536 bytes a turn over the 93,750
+            // its 1 Gbit/s link drains did (338 drops before its first reduction, against the 50 us host's 194; 186
+            // and none with this, 130 once its turn read only the data's ACK frames, 2026-12-06). What a turn drains
+            // is the lesson, as a loss's would be, and it proves no packet already sent past it a probe's.
+            m_drain_taught_ns = now_ns;
+            m_drain_proven = m_train_proven;
+            m_train_cap = max_u64(turn_drain(), m_initial);
+            m_train_proven = m_train_cap;
+            m_train_before = m_train_cap;
+            m_train_drain = 0U;
+            m_probe_since_ns = kNeverNs;
+            m_probe_sent_before = false;
+            m_probe_out = false;
+            m_train_taught = true;
+            m_train_wait = m_train_hold;
+            return;
+        }
         const u64 proven = m_train_proven;
         m_train_proven = max_u64(proven, longest);
         m_train_ceiling = (m_train_proven < m_train_ceiling) ? m_train_ceiling : 0U;
@@ -826,6 +940,24 @@ private:
         }
         const u64 grown = m_train_taught ? m_train_cap + m_datagram : 2U * m_train_cap;
         m_train_cap = min_u64(grown, (m_train_cap < m_quantum_max) ? m_quantum_max : most);
+    }
+
+    // From version 13 a host turning every half a send quantum or more reads what its link drains a turn. A finer
+    // host's half turn of standing queue is its own receiver's and scheduler's: a loopback host turning every 38 to
+    // 243 us read heads 1.6 to 31 half turns over the base and cut its trains to a drain a datagram under them 124 to
+    // 194 times a GiB, 8% shorter trains for 3 to 4.5% of the sender's CPU at 1 MiB windows and no fewer reductions;
+    // the hosts the lesson is for turn every 750 us and more (2026-12-06).
+    [[nodiscard]] bool drained_turn() const noexcept
+    {
+        return m_policy.version >= 13U && trains() && 2U * m_turn.ns() >= kCongestionSendQuantumNs;
+    }
+
+    // What the link drains a turn while a queue stands (TurnDrain) on such a host, when that passes a send quantum's
+    // datagrams: a turn that drains a quantum or less paces its trains apart. kCongestionMaxWindow otherwise.
+    [[nodiscard]] u64 turn_drain() const noexcept
+    {
+        const u64 bytes = m_drain.bytes(m_datagram);
+        return (drained_turn() && bytes > m_quantum_max) ? bytes : kCongestionMaxWindow;
     }
 
     void reduce_window(u64 now_ns, bool undoable) noexcept
@@ -908,16 +1040,16 @@ private:
     u64 m_recovery_start_ns = kNeverNs;
     u64 m_reductions = 0U;
     u64 m_undone = 0U;
-    CongestionPhase m_phase = CongestionPhase::SlowStart;
     u64 m_acked = 0U; // bytes the ACK frame being processed acknowledged that grow the window
 
     // Rounds: one ends when the ACK frame acknowledges m_window_end, an Application packet number.
     u64 m_next_number = 0U;
     u64 m_window_end = 0U;
-    bool m_rounds = false;
-    bool m_round_ended = false;
     u64 m_flight_most = 0U;            // the largest flight this round (on_sent)
     u64 m_flight_most_before = 0U;     // the round before
+    CongestionPhase m_phase = CongestionPhase::SlowStart;
+    bool m_rounds = false;
+    bool m_round_ended = false;
     bool m_window_held = false;        // the window held a send this round
     bool m_window_held_before = false; // the round before
     bool m_limited = false;        // this round
@@ -933,7 +1065,6 @@ private:
     u64 m_acked_ns = kNeverNs;     // the last acknowledgement's time
 
     // The train cap (teach_train).
-    bool m_trains = false; // kept at all
     u64 m_train_cap = 0U;
     u64 m_train_proven = 0U;             // the longest train that went clean, the initial window at least
     u64 m_train_ceiling = 0U;            // what was proven before a fuller queue lowered it, 0 for none
@@ -951,8 +1082,13 @@ private:
     bool m_probe_sent = false;           // a probe train left this round
     bool m_probe_sent_before = false;    // the round before
     bool m_probe_out = false;            // it ended, and the trains after it keep to the proven bytes
+    bool m_trains = false;               // the cap is kept at all
     bool m_turns = false;                // the host's turn is measured
+    bool m_data_acked = false;           // the ACK frame being processed acknowledged Application data
     HostTurn m_turn;                     // the host's, which a turn's burst and the cap reach to
+    TurnDrain m_drain;                   // what its link drains a turn, from version 13
+    u64 m_drain_taught_ns = 0U;          // when that last taught the cap
+    u64 m_drain_proven = 0U;             // the length proven before it
 
     // HyStart++.
     u64 m_round_min_ns = kNeverNs;
