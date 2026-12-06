@@ -15,8 +15,7 @@ nothing to fix.
   Binding server with short-term credentials.
 - crd-crypto: `legacy_hmac_sha1` and `legacy_md5` (wire-dictated, decision S80.2), and gathered-part forms of the
   HMACs so a received message's integrity is checked under its rewritten length without a copy.
-- crd-core: `base64.hpp` (the one owner of the alphabet; WebSocket's private copy removed) and `utf8_valid`
-  (WebTransport's private copy removed). Capabilities `text.base64` and `network.reachability` registered.
+- crd-core: `base64.hpp` and `utf8_valid` (WebSocket's and WebTransport's copies removed); capabilities registered.
 - Register: 25 STUN codepoints (methods, attributes, error codes, password algorithms) generated into
   `register_ids.hpp`, each checked against IANA's stun-parameters.xml (SHA-256 8f64831a...) with the review's reader.
 - Fixed on the way: `register-review.py plan` refused the whole register (quic.qmux's "QUIC Frame Types" had no
@@ -31,10 +30,12 @@ Read 2026-12-07 from rfc-editor.org: RFC 8489 (3a1c97ec...), 5769 (d1c05315...),
 
 - `crd-net-tests "[stun]"`: 11 cases, 50,378 assertions; with `[websocket],[webtransport]`, 101 cases passed.
 - `crd-crypto-tests "[net-reach]"` with the MAC and HKDF Wycheproof cases: 3 cases passed (HMAC-SHA-1 170 vectors).
-- `crd-core-tests "[base64],[utf8]"`: passed. `crd-fuzz-net-stun` replays its 6 seeds clean.
+- `crd-core-tests "[base64],[utf8]"`: passed; the crypto CTests (318, key stores aside) passed after `kdf_mac` changed.
+- libFuzzer on linux-clang-fuzz (WSL), `fuzz.py run --target net-stun --seconds 600`: 28,189,535 executions
+  (46,904/s), corpus 6 to 344, 0 artifacts; the committed corpus stays the 6 seeds.
 - LLVM 22 tidy: every changed file parsed and clean.
 
 ## Next
 
 ICE with trickle and consent on the shared socket (demultiplexing, no grease bit), then TURN client and server with
-long-term credentials, interop with coturn and libjuice, and a libFuzzer campaign of `crd-fuzz-net-stun`.
+long-term credentials, and interop with coturn and libjuice.
