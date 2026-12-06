@@ -47,9 +47,27 @@ then 114,816), jittered 111.0/39 (125,120); S 119.8/39; H 119.2/0 (126,592); S x
 Prediction missed and cause (2) refuted: HEAD reads 107,456 on the exact host as on the jittered one (trains of
 259,072 at that lesson), so the fits under-read follows neither the jitter nor where the waits sit; it vanishes under
 H, as on the 1 ms fits rows, so it is read inside the step trap. HEAD's exact 1 ms host on this path is 4.2% under
-the 50 us host (114.9 against 119.9), a measured version 13 loss on a path the oracle had not covered.
+the 50 us host (114.9 against 119.9), a loss on a path the phase oracle had not covered.
 
 ## Step 2 (rule and prediction, committed before its run)
 
 H on the exact 1.5 ms fits and 1 MiB rows. H closes that loss if both reach 98% of the 50 us host (117.5 and 117.5
 MB/s) with a first lesson at 123,648 or more and drops at most HEAD's 0 and 12. Prediction: met.
+
+## Result, step 2
+
+H exact 1.5 ms: fits 119.7 MB/s, 0 drops (first lesson 125,120); 1 MiB 119.8, 0 (123,648). Prediction met: H closes
+the 1.5 ms loss on both hosts. H's remaining 60 Hz drops are the overshoot a timely lesson removes (run 1).
+Tree restored; release rebuilt from HEAD (the executor case passes, 3,521,320 assertions); MSVC win-debug builds
+`crd-net-tests` at HEAD (`kAsksByDefault`).
+
+## Next
+
+1. CI: 47690049801's successor (this push), 47639041061's required-result job, 47668094613's macOS lane (the kqueue
+   set's first run), 47651431097.
+2. Regression, rule first: a drain lesson published before a 60 Hz host's first loss (eight counted gaps take 133 ms
+   and stands come only past a turn of queue: a span rule derived from the turn, judged first on the jittered 1 ms fits
+   and 1 MiB rows, then 60 Hz against pinned 0 drops); with it, H under S x H's gates plus the 1.5 ms rows. Carried:
+   the served 500 us premise, jittered 1 ms 1 MiB's late first lesson and S x H's unrun gates.
+3. Rotation (next slot): the startup chain, then the coarse host's fair share on a shared bottleneck; ACK_FREQUENCY's
+   default items as the ask-default note's Next 4.
