@@ -47,3 +47,19 @@ client only) and A128 (server only). Prediction: the client's idle fires, acknow
 at once (it writes ACKs rarely), and the server's never does in the measured half: A128 matches A in every run and
 A64 matches A32 in every run. The idle ACK is a lever, not a perturbation, if A's tall cycles hold a client idle ACK
 in a larger share than all of A's cycles do, by the sign test's bound on the counts.
+
+## Result, step 2 (`build/track-c-p3/`; the switches and trace: `build/track-c-prague-asking-parts.diff`)
+
+Prediction met for the ends: the client's idle ACK fires 106 times in the measured half (75 runs; ages 51.4 to
+53.1 ms, a credit update just over a smoothed RTT after its last ACK), the server's never; A128 matches A in all 128
+runs, A64 matches A32 in all 128. It is not a lever: of 1,397 cycles 90 hold a client idle ACK (6.4%), and none of
+A's 10 tall cycles does (expected 0.64, bound 2.2). It perturbs a run's trajectory (an ACK-only datagram at a
+different instant), as a 3.5 us longer path does; no tall cycle follows it inside the cycle. Engine unchanged; tree
+restored.
+
+## Next
+
+1. CI: 47639041061's last 6 jobs, 47668094613's macOS lane (the kqueue set's first run), 47651431097.
+2. ACK_FREQUENCY default, what still holds it: BBR's larger window asking; the grid's `ack_every` arm; a
+   `--ack-frequency` board round; the CPU clause at msquic's ACK rate; the late-reported ACK-only mark traced.
+3. Regression (first priority next): every item of the [drain note](2026-12-06-net-path-drain-nearest.md)'s Next 3.
