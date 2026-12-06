@@ -10,12 +10,35 @@
 
 #if CRD_OS_LINUX
 #include <sys/epoll.h>
+#elif CRD_OS_MAC
+#include <fcntl.h>
 #elif CRD_OS_WINDOWS
 #include "afd_poll.hpp"
 #endif
 
 namespace crd::net
 {
+
+#if !CRD_OS_LINUX
+namespace
+{
+// Adds `ready` to `token`'s report among the `filled` in `out`, one report a token; the reports then filled.
+[[nodiscard]] usize add_report(cont::Span<StreamReady> out, usize filled, u32 token, u8 ready) noexcept
+{
+    usize place = 0U;
+    while (place < filled && out[place].token != token)
+    {
+        ++place;
+    }
+    if (place == filled)
+    {
+        out[filled++] = StreamReady{token, 0U};
+    }
+    out[place].ready = static_cast<u8>(out[place].ready | ready);
+    return filled;
+}
+} // namespace
+#endif
 
 // ---- The host's set ----
 
@@ -112,15 +135,186 @@ bool TcpPoller::queued() const noexcept
     return true;
 }
 
+#elif CRD_OS_MAC
+
+namespace
+{
+// The events wait() takes from the host at once, the rest being reported by the next.
+constexpr int kKqueueBatch = 64;
+// The set's timer. Timers are named apart from descriptors, so it is no socket's.
+constexpr uintptr_t kTimerIdent = 0U;
+
+// A change of `handle`'s `filter`, carrying `token` in the pointer-sized udata it is read back from.
+[[nodiscard]] struct kevent socket_change(u64 handle, u32 token, i16 filter, u16 flags) noexcept
+{
+    struct kevent change = kqueue_change(static_cast<uintptr_t>(native(handle)), filter, flags, 0U, 0);
+    // An integer carried as a pointer, and read back as the integer it was.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    change.udata = reinterpret_cast<void*>(static_cast<uintptr_t>(token));
+    return change;
+}
+
+// Moves `handle`'s filters in `queue` from the interests `from` to `to`: a filter for each interest that changes, added
+// and enabled (which re-reads the socket, so a resumed slot is reported for what it already holds) or disabled (which
+// takes back what it queued, so a paused slot reports nothing, its error or end included). The interests then in force,
+// as each change's receipt says.
+[[nodiscard]] u8 change_filters(int queue, u32 token, u64 handle, u8 from, u8 to) noexcept
+{
+    constexpr u8 kBits[2] = {kStreamReadable, kStreamWritable};
+    struct kevent changes[2] = {};
+    int filled = 0;
+    for (const u8 bit : kBits)
+    {
+        if (((from ^ to) & bit) == 0U)
+        {
+            continue;
+        }
+        const auto filter = static_cast<i16>((bit == kStreamReadable) ? EVFILT_READ : EVFILT_WRITE);
+        const auto flags = static_cast<u16>((((to & bit) != 0U) ? (EV_ADD | EV_ENABLE) : EV_DISABLE) | EV_RECEIPT);
+        changes[filled++] = socket_change(handle, token, filter, flags);
+    }
+    struct kevent receipts[2] = {};
+    const int taken = (filled != 0) ? ::kevent(queue, changes, filled, receipts, filled, nullptr) : 0;
+    u8 now = from;
+    for (int at = 0; at < taken; ++at)
+    {
+        const u8 bit = (receipts[at].filter == EVFILT_READ) ? kStreamReadable : kStreamWritable;
+        if (receipts[at].data == 0)
+        {
+            now = static_cast<u8>(((to & bit) != 0U) ? (now | bit) : (now & ~bit));
+        }
+    }
+    return now;
+}
+} // namespace
+
+struct TcpPoller::Native
+{
+    int queue = -1;
+    // Whether the timer of a wait that a socket woke is still in the queue: the next wait takes it out with its first
+    // look, so it neither ends a later wait early nor takes a report's room.
+    bool timed = false;
+};
+
+bool TcpPoller::open_set() noexcept
+{
+    // Closed at exec, as epoll's set is (EPOLL_CLOEXEC); a fork's child holds no kqueue.
+    m_native->queue = ::kqueue();
+    return m_native->queue >= 0 && ::fcntl(m_native->queue, F_SETFD, FD_CLOEXEC) == 0;
+}
+
+void TcpPoller::close_set() noexcept
+{
+    if (m_native->queue >= 0)
+    {
+        ::close(m_native->queue);
+    }
+}
+
+bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
+{
+    return change_filters(m_native->queue, token, handle, 0U, interests) == interests;
+}
+
+void TcpPoller::forget(u32) noexcept {} // closing a descriptor takes its filters and what they queued out of the kqueue
+
+void TcpPoller::interest(u32 token, u8 interests) noexcept
+{
+    u8& current = interests_of(token);
+    if (current == interests)
+    {
+        return;
+    }
+    const u64 handle = (token == kStreamListener) ? m_listener->m_handle : m_sockets[token].m_handle;
+    current = change_filters(m_native->queue, token, handle, current, interests);
+}
+
+usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
+{
+    // A look takes what is queued without waiting. kevent()'s own timeout is a timer the host coalesces, so a wait
+    // with nothing queued sleeps beside a timer of the time left that it does not (NOTE_CRITICAL, to the nanosecond),
+    // as sleep_native's does; a host that refuses the timer sleeps on kevent()'s timeout. The kqueue requeues a
+    // level-triggered filter at the tail after each take, so a full `out` starves nobody.
+    Native& set = *m_native;
+    const int room = (out.size() < static_cast<usize>(kKqueueBatch)) ? static_cast<int>(out.size()) : kKqueueBatch;
+    if (room == 0)
+    {
+        return 0U;
+    }
+    struct kevent events[kKqueueBatch];
+    bool coarse = false; // the host refused the timer
+    const auto take = [&](int taken) noexcept
+    {
+        usize filled = 0U;
+        for (int at = 0; at < taken; ++at)
+        {
+            const struct kevent& event = events[at];
+            if (event.filter == EVFILT_TIMER)
+            {
+                set.timed = false;
+                coarse = coarse || (event.flags & EV_ERROR) != 0;
+                continue;
+            }
+            // A socket's read filter reports bytes, a connection or the peer's end, its write filter room; an error
+            // the socket holds (a reset, a refused connection) reports every interest, for the next call to name.
+            const auto token = static_cast<u32>(reinterpret_cast<uintptr_t>(event.udata));
+            const bool failed = (event.flags & EV_EOF) != 0 && event.fflags != 0U;
+            const u8 ready = failed ? interests_of(token)
+                                    : ((event.filter == EVFILT_READ) ? kStreamReadable : kStreamWritable);
+            filled = add_report(out, filled, token, ready);
+        }
+        return filled;
+    };
+    const struct kevent removal =
+        kqueue_change(kTimerIdent, static_cast<i16>(EVFILT_TIMER), static_cast<u16>(EV_DELETE), 0U, 0);
+    const timespec now{};
+    const i64 began = time::TickClock::now_ns();
+    usize filled = take(::kevent(set.queue, &removal, set.timed ? 1 : 0, events, room, &now));
+    set.timed = false;
+    coarse = false;
+    while (filled == 0U)
+    {
+        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
+        if (spent >= timeout_ns)
+        {
+            return 0U;
+        }
+        const u64 left = timeout_ns - spent;
+        int taken = 0;
+        if (coarse)
+        {
+            const timespec wait = wait_timespec(left);
+            taken = ::kevent(set.queue, nullptr, 0, events, room, &wait);
+        }
+        else
+        {
+            constexpr auto kMostData = static_cast<u64>(INTPTR_MAX);
+            const struct kevent timer =
+                kqueue_change(kTimerIdent, static_cast<i16>(EVFILT_TIMER), static_cast<u16>(EV_ADD | EV_ONESHOT),
+                              static_cast<u32>(NOTE_NSECONDS | NOTE_CRITICAL),
+                              static_cast<intptr_t>((left < kMostData) ? left : kMostData));
+            set.timed = true;
+            taken = ::kevent(set.queue, &timer, 1, events, room, nullptr);
+        }
+        if (taken < 0 && !interrupted(last_error()))
+        {
+            return 0U;
+        }
+        filled = take(taken);
+    }
+    return filled;
+}
+
+bool TcpPoller::queued() const noexcept
+{
+    return true;
+}
+
 #else
 
 namespace
 {
-#if CRD_OS_WINDOWS
 using PollEntry = WSAPOLLFD;
-#else
-using PollEntry = pollfd;
-#endif
 
 constexpr u32 kNoPlace = ~u32{0};
 
@@ -130,7 +324,6 @@ constexpr u32 kNoPlace = ~u32{0};
                               (((interests & kStreamWritable) != 0U) ? kPollWritable : 0));
 }
 
-#if CRD_OS_WINDOWS
 // The network events that set the set's event: every change a poll entry can report.
 constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE;
 
@@ -154,22 +347,6 @@ constexpr u8 kNoteListed = 1U << 6U;
     }
     return static_cast<u8>((((revents & kPollReadable) != 0) ? kStreamReadable : 0U) |
                            (((revents & kPollWritable) != 0) ? kStreamWritable : 0U));
-}
-
-// Adds `ready` to `token`'s report among the `filled` in `out`, one report a token; the reports then filled.
-[[nodiscard]] usize add_report(cont::Span<StreamReady> out, usize filled, u32 token, u8 ready) noexcept
-{
-    usize place = 0U;
-    while (place < filled && out[place].token != token)
-    {
-        ++place;
-    }
-    if (place == filled)
-    {
-        out[filled++] = StreamReady{token, 0U};
-    }
-    out[place].ready = static_cast<u8>(out[place].ready | ready);
-    return filled;
 }
 
 // ---- The ready set on a completion port ----
@@ -295,7 +472,6 @@ struct AfdPoll
     bool pending = false;
     bool listed = false; // made at the next wait
 };
-#endif
 } // namespace
 
 // The polled sockets are kept dense: a slot that is free or paused costs a wait nothing, and an empty set is a sleep.
@@ -306,7 +482,6 @@ struct TcpPoller::Native
     u32* places = nullptr; // slot, then the listener, to entry
     u32 count = 0U;
     u32 rotation = 0U; // where the next report starts, so a full `out` starves nobody
-#if CRD_OS_WINDOWS
     // Set by every watched socket's network events (WSAEventSelect) and auto-reset, so a wait sleeps on it beside the
     // thread's high-resolution timer and takes it before each look.
     WSAEVENT event = WSA_INVALID_EVENT;
@@ -342,10 +517,8 @@ struct TcpPoller::Native
                                         cont::Span<StreamReady> out) const noexcept;
     [[nodiscard]] usize report_polled(OVERLAPPED_ENTRY* completions, ULONG taken, const u8* interests, u32 slots,
                                       cont::Span<StreamReady> out) noexcept;
-#endif
 };
 
-#if CRD_OS_WINDOWS
 // Opens the port, with socket notifications or AFD's poll as CRD_NET_STREAM_QUEUE and the host allow; false keeps the
 // poll set.
 bool TcpPoller::Native::open_port() noexcept
@@ -581,13 +754,11 @@ usize TcpPoller::Native::report_polled(OVERLAPPED_ENTRY* completions, ULONG take
     }
     return filled;
 }
-#endif
 
 bool TcpPoller::open_set() noexcept
 {
     Native& set = *m_native;
     const usize tokens = usize{m_slots} + 1U;
-#if CRD_OS_WINDOWS
     if (set.open_port())
     {
         set.generations = memory::try_construct_array<u32>(m_allocator, tokens);
@@ -599,7 +770,6 @@ bool TcpPoller::open_set() noexcept
         set.arms = memory::try_construct_array<u32>(m_allocator, tokens);
         return set.generations != nullptr && set.polls != nullptr && set.arms != nullptr;
     }
-#endif
     set.entries = memory::try_construct_array<PollEntry>(m_allocator, tokens);
     set.tokens = memory::try_construct_array<u32>(m_allocator, tokens);
     set.places = memory::try_construct_array<u32>(m_allocator, tokens);
@@ -611,7 +781,6 @@ bool TcpPoller::open_set() noexcept
     {
         set.places[index] = kNoPlace;
     }
-#if CRD_OS_WINDOWS
     if (m_listener != nullptr)
     {
         m_listener->m_unsignalled = 0U; // a borrowed listener's note from an earlier set lists it nowhere here
@@ -619,15 +788,11 @@ bool TcpPoller::open_set() noexcept
     set.owing = memory::try_construct_array<u32>(m_allocator, tokens);
     set.event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     return set.owing != nullptr && set.event != WSA_INVALID_EVENT;
-#else
-    return true;
-#endif
 }
 
 void TcpPoller::close_set() noexcept
 {
     const usize tokens = usize{m_slots} + 1U;
-#if CRD_OS_WINDOWS
     const bool borrowed = m_listener != nullptr && m_listener->is_open();
     if (m_native->port != nullptr)
     {
@@ -646,7 +811,6 @@ void TcpPoller::close_set() noexcept
         ::WSACloseEvent(m_native->event);
     }
     memory::destroy_array(m_allocator, m_native->owing, tokens);
-#endif
     memory::destroy_array(m_allocator, m_native->entries, tokens);
     memory::destroy_array(m_allocator, m_native->tokens, tokens);
     memory::destroy_array(m_allocator, m_native->places, tokens);
@@ -655,7 +819,6 @@ void TcpPoller::close_set() noexcept
 bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
 {
     Native& set = *m_native;
-#if CRD_OS_WINDOWS
     const u32 index = (token == kStreamListener) ? m_slots : token;
     if (set.afd != nullptr)
     {
@@ -682,7 +845,6 @@ bool TcpPoller::watch(u32 token, u64 handle, u8 interests) noexcept
     {
         return false;
     }
-#endif
     set.entries[set.count] = PollEntry{};
     set.entries[set.count].fd = native(handle);
     set.entries[set.count].events = poll_events(interests);
@@ -696,7 +858,6 @@ void TcpPoller::forget(u32 token) noexcept
 {
     Native& set = *m_native;
     const u32 index = (token == kStreamListener) ? m_slots : token;
-#if CRD_OS_WINDOWS
     if (set.port != nullptr)
     {
         ++set.generations[index]; // its socket closes next, which ends the registration
@@ -706,7 +867,6 @@ void TcpPoller::forget(u32 token) noexcept
         }
         return;
     }
-#endif
     const u32 place = set.places[index];
     if (place == kNoPlace)
     {
@@ -732,7 +892,6 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
     }
     const u32 index = (token == kStreamListener) ? m_slots : token;
     const u64 handle = (token == kStreamListener) ? m_listener->m_handle : m_sockets[token].m_handle;
-#if CRD_OS_WINDOWS
     Native& set = *m_native;
     if (set.afd != nullptr)
     {
@@ -760,10 +919,7 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
         current = changed ? interests : u8{0U};
         return;
     }
-#endif
-#if CRD_OS_WINDOWS
     const u8 gained = static_cast<u8>(interests & ~current);
-#endif
     current = interests;
     if (interests == 0U)
     {
@@ -773,12 +929,10 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
     if (m_native->places[index] != kNoPlace)
     {
         m_native->entries[m_native->places[index]].events = poll_events(interests);
-#if CRD_OS_WINDOWS
         if (gained != 0U)
         {
             owe(token, gained); // one the socket may meet already: its event came before, or never comes
         }
-#endif
         return;
     }
     if (!watch(token, handle, interests))
@@ -790,7 +944,6 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
 usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
 {
     Native& set = *m_native;
-#if CRD_OS_WINDOWS
     if (set.port != nullptr)
     {
         return set.take(m_interests, m_slots, out, timeout_ns);
@@ -831,13 +984,6 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
             break;
         }
     }
-#else
-    // macOS: wait_native's look, then its sleep on kqueue's uncoalesced timer (poll() counts whole milliseconds).
-    if (wait_native(set.entries, set.count, timeout_ns) == 0U || set.count == 0U)
-    {
-        return 0U;
-    }
-#endif
     usize filled = 0U;
     const u32 start = set.rotation % set.count;
     for (u32 step = 0U; step < set.count && filled < out.size(); ++step)
@@ -860,14 +1006,9 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
 
 bool TcpPoller::queued() const noexcept
 {
-#if CRD_OS_WINDOWS
     return m_native != nullptr && m_native->port != nullptr;
-#else
-    return false;
-#endif
 }
 
-#if CRD_OS_WINDOWS
 u8& TcpPoller::unsignalled_of(u32 token) noexcept
 {
     return (token == kStreamListener) ? m_listener->m_unsignalled : m_sockets[token].m_unsignalled;
@@ -927,7 +1068,6 @@ int TcpPoller::look(int timeout_ms) noexcept
     }
     return fired;
 }
-#endif
 
 #endif
 

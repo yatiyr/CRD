@@ -285,8 +285,8 @@ inline constexpr short kPollWritable = POLLOUT;
     return static_cast<int>(whole_ms < static_cast<u64>(INT_MAX) ? whole_ms : INT_MAX);
 }
 
-#if CRD_OS_LINUX
-// `timeout_ns` as the timespec ppoll() takes, to the nanosecond.
+#if !CRD_OS_WINDOWS
+// `timeout_ns` as the timespec ppoll() and kevent() take, to the nanosecond.
 [[nodiscard]] inline timespec wait_timespec(u64 timeout_ns) noexcept
 {
     timespec wait{};
@@ -323,8 +323,8 @@ constexpr usize kKqueueChanges = 16U;
 // the sleep is on a kqueue of the wait's own holding the entries' filters, beside a timer of `timeout_ns` that the host
 // does not coalesce (NOTE_CRITICAL, to the nanosecond). The caller then reads the entries with poll() without waiting,
 // so their `revents` stay poll()'s; a filter the kqueue refuses (a closed descriptor) ends the sleep at once for poll()
-// to report. An entry with no `events` registers no filter, so its hang-up or error, which poll() reports unasked, is
-// seen at the next look (another entry's wake or the time). False where the kqueue or its timer could not be made: the
+// to report. An entry with no `events` registers no filter, as macOS's poll() registers none for it either (it reports
+// such an entry's hang-up or error never, unlike Linux's). False where the kqueue or its timer could not be made: the
 // caller then waits in poll().
 [[nodiscard]] inline bool sleep_native(const NativePoll* entries, usize count, u64 timeout_ns) noexcept
 {

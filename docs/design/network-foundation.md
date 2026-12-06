@@ -1361,7 +1361,7 @@ waits).
 
 - **Seam.** `StreamSocket` is one connection; `StreamPoller` is the set: accept and connect into numbered slots, interest, close, and a `wait` of
   level-triggered reports. `TcpPoller` is the host's TCP, and its set is the host's ready queue where there is one (`queued()`): epoll on Linux,
-  and on Windows build 20348 and later socket notifications on a completion port (`ProcessSocketNotifications`, resolved at run time; each
+  kqueue on macOS, and on Windows build 20348 and later socket notifications on a completion port (`ProcessSocketNotifications`, resolved at run time; each
   socket's registration level-triggered and persistent, so it is queued again at each take while it stays ready, paused by disabling it and
   keyed by token and a generation a close moves on). A wait there takes what is queued without waiting, sleeps in the port's own wait until 16 ms
   (one default timer tick) before its time, and after that on the port beside the thread's high-resolution timer; the port is checked as waitable
@@ -1374,8 +1374,10 @@ waits).
   poll is cancelled and taken back before the set frees them (the driver writes the reply before it queues the completion). Windows documents
   neither the device nor the request, so a port or device the host refuses keeps the poll set (a socket with no base provider handle is
   refused at its accept or connect, as a refused registration is); `CRD_NET_STREAM_QUEUE=afd` chooses AFD's poll where notifications
-  exist, and its CTest arm runs every stream case on it. Elsewhere (macOS, a Windows host that refuses both, `CRD_NET_STREAM_QUEUE=0`) it is
-  a dense `WSAPoll` or `poll` set, O(live connections) per wait. A wait ends within the host timer's precision of its time on Linux (the epoll
+  exist, and its CTest arm runs every stream case on it. A Windows host that refuses both, and `CRD_NET_STREAM_QUEUE=0`, keep
+  a dense `WSAPoll` set, O(live connections) per wait. A paused slot (no interests) reports nothing, its error or end included,
+  until it resumes: it leaves epoll's set (which reports an error or hang-up whatever a registration asks, so it would end every
+  wait at once) and kqueue disables its filters (2026-12-06). A wait ends within the host timer's precision of its time on Linux (the epoll
   descriptor in `ppoll`) and Windows. A Windows poll set's wait sleeps in `WSAPoll` itself, one look, until a timer tick before its time; for
   the rest every watched socket's network events set one event (`WSAEventSelect`), the wait sleeps on it beside the thread's high-resolution
   timer, and readiness is a `WSAPoll` look without a wait. The event is set once per network event until the call that takes it (`recv`, a
@@ -1394,16 +1396,21 @@ waits).
   device and `CRD_NET_STREAM_QUEUE=0` wait in `WSAPoll` (2026-12-06: a 300 us wait's 16th shortest of 64 at 0.66 to 0.77 ms beside the host
   timer's 0.57 to 0.67, where `WSAPoll` took 1.03 ms and the listener 1.28 to 1.37). macOS has no `ppoll`, its
   `poll` counts whole milliseconds and the host coalesces the timeouts of `poll`, `select` and `kevent`: every timed wait
-  there (one socket's, a datagram set's, the stream host's poll set) looks with `poll` first, then sleeps on a kqueue of
-  the wait's own holding the entries' read and write filters beside a timer of the time left that the host does not
-  coalesce (`EVFILT_TIMER`, `NOTE_NSECONDS | NOTE_CRITICAL`), and looks again, so readiness stays `poll`'s; a
-  descriptor the kqueue refuses ends the sleep for that look to report, and a host that refuses the kqueue or its timer
-  waits in `poll` (2026-12-06; the macOS runner lane builds crd-net and its tests from then, and its fine-wait cases
-  are the proof). NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
+  there (one socket's, a datagram set's) looks with `poll` first, then sleeps on a kqueue of the wait's own holding
+  the entries' read and write filters beside a timer of the time left that the host does not coalesce (`EVFILT_TIMER`,
+  `NOTE_NSECONDS | NOTE_CRITICAL`), and looks again, so readiness stays `poll`'s (an entry with no events registers no
+  filter, as macOS's `poll` registers none and so never reports its hang-up); a descriptor the kqueue refuses ends the
+  sleep for that look to report, and a host that refuses the kqueue or its timer waits in `poll` (2026-12-06; the macOS
+  runner lane builds crd-net and its tests from then, and its fine-wait cases are the proof). The stream host's set on
+  macOS is a kqueue of its own (2026-12-06): each socket's read and write filters, level-triggered and carrying the
+  token, added and enabled as an interest is gained (which re-reads the socket) and disabled as it is lost (which takes
+  back what it queued); a wait looks without waiting, and with nothing queued sleeps beside the same uncoalesced timer
+  in that kqueue. A socket's wake leaves the timer there, so the next wait deletes it in its look, and a host that refuses
+  the timer sleeps on `kevent`'s own timeout. An error the socket holds (`EV_EOF` with an error) reports every interest. NET-SIM's virtual streams and a test's pipes stand in its place; the host's header
   includes no OS header and reads time only through `TransportClock`.
 - **Level, not edge.** A turn takes one read of at most 64 KiB and `write_bytes_per_turn` per connection and `accepts_per_turn` connections; what is
   left is simply reported again. `kStreamWritable` is asked for only while a write is blocked, so ordinary turns make no `epoll_ctl`. A full report
-  list starves nobody (the kernel's ready list rotates, a poll set rotates its start).
+  list starves nobody (the kernel's ready list rotates, kqueue requeuing a level-triggered filter at its tail; a poll set rotates its start).
 - **Writes.** `QmuxConnection::outgoing` shows TLS's output in place; `take` removes what the socket accepted. A partial write needs no staging
   buffer per connection, so a connection's memory stays what S52 states.
 - **Admission.** An accepted connection is charged to the `HandshakeBuckets` QUIC shares as a *validated* address (TCP's handshake proved it). Over the
