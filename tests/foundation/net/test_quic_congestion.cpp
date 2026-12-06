@@ -58,7 +58,7 @@ constexpr u8 kClientCid[8] = {0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7};
 constexpr u8 kInitialDcid[8] = {0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7};
 constexpr u64 kStream = 0U; // the client's first bidirectional stream
 // The Pair's `ack_frequency` that follows the engine's default: both ends ask, or neither.
-const u32 kAskingByDefault = kAsksByDefault ? 3U : 0U;
+constexpr u32 kAskingByDefault = kAsksByDefault ? 3U : 0U;
 
 // The sent-packet storage and frame ledger each end holds in flight (the suite's unless a case names its own).
 struct Storage
@@ -1262,8 +1262,9 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
             // twice and drop 63 to 295 datagrams; at version 14 neither resumes and they drop 0 to 5, within the
             // 8 over the reference that first windows which never resume it drop (160 to 256 KiB: 0 to 12, HEAD
             // 50109c48). Bounds fixed from version 13 before version 14 ran. Measured with RFC 9000's ACK every second
-            // packet: asked for its acknowledgement frequency, version 13 resumes in none of these rows (2026-12-06),
-            // so the claim is held where version 13 shows it, against a reference with the same ACKs.
+            // packet: asked for its acknowledgement frequency, version 13 resumes at 144 KiB but not at 128 KiB (no
+            // return; 0 and 9 drops against references of 36 and 44, 2026-12-06), so the claim is held where version
+            // 13 shows it, against a reference with the same ACKs.
             const Run unasked = (kAskingByDefault == 0U) ? reference : run(policy, 16U << 20U, 0U);
             for (const u32 first : {128U << 10U, 144U << 10U})
             {
@@ -1660,7 +1661,7 @@ TEST_CASE("QUIC congestion: a datagram backlog the pacer holds on 1 ms turns gro
             CongestionPolicy policy;
             policy.algorithm = algorithm;
             policy.version = arm.version;
-            Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{}, 0U, datagram_limits());
+            Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{}, kAskingByDefault, datagram_limits());
             for (Path& path : pair.net->path)
             {
                 path.delay_ns = kMs;

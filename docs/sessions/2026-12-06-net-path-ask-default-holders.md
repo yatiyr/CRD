@@ -12,7 +12,9 @@ PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no c
 little through them; they now follow `QuicConnectionConfig`'s default. With it on, 1,315 of 1,324 release cases pass
 and only the executor case fails. The 2026-12-05 set is gone: the dark path's probe bytes, the PMTU silences and the
 LEO case pass asking; the refusal case's side without min_ack_delay is now off by itself; the tuned receive window
-cases' version 13 teeth are held unasked (asking, version 13 resumes in none of their rows).
+cases' version 13 teeth are held unasked (asking, version 13 resumes in none of the jittered case's six rows and not
+at 128 KiB in the deep-buffer case). Correction: the datagram backlog case still passed 0 for the option; it now
+follows the default too and passes asking.
 
 The executor's failures asking: the jittered 1 ms host at 93.3 and 97.3 MB/s against phase means of 109.4 and 120.1
 (the 90% bound), its second half under 1.5 trains a turn; the 5% jittered 500 us host's least RTT past two turns
@@ -38,7 +40,8 @@ a turn; the path neither reorders nor drops below the queue).
 Jittered 1 ms host, fits and 1 MiB windows (MB/s; same for NewReno and CUBIC): U 118.9 and 117.3, A 93.3 and 97.3, A1
 118.9 and 117.3 (identical counts), A2 and A3 as A, A4 108.2 and 118.8 (16 drops, 1 reduction against U's none). The
 served 5% jittered 500 us host: U 248 drops (150 first), A 334 (231), A1 and A4 as U. The threshold is the lever there,
-as predicted; A4's turn-net share only partly. Asking cuts no ACK frame on these rows (the server writes one a turn:
+as the lever was predicted, but the mechanism is deduced, not traced, and two parts of the prediction missed: A4's
+turn-net share closes it only partly (adding a reduction), and asking cuts no ACK frame on these rows (the server writes one a turn:
 335 a run unasked, 425 asking). Not predicted: the served 750 us host's first slow start drops 251 under A and under
 every arm (U 186), so A1 still fails it (the 50 us host's 194 under A1, 185 under A). Elsewhere asking is level or
 better (unserved 500 us at 64 KiB: 32.7 to 39.8 MB/s).
@@ -80,12 +83,12 @@ flip; if 186, the delay and reordering together are the lever. Prediction: 251.
 ## Result, step 4
 
 A11 drops 251 first on the served 750 us row, every other row as U: one frame asking nothing new moves it from 186
-(prediction met). That check reads a layout perturbation, not a cost of any asked value; it needs a mode-robust form,
-fixed on true HEAD first. Tree restored; release tree rebuilt from HEAD (the executor case passes).
+(prediction met): asking's first frame costs the row 65 drops whatever it asks. Whether that is the frame's bytes or
+the asked state is open (no unasked perturbation was tried), and the check stays as written. Tree restored; release tree rebuilt from HEAD (the executor case passes).
 
-**Holders now:** the threshold on a turn-served receiver (a turn whose arrivals fall short of it holds the ACK to the
-next turn; asking cuts no ACK frame there; a queued share net of the measured turn, A4, only half closes it); the
-served 750 us row's check; and the carried items below.
+**Holders now:** the threshold on a turn-served receiver (deduced, untraced: a turn whose arrivals fall short of it
+holds the ACK to the next turn; asking cuts no ACK frame there; a queued share net of the measured turn, A4, only half
+closes it); the served 750 us row's 65 drops from the first frame; and the carried items below.
 
 ## Next
 
@@ -95,7 +98,9 @@ served 750 us row's check; and the carried items below.
    50 us host's 70 the target, jittered 138; a drain from busy turns between sub-turn stands; S's latch on a jittered
    1 ms host over a 1.5 ms path; H's half-step fall against its steady credit).
 3. Rotation: the startup chain's slot, then the coarse host's fair share on a shared bottleneck.
-4. ACK_FREQUENCY default: a threshold rule for a turn-served receiver; the served 750 us check made mode-robust;
+4. ACK_FREQUENCY default: a per-turn trace of the jittered row's ACKs (arrivals a turn against the threshold, the
+   ACK's turn), then a threshold rule for a turn-served receiver; the served 750 us row's discriminator (the frame's
+   bytes in the same packet without asking, and neighbouring paths under U);
    Prague's creep within 108.5 us; BBR's larger window asking; the grid's `ack_every` arm (an every-second-packet
    reference, a gap's immediate ACK and the asked rule from `quic_ack_request`); a `--ack-frequency` board round; the
    CPU clause at msquic's ACK rate; the late-reported ACK-only mark.
