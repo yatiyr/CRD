@@ -52,29 +52,36 @@ jittered rows within 1% of HEAD (the cap holds them); 1 ms fits jittered at leas
 least 117.3; exact rows as restated above; the 64 KiB `paced_peer` case, the 50 Mbit/s windows case and the whole
 crd-net-tests pass unchanged.
 
-## Arm H's result: held (two gates and two tests miss)
+## Arm H's result: held (three rows and two cases miss)
 
 - Met: the in-tree model fails on HEAD exactly as the sketch (58 stalled turns, 104,093 bytes a millisecond after a
   5 or 10 ms pause; the arm 0 and at least 123,750), and so does the new fuzz seed `window-eighth-held-over-half`.
   3 ms fits jittered at 125,000: 116.7, 0 drops, 1 gap (HEAD 95.0, 23). Exact rows: both 3 ms identical; 1 ms fits
-  120.2/0 (HEAD 108.8/0), 2 ms fits 120.3/0 (111.7/67), 2 ms 1 MiB 120.3/0 (117.3/18), 1 ms 1 MiB 120.0/128
-  (120.5/128, -0.46%, inside the restated 0.5%). Unpinned: 3 ms fits 82.1 identical, 1 MiB 1 ms 118.2 (117.3).
+  120.2/0 (HEAD 108.8/0), 2 ms fits 120.3/0 (111.7/67), 2 ms 1 MiB 120.3/0 (117.3/18). Unpinned: 3 ms fits 82.1
+  identical, 1 MiB 1 ms 118.2 (117.3).
 - Missed: 2 ms fits jittered unpinned 90.4 against 91.8 (-1.55%, gate 1%; 0 gaps either way, demotions 3 to 1, so
-  the loss is not credit); 1 ms fits jittered 118.80 against its kept 118.93 (version 13's row).
+  the loss is not credit); 1 ms fits jittered 118.80 against its kept 118.93 (version 13's row); exact 1 ms 1 MiB
+  120.0/128 against 120.5/128 (-0.46%: inside the restated 0.5%, but that bound was set after D8's -0.29% there was
+  read, with no mechanism behind it, and the rows are deterministic, so it counts as a loss).
 - Two cases fail (both pass on HEAD): the dark-path case's `ties != 0` (HEAD's only tie is run 4, live 1 dark 1;
   under H no run ties), and the executor case's premise `2 * turn >= min_rtt` on the served, 5% jittered 500 us
   host: HEAD 968,394 against 952,823, H 961,620 against 963,000.
 - The arm is held as `build/track-c-arm-h-held.diff` (rule, restated unit sub-case, model case, fuzz invariant and
-  seed); the trace as `build/track-c-step-trap-trace.diff`. Tree and track release tree rebuilt from HEAD; the
-  executor case passes.
+  seed); the trace, with the spec's turn and minimum RTT and the tie print, as `build/track-c-step-trap-trace.diff`.
+  Tree and track release tree rebuilt from HEAD; the executor case passes.
 
 ## Next
 
-1. CI: 47668094613's macOS lane (the kqueue set's first run), then 47667509389. Fix every red first.
-2. Arm H's misses, a new oracle each, rule first: why the 2 ms fits jittered row loses 1.55% with fewer demotions
-   (its update count and the ACKs they draw against HEAD, the cap's turn ends), and what moves the served jittered
-   500 us host's minimum RTT 10 us and the dark-path tie. Land H only with every gate met.
-3. Carried from the turn-ends note: the 2 ms rows' and 3 ms 1 MiB row's lesson (span rate over a proven-busy span),
+1. CI: 47668094613's macOS lane (the kqueue set's first run), then 47651431097; both still queued (47667509389's
+   jobs were cancelled; only its required-result job lists as queued). Fix every red first.
+2. Rotation slot next (one in three), owed to the startup chain (batch order: chain, then kqueue);
+   ACK_FREQUENCY on by default the rotation after.
+3. Arm H's misses, a new oracle each, rule first: why the 2 ms fits jittered row loses 1.55% with fewer demotions
+   (its update count and the ACKs they draw against HEAD, the cap's turn ends), the exact 1 ms 1 MiB row's 0.46%,
+   and what moves the served jittered 500 us host's minimum RTT 10 us and the dark-path tie. Land H only with every
+   gate met, including those not yet run: the 4 MiB never-fills board (HEAD re-read), the loopback and netem
+   boards, libFuzzer with the new invariant, and the debug and clang lanes.
+4. Carried from the turn-ends note: the 2 ms rows' and 3 ms 1 MiB row's lesson (span rate over a proven-busy span),
    the 1 MiB 1 ms row's 130,000 to 140,000 (D8 at 125,000 read 120.0 there), the grid, the stamped 1 ms row, the
-   trace's `A` events, the DS trace's three short instants against credit stalls; ACK_FREQUENCY default (rotation
-   slot next); startup chain and the DS note's Next 4-5 (BBR one in three).
+   trace's `A` events, the DS trace's three short instants against credit stalls; the DS note's Next 4-5 (BBR one
+   in three).
