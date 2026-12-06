@@ -422,10 +422,21 @@ class Lossy(unittest.TestCase):
         self.assertIn('| msquic | 4.00 | 4.00 | 4.00 | 4.00 | 240 | 0.50 | 236 | 3 | 100.0 |', text)
         self.assertIn('| a client reporting no sender | 1.00 | 1.00 | 1.00 | 1.00 | 240 | n/a | n/a | n/a | n/a |',
                       text)
+        # The bulk table's wall cell, the least-CPU round's slope, reads n/a over a lossy link.
+        bulk = r'\| crd-net \|(?: [^|\n]+ \|){4} (\S+) \| 1\.00 \|'
+        self.assertEqual(re.search(bulk, text)[1], 'n/a')
         lossless = Link('rate 1gbit delay 10ms limit 100000')
         for link in (None, lossless):
             with self.subTest(link=link and link.spec):
-                self.assertNotIn('per run', quic_board.table(arms, results, {'bytes': (1, 2)}, link))
+                text = quic_board.table(arms, results, {'bytes': (1, 2)}, link)
+                self.assertNotIn('per run', text)
+                self.assertNotEqual(re.search(bulk, text)[1], 'n/a')
+
+    def test_levels_kept_where_reported(self):
+        # msquic's server reports no levels and a client of another build no `spurious`: absent, not 0.
+        client, server = {'reductions': '7', 'window': '30720', 'lost': '9'}, {'datagrams_sent': '5'}
+        self.assertEqual(quic_board.reported((client, server), quic_board.LEVELS + quic_board.SENDER),
+                         {('client', 'reductions'): 7, ('client', 'window'): 30720, ('client', 'lost'): 9})
 
     def test_no_delay_no_response(self):
         counts = {('client', 'datagrams_sent'): 900, ('server', 'datagrams_sent'): 100, ('link', 'drops'): 10,

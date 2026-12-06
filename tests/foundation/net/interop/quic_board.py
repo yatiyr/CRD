@@ -261,6 +261,13 @@ def report_of(text):
     return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
 
+def reported(reports, keys):
+    """The ends' `keys` by (role, name) where an end reports them: a level an end leaves out is absent, not 0, so a
+    table reads n/a for it."""
+    return {(role, key): int(report[key]) for role, report in zip(('client', 'server'), reports) for key in keys
+            if key in report}
+
+
 def cpu_of(usage):
     return usage.ru_utime + usage.ru_stime
 
@@ -301,8 +308,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
                   for key in COUNTS + OWN + TRIMS}
-        counts.update({(role, key): int(report[key]) for role, report in zip(('client', 'server'), reports)
-                       for key in LEVELS + SENDER if key in report})
+        counts.update(reported(reports, LEVELS + SENDER))
         counts[('link', 'drops')] = drops
         for role, usage in (('client', client_usage), ('server', server_usage)):
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
@@ -461,8 +467,10 @@ def table(arms, results, sizes, link=None):
             rows = results[(arm.name, 'bytes')]
             best = min(rows, key=lambda r: r[0])
             median = statistics.median(r[0] for r in rows)
+            # Over a lossy link the slope's wall time is its two runs' losses' noise: the lossy table reads each run.
+            wall = 'n/a' if link is not None and link.loss > 0 else rate(best[3], MIB)
             lines.append(f'| {arm.name} | {rate(best[0], MIB)} | {rate(median, MIB)} | {rate(best[1], MIB)} | '
-                         f'{rate(best[2], MIB)} | {rate(best[3], MIB)} | {ratio(best_base, best[0])} |')
+                         f'{rate(best[2], MIB)} | {wall} | {ratio(best_base, best[0])} |')
         lines += ['', '| arm (best round) | data datagrams per MiB | per send message | ACK datagrams per MiB | '
                   'data per ACK | server datagrams per receive message | client datagrams per receive message | '
                   'server sleeps per MiB | client sleeps per MiB | server system us per MiB | '
