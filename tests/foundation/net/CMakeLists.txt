@@ -58,6 +58,7 @@ add_executable(crd-net-tests
     test_quic_transport_parameters.cpp
     test_register_ids.cpp
     test_state_hash.cpp
+    test_stun.cpp
     test_stream_poller.cpp
     test_stream_socket.cpp
     test_ticket_cache.cpp

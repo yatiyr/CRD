@@ -76,6 +76,8 @@ IANA = 'https://www.iana.org/assignments/{name}/{name}.xml'
 IANA_REGISTRIES = {
     'QUIC Versions': ('quic', 'QUIC Versions'),
     'QUIC Transport Parameters': ('quic', 'QUIC Transport Parameters'),
+    'QUIC Frame Types': ('quic', 'QUIC Frame Types'),
+    'QUIC Transport Error Codes': ('quic', 'QUIC Transport Error Codes'),
     'TLS Supported Groups': ('tls-parameters', 'TLS Supported Groups'),
     'TLS SignatureScheme': ('tls-parameters', 'TLS SignatureScheme'),
     'TLS Alerts': ('tls-parameters', 'TLS Alerts'),
@@ -89,6 +91,10 @@ IANA_REGISTRIES = {
     'HPKE KDF Identifiers': ('hpke', 'HPKE KDF Identifiers'),
     'HPKE AEAD Identifiers': ('hpke', 'HPKE AEAD Identifiers'),
     'MLS Cipher Suites': ('mls', 'MLS Cipher Suites'),
+    'STUN Methods': ('stun-parameters', 'STUN Methods'),
+    'STUN Attributes': ('stun-parameters', 'STUN Attributes'),
+    'STUN Error Codes': ('stun-parameters', 'STUN Error Codes'),
+    'STUN Password Algorithms': ('stun-parameters', 'STUN Password Algorithms'),
 }
 # Registries and documents without a machine-readable record: the plan lists them to be read by hand.
 MANUAL_REGISTRIES = {

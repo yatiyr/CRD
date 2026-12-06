@@ -48,6 +48,18 @@
       "decision": "crd-core, beside the UTF-8 rule it shares: header-only, constexpr and allocation-free, so the environment reader before main, the crash path and every module transcode one way, and the Linux lanes test what Windows runs. COMPLY.1, docs/sessions/2026-11-01-utf8-arguments-and-environment.md."
     },
     {
+      "id": "text.base64",
+      "summary": "Base64 with the standard alphabet and padding (RFC 4648 section 4): the encoded size, the encoder into caller storage and each character's alphabet value; the WebSocket opening handshake's keys and accept values and STUN's nonce cookie.",
+      "owner": "core",
+      "api": [
+        "engine/foundation/core/include/crd/core/base64.hpp"
+      ],
+      "signatures": [
+        {"regex": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\\+/", "what": "the base64 alphabet"}
+      ],
+      "decision": "crd-core, header-only and constexpr beside the UTF-8 rule: crd-net's WebSocket held the only copy until NET-REACH's STUN needed the alphabet too (2026-12-07)."
+    },
+    {
       "id": "process.arguments",
       "summary": "The program's command-line arguments as UTF-8 on every platform: on Windows the UTF-16 command line split by the Microsoft C runtime's rules and transcoded, never the ANSI code page's argv or its best-fit mapping; on POSIX main's argv in place.",
       "owner": "platform",
@@ -873,6 +885,21 @@
       ],
       "consumers": [
         "4.2a"
+      ]
+    },
+    {
+      "id": "network.reachability",
+      "summary": "Reachability for every product class (NET-REACH): STUN messages, their integrity, fingerprint and credential keys, the Binding client's transactions and the stateless Binding server (network foundation S80), and, as the row lands them, ICE, TURN, MASQUE relays and NAT64 discovery.",
+      "owner": "net",
+      "api": [
+        "engine/foundation/net/include/crd/net/stun.hpp"
+      ],
+      "signatures": [
+        {"regex": "\\b0[xX]2112[aA]442[uUlL]*\\b", "what": "STUN's magic cookie"}
+      ],
+      "consumers": [
+        "NET-LIVE",
+        "4.2d"
       ]
     },
     {

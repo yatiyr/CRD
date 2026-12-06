@@ -422,6 +422,63 @@ TEST_CASE("Provider: the MAC of each KDF against Wycheproof", "[crypto][net-2][w
                 from_hex("b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad")));
 }
 
+TEST_CASE("Provider: STUN's legacy HMAC-SHA-1 and MD5", "[crypto][net-reach][wycheproof]")
+{
+    // HMAC-SHA-1 against Wycheproof's every group (full and truncated tags, compared on the tag's prefix).
+    const Vectors v("hmac_sha1_test");
+    u32           tests = 0U;
+    v.each(
+        [&](u32 group, u32 test, StringView result)
+        {
+            ++tests;
+            const usize         tag_bytes       = static_cast<usize>(v.number(group, "tagSize")) / 8U;
+            u8                  mac[kSha1Bytes] = {};
+            const Bytes         msg             = v.hex(test, "msg");
+            const ConstSpan<u8> whole[]         = {msg};
+            REQUIRE(legacy_hmac_sha1(v.hex(test, "key"), whole, mac) == CryptoError::None);
+            REQUIRE(tag_bytes <= kSha1Bytes);
+            CHECK(equal(ConstSpan<u8>(mac, tag_bytes), v.hex(test, "tag")) == (result == StringView("valid")));
+        });
+    CHECK(tests == 170U);
+    // RFC 2202's first case in one part and cut into three (an empty one among them), and the empty key and message.
+    u8                  mac[kSha1Bytes] = {};
+    const Bytes         key             = from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    const u8*           hi              = reinterpret_cast<const u8*>("Hi There");
+    const ConstSpan<u8> one[]           = {ConstSpan<u8>(hi, 8U)};
+    const ConstSpan<u8> three[]         = {ConstSpan<u8>(hi, 3U), ConstSpan<u8>(), ConstSpan<u8>(hi + 3U, 5U)};
+    for (const ConstSpan<ConstSpan<u8>> parts : {ConstSpan<ConstSpan<u8>>(one), ConstSpan<ConstSpan<u8>>(three)})
+    {
+        REQUIRE(legacy_hmac_sha1(key, parts, mac) == CryptoError::None);
+        CHECK(equal(mac, from_hex("b617318655057264e28bc0b6fb378c8ef146be00")));
+    }
+    REQUIRE(legacy_hmac_sha1(ConstSpan<u8>(), ConstSpan<ConstSpan<u8>>(), mac) == CryptoError::None);
+    CHECK(equal(mac, from_hex("fbdb1d1b18aa6c08324b7d64b71fb76370690e1d")));
+    // The SHA-256 MAC of the same parts is the one-part MAC (RFC 4231's first case).
+    u8 tag[32] = {};
+    REQUIRE(kdf_mac(AlgorithmId::HkdfSha256, key, three, tag) == CryptoError::None);
+    CHECK(equal(tag, from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")));
+    CHECK(kdf_mac(AlgorithmId::HkdfSha256, key, three, Span<u8>(tag, 20U)) == CryptoError::BadLength);
+
+    // MD5 against RFC 1321's test suite (A.5), and RFC 8489 section 9.2.2's long-term key of user:realm:pass.
+    struct Case
+    {
+        const char* text;
+        const char* digest;
+    };
+    for (const Case& c : {Case{"", "d41d8cd98f00b204e9800998ecf8427e"}, Case{"a", "0cc175b9c0f1b6a831c399e269772661"},
+                          Case{"abc", "900150983cd24fb0d6963f7d28e17f72"},
+                          Case{"message digest", "f96b697d7cb7938d525a2f31aaf161d0"},
+                          Case{"abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"},
+                          Case{"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                               "57edf4a22be3c955ac49da2e2107b67a"},
+                          Case{"user:realm:pass", "8493fbc53ba582fb4c044c456bdc40eb"}})
+    {
+        u8 digest[kMd5Bytes] = {};
+        legacy_md5(ConstSpan<u8>(reinterpret_cast<const u8*>(c.text), std::strlen(c.text)), digest);
+        CHECK(equal(digest, from_hex(c.digest)));
+    }
+}
+
 TEST_CASE("Provider: the hash of each KDF against FIPS 180-4's examples", "[crypto][net-2]")
 {
     // FIPS 180-4's one-block example "abc" (SHA-256 and SHA-384) and its two-block SHA-256 example.

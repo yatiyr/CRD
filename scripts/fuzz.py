@@ -69,6 +69,8 @@ TARGETS = {
                          'executable': 'tests/net/fuzz/crd-fuzz-net-channel-link'},
     'net-endpoint': {'corpus': 'tests/foundation/net/fuzz/corpus-endpoint',
                      'executable': 'tests/net/fuzz/crd-fuzz-net-endpoint'},
+    'net-stun': {'corpus': 'tests/foundation/net/fuzz/corpus-stun',
+                 'executable': 'tests/net/fuzz/crd-fuzz-net-stun'},
     'net-http3': {'corpus': 'tests/foundation/net/fuzz/corpus-http3',
                   'executable': 'tests/net/fuzz/crd-fuzz-net-http3'},
     'net-webtransport': {'corpus': 'tests/foundation/net/fuzz/corpus-webtransport',

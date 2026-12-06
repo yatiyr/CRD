@@ -91,10 +91,26 @@ void sha256(cont::ConstSpan<u8> bytes, cont::Span<u8, kSha256Bytes> out) noexcep
 
 inline constexpr usize kSha1Bytes = 20U;
 
-// The SHA-1 of `bytes` (FIPS 180-4). Broken as a security function and never used as one: its only caller is RFC 6455's
-// Sec-WebSocket-Accept, a fixed-form proof that a server read an opening handshake, which that protocol's wire format
-// dictates and which protects nothing (TLS beneath it does).
+// The SHA-1 of `bytes` (FIPS 180-4). Broken as a collision-resistant hash and never used as one: its only caller is
+// RFC 6455's Sec-WebSocket-Accept, a fixed-form proof that a server read an opening handshake, which that protocol's
+// wire format dictates and which protects nothing (TLS beneath it does).
 void legacy_sha1(cont::ConstSpan<u8> bytes, cont::Span<u8, kSha1Bytes> out) noexcept;
+
+// HMAC-SHA-1 (RFC 2104) keyed by `key` (any length) over the concatenation of `parts`. An HMAC rests on its hash's
+// compression function as a pseudorandom function, which SHA-1's collisions do not break (RFC 6194 section 3.2), but
+// no Cerid protocol chooses it: its only caller is STUN's MESSAGE-INTEGRITY (RFC 8489 section 14.5), which every ICE
+// peer, browsers included, still requires, and which STUN replaces with MESSAGE-INTEGRITY-SHA256 wherever the peer
+// offers it. The parts let STUN authenticate a received message under its rewritten length without copying it.
+// ProviderFailure leaves `out` zeroed.
+[[nodiscard]] CryptoError legacy_hmac_sha1(cont::ConstSpan<u8> key, cont::ConstSpan<cont::ConstSpan<u8>> parts,
+                                           cont::Span<u8, kSha1Bytes> out) noexcept;
+
+inline constexpr usize kMd5Bytes = 16U;
+
+// The MD5 of `bytes` (RFC 1321). Broken and never used for security of Cerid's choosing: its only caller is the MD5
+// password algorithm of STUN's long-term credentials (RFC 8489 section 18.5.1.1), the key every deployed TURN server
+// derives, which RFC 8489 keeps for legacy peers only; a server that offers SHA-256 is never answered with it.
+void legacy_md5(cont::ConstSpan<u8> bytes, cont::Span<u8, kMd5Bytes> out) noexcept;
 
 // A trust key's identifier: the SHA-256 of its public key (policy.hpp's KeyId).
 [[nodiscard]] KeyId key_id_of(cont::ConstSpan<u8> public_key) noexcept;
@@ -172,6 +188,9 @@ private:
 // hkdf_hash_bytes(algorithm) long, the untruncated tag. MLS's MAC (RFC 9420 section 5.1).
 [[nodiscard]] CryptoError kdf_mac(AlgorithmId algorithm, cont::ConstSpan<u8> key, cont::ConstSpan<u8> bytes,
                                   cont::Span<u8> out) noexcept;
+// The same MAC over the concatenation of `parts` (STUN's MESSAGE-INTEGRITY-SHA256, RFC 8489 section 14.6).
+[[nodiscard]] CryptoError kdf_mac(AlgorithmId algorithm, cont::ConstSpan<u8> key,
+                                  cont::ConstSpan<cont::ConstSpan<u8>> parts, cont::Span<u8> out) noexcept;
 
 // ---- SHA-3 (FIPS 202) ----
 

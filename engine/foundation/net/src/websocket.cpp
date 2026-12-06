@@ -2,6 +2,7 @@
 // RFC 9110, RFC 9112, RFC 8441 and RFC 9220.
 
 #include <crd/containers/wire_bytes.hpp>
+#include <crd/core/base64.hpp>
 #include <crd/core/utf8.hpp>
 #include <crd/crypto/provider.hpp>
 #include <crd/net/http_message.hpp>
@@ -43,7 +44,6 @@ constexpr u32 kSeenUpgrade = 1U << 6U;
 constexpr u32 kSeenConnection = 1U << 7U;
 constexpr u32 kSeenVersion = 1U << 8U;
 constexpr char kGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 template <usize N> [[nodiscard]] cont::ConstSpan<u8> text(const char (&literal)[N]) noexcept
 {
@@ -167,58 +167,6 @@ template <typename Visit> [[nodiscard]] bool list_any(cont::ConstSpan<u8> value,
 [[nodiscard]] bool list_has(cont::ConstSpan<u8> value, cont::ConstSpan<u8> token) noexcept
 {
     return list_any(value, [token](cont::ConstSpan<u8> element) { return named(element, token); });
-}
-
-[[nodiscard]] char base64_at(u32 group, u32 shift) noexcept
-{
-    return kBase64[(group >> shift) & 0x3FU];
-}
-
-// Base64 of `bytes` into `out`, which is 4 bytes per 3 and rounded up.
-void base64(cont::ConstSpan<u8> bytes, cont::Span<u8> out) noexcept
-{
-    usize to = 0U;
-    usize at = 0U;
-    for (; at + 3U <= bytes.size(); at += 3U)
-    {
-        const u32 group = (u32{bytes[at]} << 16U) | (u32{bytes[at + 1U]} << 8U) | u32{bytes[at + 2U]};
-        out[to++] = static_cast<u8>(base64_at(group, 18U));
-        out[to++] = static_cast<u8>(base64_at(group, 12U));
-        out[to++] = static_cast<u8>(base64_at(group, 6U));
-        out[to++] = static_cast<u8>(base64_at(group, 0U));
-    }
-    const usize left = bytes.size() - at;
-    if (left != 0U)
-    {
-        u32 group = u32{bytes[at]} << 16U;
-        group |= (left == 2U) ? u32{bytes[at + 1U]} << 8U : 0U;
-        out[to++] = static_cast<u8>(base64_at(group, 18U));
-        out[to++] = static_cast<u8>(base64_at(group, 12U));
-        out[to++] = (left == 2U) ? static_cast<u8>(base64_at(group, 6U)) : static_cast<u8>('=');
-        out[to] = static_cast<u8>('=');
-    }
-}
-
-// A value of base64's alphabet, or 64.
-[[nodiscard]] u32 base64_value(u8 c) noexcept
-{
-    if (c >= 'A' && c <= 'Z')
-    {
-        return static_cast<u32>(c - 'A');
-    }
-    if (c >= 'a' && c <= 'z')
-    {
-        return static_cast<u32>(c - 'a') + 26U;
-    }
-    if (c >= '0' && c <= '9')
-    {
-        return static_cast<u32>(c - '0') + 52U;
-    }
-    if (c == '+')
-    {
-        return 62U;
-    }
-    return (c == '/') ? 63U : 64U;
 }
 
 // Section 4.2.1: exactly the 24 characters base64 makes of 16 bytes, its last unused bits zero.
@@ -740,12 +688,12 @@ void ws_accept_of(cont::ConstSpan<u8> key, cont::Span<u8, kWsAcceptChars> out) n
     std::memcpy(joined + kWsKeyChars, kGuid, sizeof(kGuid) - 1U);
     crypto::legacy_sha1(cont::ConstSpan<u8>(joined, sizeof(joined)),
                         cont::Span<u8, crypto::kSha1Bytes>(digest, crypto::kSha1Bytes));
-    base64(cont::ConstSpan<u8>(digest, sizeof(digest)), out);
+    static_cast<void>(base64_encode(digest, sizeof(digest), out.data()));
 }
 
 void ws_key_of(const u8 (&random)[kWsKeyBytes], cont::Span<u8, kWsKeyChars> out) noexcept
 {
-    base64(cont::ConstSpan<u8>(random, kWsKeyBytes), out);
+    static_cast<void>(base64_encode(random, kWsKeyBytes, out.data()));
 }
 
 HttpDecode ws_read_request(cont::ConstSpan<u8> bytes, const WebSocketConfig& config, usize& scanned,

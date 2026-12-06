@@ -12,6 +12,13 @@ crd_fuzz_target(crd-fuzz-net-negotiation
 crd_fuzz_target(crd-fuzz-net-endpoint
     SOURCES fuzz_endpoint.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-endpoint")
 
+# STUN (NET-REACH).
+#   crd-fuzz-net-stun   any datagram as a STUN message, to the Binding server and as a transaction's times: what the
+#                       reader accepts it accepts again and rewrites to the same attributes under fresh integrity; every
+#                       value read writes back the same; an answer is a response to the request inside its storage.
+crd_fuzz_target(crd-fuzz-net-stun
+    SOURCES fuzz_stun.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-stun")
+
 # QUIC headers and admission stages S1 to S3 (4.2a).
 #   crd-fuzz-net-ingress   any datagram: header views inside it, varints in their shortest form, and through a server
 #                          only held connections routed, only full Initials admitted, every answer within three times

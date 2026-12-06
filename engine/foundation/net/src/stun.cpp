@@ -1,0 +1,909 @@
+// crd-net -- STUN (NET-REACH; docs/design/network-foundation.md#stun; RFC 8489).
+
+#include <crd/containers/checksum.hpp>
+#include <crd/containers/wire_bytes.hpp>
+#include <crd/core/base64.hpp>
+#include <crd/core/utf8.hpp>
+#include <crd/crypto/provider.hpp>
+#include <crd/net/stun.hpp>
+
+#include <cstring>
+
+namespace crd::net
+{
+namespace
+{
+using cont::wire_load;
+using cont::wire_store;
+
+constexpr u8 kCookieText[] = {'o', 'b', 'M', 'a', 't', 'J', 'o', 's', '2'};
+constexpr usize kCookieTextBytes = sizeof(kCookieText);
+constexpr usize kAttributeHeaderBytes = 4U;
+constexpr usize kFingerprintBytes = 4U;
+// The longest username, realm and password a long-term key or USERHASH is made of, with the two colons.
+constexpr usize kMaxKeyText = (3U * kStunMaxReadText) + 2U;
+
+[[nodiscard]] constexpr usize padded(usize length) noexcept
+{
+    return (length + 3U) & ~usize{3U};
+}
+
+[[nodiscard]] bool header_valid(cont::ConstSpan<u8> bytes) noexcept
+{
+    return bytes.size() >= kStunHeaderBytes && (bytes[0] & 0xC0U) == 0U &&
+           wire_load<u32>(bytes, 4U) == kStunMagicCookie && (wire_load<u16>(bytes, 2U) & 3U) == 0U;
+}
+
+// The CRC FINGERPRINT holds for the message before `at` (section 14.7).
+[[nodiscard]] u32 fingerprint_of(cont::ConstSpan<u8> message, usize at) noexcept
+{
+    return cont::crc32(message.first(at)) ^ kStunFingerprintXor;
+}
+
+// Section 14: the characters of well-formed UTF-8 text.
+[[nodiscard]] usize characters(cont::ConstSpan<u8> text) noexcept
+{
+    usize count = 0U;
+    for (usize at = 0U; at < text.size(); ++count)
+    {
+        at += utf8_sequence_length(text.data() + at, text.size() - at);
+    }
+    return count;
+}
+
+// Trailing NUL bytes, and with `quotes` one pair of double quotes around the rest (section 9.2.2), removed.
+[[nodiscard]] cont::ConstSpan<u8> trimmed(cont::ConstSpan<u8> text, bool quotes) noexcept
+{
+    usize size = text.size();
+    while (size != 0U && text[size - 1U] == 0U)
+    {
+        --size;
+    }
+    text = text.first(size);
+    if (quotes && size >= 2U && text[0] == '"' && text[size - 1U] == '"')
+    {
+        text = text.subspan(1U, size - 2U);
+    }
+    return text;
+}
+
+// username ":" realm [":" password] into `out`; its length, or 0 when a part is too long.
+[[nodiscard]] usize joined(cont::ConstSpan<u8> username, cont::ConstSpan<u8> realm, const cont::ConstSpan<u8>* password,
+                           u8 (&out)[kMaxKeyText]) noexcept
+{
+    if (username.size() > kStunMaxReadText || realm.size() > kStunMaxReadText ||
+        (password != nullptr && password->size() > kStunMaxReadText))
+    {
+        return 0U;
+    }
+    usize at = 0U;
+    const auto put = [&out, &at](cont::ConstSpan<u8> part)
+    {
+        if (!part.empty())
+        {
+            std::memcpy(out + at, part.data(), part.size());
+        }
+        at += part.size();
+    };
+    put(username);
+    out[at++] = ':';
+    put(realm);
+    if (password != nullptr)
+    {
+        out[at++] = ':';
+        put(*password);
+    }
+    return at;
+}
+
+[[nodiscard]] StunTextError worse(StunTextError a, StunTextError b) noexcept
+{
+    return (a != StunTextError::None) ? a : b;
+}
+
+// Every comprehension-required attribute RFC 8489 defines: one a usage does not expect is known and ignored (section
+// 6.3), never answered with 420.
+constexpr u16 kStunDefined[] = {
+    iana::kStunAttributeMappedAddress,     iana::kStunAttributeUsername,   iana::kStunAttributeErrorCode,
+    iana::kStunAttributeUnknownAttributes, iana::kStunAttributeRealm,      iana::kStunAttributeNonce,
+    iana::kStunAttributePasswordAlgorithm, iana::kStunAttributeUserhash,   iana::kStunAttributeXorMappedAddress,
+};
+constexpr usize kListedUnknown = 32U; // UNKNOWN-ATTRIBUTES a 420 lists at most
+
+[[nodiscard]] cont::ConstSpan<u8> reason_of(u16 code) noexcept
+{
+    const char* text = "Unknown Attribute";
+    if (code == iana::kStunErrorBadRequest)
+    {
+        text = "Bad Request";
+    }
+    else if (code == iana::kStunErrorUnauthenticated)
+    {
+        text = "Unauthenticated";
+    }
+    return cont::ConstSpan<u8>(reinterpret_cast<const u8*>(text), std::strlen(text));
+}
+
+} // namespace
+
+bool stun_new_id(StunId& out) noexcept
+{
+    StunId id;
+    if (crypto::random_bytes(cont::Span<u8>(id.bytes, kStunIdBytes)) != crypto::CryptoError::None)
+    {
+        return false;
+    }
+    out = id;
+    return true;
+}
+
+usize stun_message_size(cont::ConstSpan<u8> prefix) noexcept
+{
+    return header_valid(prefix) ? kStunHeaderBytes + wire_load<u16>(prefix, 2U) : 0U;
+}
+
+// ---- StunMessage ----
+
+StunRefusal StunMessage::parse(cont::ConstSpan<u8> bytes) noexcept
+{
+    *this = StunMessage{};
+    if (!header_valid(bytes) || kStunHeaderBytes + wire_load<u16>(bytes, 2U) != bytes.size())
+    {
+        return StunRefusal::NotStun;
+    }
+    // Section 9: once MESSAGE-INTEGRITY is seen only MESSAGE-INTEGRITY-SHA256 and FINGERPRINT count; once a
+    // MESSAGE-INTEGRITY-SHA256 is seen only FINGERPRINT does; FINGERPRINT is last (section 14.7).
+    usize sha1 = 0U;
+    usize sha256 = 0U;
+    usize fingerprint = 0U;
+    usize counted = bytes.size();
+    for (usize at = kStunHeaderBytes; at < bytes.size();)
+    {
+        if (bytes.size() - at < kAttributeHeaderBytes)
+        {
+            return StunRefusal::Malformed;
+        }
+        const u16 type = wire_load<u16>(bytes, at);
+        const usize length = wire_load<u16>(bytes, at + 2U);
+        if (bytes.size() - at - kAttributeHeaderBytes < padded(length))
+        {
+            return StunRefusal::Malformed;
+        }
+        if (fingerprint != 0U)
+        {
+            return StunRefusal::Misplaced;
+        }
+        if (type == iana::kStunAttributeFingerprint)
+        {
+            if (length != kFingerprintBytes)
+            {
+                return StunRefusal::BadFingerprint;
+            }
+            fingerprint = at;
+        }
+        else if (type == iana::kStunAttributeMessageIntegrity && sha1 == 0U && sha256 == 0U)
+        {
+            if (length != kStunSha1Bytes)
+            {
+                return StunRefusal::Malformed;
+            }
+            sha1 = at;
+        }
+        else if (type == iana::kStunAttributeMessageIntegritySha256 && sha256 == 0U)
+        {
+            if (length < kStunMinSha256Bytes || length > kStunSha256Bytes || (length & 3U) != 0U)
+            {
+                return StunRefusal::Malformed;
+            }
+            sha256 = at;
+        }
+        if (counted == bytes.size() && (sha1 != 0U || sha256 != 0U || fingerprint != 0U))
+        {
+            counted = at;
+        }
+        at += kAttributeHeaderBytes + padded(length);
+    }
+    if (fingerprint != 0U && wire_load<u32>(bytes, fingerprint + kAttributeHeaderBytes) !=
+                                 fingerprint_of(bytes, fingerprint))
+    {
+        return StunRefusal::BadFingerprint;
+    }
+    m_bytes = bytes;
+    std::memcpy(m_id.bytes, bytes.data() + 8U, kStunIdBytes);
+    m_type = wire_load<u16>(bytes, 0U);
+    m_counted = counted;
+    m_sha1 = sha1;
+    m_sha256 = sha256;
+    m_fingerprint = fingerprint;
+    return StunRefusal::None;
+}
+
+StunIntegrity StunMessage::integrity() const noexcept
+{
+    return static_cast<StunIntegrity>((m_sha1 != 0U ? 1U : 0U) | (m_sha256 != 0U ? 2U : 0U));
+}
+
+bool StunMessage::next(usize& at, StunAttribute& out) const noexcept
+{
+    if (at < kStunHeaderBytes)
+    {
+        at = kStunHeaderBytes;
+    }
+    if (at >= m_counted)
+    {
+        return false;
+    }
+    const usize length = wire_load<u16>(m_bytes, at + 2U);
+    out.type = wire_load<u16>(m_bytes, at);
+    out.value = m_bytes.subspan(at + kAttributeHeaderBytes, length);
+    at += kAttributeHeaderBytes + padded(length);
+    return true;
+}
+
+bool StunMessage::find(u16 type, StunAttribute& out) const noexcept
+{
+    usize at = 0U;
+    StunAttribute attribute;
+    while (next(at, attribute))
+    {
+        if (attribute.type == type)
+        {
+            out = attribute;
+            return true;
+        }
+    }
+    return false;
+}
+
+usize StunMessage::unknown_required(cont::ConstSpan<u16> understood, cont::Span<u16> out) const noexcept
+{
+    // One bit per comprehension-required type: each is listed once, in linear time whatever the message holds.
+    u64 seen[0x8000U / 64U] = {};
+    usize count = 0U;
+    usize at = 0U;
+    StunAttribute attribute;
+    while (next(at, attribute))
+    {
+        const u16 type = attribute.type;
+        if (!stun_comprehension_required(type) || (seen[type / 64U] & (u64{1} << (type % 64U))) != 0U)
+        {
+            continue;
+        }
+        seen[type / 64U] |= u64{1} << (type % 64U);
+        bool known = false;
+        for (const u16 defined : kStunDefined)
+        {
+            known = known || defined == type;
+        }
+        for (usize index = 0U; !known && index < understood.size(); ++index)
+        {
+            known = understood[index] == type;
+        }
+        if (!known)
+        {
+            if (count < out.size())
+            {
+                out[count] = type;
+            }
+            ++count;
+        }
+    }
+    return count;
+}
+
+StunVerdict StunMessage::verify(StunIntegrity which, cont::ConstSpan<u8> key) const noexcept
+{
+    const bool sha1 = which == StunIntegrity::Sha1;
+    const usize at = sha1 ? m_sha1 : m_sha256;
+    if ((which != StunIntegrity::Sha1 && which != StunIntegrity::Sha256) || at == 0U)
+    {
+        return StunVerdict::Absent;
+    }
+    const usize length = wire_load<u16>(m_bytes, at + 2U);
+    // The header with its length ending at this attribute, then everything between the header and the attribute.
+    u8 header[kStunHeaderBytes];
+    std::memcpy(header, m_bytes.data(), kStunHeaderBytes);
+    wire_store<u16>(header, 2U, static_cast<u16>(at + kAttributeHeaderBytes + length - kStunHeaderBytes));
+    const cont::ConstSpan<u8> parts[] = {cont::ConstSpan<u8>(header, kStunHeaderBytes),
+                                         m_bytes.subspan(kStunHeaderBytes, at - kStunHeaderBytes)};
+    u8 tag[kStunSha256Bytes] = {};
+    const crypto::CryptoError error =
+        sha1 ? crypto::legacy_hmac_sha1(key, parts, cont::Span<u8, kStunSha1Bytes>(tag, kStunSha1Bytes))
+             : crypto::kdf_mac(crypto::AlgorithmId::HkdfSha256, key, parts, cont::Span<u8>(tag, kStunSha256Bytes));
+    const bool same = crypto::constant_time_equal(cont::ConstSpan<u8>(tag, length),
+                                                  m_bytes.subspan(at + kAttributeHeaderBytes, length));
+    return (error == crypto::CryptoError::None && same) ? StunVerdict::Valid : StunVerdict::Invalid;
+}
+
+// ---- Attribute values ----
+
+bool stun_read_address(const StunMessage& message, const StunAttribute& attribute, bool xored,
+                       Endpoint& out) noexcept
+{
+    const cont::ConstSpan<u8> value = attribute.value;
+    if (value.size() < 4U)
+    {
+        return false;
+    }
+    const u8 family = value[1];
+    const bool v4 = family == 0x01U;
+    const usize bytes = v4 ? 4U : 16U;
+    if ((!v4 && family != 0x02U) || value.size() != 4U + bytes)
+    {
+        return false;
+    }
+    // The cookie and transaction ID as the header holds them, the mask of X-Port and X-Address.
+    const cont::ConstSpan<u8> mask = message.bytes().subspan(4U, 16U);
+    Endpoint endpoint;
+    endpoint.address.family = v4 ? AddressFamily::V4 : AddressFamily::V6;
+    endpoint.port = static_cast<u16>(wire_load<u16>(value, 2U) ^ (xored ? (kStunMagicCookie >> 16U) : 0U));
+    for (usize index = 0U; index < bytes; ++index)
+    {
+        endpoint.address.bytes[index] = static_cast<u8>(value[4U + index] ^ (xored ? mask[index] : 0U));
+    }
+    out = endpoint;
+    return true;
+}
+
+bool stun_read_error_code(const StunAttribute& attribute, StunErrorCode& out) noexcept
+{
+    const cont::ConstSpan<u8> value = attribute.value;
+    if (value.size() < 4U || value.size() - 4U > kStunMaxReadText)
+    {
+        return false;
+    }
+    const u32 klass = value[2] & 0x07U; // the reserved bits are ignored (section 14.8)
+    const u32 number = value[3];
+    const cont::ConstSpan<u8> reason = value.subspan(4U);
+    if (klass < 3U || klass > 6U || number > 99U || !utf8_valid(reason.data(), reason.size()))
+    {
+        return false;
+    }
+    out.code = static_cast<u16>((klass * 100U) + number);
+    out.reason = reason;
+    return true;
+}
+
+bool stun_read_text(const StunAttribute& attribute, cont::ConstSpan<u8>& out) noexcept
+{
+    if (attribute.value.size() > kStunMaxReadText || !utf8_valid(attribute.value.data(), attribute.value.size()))
+    {
+        return false;
+    }
+    out = attribute.value;
+    return true;
+}
+
+bool stun_read_types(const StunAttribute& attribute, cont::Span<u16> out, usize& count) noexcept
+{
+    if ((attribute.value.size() & 1U) != 0U)
+    {
+        return false;
+    }
+    count = attribute.value.size() / 2U;
+    for (usize index = 0U; index < count && index < out.size(); ++index)
+    {
+        out[index] = wire_load<u16>(attribute.value, 2U * index);
+    }
+    return true;
+}
+
+bool stun_next_password_algorithm(cont::ConstSpan<u8> list, usize& at, StunPasswordAlgorithm& out,
+                                  bool& malformed) noexcept
+{
+    malformed = false;
+    if (at >= list.size())
+    {
+        return false;
+    }
+    if (list.size() - at < 4U)
+    {
+        malformed = true;
+        return false;
+    }
+    const usize length = wire_load<u16>(list, at + 2U);
+    // The last entry's padding may be cut by its attribute's own: the attribute's length excludes it.
+    const usize room = list.size() - at - 4U;
+    if (room < length)
+    {
+        malformed = true;
+        return false;
+    }
+    out.algorithm = wire_load<u16>(list, at);
+    out.parameters = list.subspan(at + 4U, length);
+    at += 4U + ((padded(length) <= room) ? padded(length) : room);
+    return true;
+}
+
+bool stun_nonce_features(cont::ConstSpan<u8> nonce, u32& features) noexcept
+{
+    if (nonce.size() < kStunNonceCookieBytes || std::memcmp(nonce.data(), kCookieText, kCookieTextBytes) != 0)
+    {
+        return false;
+    }
+    u32 bits = 0U;
+    for (usize index = kCookieTextBytes; index < kStunNonceCookieBytes; ++index)
+    {
+        const u32 value = base64_value(nonce[index]);
+        if (value == 64U)
+        {
+            return false;
+        }
+        bits = (bits << 6U) | value;
+    }
+    features = bits;
+    return true;
+}
+
+void stun_write_nonce_cookie(u32 features, cont::Span<u8, kStunNonceCookieBytes> out) noexcept
+{
+    const u8 bits[3] = {static_cast<u8>(features >> 16U), static_cast<u8>(features >> 8U), static_cast<u8>(features)};
+    std::memcpy(out.data(), kCookieText, kCookieTextBytes);
+    base64_encode(bits, sizeof(bits), out.data() + kCookieTextBytes);
+}
+
+// ---- Keys ----
+
+StunTextError stun_opaque_check(cont::ConstSpan<u8> text) noexcept
+{
+    if (text.empty())
+    {
+        return StunTextError::Empty;
+    }
+    if (text.size() > kStunMaxReadText)
+    {
+        return StunTextError::TooLong;
+    }
+    for (const u8 c : text)
+    {
+        if (c >= 0x80U)
+        {
+            return StunTextError::Unprepared;
+        }
+        if (c < 0x20U || c == 0x7FU)
+        {
+            return StunTextError::Control;
+        }
+    }
+    return StunTextError::None;
+}
+
+StunTextError stun_long_term_key(u16 algorithm, cont::ConstSpan<u8> username, cont::ConstSpan<u8> realm,
+                                 cont::ConstSpan<u8> password, StunKey& out) noexcept
+{
+    if (algorithm != iana::kStunPasswordMd5 && algorithm != iana::kStunPasswordSha256)
+    {
+        return StunTextError::Unsupported;
+    }
+    username = trimmed(username, true);
+    realm = trimmed(realm, true);
+    password = trimmed(password, false);
+    const StunTextError error = worse(stun_opaque_check(realm), stun_opaque_check(password));
+    if (error != StunTextError::None)
+    {
+        return error;
+    }
+    if (username.empty() || !utf8_valid(username.data(), username.size()))
+    {
+        return username.empty() ? StunTextError::Empty : StunTextError::NotUtf8;
+    }
+    u8 text[kMaxKeyText];
+    const usize size = joined(username, realm, &password, text);
+    if (size == 0U)
+    {
+        return StunTextError::TooLong;
+    }
+    StunKey key;
+    if (algorithm == iana::kStunPasswordMd5)
+    {
+        crypto::legacy_md5(cont::ConstSpan<u8>(text, size), cont::Span<u8, crypto::kMd5Bytes>(key.bytes, 16U));
+        key.size = static_cast<u8>(crypto::kMd5Bytes);
+    }
+    else
+    {
+        crypto::sha256(cont::ConstSpan<u8>(text, size), cont::Span<u8, crypto::kSha256Bytes>(key.bytes, 32U));
+        key.size = static_cast<u8>(crypto::kSha256Bytes);
+    }
+    crypto::secure_zero(cont::Span<u8>(text, size));
+    out = key;
+    return StunTextError::None;
+}
+
+StunTextError stun_userhash(cont::ConstSpan<u8> username, cont::ConstSpan<u8> realm,
+                            cont::Span<u8, kStunUserhashBytes> out) noexcept
+{
+    const StunTextError error = stun_opaque_check(realm);
+    if (error != StunTextError::None)
+    {
+        return error;
+    }
+    if (username.empty() || !utf8_valid(username.data(), username.size()))
+    {
+        return username.empty() ? StunTextError::Empty : StunTextError::NotUtf8;
+    }
+    u8 text[kMaxKeyText];
+    const usize size = joined(username, realm, nullptr, text);
+    if (size == 0U)
+    {
+        return StunTextError::TooLong;
+    }
+    crypto::sha256(cont::ConstSpan<u8>(text, size), cont::Span<u8, crypto::kSha256Bytes>(out.data(), 32U));
+    return StunTextError::None;
+}
+
+// ---- StunWriter ----
+
+StunWriter::StunWriter(cont::Span<u8> out, u16 method, StunClass klass, const StunId& id) noexcept : m_out(out)
+{
+    if (out.size() < kStunHeaderBytes || method > 0x0FFFU)
+    {
+        return;
+    }
+    wire_store<u16>(out, 0U, stun_type(method, klass));
+    wire_store<u16>(out, 2U, 0U);
+    wire_store<u32>(out, 4U, kStunMagicCookie);
+    std::memcpy(out.data() + 8U, id.bytes, kStunIdBytes);
+    m_size = kStunHeaderBytes;
+    m_ok = true;
+}
+
+bool StunWriter::fail() noexcept
+{
+    m_ok = false;
+    return false;
+}
+
+u8* StunWriter::reserve(u16 type, usize length) noexcept
+{
+    const usize total = kAttributeHeaderBytes + padded(length);
+    if (!m_ok || length > 0xFFFFU || m_out.size() - m_size < total || m_size + total - kStunHeaderBytes > 0xFFFCU)
+    {
+        static_cast<void>(fail());
+        return nullptr;
+    }
+    u8* at = m_out.data() + m_size;
+    wire_store<u16>(m_out, m_size, type);
+    wire_store<u16>(m_out, m_size + 2U, static_cast<u16>(length));
+    std::memset(at + kAttributeHeaderBytes + length, 0, padded(length) - length);
+    m_size += total;
+    wire_store<u16>(m_out, 2U, static_cast<u16>(m_size - kStunHeaderBytes));
+    return at + kAttributeHeaderBytes;
+}
+
+bool StunWriter::add(u16 type, cont::ConstSpan<u8> value) noexcept
+{
+    if (m_stage != 0U || type == iana::kStunAttributeMessageIntegrity ||
+        type == iana::kStunAttributeMessageIntegritySha256 || type == iana::kStunAttributeFingerprint)
+    {
+        return fail();
+    }
+    u8* at = reserve(type, value.size());
+    if (at != nullptr && !value.empty())
+    {
+        std::memcpy(at, value.data(), value.size());
+    }
+    return at != nullptr;
+}
+
+bool StunWriter::add_text(u16 type, cont::ConstSpan<u8> text) noexcept
+{
+    if (!utf8_valid(text.data(), text.size()) ||
+        (type == iana::kStunAttributeUsername ? text.size() > kStunMaxUsername : characters(text) > kStunMaxCharacters))
+    {
+        return fail();
+    }
+    return add(type, text);
+}
+
+bool StunWriter::add_address(u16 type, const Endpoint& endpoint, bool xored) noexcept
+{
+    if (!m_ok)
+    {
+        return false;
+    }
+    const bool v4 = endpoint.address.family == AddressFamily::V4;
+    const usize bytes = v4 ? 4U : 16U;
+    u8 value[20] = {0U, static_cast<u8>(v4 ? 0x01U : 0x02U)};
+    wire_store<u16>(value, 2U, static_cast<u16>(endpoint.port ^ (xored ? (kStunMagicCookie >> 16U) : 0U)));
+    for (usize index = 0U; index < bytes; ++index)
+    {
+        // The mask is the header's cookie and transaction ID, written already.
+        value[4U + index] = static_cast<u8>(endpoint.address.bytes[index] ^ (xored ? m_out[4U + index] : 0U));
+    }
+    return add(type, cont::ConstSpan<u8>(value, 4U + bytes));
+}
+
+bool StunWriter::add_error_code(u16 code, cont::ConstSpan<u8> reason) noexcept
+{
+    if (code < 300U || code > 699U || !utf8_valid(reason.data(), reason.size()) ||
+        characters(reason) > kStunMaxCharacters)
+    {
+        return fail();
+    }
+    u8* at = (m_stage == 0U) ? reserve(iana::kStunAttributeErrorCode, 4U + reason.size()) : nullptr;
+    if (at == nullptr)
+    {
+        return fail();
+    }
+    at[0] = 0U;
+    at[1] = 0U;
+    at[2] = static_cast<u8>(code / 100U);
+    at[3] = static_cast<u8>(code % 100U);
+    if (!reason.empty())
+    {
+        std::memcpy(at + 4U, reason.data(), reason.size());
+    }
+    return true;
+}
+
+bool StunWriter::add_types(u16 type, cont::ConstSpan<u16> types) noexcept
+{
+    u8* at = (m_stage == 0U) ? reserve(type, 2U * types.size()) : nullptr;
+    if (at == nullptr)
+    {
+        return fail();
+    }
+    for (usize index = 0U; index < types.size(); ++index)
+    {
+        at[2U * index] = static_cast<u8>(types[index] >> 8U);
+        at[(2U * index) + 1U] = static_cast<u8>(types[index]);
+    }
+    return true;
+}
+
+bool StunWriter::add_integrity_sha1(cont::ConstSpan<u8> key) noexcept
+{
+    if (m_stage != 0U)
+    {
+        return fail();
+    }
+    const usize start = m_size;
+    u8* at = reserve(iana::kStunAttributeMessageIntegrity, kStunSha1Bytes);
+    if (at == nullptr)
+    {
+        return false;
+    }
+    // The header's length already ends at this attribute (section 14.5).
+    const cont::ConstSpan<u8> parts[] = {cont::ConstSpan<u8>(m_out.data(), start)};
+    if (crypto::legacy_hmac_sha1(key, parts, cont::Span<u8, kStunSha1Bytes>(at, kStunSha1Bytes)) !=
+        crypto::CryptoError::None)
+    {
+        return fail();
+    }
+    m_stage = 1U;
+    return true;
+}
+
+bool StunWriter::add_integrity_sha256(cont::ConstSpan<u8> key, usize bytes) noexcept
+{
+    if (m_stage > 1U || bytes < kStunMinSha256Bytes || bytes > kStunSha256Bytes || (bytes & 3U) != 0U)
+    {
+        return fail();
+    }
+    const usize start = m_size;
+    u8* at = reserve(iana::kStunAttributeMessageIntegritySha256, bytes);
+    if (at == nullptr)
+    {
+        return false;
+    }
+    const cont::ConstSpan<u8> parts[] = {cont::ConstSpan<u8>(m_out.data(), start)};
+    u8 tag[kStunSha256Bytes] = {};
+    if (crypto::kdf_mac(crypto::AlgorithmId::HkdfSha256, key, parts, tag) != crypto::CryptoError::None)
+    {
+        return fail();
+    }
+    std::memcpy(at, tag, bytes);
+    m_stage = 2U;
+    return true;
+}
+
+bool StunWriter::add_fingerprint() noexcept
+{
+    if (m_stage > 2U)
+    {
+        return fail();
+    }
+    const usize start = m_size;
+    u8* at = reserve(iana::kStunAttributeFingerprint, kFingerprintBytes);
+    if (at == nullptr)
+    {
+        return false;
+    }
+    wire_store<u32>(m_out, start + kAttributeHeaderBytes, fingerprint_of(m_out, start));
+    m_stage = 3U;
+    return true;
+}
+
+cont::ConstSpan<u8> StunWriter::bytes() const noexcept
+{
+    return m_ok ? cont::ConstSpan<u8>(m_out.data(), m_size) : cont::ConstSpan<u8>();
+}
+
+// ---- Transactions ----
+
+u64 StunRto::rto_ns(const StunTimers& timers, u64 now_ns) const noexcept
+{
+    if (!m_rtt.sampled() || now_ns - m_last_ns > kStaleNs)
+    {
+        return timers.initial_rto_ns;
+    }
+    const u64 rto = m_rtt.probe_base_ns();
+    return (rto > timers.min_rto_ns) ? rto : timers.min_rto_ns;
+}
+
+void StunRto::on_sample(u64 rtt_ns, u64 now_ns) noexcept
+{
+    if (now_ns - m_last_ns > kStaleNs)
+    {
+        m_rtt = QuicRtt{};
+    }
+    m_rtt.sample(rtt_ns, 0U, false, 0U, now_ns);
+    m_last_ns = now_ns;
+}
+
+void StunTransaction::start(const StunId& id, bool reliable, u64 rto_ns, const StunTimers& timers,
+                            u64 now_ns) noexcept
+{
+    *this = StunTransaction{};
+    m_id = id;
+    m_timers = timers;
+    m_start_ns = now_ns;
+    m_timers.requests = (timers.requests != 0U) ? timers.requests : 1U;
+    m_base_rto_ns = (rto_ns != 0U) ? rto_ns : timers.initial_rto_ns;
+    m_rto_ns = m_base_rto_ns;
+    m_reliable = reliable;
+    m_sent = 1U;
+    m_outcome = StunOutcome::Pending;
+    // A reliable transport waits Ti; otherwise the first RTO, or Rm of them when this is the only request.
+    m_deadline_ns = now_ns + ((m_timers.requests > 1U) ? m_rto_ns : m_base_rto_ns * timers.last_wait);
+    if (reliable)
+    {
+        m_deadline_ns = now_ns + timers.reliable_timeout_ns;
+    }
+}
+
+bool StunTransaction::on_timer(u64 now_ns) noexcept
+{
+    if (m_outcome != StunOutcome::Pending || now_ns < m_deadline_ns)
+    {
+        return false;
+    }
+    if (m_reliable || m_sent >= m_timers.requests)
+    {
+        m_outcome = m_discarded ? StunOutcome::IntegrityViolated : StunOutcome::TimedOut;
+        m_deadline_ns = kNeverNs;
+        return false;
+    }
+    // Each wait doubles; after the last request the wait is Rm times the first RTO (section 6.2.1: with 500 ms, sends
+    // at 0, 0.5, 1.5, 3.5, 7.5, 15.5 and 31.5 s and the end at 39.5 s).
+    m_rto_ns *= 2U;
+    ++m_sent;
+    m_deadline_ns = now_ns + ((m_sent < m_timers.requests) ? m_rto_ns : m_base_rto_ns * m_timers.last_wait);
+    return true;
+}
+
+bool StunTransaction::matches(const StunMessage& response) const noexcept
+{
+    const StunClass klass = response.klass();
+    return m_outcome == StunOutcome::Pending && (klass == StunClass::Success || klass == StunClass::Error) &&
+           response.id() == m_id;
+}
+
+u64 StunTransaction::on_answer(u64 now_ns) noexcept
+{
+    m_outcome = StunOutcome::Answered;
+    m_deadline_ns = kNeverNs;
+    return (m_sent == 1U && now_ns >= m_start_ns) ? now_ns - m_start_ns : 0U;
+}
+
+void StunTransaction::on_discarded() noexcept
+{
+    m_discarded = true;
+    if (m_reliable && m_outcome == StunOutcome::Pending)
+    {
+        m_outcome = StunOutcome::IntegrityViolated;
+        m_deadline_ns = kNeverNs;
+    }
+}
+
+void StunTransaction::on_transport_failure() noexcept
+{
+    if (m_outcome == StunOutcome::Pending)
+    {
+        m_outcome = StunOutcome::Failed;
+        m_deadline_ns = kNeverNs;
+    }
+}
+
+// ---- The Binding method ----
+
+cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endpoint& source,
+                                        const StunServerConfig& config, cont::Span<u8> out) noexcept
+{
+    StunMessage request;
+    if (request.parse(datagram) != StunRefusal::None || request.method() != iana::kStunMethodBinding ||
+        request.klass() != StunClass::Request || (config.fingerprint && !request.fingerprinted()))
+    {
+        return {};
+    }
+    // Section 9.1.3, in order: both USERNAME and an integrity attribute, a username valid now, the integrity.
+    cont::ConstSpan<u8> key;
+    StunIntegrity answer = StunIntegrity::None;
+    u16 error = 0U;
+    if (config.credentials != nullptr)
+    {
+        StunAttribute username;
+        const StunIntegrity integrity = request.integrity();
+        const StunIntegrity used = (integrity == StunIntegrity::Sha1) ? StunIntegrity::Sha1 : StunIntegrity::Sha256;
+        cont::ConstSpan<u8> name;
+        if (integrity == StunIntegrity::None || !request.find(iana::kStunAttributeUsername, username) ||
+            !stun_read_text(username, name))
+        {
+            error = iana::kStunErrorBadRequest;
+        }
+        else if (!config.credentials->password(name, key) || request.verify(used, key) != StunVerdict::Valid)
+        {
+            error = iana::kStunErrorUnauthenticated;
+        }
+        else
+        {
+            answer = used;
+        }
+    }
+    // Section 6.3.1: after authentication, the comprehension-required attributes neither STUN nor the usage defines.
+    u16 unknown[kListedUnknown] = {};
+    usize unknowns = 0U;
+    if (error == 0U)
+    {
+        unknowns = request.unknown_required(config.understood, unknown);
+    }
+    if (unknowns != 0U)
+    {
+        error = iana::kStunErrorUnknownAttribute;
+    }
+    const StunClass klass = (error == 0U) ? StunClass::Success : StunClass::Error;
+    StunWriter writer(out, iana::kStunMethodBinding, klass, request.id());
+    if (error == 0U)
+    {
+        static_cast<void>(writer.add_address(iana::kStunAttributeXorMappedAddress, source, true));
+    }
+    else
+    {
+        static_cast<void>(writer.add_error_code(error, reason_of(error)));
+        if (unknowns != 0U)
+        {
+            const usize listed = (unknowns < kListedUnknown) ? unknowns : kListedUnknown;
+            static_cast<void>(
+                writer.add_types(iana::kStunAttributeUnknownAttributes, cont::ConstSpan<u16>(unknown, listed)));
+        }
+    }
+    if (!config.software.empty())
+    {
+        static_cast<void>(writer.add_text(iana::kStunAttributeSoftware, config.software));
+    }
+    // Only a request that authenticated is answered with integrity, by the algorithm it used (section 9.1.3).
+    if (answer == StunIntegrity::Sha1)
+    {
+        static_cast<void>(writer.add_integrity_sha1(key));
+    }
+    else if (answer == StunIntegrity::Sha256)
+    {
+        static_cast<void>(writer.add_integrity_sha256(key));
+    }
+    if (config.fingerprint)
+    {
+        static_cast<void>(writer.add_fingerprint());
+    }
+    return writer.bytes();
+}
+
+bool stun_binding_address(const StunMessage& response, cont::ConstSpan<u16> understood, Endpoint& out) noexcept
+{
+    StunAttribute mapped;
+    return response.method() == iana::kStunMethodBinding && response.klass() == StunClass::Success &&
+           response.unknown_required(understood, {}) == 0U &&
+           response.find(iana::kStunAttributeXorMappedAddress, mapped) &&
+           stun_read_address(response, mapped, true, out);
+}
+
+} // namespace crd::net

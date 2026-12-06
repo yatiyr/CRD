@@ -795,7 +795,7 @@
       "id": "quic.recovery",
       "title": "QUIC loss detection and congestion control",
       "kind": "protocol",
-      "state": "planned",
+      "state": "implemented",
       "owner": "net",
       "rows": [
         "NET-PATH"
@@ -822,7 +822,7 @@
         "tests/foundation/net/test_quic_ecn.cpp"
       ],
       "deprecation": null,
-      "note": "Loss detection proven in crd-net (4.2a, design S37): RTT samples, both thresholds, the probe timeout, persistent congestion, and section 6.1's thresholds raised on a spurious loss by RFC 8985 section 6.2's mechanism (capped, back after 16 loss detections). NET-PATH's congestion control (design S66, 2026-11-10): appendix B's NewReno with one reduction per recovery period, persistent congestion, no growth while unheld and pacing at 1.25 windows per smoothed RTT, in every connection; ECN (design S67, 2026-11-10): a CE count rising on a validated path is a congestion event (section 7.1, appendix B.7), never undone and at most one reduction per recovery period."
+      "note": "Loss detection proven in crd-net (4.2a, design S37): RTT samples, both thresholds, the probe timeout, persistent congestion, and section 6.1's thresholds raised on a spurious loss by RFC 8985 section 6.2's mechanism (capped, back after 16 loss detections). NET-PATH's congestion control (design S66, 2026-11-10): appendix B's NewReno with one reduction per recovery period, persistent congestion, no growth while unheld and pacing at 1.25 windows per smoothed RTT, in every connection; ECN (design S67, 2026-11-10): a CE count rising on a validated path is a congestion event (section 7.1, appendix B.7), never undone and at most one reduction per recovery period. Implemented with NET-PATH's close (2026-12-07); its open tuning, which changes no rule of the RFC, is the NET-TUNE rows'."
     },
     {
       "id": "cc.cubic",
@@ -1628,7 +1628,7 @@
       "id": "quic.multipath",
       "title": "Managing multiple paths for a QUIC connection",
       "kind": "extension",
-      "state": "planned",
+      "state": "implemented",
       "owner": "net",
       "rows": [
         "NET-PATH"
@@ -1731,10 +1731,11 @@
         "tests/foundation/net/fuzz/fuzz_quic_codec.cpp",
         "engine/foundation/net/src/quic_connection.cpp",
         "tests/foundation/net/test_quic_connection.cpp",
-        "tests/foundation/net/fuzz/fuzz_quic_connection.cpp"
+        "tests/foundation/net/fuzz/fuzz_quic_connection.cpp",
+        "tests/foundation/net/interop/picoquic_interop.py"
       ],
       "deprecation": null,
-      "note": "Design S78 (docs/design/network-foundation.md#multipath). draft-ietf-quic-multipath-21 was published as RFC 10069 on 2026-11-07 with the draft's suggested codepoints, each checked against the IANA QUIC registry on 2026-11-21, when the RFC was read in full. The wire layer is in (the frames, the parameter, the error codes and the path ID in the AEAD nonce), with per-path protection, recovery, control and connection IDs. A connection offers initial_max_path_id 0 behind its parameters' has_initial_max_path_id (absent by default), negotiates it and reads every multipath frame under that limit (2026-11-22); without negotiation each is an unnegotiated extension's. Opening further paths and interop with picoquic remain."
+      "note": "Design S78 (docs/design/network-foundation.md#multipath). draft-ietf-quic-multipath-21 was published as RFC 10069 on 2026-11-07 with the draft's suggested codepoints, each checked against the IANA QUIC registry on 2026-11-21, when the RFC was read in full. The wire layer is in (the frames, the parameter, the error codes and the path ID in the AEAD nonce), with per-path protection, recovery, control and connection IDs. A connection offers initial_max_path_id 0 behind its parameters' has_initial_max_path_id (absent by default), negotiates it and reads every multipath frame under that limit (2026-11-22); without negotiation each is an unnegotiated extension's. Further path IDs open, carry data and are abandoned with per-slot oracles (2026-11-22 and 2026-11-23), and a Cerid client's path ID 1 is opened and read by picoquic's server over v1 and v2 (2026-11-23); implemented with NET-PATH's close (2026-12-07)."
     },
     {
       "id": "quic.address-discovery",
@@ -2031,7 +2032,7 @@
       "id": "path.dplpmtud",
       "title": "Packetization layer path MTU discovery for datagram transports",
       "kind": "protocol",
-      "state": "planned",
+      "state": "implemented",
       "owner": "net",
       "rows": [
         "NET-PATH"
@@ -2056,13 +2057,13 @@
         "tests/foundation/net/interop/quic_interop.py"
       ],
       "deprecation": null,
-      "note": "1280-byte IPv6 floor with blackhole detection (NET-PATH). Proven 2026-11-10 (design S68): the search of section 5.2 (Base, Searching, Search Complete, Error) over QUIC's PING and PADDING probes, MAX_PROBES and PMTU_RAISE_TIMER, an IPv6 path's 1232-byte base, black hole detection, probe losses kept from congestion control (RFC 9000 section 14.4), and sockets that forbid fragmentation on Linux and Windows; over simulated fixed-MTU, falling-MTU and lossy paths, and by fuzzing. Remaining: interop against real peers, max_udp_payload_size advertised as the receive slot, and ICMP Packet Too Big as a hint (section 4.6)."
+      "note": "1280-byte IPv6 floor with blackhole detection (NET-PATH). Proven 2026-11-10 (design S68): the search of section 5.2 (Base, Searching, Search Complete, Error) over QUIC's PING and PADDING probes, MAX_PROBES and PMTU_RAISE_TIMER, an IPv6 path's 1232-byte base, black hole detection, probe losses kept from congestion control (RFC 9000 section 14.4), and sockets that forbid fragmentation on Linux and Windows; over simulated fixed-MTU, falling-MTU and lossy paths, and by fuzzing. ICMP Packet Too Big reports serve as hints (section 4.6) and each host advertises its receive slot as max_udp_payload_size, held against ngtcp2, nghttp3, quiche, Quinn and quic-go over MTU-limited and falling relays (2026-11-10); implemented with NET-PATH's close (2026-12-07)."
     },
     {
       "id": "path.l4s-architecture",
       "title": "Low Latency, Low Loss, and Scalable Throughput (L4S) architecture",
       "kind": "guidance",
-      "state": "planned",
+      "state": "implemented",
       "owner": "net",
       "rows": [
         "NET-PATH"
@@ -2079,8 +2080,14 @@
         "verified": true
       },
       "review": "2027-10-27",
-      "evidence": [],
-      "deprecation": null
+      "evidence": [
+        "engine/foundation/net/include/crd/net/congestion.hpp",
+        "tests/foundation/net/test_prague.cpp",
+        "tests/foundation/net/test_quic_ecn.cpp",
+        "tests/foundation/net/interop/picoquic_interop.py"
+      ],
+      "deprecation": null,
+      "note": "The L4S pieces a sender owns (RFC 9330 section 4): ECT(1) marking with ECN validation and Prague's scalable response (designs S67 and S70), proven over simulated L4S and classic AQM bottlenecks and against picoquic's Prague through an L4S relay (2026-11-10); implemented with NET-PATH's close (2026-12-07), Prague's creep carried by NET-TUNE.8."
     },
     {
       "id": "path.l4s-ecn",
@@ -2161,6 +2168,133 @@
         "authentication",
         "integrity"
       ],
+      "codepoints": [
+        {
+          "registry": "STUN Methods",
+          "name": "Binding",
+          "value": "0x001"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "MAPPED-ADDRESS",
+          "value": "0x0001"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "USERNAME",
+          "value": "0x0006"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "MESSAGE-INTEGRITY",
+          "value": "0x0008"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ERROR-CODE",
+          "value": "0x0009"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "UNKNOWN-ATTRIBUTES",
+          "value": "0x000A"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "REALM",
+          "value": "0x0014"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "NONCE",
+          "value": "0x0015"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "MESSAGE-INTEGRITY-SHA256",
+          "value": "0x001C"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "PASSWORD-ALGORITHM",
+          "value": "0x001D"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "USERHASH",
+          "value": "0x001E"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "XOR-MAPPED-ADDRESS",
+          "value": "0x0020"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "PASSWORD-ALGORITHMS",
+          "value": "0x8002"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ALTERNATE-DOMAIN",
+          "value": "0x8003"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "SOFTWARE",
+          "value": "0x8022"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ALTERNATE-SERVER",
+          "value": "0x8023"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "FINGERPRINT",
+          "value": "0x8028"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Try Alternate",
+          "value": "300"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Bad Request",
+          "value": "400"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Unauthenticated",
+          "value": "401"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Unknown Attribute",
+          "value": "420"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Stale Nonce",
+          "value": "438"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Server Error",
+          "value": "500"
+        },
+        {
+          "registry": "STUN Password Algorithms",
+          "name": "MD5",
+          "value": "0x0001"
+        },
+        {
+          "registry": "STUN Password Algorithms",
+          "name": "SHA-256",
+          "value": "0x0002"
+        }
+      ],
       "source": {
         "ref": "docs/research/2026-10-27-networking-and-crash-pipeline-2026-comparison.md#n121",
         "read": "2026-10-27",
@@ -2168,7 +2302,8 @@
       },
       "review": "2027-10-27",
       "evidence": [],
-      "deprecation": null
+      "deprecation": null,
+      "note": "Design S80 (docs/design/network-foundation.md#stun). RFC 8489 and its RFC 5769 test vectors read in full on 2026-12-07 for NET-REACH's first slice; every codepoint here was checked that day against IANA's stun-parameters.xml (SHA-256 8f64831a9326cf02b53f78b6fe7a22764a210128f28adf6468c17d8f546a5853) through register-review.py's own reader. Stays planned until the row's ICE, TURN and interop slices prove the rest."
     },
     {
       "id": "reach.turn",

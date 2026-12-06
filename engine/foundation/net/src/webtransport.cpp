@@ -264,20 +264,6 @@ void skip_spaces(cont::ConstSpan<u8> in, usize& at) noexcept
     return at != kBadList;
 }
 
-[[nodiscard]] bool utf8_valid(cont::ConstSpan<u8> text) noexcept
-{
-    for (usize at = 0U; at < text.size();)
-    {
-        const usize length = utf8_sequence_length(text.data() + at, text.size() - at);
-        if (length == 0U)
-        {
-            return false;
-        }
-        at += length;
-    }
-    return true;
-}
-
 } // namespace
 
 bool wt_next_protocol(cont::ConstSpan<u8> list, usize& at, cont::Span<u8> out, usize& bytes) noexcept
@@ -1389,7 +1375,7 @@ bool WebTransport::on_flow_capsule(Session& session, u64 type, u64 value, WtEven
 bool WebTransport::on_close_capsule(Session& session, usize size, WtEvent& event) noexcept
 {
     const cont::ConstSpan<u8> value(session.text, size);
-    if (size < sizeof(u32) || !utf8_valid(value.subspan(sizeof(u32))))
+    if (size < sizeof(u32) || !utf8_valid(value.data() + sizeof(u32), size - sizeof(u32)))
     {
         return end_session(session, kH3MessageError, kH3MessageError, event);
     }

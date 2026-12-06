@@ -5533,7 +5533,7 @@ class TestInstruments(unittest.TestCase):
                                                        'net-qmux', 'net-qmux-early', 'net-qmux-host', 'net-qpack',
                                                        'net-quic-cids', 'net-quic-codec', 'net-quic-connection', 'net-quic-datagram', 'net-quic-ecn', 'net-quic-packet', 'net-quic-pmtu',
                                                        'net-quic-recovery',
-                                                       'net-quic-stream', 'net-quic-stream-set', 'net-state-hash', 'net-ticket-cache', 'net-websocket', 'net-websocket-tunnel',
+                                                       'net-quic-stream', 'net-quic-stream-set', 'net-state-hash', 'net-stun', 'net-ticket-cache', 'net-websocket', 'net-websocket-tunnel',
                                                        'net-webtransport',
                                                        'perf-assets', 'perf-bundle', 'perf-capture', 'perf-flight',
                                                        'resources-reload', 'wire-delta-test', 'wire-session-control', 'wire-test'])
@@ -7952,6 +7952,15 @@ class Registers(RegisterFixture, unittest.TestCase):
         # left unread.
         self.assertEqual(set(registers.SPEC_STATUS) - registers.SNAPSHOT_TYPES - {'cerid'},
                          set(register_review.MANUAL_SPECS))
+
+    def test_every_registry_the_generator_types_has_a_source_the_review_reads(self):
+        # A registry the generator gives a type is one the register's codepoints may name; without a source the
+        # scheduled review's plan refuses the whole register (quic.qmux's QUIC Frame Types did until 2026-12-07).
+        self.assertEqual(set(), set(register_ids.REGISTRIES) - set(register_review.IANA_REGISTRIES) -
+                         set(register_review.MANUAL_REGISTRIES))
+        register = json.loads((ROOT / 'cmake/standards-register.json').read_text(encoding='utf-8'))
+        sources, _ = register_review.plan_sources(register)
+        self.assertIn('iana-stun-parameters', {source['id'] for source in sources})
 
     def test_overdue_reviews_and_future_reads_fail(self):
         self.assert_fails(self.register([self.entry(review='2026-10-30')]), 'review was due on 2026-10-30')

@@ -93,4 +93,19 @@ namespace crd
     return length;
 }
 
+// Whether every byte of `text` belongs to a well-formed sequence (the empty text is well formed).
+[[nodiscard]] constexpr bool utf8_valid(const u8* text, usize n) noexcept
+{
+    for (usize at = 0U; at < n;)
+    {
+        const usize length = utf8_sequence_length(text + at, n - at);
+        if (length == 0U)
+        {
+            return false;
+        }
+        at += length;
+    }
+    return true;
+}
+
 } // namespace crd

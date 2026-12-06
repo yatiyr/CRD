@@ -182,6 +182,56 @@ inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x4AC26ULL;
 inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
 // quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn
 inline constexpr u64 kQuicFrameAckReceiveTimestampsEcn = 0x3178308ULL;
+// reach.stun: STUN Methods, Binding
+inline constexpr u16 kStunMethodBinding = 0x0001U;
+// reach.stun: STUN Attributes, MAPPED-ADDRESS
+inline constexpr u16 kStunAttributeMappedAddress = 0x0001U;
+// reach.stun: STUN Attributes, USERNAME
+inline constexpr u16 kStunAttributeUsername = 0x0006U;
+// reach.stun: STUN Attributes, MESSAGE-INTEGRITY
+inline constexpr u16 kStunAttributeMessageIntegrity = 0x0008U;
+// reach.stun: STUN Attributes, ERROR-CODE
+inline constexpr u16 kStunAttributeErrorCode = 0x0009U;
+// reach.stun: STUN Attributes, UNKNOWN-ATTRIBUTES
+inline constexpr u16 kStunAttributeUnknownAttributes = 0x000AU;
+// reach.stun: STUN Attributes, REALM
+inline constexpr u16 kStunAttributeRealm = 0x0014U;
+// reach.stun: STUN Attributes, NONCE
+inline constexpr u16 kStunAttributeNonce = 0x0015U;
+// reach.stun: STUN Attributes, MESSAGE-INTEGRITY-SHA256
+inline constexpr u16 kStunAttributeMessageIntegritySha256 = 0x001CU;
+// reach.stun: STUN Attributes, PASSWORD-ALGORITHM
+inline constexpr u16 kStunAttributePasswordAlgorithm = 0x001DU;
+// reach.stun: STUN Attributes, USERHASH
+inline constexpr u16 kStunAttributeUserhash = 0x001EU;
+// reach.stun: STUN Attributes, XOR-MAPPED-ADDRESS
+inline constexpr u16 kStunAttributeXorMappedAddress = 0x0020U;
+// reach.stun: STUN Attributes, PASSWORD-ALGORITHMS
+inline constexpr u16 kStunAttributePasswordAlgorithms = 0x8002U;
+// reach.stun: STUN Attributes, ALTERNATE-DOMAIN
+inline constexpr u16 kStunAttributeAlternateDomain = 0x8003U;
+// reach.stun: STUN Attributes, SOFTWARE
+inline constexpr u16 kStunAttributeSoftware = 0x8022U;
+// reach.stun: STUN Attributes, ALTERNATE-SERVER
+inline constexpr u16 kStunAttributeAlternateServer = 0x8023U;
+// reach.stun: STUN Attributes, FINGERPRINT
+inline constexpr u16 kStunAttributeFingerprint = 0x8028U;
+// reach.stun: STUN Error Codes, Try Alternate
+inline constexpr u16 kStunErrorTryAlternate = 0x012CU;
+// reach.stun: STUN Error Codes, Bad Request
+inline constexpr u16 kStunErrorBadRequest = 0x0190U;
+// reach.stun: STUN Error Codes, Unauthenticated
+inline constexpr u16 kStunErrorUnauthenticated = 0x0191U;
+// reach.stun: STUN Error Codes, Unknown Attribute
+inline constexpr u16 kStunErrorUnknownAttribute = 0x01A4U;
+// reach.stun: STUN Error Codes, Stale Nonce
+inline constexpr u16 kStunErrorStaleNonce = 0x01B6U;
+// reach.stun: STUN Error Codes, Server Error
+inline constexpr u16 kStunErrorServerError = 0x01F4U;
+// reach.stun: STUN Password Algorithms, MD5
+inline constexpr u16 kStunPasswordMd5 = 0x0001U;
+// reach.stun: STUN Password Algorithms, SHA-256
+inline constexpr u16 kStunPasswordSha256 = 0x0002U;
 } // namespace iana
 
 } // namespace crd::net

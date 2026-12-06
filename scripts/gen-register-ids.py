@@ -80,6 +80,10 @@ REGISTRIES = {
     'MLS Cipher Suites': ('', 'u16', 'integer'),  # names start MLS_
     'AEAD Algorithms': ('', 'u16', 'integer'),  # names start AEAD_
     'Object identifiers': ('Oid', 'std::string_view', 'oid'),
+    'STUN Methods': ('StunMethod', 'u16', 'integer'),
+    'STUN Attributes': ('StunAttribute', 'u16', 'integer'),
+    'STUN Error Codes': ('StunError', 'u16', 'integer'),
+    'STUN Password Algorithms': ('StunPassword', 'u16', 'integer'),
 }
 HEX = re.compile(r'^0x[0-9A-Fa-f]+$')
 PATTERN = re.compile(r'^0x[0-9A-Fa-f?]*\?[0-9A-Fa-f?]*$')

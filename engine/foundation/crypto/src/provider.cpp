@@ -26,6 +26,7 @@
 #include <openssl/experimental/kem_deterministic_api.h>
 #include <openssl/hkdf.h>
 #include <openssl/hmac.h>
+#include <openssl/md5.h>
 #include <openssl/mem.h>
 #include <openssl/nid.h>
 #include <openssl/rand.h>
@@ -576,9 +577,45 @@ void sha256(cont::ConstSpan<u8> bytes, cont::Span<u8, kSha256Bytes> out) noexcep
     SHA256(bytes.data(), bytes.size(), out.data());
 }
 
+namespace
+{
+// HMAC of `digest` over the concatenation of `parts` into `out`, which is the digest's size; zeroed on a failure.
+CryptoError hmac_parts(const EVP_MD* digest, cont::ConstSpan<u8> key, cont::ConstSpan<cont::ConstSpan<u8>> parts,
+                       cont::Span<u8> out) noexcept
+{
+    // An empty key still names a buffer: the provider reads no byte of it.
+    const u8             none    = 0U;
+    const ErrorScope     errors;
+    bssl::ScopedHMAC_CTX context;
+    unsigned int         written = 0U;
+    bool good = HMAC_Init_ex(context.get(), key.empty() ? &none : key.data(), key.size(), digest, nullptr) == 1;
+    for (usize index = 0U; good && index < parts.size(); ++index)
+    {
+        good = parts[index].empty() || HMAC_Update(context.get(), parts[index].data(), parts[index].size()) == 1;
+    }
+    if (!good || HMAC_Final(context.get(), out.data(), &written) != 1 || written != out.size())
+    {
+        secure_zero(out);
+        return CryptoError::ProviderFailure;
+    }
+    return CryptoError::None;
+}
+} // namespace
+
 void legacy_sha1(cont::ConstSpan<u8> bytes, cont::Span<u8, kSha1Bytes> out) noexcept
 {
     SHA1(bytes.data(), bytes.size(), out.data());
+}
+
+CryptoError legacy_hmac_sha1(cont::ConstSpan<u8> key, cont::ConstSpan<cont::ConstSpan<u8>> parts,
+                             cont::Span<u8, kSha1Bytes> out) noexcept
+{
+    return hmac_parts(EVP_sha1(), key, parts, out);
+}
+
+void legacy_md5(cont::ConstSpan<u8> bytes, cont::Span<u8, kMd5Bytes> out) noexcept
+{
+    MD5(bytes.data(), bytes.size(), out.data());
 }
 
 KeyId key_id_of(cont::ConstSpan<u8> public_key) noexcept
@@ -724,6 +761,13 @@ CryptoError kdf_hash(AlgorithmId algorithm, cont::ConstSpan<u8> bytes, cont::Spa
 CryptoError kdf_mac(AlgorithmId algorithm, cont::ConstSpan<u8> key, cont::ConstSpan<u8> bytes,
                     cont::Span<u8> out) noexcept
 {
+    const cont::ConstSpan<u8> one[] = {bytes};
+    return kdf_mac(algorithm, key, one, out);
+}
+
+CryptoError kdf_mac(AlgorithmId algorithm, cont::ConstSpan<u8> key, cont::ConstSpan<cont::ConstSpan<u8>> parts,
+                    cont::Span<u8> out) noexcept
+{
     const EVP_MD* digest = hkdf_digest(algorithm);
     if (digest == nullptr)
     {
@@ -733,18 +777,7 @@ CryptoError kdf_mac(AlgorithmId algorithm, cont::ConstSpan<u8> key, cont::ConstS
     {
         return CryptoError::BadLength;
     }
-    // An empty key still names a buffer: the provider reads no byte of it.
-    const u8         none    = 0U;
-    const ErrorScope errors;
-    unsigned int     written = 0U;
-    if (HMAC(digest, key.empty() ? &none : key.data(), key.size(), bytes.data(), bytes.size(), out.data(),
-             &written) == nullptr ||
-        written != out.size())
-    {
-        secure_zero(out);
-        return CryptoError::ProviderFailure;
-    }
-    return CryptoError::None;
+    return hmac_parts(digest, key, parts, out);
 }
 
 CryptoError hkdf_extract(AlgorithmId algorithm, cont::ConstSpan<u8> salt, cont::ConstSpan<u8> ikm,

@@ -1875,7 +1875,7 @@
         "scripts/gen-register-ids.py",
         "--check"
       ],
-      "sha256": "40157b006678473920d0c441b98de499d7f28008bf9eebf835330220464123d2"
+      "sha256": "dec14a7ae72b919d3b62afad1858703927bdea4fb56770f4c2b9594757cfc3c0"
     },
     {
       "path": "engine/foundation/net/include/crd/net/wire/session_control.hpp",
