@@ -97,3 +97,14 @@ it) is judged by the length proven before the lesson: the one its own turn sent 
 read, as the trains before it did. Gates as before (executor, grid and stale probe at or above version 17 on each
 row). Predictions: jittered 60 Hz cut to 198,720 at 3.009 s and back to 204,608 by the ceiling within two clean
 rounds, 11.92 or more with 99 drops; any other row that moves (a loss of a packet its lesson's turn sent) no worse.
+
+## Arm P2 result, and the stale probe's own resolution (rule committed before its run)
+
+P2 keeps every executor transfer but the jittered 60 Hz one (11.98, 99) and the grid's 400 rows identical, and
+`[congestion]` passes; it misses its stale-probe gate on three quartered 1 ms-path rows (NewReno 1 ms 1,718 drops
+against 1,435; CUBIC 1 ms 1,476 against 1,464; CUBIC 2 ms 12 reductions against 9), gaining on the other three.
+Rule: run version 17 alone on the six quartered 1 ms-path rows with the link cut at 2 s and at 2 s plus one turn,
+5 ms and 17 ms; per row, its swing is the largest minus the smallest drops, reductions and acked over those four. If
+P2's delta at 2 s lies within version 17's swing on every row and measure, the probe cannot resolve one changed
+judgment and the miss does not block P2 (recorded, with a rate step-down case added to the row's Remaining);
+otherwise version 18 is held and version 17 stays.
