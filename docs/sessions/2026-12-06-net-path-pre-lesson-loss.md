@@ -28,7 +28,8 @@ a probe's loss (ceiling cleared, hold doubled), and the cap reached 204,608 agai
   cap). Jittered 60 Hz 11.98 MB/s, 99 drops (version 16 11.92 with 138; version 17 11.78); traced: cut to 198,720
   at 3.009 s, the ceiling returns 204,608 at 3.092 s. The other 53 executor transfers (each printed under 17 and 18
   in one binary) and the grid's 400 rows byte-identical. Step probe: every shift-0 delta inside version 17's swing
-  (NewReno 1 ms +2 drops, CUBIC 1 ms +12 of 171, NewReno and CUBIC 750 us fewer drops).
+  (NewReno 1 ms +2 drops, CUBIC 1 ms +12 of 171, NewReno and CUBIC 750 us fewer drops; NewReno 750 us 33,600 bytes
+  less acked, a swing the step's own instant dominates, so acked tests nothing there).
 
 ## Evidence (version 18)
 
@@ -44,7 +45,11 @@ case's 750 us to 4 ms turns identical to version 17.
 
 1. CI: 47696320507 (version 17's complete run, the macOS fix's first hosted proof) and the run carrying version 18;
    win-tidy and MSVC on `kAsksByDefault`; 47639041061's required-result job; 47668094613, 47651431097. Fix red first.
-2. A rate step-down case in the suite (this note's probe, held in `build/track-c-pre-lesson-trace.diff`).
+2. The lesson's turn matched by turn, not by instant: `IoLoop::poll` reads the clock for its receives and again for
+   `on_timers`' sends, so on a real host no send shares the lesson's instant and version 18 does not fire there
+   (closed in the simulator only). Then a rate step-down case in the suite (this note's probe, in
+   `build/track-c-pre-lesson-trace.diff`; at shifted step instants version 18 drops up to 57 more, NewReno 750 us
+   1,058 against 1,001, inside the swing).
 3. Carried from the span-reading note's Next 2 and 3 unchanged: H beside version 17/18, the jittered 60 Hz host's
    first slow start (99 against the 50 us host's 70), H's pinned 60 Hz cost and the 1.5 ms rows, cause (2) on a
    2.5 ms jittered row, the served 500 us premise, jittered 1 ms 1 MiB's late first lesson, S x H's unrun gates,
