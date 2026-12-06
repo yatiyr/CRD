@@ -10,8 +10,8 @@ guide, the support runbook, design and ADR notes, the MCP surface for the checks
 [DIAG.12](docs/ROADMAP.md#slice-diag.12): final complete-tier run.
 Local routes: [build performance](docs/design/build-performance.md).
 [Contract](docs/design/runtime-diagnostics.md); [runbooks](docs/design/diagnostic-runbooks.md).
-Lessons: [MEMORY](MEMORY.md). Network: [NET-REACH](docs/ROADMAP.md#slice-net-reach) next; NET-PATH closed 2026-12-07,
-tuning in NET-TUNE.
+**Only tracker:** [ROADMAP](docs/ROADMAP.md). Rules: [AGENTS](AGENTS.md); lessons: [MEMORY](MEMORY.md).
+Network: NET-REACH next; NET-PATH tuning in NET-TUNE.
 
 ## Product direction
 
