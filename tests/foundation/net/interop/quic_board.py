@@ -541,7 +541,7 @@ def lossy(amount, wall, counts, link):
 
 def lossy_table(arms, results, link):
     """A lossy link's bulk rows from each run, not the slope: a run sees few losses, so the difference of two runs'
-    wall times is mostly their losses' noise (2026-12-07). Each cell is the median over the rounds."""
+    wall times is mostly their losses' noise (2026-12-06). Each cell is the median over the rounds."""
     def median(values):
         values = [value for value in values if value is not None]
         return statistics.median(values) if values else None
