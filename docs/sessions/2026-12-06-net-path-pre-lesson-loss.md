@@ -62,3 +62,14 @@ Arm W: the floor covers a non-probe loss of a packet sent within one smoothed RT
 queued behind the queue it answers; later ones meet trains that keep that queue level, so their loss is new news.
 Gates as before, plus the stale-floor probe identical to version 17 or better on drops, reductions and acked.
 Predictions: every row as G; the stale probe identical to version 17.
+
+## Arm W result, and arm W2 (committed before W2's run)
+
+W keeps G's rows (jittered 60 Hz 11.97, 99; executor and grid otherwise identical) and clears the halved links, but
+the quartered 750 us and 1 ms rows still drop more than version 17 (NewReno 1,129 and 1,719 against 1,063 and 1,435,
+CUBIC 1,636 and 1,894 against 1,218 and 1,464, two of them with more reductions): a lesson recurring just before the
+slowdown floors the losses of the round trip after it at a drain the link no longer has.
+Arm W2: the floor covers only packets sent up to and including the lesson's instant (the trains the lesson judged and
+the one its own turn sent behind the queue it read); every later loss is judged as version 17 judges it.
+Predictions: jittered 60 Hz as G (its floored losses left at or before 2.957692952 s); the stale probe identical to
+version 17 on every row, or else W2 is held.
