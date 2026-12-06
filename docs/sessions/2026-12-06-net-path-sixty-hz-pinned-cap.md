@@ -33,3 +33,23 @@ drops on the 60 Hz exact and jittered rows (`CRD_ROW_SPEC` 16666667,12500000,104
 
 Predictions: pinned HEAD and pinned H both at 0 drops, rates 11.9 or more (the host never offers more than the link a
 turn); run 2's HEAD at the exact row's rate with no lesson under 123,648, S equal to HEAD or worse.
+
+## Results (`build/track-c-span-reading-trace.diff`, outputs in the lane's `scratch/q13`)
+
+HEAD reproduced 114 and 138 drops (11.97, 11.92 MB/s); H 177 and 220. **Run 1, pinned at 207,552:** HEAD 0 and 0
+drops at 11.93 and 11.98 MB/s; H 0 and 0 at 11.94 and 11.84 (prediction met on drops; H's jittered rate 1.1% under
+pinned HEAD's, 99.3% of HEAD's own). A lesson at the link before the first loss takes both 60 Hz rows past the 50 us
+host's 70 drops, so its timing is the 60 Hz lever, and H's extra drops are the cap's overshoot arriving sooner: the
+half-step fall needs no arm of its own (closed).
+**Run 2, 1.5 ms path (MB/s, drops, first lesson):** fits: HEAD exact 114.9/0 (107,456), jittered 106.7/0 (107,456);
+S 120.3/0 (none); H 119.6/0 (125,120); S x H 120.1/0 (none); 50 us host 119.9/8. 1 MiB: HEAD exact 115.8/12 (123,648
+then 114,816), jittered 111.0/39 (125,120); S 119.8/39; H 119.2/0 (126,592); S x H 120.1/10; 50 us host 119.9/175.
+Prediction missed and cause (2) refuted: HEAD reads 107,456 on the exact host as on the jittered one (trains of
+259,072 at that lesson), so the fits under-read follows neither the jitter nor where the waits sit; it vanishes under
+H, as on the 1 ms fits rows, so it is read inside the step trap. HEAD's exact 1 ms host on this path is 4.2% under
+the 50 us host (114.9 against 119.9), a measured version 13 loss on a path the oracle had not covered.
+
+## Step 2 (rule and prediction, committed before its run)
+
+H on the exact 1.5 ms fits and 1 MiB rows. H closes that loss if both reach 98% of the 50 us host (117.5 and 117.5
+MB/s) with a first lesson at 123,648 or more and drops at most HEAD's 0 and 12. Prediction: met.
