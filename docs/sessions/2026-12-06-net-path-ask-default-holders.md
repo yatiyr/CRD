@@ -76,3 +76,26 @@ A11 sends one ACK_FREQUENCY frame asking RFC 9000's own rule (threshold 1, 25 ms
 so the receiver is asked (its idle ACK on) and nothing else changes. If A11 drops 251 the row moves with one frame's
 bytes and the asked state, not with any asked value, and its check needs a mode-robust form before the default can
 flip; if 186, the delay and reordering together are the lever. Prediction: 251.
+
+## Result, step 4
+
+A11 drops 251 first on the served 750 us row, every other row as U: one frame asking nothing new moves it from 186
+(prediction met). That check reads a layout perturbation, not a cost of any asked value; it needs a mode-robust form,
+fixed on true HEAD first. Tree restored; release tree rebuilt from HEAD (the executor case passes).
+
+**Holders now:** the threshold on a turn-served receiver (a turn whose arrivals fall short of it holds the ACK to the
+next turn; asking cuts no ACK frame there; a queued share net of the measured turn, A4, only half closes it); the
+served 750 us row's check; and the carried items below.
+
+## Next
+
+1. CI: 47639041061's last job (win-public-checks), 47668094613's macOS lane (the kqueue set's first run),
+   47651431097, this push's run.
+2. Regression (first priority, rule and bounds first): the 60 Hz note's Next 3 (60 Hz exact at most 114 drops, the
+   50 us host's 70 the target, jittered 138; a drain from busy turns between sub-turn stands; S's latch on a jittered
+   1 ms host over a 1.5 ms path; H's half-step fall against its steady credit).
+3. Rotation: the startup chain's slot, then the coarse host's fair share on a shared bottleneck.
+4. ACK_FREQUENCY default: a threshold rule for a turn-served receiver; the served 750 us check made mode-robust;
+   Prague's creep within 108.5 us; BBR's larger window asking; the grid's `ack_every` arm (an every-second-packet
+   reference, a gap's immediate ACK and the asked rule from `quic_ack_request`); a `--ack-frequency` board round; the
+   CPU clause at msquic's ACK rate; the late-reported ACK-only mark.
