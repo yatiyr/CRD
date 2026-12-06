@@ -119,3 +119,14 @@ under the cap the lesson taught. P3 judges such a packet (sent at the lesson's i
 taught (204,608), whatever a cut since took; a packet sent before the lesson is judged as in version 17. On the 60 Hz
 row the lost packet, 198,720 bytes in, is under both, so the prediction is P2's: 11.98 with 99 drops. Gates and the
 stale probe's swing rule as for P2, read against the same version 17 swings.
+
+P3 result: as P2 to the byte on every row (11.98, 99; executor and grid otherwise identical; the same stale-probe
+misses), so held. The misses share one cause: a cut whose ceiling is kept doubles the cap back to a length proven
+before the link slowed, where version 17's misjudged probe cleared it.
+
+## Arm P4 (committed before its run)
+
+P3 plus, from version 18, the ceiling's return bounded by what the link drains a turn while a queue stands
+(turn_drain; unbounded with no reading): a length proven before the link slowed is no longer the path's. On the 60 Hz
+row the drain is the ceiling (204,608), so the prediction stays 11.98 with 99 drops; the stale-probe rows at or
+inside version 17's swing; gates and swing rule as for P2.
