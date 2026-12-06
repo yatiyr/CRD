@@ -1,5 +1,6 @@
 // crd-net -- byte-stream sockets (4.2a; docs/design/network-foundation.md#stream-sockets).
 
+#include "afd_poll.hpp"
 #include "native_socket.hpp"
 
 #include <crd/net/stream_socket.hpp>
@@ -66,6 +67,76 @@ void stop_host() noexcept
 #if CRD_OS_WINDOWS
     ::WSACleanup();
 #endif
+}
+
+#if CRD_OS_WINDOWS
+// The thread's own \Device\Afd handle and the manual-reset event its polls set (cleared as each poll starts); null
+// where the host refused either or CRD_NET_STREAM_QUEUE chose the poll set, and a wait then sleeps in WSAPoll().
+struct AfdWaiter
+{
+    AfdWaiter() noexcept
+        : afd((stream_queue() != StreamQueue::PollSet) ? open_afd_device() : nullptr),
+          event(::CreateEventW(nullptr, TRUE, FALSE, nullptr))
+    {
+    }
+    ~AfdWaiter()
+    {
+        if (afd != nullptr)
+        {
+            ::CloseHandle(afd);
+        }
+        if (event != nullptr)
+        {
+            ::CloseHandle(event);
+        }
+    }
+    AfdWaiter(const AfdWaiter&) = delete;
+    AfdWaiter& operator=(const AfdWaiter&) = delete;
+    HANDLE afd;
+    HANDLE event;
+};
+#endif
+
+// One socket's wait for `interests`: the readiness within them (all of them for an error or the peer's end), 0 when
+// `timeout_ns` passed. On Windows a wait with time sleeps on AFD's poll beside the thread's high-resolution timer, so
+// it ends within the timer's precision of its time where WSAPoll() waits whole milliseconds to the timer tick (a 300 us
+// wait took 1.5 ms, and some ended early); the poll is the one WSAPoll() makes, level-triggered and registering
+// nothing, so what is ready already ends the wait at once and a TcpPoller watching the socket keeps its own. A look,
+// and a host that refuses the poll, wait in the host's poll(). As for every call on one socket, closing it from
+// another thread while it waits is outside the contract (AFD would end the wait early, reporting nothing).
+[[nodiscard]] u8 wait_socket(u64 handle, u8 interests, u64 timeout_ns) noexcept
+{
+#if CRD_OS_WINDOWS
+    thread_local const AfdWaiter kWaiter;
+    const HANDLE base =
+        (timeout_ns != 0U && kWaiter.afd != nullptr && kWaiter.event != nullptr) ? base_socket(handle) : nullptr;
+    AfdPollInfo info = afd_request(base, interests);
+    IO_STATUS_BLOCK block{};
+    const LONG status = (base != nullptr) ? afd_calls().control(kWaiter.afd, kWaiter.event, nullptr, nullptr, &block,
+                                                                kAfdPoll, &info, sizeof(info), &info, sizeof(info))
+                                          : -1;
+    if (status >= 0)
+    {
+        if (status == static_cast<LONG>(STATUS_PENDING) &&
+            (!wait_events(&kWaiter.event, 1U, timeout_ns) || ::WaitForSingleObject(kWaiter.event, 0U) != WAIT_OBJECT_0))
+        {
+            // The time passed (or the wait failed): the poll is cancelled and taken back, as the driver writes its
+            // block and reply until it sets the event. One that completed meanwhile reports what it saw.
+            static_cast<void>(::CancelIoEx(kWaiter.afd, reinterpret_cast<OVERLAPPED*>(&block)));
+            static_cast<void>(::WaitForSingleObject(kWaiter.event, INFINITE));
+        }
+        return (block.Status == 0 && info.count != 0U) ? afd_readiness(info.handles[0].events, interests) : 0U;
+    }
+#endif
+    const short events = static_cast<short>((((interests & kStreamReadable) != 0U) ? kPollReadable : 0) |
+                                            (((interests & kStreamWritable) != 0U) ? kPollWritable : 0));
+    const short ready = wait_native(native(handle), events, timeout_ns);
+    if ((ready & ~(kPollReadable | kPollWritable)) != 0)
+    {
+        return interests; // POLLHUP or POLLERR: the next call reports them
+    }
+    return static_cast<u8>((((ready & kPollReadable) != 0) ? kStreamReadable : 0U) |
+                           (((ready & kPollWritable) != 0) ? kStreamWritable : 0U));
 }
 
 [[nodiscard]] SocketError make_nonblocking(NativeSocket handle) noexcept
@@ -363,15 +434,7 @@ u8 TcpSocket::wait(u8 interests, u64 timeout_ns) noexcept
     {
         return interests;
     }
-    const short events = static_cast<short>((((interests & kStreamReadable) != 0U) ? kPollReadable : 0) |
-                                            (((interests & kStreamWritable) != 0U) ? kPollWritable : 0));
-    const short ready = wait_native(native(m_handle), events, timeout_ns);
-    if ((ready & ~(kPollReadable | kPollWritable)) != 0)
-    {
-        return interests; // POLLHUP or POLLERR: the next call reports them
-    }
-    return static_cast<u8>((((ready & kPollReadable) != 0) ? kStreamReadable : 0U) |
-                           (((ready & kPollWritable) != 0) ? kStreamWritable : 0U));
+    return wait_socket(m_handle, interests, timeout_ns);
 }
 
 // ---- TcpListener ----
@@ -529,7 +592,7 @@ TcpSocket TcpListener::accept(SocketError& error) noexcept
 
 bool TcpListener::wait_readable(u64 timeout_ns) noexcept
 {
-    return is_open() && wait_native(native(m_handle), kPollReadable, timeout_ns) != 0;
+    return is_open() && wait_socket(m_handle, kStreamReadable, timeout_ns) != 0U;
 }
 
 } // namespace crd::net

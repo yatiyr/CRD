@@ -377,6 +377,39 @@ TEST_CASE("TcpPoller: a wait wakes for bytes, a connection and room that come wh
     }
 }
 
+TEST_CASE("TcpPoller: a watched socket's own wait leaves the set's watch as it was", "[net][tcp][poller]")
+{
+    // A socket's wait (AFD's poll on Windows, which registers nothing) beside the set's watch, in every arm of the set:
+    // one that timed out, then one woken by bytes, and the set reports the bytes each time.
+    Accepted pair;
+    constexpr u64 fine_ns = 300'000U;
+    u8 out[4];
+    CHECK(pair.server->wait(kStreamReadable, fine_ns) == 0U);
+    const u8 byte = 5U;
+    REQUIRE(pair.client->write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+    Woken woken = wait_long(pair.poller, 1U, kStreamReadable);
+    CHECK(woken.ready == kStreamReadable);
+    CHECK(woken.spent < kPrompt);
+    CHECK(pair.server->wait(kStreamReadable, kLongWaitNs) == kStreamReadable);
+    REQUIRE(pair.server->read(Span<u8>(out, sizeof(out))).bytes == 1U);
+    std::thread writer(
+        [&]
+        {
+            std::this_thread::sleep_for(kLater);
+            static_cast<void>(pair.client->write(ConstSpan<u8>(&byte, 1U)));
+        });
+    const auto start = std::chrono::steady_clock::now();
+    const u8 ready = pair.server->wait(kStreamReadable, kLongWaitNs);
+    const auto spent = std::chrono::steady_clock::now() - start;
+    writer.join();
+    CHECK(ready == kStreamReadable);
+    CHECK(spent < kPrompt);
+    woken = wait_long(pair.poller, 1U, kStreamReadable);
+    CHECK(woken.ready == kStreamReadable);
+    CHECK(woken.spent < kPrompt);
+    CHECK(pair.server->read(Span<u8>(out, sizeof(out))).bytes == 1U);
+}
+
 TEST_CASE("TcpPoller: what a wait left unreported is reported by the next at once", "[net][tcp][poller]")
 {
     Accepted pair;

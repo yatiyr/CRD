@@ -11,10 +11,7 @@
 #if CRD_OS_LINUX
 #include <sys/epoll.h>
 #elif CRD_OS_WINDOWS
-#include <crd/core/environment.hpp>
-
-#include <cstring>
-#include <winternl.h>
+#include "afd_poll.hpp"
 #endif
 
 namespace crd::net
@@ -156,30 +153,6 @@ constexpr u8 kNoteListed = 1U << 6U;
                            (((revents & kPollWritable) != 0) ? kStreamWritable : 0U));
 }
 
-// Where a stream host keeps its ready set (CRD_NET_STREAM_QUEUE): the best the host has (unset), the poll set ("0"), or
-// AFD's poll even where the host has socket notifications ("afd"); each forced choice is a CTest arm and an operator's
-// way back to it.
-enum class StreamQueue : u8
-{
-    Best,
-    PollSet,
-    Afd,
-};
-
-[[nodiscard]] StreamQueue stream_queue() noexcept
-{
-    char value[4] = {};
-    if (read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) != EnvironmentRead::Set)
-    {
-        return StreamQueue::Best;
-    }
-    if (std::strcmp(value, "0") == 0)
-    {
-        return StreamQueue::PollSet;
-    }
-    return (std::strcmp(value, "afd") == 0) ? StreamQueue::Afd : StreamQueue::Best;
-}
-
 // Adds `ready` to `token`'s report among the `filled` in `out`, one report a token; the reports then filled.
 [[nodiscard]] usize add_report(cont::Span<StreamReady> out, usize filled, u32 token, u8 ready) noexcept
 {
@@ -289,127 +262,22 @@ static_assert(sizeof(ULONG_PTR) >= sizeof(u64), "a completion key carries a toke
            change.registrationResult == ERROR_SUCCESS;
 }
 
-// ---- AFD's poll (hosts before build 20348) ----
-// The request WSAPoll() itself makes of the socket driver, made one socket at a time as libuv, mio and wepoll make
-// it: a poll pending on the set's own \Device\Afd handle completes on the port once its socket is ready. It is one-shot
-// and is made again at the next wait, after the host took what was reported, so readiness stays level-triggered and a
-// wait costs what is ready. Windows documents neither the device nor the request: any refusal keeps the poll set.
-
-// IOCTL_AFD_POLL (FSCTL_AFD_BASE 0x12, function 9, METHOD_BUFFERED) and the events it takes and reports.
-constexpr ULONG kAfdPoll = 0x00012024U;
-constexpr ULONG kAfdReceive = 0x0001U;
-constexpr ULONG kAfdSend = 0x0004U;
-constexpr ULONG kAfdDisconnect = 0x0008U;
-constexpr ULONG kAfdAbort = 0x0010U;
-constexpr ULONG kAfdAccept = 0x0080U;
-constexpr ULONG kAfdConnectFail = 0x0100U;
-// What is reported whatever the interests, as poll() reports a hang-up or an error.
-constexpr ULONG kAfdFailed = kAfdDisconnect | kAfdAbort | kAfdConnectFail;
-
-struct AfdPollHandle
-{
-    HANDLE handle;
-    ULONG events;
-    LONG status;
-};
-
-struct AfdPollInfo
-{
-    LARGE_INTEGER timeout;
-    ULONG count;
-    BOOLEAN exclusive;
-    AfdPollHandle handles[1];
-};
-
-static_assert(sizeof(AfdPollHandle) == sizeof(HANDLE) + 8U && sizeof(AfdPollInfo) == 32U, "AFD's poll layout");
-
-using NtCreateFileFunction = LONG(NTAPI*)(HANDLE*, ACCESS_MASK, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, LARGE_INTEGER*,
-                                          ULONG, ULONG, ULONG, ULONG, void*, ULONG);
-using NtDeviceIoControlFileFunction = LONG(NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, IO_STATUS_BLOCK*, ULONG,
-                                                   void*, ULONG, void*, ULONG);
-
-struct AfdCalls
-{
-    NtCreateFileFunction create = nullptr;
-    NtDeviceIoControlFileFunction control = nullptr;
-};
-
-// ntdll's two calls AFD's poll needs, resolved once; null where the host lacks one.
-[[nodiscard]] const AfdCalls& afd_calls() noexcept
-{
-    static const AfdCalls kResolved = []() noexcept
-    {
-        AfdCalls calls;
-        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        if (ntdll != nullptr)
-        {
-            // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
-            calls.create = reinterpret_cast<NtCreateFileFunction>(::GetProcAddress(ntdll, "NtCreateFile"));
-            // NOLINTNEXTLINE(clang-diagnostic-cast-function-type-strict) GetProcAddress returns a generic FARPROC
-            calls.control =
-                reinterpret_cast<NtDeviceIoControlFileFunction>(::GetProcAddress(ntdll, "NtDeviceIoControlFile"));
-        }
-        return calls;
-    }();
-    return kResolved;
-}
+// ---- AFD's poll (hosts before build 20348; afd_poll.hpp) ----
+// Each token's poll is pending on the set's own \Device\Afd handle and completes on the port. It is one-shot and is
+// made again at the next wait, after the host took what was reported, so readiness stays level-triggered and a wait
+// costs what is ready; any refusal keeps the poll set.
 
 // A \Device\Afd handle whose polls complete on `port`; null where the host refused.
 [[nodiscard]] HANDLE open_afd(HANDLE port) noexcept
 {
-    const AfdCalls& calls = afd_calls();
-    if (calls.create == nullptr || calls.control == nullptr)
-    {
-        return nullptr;
-    }
-    wchar_t name[] = L"\\Device\\Afd\\Cerid";
-    UNICODE_STRING path{};
-    path.Length = static_cast<USHORT>(sizeof(name) - sizeof(wchar_t));
-    path.MaximumLength = static_cast<USHORT>(sizeof(name));
-    path.Buffer = name;
-    OBJECT_ATTRIBUTES attributes{};
-    attributes.Length = sizeof(attributes);
-    attributes.ObjectName = &path;
-    IO_STATUS_BLOCK opened{};
-    HANDLE afd = nullptr;
-    if (calls.create(&afd, SYNCHRONIZE, &attributes, &opened, nullptr, 0U, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                     FILE_OPEN, 0U, nullptr, 0U) < 0)
-    {
-        return nullptr;
-    }
-    if (::CreateIoCompletionPort(afd, port, 0U, 0U) == nullptr ||
-        ::SetFileCompletionNotificationModes(afd, FILE_SKIP_SET_EVENT_ON_HANDLE) == FALSE)
+    HANDLE afd = open_afd_device();
+    if (afd != nullptr && (::CreateIoCompletionPort(afd, port, 0U, 0U) == nullptr ||
+                           ::SetFileCompletionNotificationModes(afd, FILE_SKIP_SET_EVENT_ON_HANDLE) == FALSE))
     {
         ::CloseHandle(afd);
-        return nullptr;
+        afd = nullptr;
     }
     return afd;
-}
-
-// The base provider's socket under `handle`, which AFD's poll names (a layered provider may answer only the second
-// request); null where neither names one.
-[[nodiscard]] HANDLE base_socket(u64 handle) noexcept
-{
-    constexpr DWORD requests[] = {SIO_BASE_HANDLE, SIO_BSP_HANDLE_POLL};
-    for (const DWORD request : requests)
-    {
-        SOCKET base = INVALID_SOCKET;
-        DWORD bytes = 0U;
-        if (::WSAIoctl(native(handle), request, nullptr, 0U, &base, sizeof(base), &bytes, nullptr, nullptr) == 0 &&
-            base != INVALID_SOCKET)
-        {
-            // A socket is a kernel handle.
-            // NOLINTNEXTLINE(performance-no-int-to-ptr)
-            return reinterpret_cast<HANDLE>(base);
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] ULONG afd_events(u8 interests) noexcept
-{
-    return (((interests & kStreamReadable) != 0U) ? (kAfdReceive | kAfdAccept) : 0U) |
-           (((interests & kStreamWritable) != 0U) ? kAfdSend : 0U) | kAfdFailed;
 }
 
 // One token's poll: at most one is pending, and its block and reply stay ours until the port hands its completion back
@@ -561,11 +429,7 @@ void TcpPoller::Native::close_port(u64 listener, u32 slots) noexcept
 bool TcpPoller::Native::arm(u32 index, u8 interests) noexcept
 {
     AfdPoll& poll = polls[index];
-    poll.info = AfdPollInfo{};
-    poll.info.timeout.QuadPart = LLONG_MAX;
-    poll.info.count = 1U;
-    poll.info.handles[0].handle = poll.base;
-    poll.info.handles[0].events = afd_events(interests);
+    poll.info = afd_request(poll.base, interests);
     poll.overlapped = OVERLAPPED{};
     // The overlapped's first two members are the status block the driver completes.
     const LONG status = afd_calls().control(afd, nullptr, nullptr, &poll.overlapped,
@@ -706,12 +570,7 @@ usize TcpPoller::Native::report_polled(OVERLAPPED_ENTRY* completions, ULONG take
         {
             continue; // a closed socket's, a cancelled one, or one that ended with nothing
         }
-        const ULONG events = poll.info.handles[0].events;
-        const u8 ready = ((events & kAfdFailed) != 0U)
-                             ? wanted
-                             : static_cast<u8>(((((events & (kAfdReceive | kAfdAccept)) != 0U) ? kStreamReadable : 0U) |
-                                                (((events & kAfdSend) != 0U) ? kStreamWritable : 0U)) &
-                                               wanted);
+        const u8 ready = afd_readiness(poll.info.handles[0].events, wanted);
         if (ready != 0U)
         {
             filled = add_report(out, filled, (index == slots) ? kStreamListener : index, ready);

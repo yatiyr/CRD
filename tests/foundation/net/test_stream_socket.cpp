@@ -1,9 +1,21 @@
 // crd-net -- byte-stream sockets on the host's loopback (4.2a; docs/design/network-foundation.md#stream-sockets).
 
+#include "fine_wait_fixture.hpp"
+
 #include <crd/containers/array.hpp>
 #include <crd/net/stream_socket.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+#if CRD_OS_WINDOWS
+#include <crd/core/environment.hpp>
+
+#include <cstring>
+#endif
 
 namespace
 {
@@ -106,10 +118,10 @@ TEST_CASE("a TCP write past the host's buffers is Busy, and every byte arrives i
     options.connection.send_buffer_bytes = 16384U;
     TcpListener listener = TcpListener::open(options, error);
     REQUIRE(error == SocketError::None);
-    TcpOptions small;
-    small.send_buffer_bytes = 16384U;
-    small.receive_buffer_bytes = 16384U;
-    TcpSocket client = TcpSocket::connect(listener.local_endpoint(), small, error);
+    TcpOptions tight;
+    tight.send_buffer_bytes = 16384U;
+    tight.receive_buffer_bytes = 16384U;
+    TcpSocket client = TcpSocket::connect(listener.local_endpoint(), tight, error);
     REQUIRE(error == SocketError::None);
     REQUIRE(listener.wait_readable(kPatience));
     TcpSocket server = listener.accept(error);
@@ -287,6 +299,210 @@ TEST_CASE("a dual-stack TCP listener reports an IPv4 peer as IPv4", "[net][tcp]"
     CHECK(pair.server.peer_endpoint().address == IpAddress::v4_loopback());
     CHECK(pair.server.local_endpoint().address == IpAddress::v4_loopback());
     CHECK(pair.client.peer_endpoint().address == IpAddress::v4_loopback());
+}
+
+// Far shorter than kPatience: a wait that slept through its socket's change ends only at kPatience.
+constexpr auto kPrompt = std::chrono::milliseconds(1000);
+// What a thread does before it changes a socket under a wait, so the wait is asleep by then.
+constexpr auto kLater = std::chrono::milliseconds(20);
+
+// How long `wait` (a socket's or a listener's, on nothing that holds) took.
+template <typename Wait> std::chrono::steady_clock::duration timed(Wait wait)
+{
+    const auto start = std::chrono::steady_clock::now();
+    wait();
+    return std::chrono::steady_clock::now() - start;
+}
+
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+TEST_CASE("a TCP wait finer than a millisecond ends within one on Linux and Windows", "[net][tcp]")
+{
+    // WSAPoll() waits whole milliseconds to the timer tick, ending some waits early (a 300 us wait took 1.5 ms):
+    // Linux waits in ppoll(), Windows on AFD's poll beside the thread's high-resolution timer. No wait ends early, and
+    // the 16th shortest of 64 ends within the host timer's own 16th shortest of 64 interleaved waits and the wait's
+    // work, and within a millisecond unless the host's timer took one (busy host): a socket's wait for bytes and a
+    // listener's for a connection.
+    constexpr u64 fine_ns = 300'000U;
+    // The wait times itself on TickClock, these checks on steady_clock: the two may differ by a few microseconds.
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+#if CRD_OS_WINDOWS
+    // CRD_NET_STREAM_QUEUE=0 keeps the wait in WSAPoll() (the operator's way back): there no wait ends early.
+    char value[4] = {};
+    const bool polled =
+        crd::read_environment("CRD_NET_STREAM_QUEUE", value, sizeof(value)) == crd::EnvironmentRead::Set &&
+        std::strcmp(value, "0") == 0;
+#else
+    constexpr bool polled = false;
+#endif
+    Connected pair;
+    crd::net::testing::HostTimer timer;
+    constexpr usize rounds = 64U;
+    constexpr usize quarter = rounds / 4U - 1U; // the 16th shortest's place
+    crd::net::testing::FineSpan socket_spans[rounds] = {};
+    crd::net::testing::FineSpan listener_spans[rounds] = {};
+    crd::net::testing::FineSpan host[rounds] = {};
+    for (usize round = 0U; round < rounds; ++round)
+    {
+        // The host's timer waits beside the socket's and the listener's waits, before them in even rounds and after
+        // them in odd ones.
+        const bool host_first = (round & 1U) == 0U;
+        host[round] = host_first ? timer.wait(fine_ns) : crd::net::testing::FineSpan::zero();
+        socket_spans[round] = timed([&] { CHECK(pair.client.wait(kStreamReadable, fine_ns) == 0U); });
+        listener_spans[round] = timed([&] { CHECK_FALSE(pair.listener.wait_readable(fine_ns)); });
+        CHECK(socket_spans[round] >= clock_floor);
+        CHECK(listener_spans[round] >= clock_floor);
+        host[round] = host_first ? host[round] : timer.wait(fine_ns);
+    }
+    std::nth_element(socket_spans, socket_spans + quarter, socket_spans + rounds);
+    std::nth_element(listener_spans, listener_spans + quarter, listener_spans + rounds);
+    std::nth_element(host, host + quarter, host + rounds);
+    INFO("the host timer's 16th shortest " << std::chrono::nanoseconds(host[quarter]).count() << " ns, the socket's "
+                                           << std::chrono::nanoseconds(socket_spans[quarter]).count()
+                                           << " ns, the listener's "
+                                           << std::chrono::nanoseconds(listener_spans[quarter]).count() << " ns");
+    if (!polled)
+    {
+        CHECK(socket_spans[quarter] < crd::net::testing::fine_wait_bound(host[quarter], fine_ns));
+        CHECK(listener_spans[quarter] < crd::net::testing::fine_wait_bound(host[quarter], fine_ns));
+    }
+}
+#endif
+
+TEST_CASE("a TCP wait wakes for bytes, a connection and room that come while it waits", "[net][tcp]")
+{
+    // Each change comes after the wait has slept (kLater), so only the wake can end it before kPatience.
+    SECTION("bytes")
+    {
+        Connected pair;
+        std::thread writer(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                const u8 byte = 3U;
+                static_cast<void>(pair.client.write(ConstSpan<u8>(&byte, 1U)));
+            });
+        u8 ready = 0U;
+        const auto spent = timed([&] { ready = pair.server.wait(kStreamReadable, kPatience); });
+        writer.join();
+        CHECK(ready == kStreamReadable);
+        CHECK(spent < kPrompt);
+    }
+    SECTION("a connection")
+    {
+        SocketError error = SocketError::None;
+        TcpListenOptions options;
+        options.bind.address = IpAddress::v4_loopback();
+        TcpListener listener = TcpListener::open(options, error);
+        REQUIRE(error == SocketError::None);
+        TcpSocket client;
+        std::thread connector(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                SocketError connected = SocketError::None;
+                client = TcpSocket::connect(listener.local_endpoint(), TcpOptions{}, connected);
+            });
+        bool waiting = false;
+        const auto spent = timed([&] { waiting = listener.wait_readable(kPatience); });
+        connector.join();
+        CHECK(client.is_open());
+        CHECK(waiting);
+        CHECK(spent < kPrompt);
+        static_cast<void>(listener.accept(error));
+        CHECK(error == SocketError::None);
+    }
+    SECTION("room")
+    {
+        Connected pair;
+        crd::containers::Array<u8> bytes;
+        bytes.resize(64U * 1024U, u8{9U});
+        usize total = 0U;
+        for (usize turn = 0U; turn < 4096U; ++turn)
+        {
+            const StreamResult sent = pair.client.write(ConstSpan<u8>(bytes.data(), bytes.size()));
+            total += sent.bytes;
+            if (sent.bytes < bytes.size())
+            {
+                break;
+            }
+        }
+        REQUIRE(total != 0U);
+        std::thread drainer(
+            [&]
+            {
+                std::this_thread::sleep_for(kLater);
+                crd::containers::Array<u8> sink;
+                sink.resize(256U * 1024U, u8{0U});
+                const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                for (usize drained = 0U; drained < total && std::chrono::steady_clock::now() < give_up;)
+                {
+                    const StreamResult got = pair.server.read(Span<u8>(sink.data(), sink.size()));
+                    drained += got.bytes;
+                    if (got.bytes == 0U)
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        u8 ready = 0U;
+        const auto spent = timed([&] { ready = pair.client.wait(kStreamWritable, kPatience); });
+        drainer.join();
+        CHECK(ready == kStreamWritable);
+        CHECK(spent < kPrompt);
+    }
+}
+
+TEST_CASE("a TCP wait reports at once what already holds: room, bytes a read left, the peer's end and a reset",
+          "[net][tcp]")
+{
+    Connected pair;
+    u8 ready = 0U;
+    CHECK(timed([&] { ready = pair.client.wait(kStreamReadable | kStreamWritable, kPatience); }) < kPrompt);
+    CHECK(ready == kStreamWritable);
+    const u8 sent[3] = {1U, 2U, 3U};
+    REQUIRE(pair.client.write(ConstSpan<u8>(sent, 3U)).bytes == 3U);
+    u8 out[1];
+    REQUIRE(read_some(pair.server, Span<u8>(out)).bytes == 1U); // two bytes stay
+    CHECK(timed([&] { ready = pair.server.wait(kStreamReadable, kPatience); }) < kPrompt);
+    CHECK(ready == kStreamReadable);
+    REQUIRE(pair.client.shutdown_send() == SocketError::None);
+    u8 rest[4];
+    REQUIRE(read_some(pair.server, Span<u8>(rest)).bytes == 2U);
+    CHECK(timed([&] { ready = pair.server.wait(kStreamReadable, kPatience); }) < kPrompt);
+    CHECK(ready == kStreamReadable); // the peer's end: the next read reports it
+    CHECK(pair.server.read(Span<u8>(rest)).ended);
+    Connected reset;
+    reset.client.abort();
+    CHECK(timed([&] { ready = reset.server.wait(kStreamReadable, kPatience); }) < kPrompt);
+    CHECK(ready == kStreamReadable);
+    CHECK(reset.server.read(Span<u8>(rest)).error == SocketError::Reset);
+}
+
+TEST_CASE("a TCP wait that timed out leaves nothing behind: the next sees bytes and a connection at once", "[net][tcp]")
+{
+    // A timed-out wait takes its pending request back before it returns: a hundred timed-out waits, each followed by
+    // bytes and a connection the next wait reports at once, on the same thread's request and event.
+    Connected pair;
+    for (usize round = 0U; round < 100U; ++round)
+    {
+        INFO("round " << round);
+        REQUIRE(pair.server.wait(kStreamReadable, 200'000U) == 0U);
+        REQUIRE_FALSE(pair.listener.wait_readable(200'000U));
+        const u8 byte = static_cast<u8>(round);
+        REQUIRE(pair.client.write(ConstSpan<u8>(&byte, 1U)).bytes == 1U);
+        SocketError error = SocketError::None;
+        TcpSocket other = TcpSocket::connect(pair.listener.local_endpoint(), TcpOptions{}, error);
+        REQUIRE(error == SocketError::None);
+        REQUIRE(pair.server.wait(kStreamReadable, kPatience) == kStreamReadable);
+        REQUIRE(pair.listener.wait_readable(kPatience));
+        u8 out[2];
+        const StreamResult got = pair.server.read(Span<u8>(out));
+        REQUIRE(got.bytes == 1U);
+        REQUIRE(out[0] == byte);
+        TcpSocket accepted = pair.listener.accept(error);
+        REQUIRE(error == SocketError::None);
+        REQUIRE(accepted.is_open());
+    }
 }
 
 TEST_CASE("a closed or moved-from TCP socket refuses every call", "[net][tcp]")
