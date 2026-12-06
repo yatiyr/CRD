@@ -108,3 +108,14 @@ Rule: run version 17 alone on the six quartered 1 ms-path rows with the link cut
 P2's delta at 2 s lies within version 17's swing on every row and measure, the probe cannot resolve one changed
 judgment and the miss does not block P2 (recorded, with a rate step-down case added to the row's Remaining);
 otherwise version 18 is held and version 17 stays.
+
+Result: version 17's own swing over the four cut instants is 162 drops and 1 reduction on NewReno 1 ms, 2 reductions
+on CUBIC 2 ms; P2's +283 drops and +3 reductions lie outside it. P2 is held, version 17 stays.
+
+## Arm P3 (committed before its run)
+
+P2 judged the lesson's own turn by the length proven before the lesson (259,072), though that turn's trains left
+under the cap the lesson taught. P3 judges such a packet (sent at the lesson's instant) by the length the lesson
+taught (204,608), whatever a cut since took; a packet sent before the lesson is judged as in version 17. On the 60 Hz
+row the lost packet, 198,720 bytes in, is under both, so the prediction is P2's: 11.98 with 99 drops. Gates and the
+stale probe's swing rule as for P2, read against the same version 17 swings.
