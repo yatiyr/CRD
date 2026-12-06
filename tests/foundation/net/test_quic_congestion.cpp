@@ -1144,6 +1144,99 @@ TEST_CASE("QUIC congestion: a stream's receive window tunes from a small first w
     }
 }
 
+TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a deep buffer keeps the rate of a window "
+          "that never holds the sender, in the same run",
+          "[net][net-path][quic-connection]")
+{
+    // 10 Mbit/s over the Pair's 50 ms round trip (62.5 KB fill it) into a buffer of eight times that, CUBIC and
+    // NewReno with HyStart++ (RFC 9406) and without: each run's window tuned from 16 KiB against one granted 16 MiB
+    // at once, which never holds the sender on credit. The tuned window doubles about once a round trip while the
+    // sender's slow start does, one step behind it, so the sender waits on credit at each step from 16 KiB to 512 KiB
+    // (seven, each under the round trip the queue then holds, 50 to 110 ms): under 0.3 s of a transfer of about 7 s,
+    // which is what the tuned run may lose (4%). Its window stops at the first doubling past four times what a round
+    // trip reads, and a round trip reads at most the path and the full buffer (562.5 KB): 4 MiB at most.
+    //
+    // Measured on HEAD (2026-12-06; the receive-window item of NET-PATH's bulk gap): 98.0 to 98.1% of the reference's
+    // rate, peak window 2 MiB. With HyStart++ the credit waits also delay its cautious phase: it starts at 1,648 ms
+    // from a window 1.56 times the largest flight (370,652 against 237,100 bytes), where the reference starts at
+    // 1,395 ms from 1.01 times (193,088 against 191,360), and its flight peaks at 717,635 bytes (106 and 128 drops)
+    // against 565,248 to 568,192 (2 and 4). A first window of 256 KiB already starts it at 1.01 times. A receive
+    // window that keeps ahead of the peer's slow start brings the tuned run's start to the reference's: that is the
+    // rule its change must meet, the reference runs unchanged byte for byte.
+    static constexpr u64 kRate = 1250000U;
+    static constexpr u64 kBdp = kRate / 1000U * 50U;
+    struct Run
+    {
+        u64 rate = 0U;
+        u64 peak = 0U;
+        u64 waits = 0U; // times the sender's fresh data waited on the server's credit
+        u64 dropped = 0U;
+        u64 cautious_window = 0U; // the window and the largest flight before it as HyStart++'s cautious phase began
+        u64 cautious_flight = 0U;
+    };
+    const auto run = [](const CongestionPolicy& policy, u32 first)
+    {
+        Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{first, 16U << 20U, 16U << 20U, 0U, 32U << 20U});
+        pair.net->path[0].rate = kRate;
+        pair.net->path[0].buffer = 8U * kBdp;
+        pair.confirm();
+        const u64 start_ns = pair.net->now;
+        Bulk bulk{pair.client, pair.server, 8U << 20U};
+        Run out;
+        bool waiting = false;
+        u64 flight_most = 0U;
+        const auto step = [&]
+        {
+            const QuicStreamSet& set = pair.client.streams();
+            const u64 stream = set.send_credit(kStream);
+            const u64 connection = set.connection_credit().limit();
+            const bool now_waiting = set.connection_sent() + 1200U > ((stream < connection) ? stream : connection);
+            out.waits += (now_waiting && !waiting) ? 1U : 0U;
+            waiting = now_waiting;
+            const u64 window = pair.server.streams().receive_window(kStream);
+            out.peak = (window > out.peak) ? window : out.peak;
+            if (out.cautious_window == 0U &&
+                pair.client.congestion().state().phase == CongestionPhase::ConservativeSlowStart)
+            {
+                out.cautious_window = pair.client.congestion().window();
+                out.cautious_flight = flight_most;
+            }
+            const u64 flight = pair.client.recovery().bytes_in_flight();
+            flight_most = (flight > flight_most) ? flight : flight_most;
+            return bulk.step();
+        };
+        REQUIRE(pair.net->run_until(step));
+        CHECK(pair.client.state() == QuicConnectionState::Established);
+        out.rate = bulk.read * 1000U * kMs / (pair.net->now - start_ns);
+        out.dropped = pair.net->dropped[0];
+        return out;
+    };
+    for (const bool hystart : {true, false})
+    {
+        for (const CongestionAlgorithm algorithm : {CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno})
+        {
+            CongestionPolicy policy;
+            policy.algorithm = algorithm;
+            policy.hystart = hystart;
+            const Run reference = run(policy, 16U << 20U);
+            const Run tuned = run(policy, 16U << 10U);
+            INFO("hystart " << hystart << ", algorithm " << static_cast<u32>(algorithm) << "\nreference: rate "
+                            << reference.rate << ", drops " << reference.dropped << ", cautious at "
+                            << reference.cautious_window << " of " << reference.cautious_flight << "\ntuned: rate "
+                            << tuned.rate << ", peak " << tuned.peak << ", waits " << tuned.waits << ", drops "
+                            << tuned.dropped << ", cautious at " << tuned.cautious_window << " of "
+                            << tuned.cautious_flight);
+            CHECK(reference.waits == 0U);
+            CHECK(reference.peak == u64{16U} << 20U);
+            CHECK(tuned.waits >= 1U);
+            CHECK(tuned.peak >= 4U * kBdp);
+            CHECK(tuned.peak <= u64{4U} << 20U);
+            CHECK(tuned.rate * 100U >= reference.rate * 96U);
+            CHECK(reference.rate * 100U >= kRate * 90U);
+        }
+    }
+}
+
 TEST_CASE("QUIC congestion: a peer that never says it is blocked keeps a fixed stream or connection window fed, seven "
           "eighths of it a round trip",
           "[net][net-path][quic-connection]")
