@@ -149,6 +149,36 @@ usize fill(StreamSocket& socket, const crd::containers::Array<u8>& bytes)
     return total;
 }
 
+// Fills `pair`'s client until a wait with only its room watched reports nothing; the bytes it took. A host may grow a
+// send buffer as the peer acknowledges (macOS's send autosizing), opening room while the peer reads nothing, so each
+// report before that must be room a write takes.
+usize fill_until_full(Accepted& pair)
+{
+    const crd::containers::Array<u8> bytes = filled_bytes();
+    usize total = fill(*pair.client, bytes);
+    REQUIRE(total != 0U);
+    pair.poller.interest(0U, kStreamWritable);
+    pair.poller.interest(1U, 0U);
+    bool full = false;
+    for (usize turn = 0U; turn < 4096U && !full; ++turn)
+    {
+        StreamReady reports[kReports];
+        const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U);
+        full = count == 0U;
+        if (!full)
+        {
+            REQUIRE(count == 1U);
+            REQUIRE(reports[0].token == 0U);
+            REQUIRE(reports[0].ready == kStreamWritable);
+            const usize more = fill(*pair.client, bytes);
+            REQUIRE(more != 0U);
+            total += more;
+        }
+    }
+    REQUIRE(full);
+    return total;
+}
+
 // A wait shorter than a timer tick, where the Windows poll set sleeps on its event and looks only when a look is owed:
 // the readiness reported for `token`.
 constexpr u64 kShortWaitNs = 2'000'000U;
@@ -347,11 +377,7 @@ TEST_CASE("TcpPoller: a wait wakes for bytes, a connection and room that come wh
     SECTION("room")
     {
         Accepted pair;
-        const crd::containers::Array<u8> bytes = filled_bytes();
-        const usize total = fill(*pair.client, bytes);
-        REQUIRE(total != 0U);
-        pair.poller.interest(0U, kStreamWritable);
-        pair.poller.interest(1U, 0U);
+        const usize total = fill_until_full(pair);
         std::thread drainer(
             [&]
             {
@@ -515,14 +541,8 @@ TEST_CASE("TcpPoller: the listener's interest pauses and resumes its reports", "
 TEST_CASE("TcpPoller: a socket that fills is reported writable once it drains", "[net][tcp][poller]")
 {
     Accepted pair;
-    const crd::containers::Array<u8> bytes = filled_bytes();
-    const usize total = fill(*pair.client, bytes);
-    REQUIRE(total != 0U);
-    pair.poller.interest(0U, kStreamWritable);
-    pair.poller.interest(1U, 0U);
+    const usize total = fill_until_full(pair);
     StreamReady reports[kReports];
-    CHECK(pair.poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
-
     crd::containers::Array<u8> sink;
     sink.resize(256U * 1024U, u8{0U});
     usize drained = 0U;
