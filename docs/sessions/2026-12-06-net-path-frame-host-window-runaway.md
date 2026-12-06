@@ -24,6 +24,8 @@ version 14's rate within 2% and drops no more. 100 Mbit/s at half the link (5 ms
 - Twice the flight (Linux's rule): bound 0.88 to 0.90, drops 175 to 216 against 528 to 2,581; 72% of the rate at
   100 Mbit/s and eight cases failed. The window stalls at 118,752 bytes over 58,880, two trains of 29,440 a four-turn
   round (why two is not traced); the cap stays at 29,440 (inferred: it grows only below the rate's turn, `turn_most`).
+  Corrected the same day ([trace](2026-12-06-net-path-coarse-turn-burst-floor.md)): 10 datagrams every turn, the
+  burst's initial-window floor, not two trains; the cap stayed because no train reached it.
 - RFC 7661's pipeACK (bytes acknowledged a round): the same stall; 12 cases failed.
 - Under twice a train cap a turn over a smoothed round trip: rate 100.0 to 100.04%, drops 105 to 489; misses the
   bound (1.52 to 1.56; a lag after cap doublings is inferred), a 1 ms host fills 74% of 1 Gbit/s against 85%, and the
