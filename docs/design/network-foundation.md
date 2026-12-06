@@ -4131,7 +4131,12 @@ sequences against a model of the composition), `test_tls_policy.cpp` (a session 
   - `test_congestion.cpp`: the initial window, both controllers' arithmetic by hand, HyStart++'s phases, CUBIC against its curve, the undo, swaps and the pacer.
   - `test_quic_congestion.cpp`: bytes in flight within a growing window, a live swap, the pacer's timer, a full window still acknowledging, and transfers over lossy, reordering paths.
   - `fuzz_congestion.cpp`: the window's bounds, no growth without being held back, swaps, and the pacer's credit.
-- **Next in NET-PATH:** BBRv3 (its first step: delivery-rate stamps in `QuicSentPacket` and crd-net linking crd-hesap-net's windowed filter and delivery rate, which then ships in the package), Prague, migration and the offloads. ECN landed as S67 and DPLPMTUD as S68 (2026-11-10).
+- **NET-PATH closed (2026-12-07).** BBRv3 (S69), Prague (S70), migration (S75) and the offloads (Transport) landed
+  after this section was first written. Open tuning of the controllers and hosts (version 13's whole-turn-path
+  slowdown on the jittered 1 ms host, the receive window's step trap, version 18's turn match on real hosts, coarse
+  hosts' window runaway, fair share and loss episodes, BBR's Startup overshoot, Prague's creep, ACK_FREQUENCY by
+  default, CPU per byte against msquic) is the [NET-PATH tuning group](../ROADMAP.md#slice-net-tune)
+  ([decision](../sessions/2026-12-07-net-path-close-tuning-group.md#user-order)).
 
 <a id="ecn"></a>
 ## Explicit Congestion Notification
@@ -4471,6 +4476,7 @@ reviewed releases, removals may be pushed at once.
 | Adversarial and load evidence, fuzzing, interop, admission budgets | [NET.4](../ROADMAP.md#slice-net.4) |
 | `crd-net` transport, paths, browser-facing server, stages S0 to S5, the QUIC bit greased (RFC 9287) and compatible version negotiation (RFC 9368) | [4.2a](../ROADMAP.md#slice-4.2a) |
 | PMTU, ECN, pacing, congestion control, migration, offloads | [NET-PATH](../ROADMAP.md#slice-net-path) |
+| Tuning carried at NET-PATH's close: congestion versions, ACK frequency, BBR and Prague, CPU per byte, the boards' remaining arms, host waits, real-NIC and old-Windows measurements | [NET-TUNE.1](../ROADMAP.md#slice-net-tune.1) to [NET-TUNE.15](../ROADMAP.md#slice-net-tune.15), [NET-TUNE](../ROADMAP.md#slice-net-tune) |
 | ICE, STUN, TURN, MASQUE, relays, IPv6-only and NAT64 | [NET-REACH](../ROADMAP.md#slice-net-reach) |
 | Determinism substrate | [4.2b](../ROADMAP.md#slice-4.2b) |
 | Seeded fault simulation of every networked component | [NET-SIM](../ROADMAP.md#slice-net-sim) |

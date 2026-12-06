@@ -71,6 +71,7 @@ table passed the applier's checks and the repository validator.
 | P01 | 93-116 | 24 | 24 | Current front (user-fixed): adoption, CPU dispatch, resilience, diagnostics, ownership |
 | P02 | 117-135 | 19 | 19 | NETCRASH window: secure network foundation and crash-to-fix intake (user-fixed) |
 | P02b | 136-159 | 24 | 24 | Network block: every network row, built complete (user-fixed) |
+| P02c | added 2026-12-07 after P02b | 16 | 16 | NET-PATH tuning (user-fixed) |
 | P03 | 160-169 | 10 | 10 | Security, supply chain and the audit gate (user-fixed) |
 | P04 | 170-224 | 55 | 55 | RAH renderer redesign (user-fixed) |
 | P05 | 225-237 | 13 | 13 | Computational geometry backbone (user-fixed) |
@@ -156,6 +157,15 @@ User-fixed (2026-11-01: "I WANT ALL OF THEM SITTING RIGHT NEXT TO EACHOTHER IN T
 IMPLEMENTED!"). Every network row follows NETCRASH in dependency order, with the media and audio rows a real call
 needs before NET-LIVE. No network row waits for the gameplay world, the large-world system, the store or publishing:
 those rows integrate with the finished network rows instead (the network block amendments in the ROADMAP rows).
+
+### P02c NET-PATH tuning (user decision 2026-12-07)
+
+Rows in order: NET-TUNE.1, NET-TUNE.2, NET-TUNE.3, NET-TUNE.4, NET-TUNE.5, NET-TUNE.6, NET-TUNE.7, NET-TUNE.8,
+NET-TUNE.9, NET-TUNE.10, NET-TUNE.11, NET-TUNE.12, NET-TUNE.13, NET-TUNE.14, NET-TUNE.15, NET-TUNE.
+
+User-fixed ([decision](../sessions/2026-12-07-net-path-close-tuning-group.md#user-order)): NET-PATH closed and its
+open tuning (congestion versions, ACK frequency, BBR, Prague, CPU per byte, the boards, host waits, real NICs) became
+these rows, after the network block's parents so table order holds and before the security group.
 
 ### P03 Security, supply chain and the audit gate (user-fixed)
 

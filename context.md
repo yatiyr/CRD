@@ -10,7 +10,8 @@ guide, the support runbook, design and ADR notes, the MCP surface for the checks
 [DIAG.12](docs/ROADMAP.md#slice-diag.12): final complete-tier run.
 Local routes: [build performance](docs/design/build-performance.md).
 [Contract](docs/design/runtime-diagnostics.md); [runbooks](docs/design/diagnostic-runbooks.md).
-**Only tracker:** [ROADMAP](docs/ROADMAP.md). Rules: [AGENTS](AGENTS.md); lessons: [MEMORY](MEMORY.md).
+Lessons: [MEMORY](MEMORY.md). Network: [NET-REACH](docs/ROADMAP.md#slice-net-reach) next; NET-PATH closed 2026-12-07,
+tuning in NET-TUNE.
 
 ## Product direction
 
@@ -28,7 +29,7 @@ Entry: [START_HERE](START_HERE.md); routes: [CONTRIBUTING](docs/CONTRIBUTING.md)
 Collaboration/multiplayer contracts: [ADR-0130](docs/decisions/0130-system-qualification-and-agent-driven-products.md).
 
 Process ([AGENTS](AGENTS.md)): one serial workflow takes rows in order, reads CI first, tests only changes locally
-and pushes each item; parallel agents run only by user order (the CI rows since 2026-10-30) on their own branches.
+and pushes each item; other agents run only by user order.
 On 2026-10-05 the user accepted all open recommendations
 ([decisions](docs/sessions/2026-10-05-user-decisions.md)): lavapipe CI, 7a lifetime/pass, TSan lane, WARP fault.
 Pending gates remain in ROADMAP; the [audit](docs/sessions/2026-09-14-infrastructure-audit.md) maps child evidence.
