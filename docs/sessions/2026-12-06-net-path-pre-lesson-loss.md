@@ -50,3 +50,15 @@ link drained a turn at that lesson, in whole datagrams (TurnDrain's reading, not
 lesson answers stands until that reduction drains it, and a train of the drain keeps it level. Same rows and gates.
 Predictions: jittered 60 Hz keeps 204,608 from 2.957 s, rate 11.92 or more with 99 drops; served 500 us identical to
 version 17 (its floor 61,824 lets both cuts through); every other row and the grid identical.
+
+## Arm G result, and arm W (committed before W's run)
+
+G meets every row gate: jittered 60 Hz 11.97 MB/s (99 drops), the other 53 executor transfers (each printed under
+versions 17 and 18 in one binary) and the grid's 400 rows identical; the floored losses all left at or before the
+lesson's instant. But a stale-floor probe fails it: a taught 750 us to 2 ms host whose 1 Gbit/s link halves or
+quarters at 2 s (Flow, 1 ms path, 256 KiB) drops up to 61% more (CUBIC 750 us quartered 1,962 against 1,218) and
+reduces up to twice more, because G's window stays open until a reduction that never came after the lesson.
+Arm W: the floor covers a non-probe loss of a packet sent within one smoothed RTT of the lesson, the packets that
+queued behind the queue it answers; later ones meet trains that keep that queue level, so their loss is new news.
+Gates as before, plus the stale-floor probe identical to version 17 or better on drops, reductions and acked.
+Predictions: every row as G; the stale probe identical to version 17.
