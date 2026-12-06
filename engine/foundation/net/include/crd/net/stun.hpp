@@ -17,6 +17,9 @@
 //   StunRto          the RTO a client keeps per server (section 6.2.1), RFC 6298 through QuicRtt.
 //   stun_answer_binding  the stateless Binding server: 420 with UNKNOWN-ATTRIBUTES, short-term credentials (section
 //                    9.1.3's 400 and 401), XOR-MAPPED-ADDRESS, SOFTWARE, the request's integrity and FINGERPRINT.
+//   StunClient       what a client learns of one server: requests sealed with the credentials and integrity it
+//                    expects, responses judged by section 9 (the algorithm match, the long-term challenges and their
+//                    bid-down checks, the two kinds of discard) and section 6.3.4's error classes.
 
 #include <crd/containers/span.hpp>
 #include <crd/core/types.hpp>
@@ -369,5 +372,128 @@ struct StunServerConfig
 // attribute neither RFC 8489 nor `understood` defines fails the transaction).
 [[nodiscard]] bool stun_binding_address(const StunMessage& response, cont::ConstSpan<u16> understood,
                                         Endpoint& out) noexcept;
+
+// ---- The client (sections 6.3.3, 6.3.4, 9.1.4, 9.1.5, 9.2.3 and 9.2.5) ----
+
+enum class StunMechanism : u8
+{
+    None,      // no credentials: responses are taken as they come (a public server's Binding)
+    ShortTerm, // section 9.1: USERNAME and the password itself as the key (ICE)
+    LongTerm,  // section 9.2: a challenge, then REALM, NONCE and a key from username, realm and password (TURN)
+};
+
+struct StunClientConfig
+{
+    StunMechanism mechanism = StunMechanism::None;
+    cont::ConstSpan<u8> username;    // as USERNAME carries it (short-term: ICE's "rfrag:lfrag")
+    cont::ConstSpan<u8> password;    // short-term: the key itself; long-term: OpaqueString-prepared
+    cont::ConstSpan<u16> understood; // the usage's comprehension-required attributes
+    // Long-term: the password algorithms this client supports; the first of the server's list among them is used
+    // (section 9.2.5). Empty means MD5 and SHA-256.
+    cont::ConstSpan<u16> algorithms;
+    // Short-term: what the first request carries (the usage's external indication, section 9.1.2); Both otherwise.
+    StunIntegrity integrity = StunIntegrity::Both;
+    usize min_sha256 = kStunSha256Bytes; // the shortest MESSAGE-INTEGRITY-SHA256 the usage allows in a response
+    bool fingerprint = false;            // FINGERPRINT written on requests and required on responses
+};
+
+// One logical request across the transactions that carry it (a challenge's or a 5xx's retry), and what the current
+// transaction's request carried.
+struct StunAttempt
+{
+    // Section 6.3.4 limits 5xx resends to 4. RFC 8489 bounds no challenge (401, 438) retries; four guard a client
+    // against a server that never stops challenging (decision S80.8).
+    static constexpr u32 kMaxServerErrors = 4U;
+    static constexpr u32 kMaxChallenges = 4U;
+
+    StunIntegrity sent = StunIntegrity::None; // the integrity attributes the request carried
+    u32 generation = 0U;                      // the client's credentials it carried (StunClient::seal)
+    u32 server_errors = 0U;
+    u32 challenges = 0U;
+};
+
+enum class StunReplyKind : u8
+{
+    Ignored,   // not this transaction's response (or no FINGERPRINT where required): nothing changed
+    Discarded, // dropped as section 9 requires: the transaction continues, or ended IntegrityViolated
+    Accepted,  // an authenticated success response that may be processed
+    Retry,     // the transaction ended; seal and send the request again in a new transaction
+    Failed,    // the transaction ended and the request failed
+};
+
+enum class StunFailure : u8
+{
+    None,
+    Rejected,          // an error code the default rules fail (3xx, 4xx, 6xx): `error` holds it
+    UnknownAttributes, // a comprehension-required attribute neither RFC 8489 nor the usage defines
+    NoErrorCode,       // an error response without a well-formed ERROR-CODE
+    BidDown,           // a challenge whose nonce cookie promises PASSWORD-ALGORITHMS that are absent
+    NoAlgorithm,       // PASSWORD-ALGORITHMS without one this client supports
+    Unusable,          // a challenge without REALM or NONCE, or whose text cannot make a key or be echoed
+    Refused,           // a 401 to credentials this client cannot change (section 9.2.5)
+    StaleNonce,        // a 438 repeating the nonce the request carried
+    Challenges,        // kMaxChallenges challenge retries spent
+    ServerErrors,      // kMaxServerErrors 5xx resends spent
+};
+
+struct StunReply
+{
+    StunReplyKind kind = StunReplyKind::Ignored;
+    StunFailure failure = StunFailure::None;
+    u16 error = 0U;  // the response's ERROR-CODE, 0 for none
+    u64 rtt_ns = 0U; // the RTT sample for the server's StunRto, 0 for none (Karn's rule)
+};
+
+// What a client learns of one server (one IP address and port, section 9.1.5) from its responses: which integrity it
+// answers with and, under long-term credentials, the realm, nonce, password algorithms and key it challenged with.
+// Sans I/O like the transaction: a request is sealed into a StunWriter and each response judged.
+class StunClient
+{
+public:
+    // The spans of `config` must outlive the client.
+    explicit StunClient(const StunClientConfig& config) noexcept;
+    ~StunClient();
+    StunClient(const StunClient&) = delete;
+    StunClient& operator=(const StunClient&) = delete;
+
+    // Ends a request in `writer`: USERNAME or USERHASH, REALM, NONCE and the password algorithms where the
+    // mechanism has them, the integrity this server is known to answer, and FINGERPRINT; records in `attempt` what the
+    // request carried. The first long-term request carries no credentials (section 9.2.3.1). False when the writer
+    // fails (a username too long for USERNAME, storage too small).
+    bool seal(StunWriter& writer, StunAttempt& attempt) noexcept;
+
+    // Judges `response` for `transaction`, whose request `attempt` describes, and moves the transaction: section 9's
+    // challenges and integrity first, then the comprehension-required attributes and the error classes.
+    [[nodiscard]] StunReply on_response(StunAttempt& attempt, StunTransaction& transaction, const StunMessage& response,
+                                        u64 now_ns) noexcept;
+
+    // The integrity the next request carries (section 9.1.5 and 9.2.3.2).
+    [[nodiscard]] StunIntegrity integrity() const noexcept;
+    [[nodiscard]] bool challenged() const noexcept { return m_realm_size != 0U; }
+
+private:
+    // A 401's or 438's verdict (section 9.2.5): None when the request may be sealed again and retried.
+    [[nodiscard]] StunFailure challenge(StunAttempt& attempt, const StunMessage& response, bool stale) noexcept;
+    // Takes a challenge's REALM, NONCE and PASSWORD-ALGORITHMS and makes the key: None, or why it cannot.
+    [[nodiscard]] StunFailure learn(const StunMessage& challenge) noexcept;
+    // The key the request `attempt` describes was sealed with: one learnt after it keeps the one before.
+    [[nodiscard]] cont::ConstSpan<u8> key(const StunAttempt& attempt) const noexcept;
+
+    StunClientConfig m_config;
+    StunIntegrity m_integrity = StunIntegrity::Both;
+    StunKey m_key;
+    StunKey m_old_key;
+    u32 m_generation = 0U;     // counts the challenges learnt
+    u32 m_key_generation = 0U; // the generation m_key was made at
+    u16 m_algorithm = 0U;      // PASSWORD-ALGORITHM, 0 when the server offered no list (MD5, section 9.2.2)
+    bool m_userhash = false;   // the nonce cookie's username anonymity
+    usize m_realm_size = 0U;
+    usize m_nonce_size = 0U;
+    usize m_algorithms_size = 0U; // PASSWORD-ALGORITHMS as received, 0 when absent
+    u8 m_realm[kStunMaxReadText] = {};
+    u8 m_nonce[kStunMaxReadText] = {};
+    u8 m_algorithms[kStunMaxReadText] = {};
+    u8 m_hash[kStunUserhashBytes] = {};
+};
 
 } // namespace crd::net

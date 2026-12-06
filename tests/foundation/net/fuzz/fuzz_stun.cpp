@@ -1,14 +1,18 @@
 // crd-fuzz-net-stun: STUN messages of crd-net (NET-REACH; docs/design/network-foundation.md#stun) under the bounded
 // fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
-// Input: one byte of control (which key, whether the server asks for credentials and FINGERPRINT), then a datagram.
+// Input: one byte of control (which key, whether the server asks for credentials and FINGERPRINT, the client's
+// mechanism and transport), then a datagram.
 //
 // Oracles. The reader never sees past the datagram, and what it accepts it accepts again. Its counted attributes,
 // written again by StunWriter with fresh integrity under a key and FINGERPRINT, read back to the same attributes and
 // verify under that key and under no other. Every address, error code and nonce cookie read writes back to the same
 // value. The Binding server's answer, when there is one, is a response with the request's ID that the reader accepts,
 // carries the source's address when it succeeds, and stays inside its storage. A transaction driven by the input's
-// times sends at most Rc requests, never moves its deadline back and ends once.
+// times sends at most Rc requests, never moves its deadline back and ends once. A client of the control's mechanism
+// takes the datagram as the response to its own requests again and again: every request it seals reads back, carries
+// what the attempt records and verifies under the key its credentials make; each verdict moves the transaction as it
+// says; retries stop within the attempt's limits (4 server errors, 4 challenges) and a request ends.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/stun.hpp>
 
@@ -215,6 +219,104 @@ void check_transaction(ConstSpan<u8> times)
     }
 }
 
+// The key a sealed request's integrity must verify under: the short-term password, or the long-term key of its REALM
+// and PASSWORD-ALGORITHM (MD5 without one).
+bool key_of(const StunClientConfig& config, const StunMessage& request, StunKey& key)
+{
+    if (config.mechanism == StunMechanism::ShortTerm)
+    {
+        std::memcpy(key.bytes, config.password.data(), config.password.size());
+        key.size = static_cast<u8>(config.password.size());
+        return true;
+    }
+    StunAttribute realm;
+    StunAttribute chosen;
+    u16 algorithm = kStunPasswordMd5;
+    if (request.find(kStunAttributePasswordAlgorithm, chosen))
+    {
+        CRD_FUZZ_REQUIRE(chosen.value.size() == 4U);
+        algorithm = static_cast<u16>((chosen.value[0] << 8U) | chosen.value[1]);
+    }
+    return request.find(kStunAttributeRealm, realm) &&
+           stun_long_term_key(algorithm, config.username, realm.value, config.password, key) == StunTextError::None;
+}
+
+void check_client(const StunMessage& response, u8 control)
+{
+    StunClientConfig config;
+    config.mechanism = static_cast<StunMechanism>(((control >> 5U) & 3U) % 3U);
+    config.username = text("user");
+    config.password = text("pass");
+    config.fingerprint = (control & 2U) != 0U;
+    const bool reliable = (control & 0x80U) != 0U;
+    // Section 9.2.5 restated: a nonce cookie promising PASSWORD-ALGORITHMS that are absent is never taken.
+    StunAttribute attribute;
+    u32 features = 0U;
+    const bool bid_down =
+        config.mechanism == StunMechanism::LongTerm && response.find(kStunAttributeNonce, attribute) &&
+        stun_nonce_features(attribute.value, features) && (features & kStunFeaturePasswordAlgorithms) != 0U &&
+        !response.find(kStunAttributePasswordAlgorithms, attribute);
+    StunClient client(config);
+    StunAttempt attempt;
+    constexpr u32 most_rounds = 1U + StunAttempt::kMaxServerErrors + StunAttempt::kMaxChallenges;
+    for (u32 round = 0U;; ++round)
+    {
+        CRD_FUZZ_REQUIRE(round < most_rounds);
+        u8 out[kMaxDatagram + 128U];
+        StunWriter writer(out, kStunMethodBinding, StunClass::Request, response.id());
+        CRD_FUZZ_REQUIRE(client.seal(writer, attempt));
+        StunMessage request;
+        CRD_FUZZ_REQUIRE(request.parse(writer.bytes()) == StunRefusal::None);
+        CRD_FUZZ_REQUIRE(request.integrity() == attempt.sent && request.fingerprinted() == config.fingerprint);
+        CRD_FUZZ_REQUIRE((attempt.sent == StunIntegrity::None) ==
+                         (config.mechanism == StunMechanism::None ||
+                          (config.mechanism == StunMechanism::LongTerm && !client.challenged())));
+        if (attempt.sent != StunIntegrity::None)
+        {
+            StunKey key;
+            CRD_FUZZ_REQUIRE(key_of(config, request, key));
+            if (attempt.sent != StunIntegrity::Sha256)
+            {
+                CRD_FUZZ_REQUIRE(request.verify(StunIntegrity::Sha1, key.span()) == StunVerdict::Valid);
+            }
+            if (attempt.sent != StunIntegrity::Sha1)
+            {
+                CRD_FUZZ_REQUIRE(request.verify(StunIntegrity::Sha256, key.span()) == StunVerdict::Valid);
+            }
+        }
+        StunTransaction transaction;
+        transaction.start(response.id(), reliable, 1'000'000U, StunTimers{}, 0U);
+        const StunReply reply = client.on_response(attempt, transaction, response, 500'000U);
+        CRD_FUZZ_REQUIRE(attempt.server_errors <= StunAttempt::kMaxServerErrors);
+        CRD_FUZZ_REQUIRE(attempt.challenges <= StunAttempt::kMaxChallenges);
+        const StunOutcome outcome = transaction.outcome();
+        CRD_FUZZ_REQUIRE(!bid_down || reply.kind == StunReplyKind::Ignored || reply.kind == StunReplyKind::Discarded ||
+                         (reply.kind == StunReplyKind::Failed && reply.error != 0U));
+        switch (reply.kind)
+        {
+            case StunReplyKind::Ignored:
+                CRD_FUZZ_REQUIRE(outcome == StunOutcome::Pending);
+                return;
+            case StunReplyKind::Discarded:
+                CRD_FUZZ_REQUIRE(outcome == StunOutcome::Pending ||
+                                 (reliable && outcome == StunOutcome::IntegrityViolated));
+                return;
+            case StunReplyKind::Accepted:
+                CRD_FUZZ_REQUIRE(outcome == StunOutcome::Answered && response.klass() == StunClass::Success);
+                CRD_FUZZ_REQUIRE(reply.failure == StunFailure::None && reply.rtt_ns == 500'000U);
+                return;
+            case StunReplyKind::Failed:
+                CRD_FUZZ_REQUIRE(outcome == StunOutcome::Answered && reply.failure != StunFailure::None);
+                return;
+            case StunReplyKind::Retry:
+                CRD_FUZZ_REQUIRE(outcome == StunOutcome::Answered && response.klass() == StunClass::Error);
+                CRD_FUZZ_REQUIRE(reply.failure == StunFailure::None && reply.error != 0U);
+                CRD_FUZZ_REQUIRE(config.mechanism == StunMechanism::LongTerm || reply.error >= 500U);
+                break;
+        }
+    }
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
@@ -239,6 +341,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         check_rewrite(message, ((control & 16U) != 0U) ? text("pass") : text("a longer key than one block of SHA-256 "
                                                                               "takes, so HMAC hashes it first......"));
         check_values(message);
+        check_client(message, control);
     }
     check_server(datagram, (refusal == StunRefusal::None) ? &message : nullptr, control);
     check_transaction(datagram);
@@ -288,5 +391,39 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
             bytes[size++] = static_cast<u8>((nibble(at[0]) << 4U) | nibble(at[1]));
         }
         sink.add(seed.name, bytes, size);
+    }
+    // The client's seeds, written: a long-term 401 and 438 (realm, the nonce cookie, SHA-256 then MD5), a short-term
+    // success under "pass" and a 500 to a client without credentials (the mechanism in control bits 5 and 6).
+    const StunId id;
+    const u8 offered[] = {0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U};
+    u8 nonce[kStunNonceCookieBytes + 4U] = {'-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', 'a', 'b'};
+    stun_write_nonce_cookie(kStunFeaturePasswordAlgorithms | kStunFeatureUsernameAnonymity,
+                            Span<u8, kStunNonceCookieBytes>(nonce, kStunNonceCookieBytes));
+    const Span<u8> body(bytes + 1U, sizeof(bytes) - 1U);
+    for (const u16 code : {u16{401U}, u16{438U}})
+    {
+        StunWriter writer(body, kStunMethodBinding, StunClass::Error, id);
+        static_cast<void>(writer.add_error_code(code, text("challenge")));
+        static_cast<void>(writer.add_text(kStunAttributeRealm, text("example.org")));
+        static_cast<void>(writer.add(kStunAttributeNonce, ConstSpan<u8>(nonce, sizeof(nonce))));
+        static_cast<void>(writer.add(kStunAttributePasswordAlgorithms, offered));
+        bytes[0] = 0x40U;
+        sink.add((code == 401U) ? "long-term-401" : "long-term-438", bytes, 1U + writer.bytes().size());
+    }
+    {
+        StunWriter writer(body, kStunMethodBinding, StunClass::Success, id);
+        Endpoint mapped;
+        mapped.address = IpAddress::v4(192U, 0U, 2U, 1U);
+        mapped.port = 32853U;
+        static_cast<void>(writer.add_address(kStunAttributeXorMappedAddress, mapped, true));
+        static_cast<void>(writer.add_integrity_sha256(text("pass")));
+        bytes[0] = 0x20U;
+        sink.add("short-term-success", bytes, 1U + writer.bytes().size());
+    }
+    {
+        StunWriter writer(body, kStunMethodBinding, StunClass::Error, id);
+        static_cast<void>(writer.add_error_code(500U, text("Server Error")));
+        bytes[0] = 0x00U;
+        sink.add("server-error", bytes, 1U + writer.bytes().size());
     }
 }

@@ -1,7 +1,9 @@
 // crd-net -- STUN (NET-REACH; docs/design/network-foundation.md#stun): RFC 5769's four messages read, verified and the
 // long-term one written byte for byte, RFC 8489 appendix B.1's USERHASH, the message type's bit interleave, every
 // refusal and byte cut of the reader, the writer's forms and order, the keys and the nonce cookie, the transaction's
-// schedule and outcomes, and the Binding server and client over real loopback sockets.
+// schedule and outcomes, the Binding server and client over real loopback sockets, and the client's judgement of
+// responses: integrity and the algorithm match, both discards, the long-term challenges and their bid-down checks, and
+// section 6.3.4's error classes.
 
 #include <crd/crypto/provider.hpp>
 #include <crd/net/stun.hpp>
@@ -813,4 +815,680 @@ TEST_CASE("STUN: a Binding transaction over real loopback sockets", "[net][stun]
     REQUIRE(stun_binding_address(response, {}, mapped));
     CHECK(mapped == client.local_endpoint());
     CHECK(transaction.on_answer(1U) == 1U);
+}
+
+namespace
+{
+// A scripted server's response: ERROR-CODE when `error` is not 0, the attributes `extra` adds, then the integrity
+// `integrity` names under `key` and FINGERPRINT.
+struct Scripted
+{
+    u8 bytes[2048] = {};
+    usize size = 0U;
+
+    template <typename Extra>
+    Scripted(const StunId& id, StunClass klass, u16 error, StunIntegrity integrity, ConstSpan<u8> key, Extra extra)
+    {
+        StunWriter writer(bytes, kStunMethodBinding, klass, id);
+        if (error != 0U)
+        {
+            REQUIRE(writer.add_error_code(error, text("scripted")));
+        }
+        extra(writer);
+        if (integrity == StunIntegrity::Sha1 || integrity == StunIntegrity::Both)
+        {
+            REQUIRE(writer.add_integrity_sha1(key));
+        }
+        if (integrity == StunIntegrity::Sha256 || integrity == StunIntegrity::Both)
+        {
+            REQUIRE(writer.add_integrity_sha256(key));
+        }
+        REQUIRE(writer.add_fingerprint());
+        REQUIRE(writer.ok());
+        size = writer.bytes().size();
+    }
+
+    Scripted(const StunId& id, StunClass klass, u16 error, StunIntegrity integrity, ConstSpan<u8> key)
+        : Scripted(id, klass, error, integrity, key, [](StunWriter&) {})
+    {
+    }
+
+    [[nodiscard]] ConstSpan<u8> span() const { return ConstSpan<u8>(bytes, size); }
+};
+
+// A request sealed by `client` and its transaction, started at time 0 with a 500 ms RTO.
+struct Sent
+{
+    u8 bytes[2048] = {};
+    usize size = 0U;
+    StunId id;
+    StunTransaction transaction;
+    StunMessage message;
+
+    Sent(StunClient& client, StunAttempt& attempt, bool reliable = false)
+    {
+        REQUIRE(stun_new_id(id));
+        StunWriter writer(bytes, kStunMethodBinding, StunClass::Request, id);
+        REQUIRE(client.seal(writer, attempt));
+        size = writer.bytes().size();
+        REQUIRE(message.parse(ConstSpan<u8>(bytes, size)) == StunRefusal::None);
+        transaction.start(id, reliable, 500'000'000U, StunTimers{}, 0U);
+    }
+
+    StunReply judge(StunClient& client, StunAttempt& attempt, ConstSpan<u8> response, u64 now_ns = 20'000'000U)
+    {
+        StunMessage parsed_response;
+        REQUIRE(parsed_response.parse(response) == StunRefusal::None);
+        return client.on_response(attempt, transaction, parsed_response, now_ns);
+    }
+
+    // Runs the transaction's timers out.
+    StunOutcome run_out()
+    {
+        while (transaction.outcome() == StunOutcome::Pending)
+        {
+            static_cast<void>(transaction.on_timer(transaction.deadline_ns()));
+        }
+        return transaction.outcome();
+    }
+};
+
+void add_password_algorithms(StunWriter& writer, ConstSpan<u8> list)
+{
+    REQUIRE(writer.add(kStunAttributePasswordAlgorithms, list));
+}
+
+void add_nonce(StunWriter& writer, u32 features, const char* rest)
+{
+    u8 nonce[64];
+    stun_write_nonce_cookie(features, Span<u8, kStunNonceCookieBytes>(nonce, kStunNonceCookieBytes));
+    usize size = kStunNonceCookieBytes;
+    for (; rest[0] != '\0'; ++rest)
+    {
+        nonce[size++] = static_cast<u8>(rest[0]);
+    }
+    REQUIRE(writer.add(kStunAttributeNonce, ConstSpan<u8>(nonce, size)));
+}
+
+ConstSpan<u8> attribute_of(const StunMessage& message, u16 type)
+{
+    StunAttribute attribute;
+    REQUIRE(message.find(type, attribute));
+    return attribute.value;
+}
+
+StunKey long_term(u16 algorithm, const char* realm)
+{
+    StunKey key;
+    REQUIRE(stun_long_term_key(algorithm, text("user"), text(realm), text("pass"), key) == StunTextError::None);
+    return key;
+}
+
+// SHA-256 then an unknown algorithm then MD5, none with parameters.
+const Hex kOffered("0002 0000 0007 0000 0001 0000");
+constexpr u32 kBothFeatures = kStunFeaturePasswordAlgorithms | kStunFeatureUsernameAnonymity;
+} // namespace
+
+TEST_CASE("STUN client: short-term integrity, the algorithm match and both discards", "[net][stun][net-reach]")
+{
+    StunClientConfig config;
+    config.mechanism = StunMechanism::ShortTerm;
+    config.username = text("evtj:h6vY");
+    config.password = text(kPassword);
+    config.fingerprint = true;
+    StunClient client(config);
+    const ConstSpan<u8> key = text(kPassword);
+
+    // Without an external indication the first request carries both integrity attributes (section 9.1.2); the
+    // Binding server answers SHA-256, which every later request then carries alone (section 9.1.5).
+    StunAttempt attempt;
+    Sent first(client, attempt);
+    CHECK(attempt.sent == StunIntegrity::Both);
+    CHECK(same(attribute_of(first.message, kStunAttributeUsername), text("evtj:h6vY")));
+    CHECK(first.message.verify(StunIntegrity::Sha1, key) == StunVerdict::Valid);
+    CHECK(first.message.verify(StunIntegrity::Sha256, key) == StunVerdict::Valid);
+    CHECK(first.message.fingerprinted());
+    const Passwords passwords;
+    StunServerConfig server;
+    server.credentials = &passwords;
+    server.fingerprint = true;
+    u8 out[512];
+    const ConstSpan<u8> answered = answer(ConstSpan<u8>(first.bytes, first.size), server, out);
+    StunReply reply = first.judge(client, attempt, answered);
+    CHECK(reply.kind == StunReplyKind::Accepted);
+    CHECK(reply.rtt_ns == 20'000'000U);
+    CHECK(first.transaction.outcome() == StunOutcome::Answered);
+    CHECK(client.integrity() == StunIntegrity::Sha256);
+    Endpoint mapped;
+    CHECK(stun_binding_address(parsed(answered), {}, mapped));
+    // The same response again matches no pending transaction.
+    CHECK(first.judge(client, attempt, answered).kind == StunReplyKind::Ignored);
+
+    StunAttempt second_attempt;
+    Sent second(client, second_attempt);
+    CHECK(second.message.integrity() == StunIntegrity::Sha256);
+    CHECK(second_attempt.sent == StunIntegrity::Sha256);
+    // Discarded: another key, no integrity, and SHA-1 to a request that carried SHA-256 alone (section 9.1.4).
+    CHECK(second
+              .judge(client, second_attempt,
+                     Scripted(second.id, StunClass::Success, 0U, StunIntegrity::Sha256, text("wrong")).span())
+              .kind == StunReplyKind::Discarded);
+    CHECK(
+        second
+            .judge(client, second_attempt, Scripted(second.id, StunClass::Success, 0U, StunIntegrity::None, key).span())
+            .kind == StunReplyKind::Discarded);
+    CHECK(
+        second
+            .judge(client, second_attempt, Scripted(second.id, StunClass::Success, 0U, StunIntegrity::Sha1, key).span())
+            .kind == StunReplyKind::Discarded);
+    // An unauthenticated 401 is discarded too under short-term credentials, not taken as a failure.
+    CHECK(
+        second
+            .judge(client, second_attempt, Scripted(second.id, StunClass::Error, 401U, StunIntegrity::None, key).span())
+            .kind == StunReplyKind::Discarded);
+    CHECK(second.transaction.outcome() == StunOutcome::Pending);
+    // Not this transaction's: another ID; no FINGERPRINT where the usage requires it.
+    StunId other;
+    REQUIRE(stun_new_id(other));
+    CHECK(
+        second.judge(client, second_attempt, Scripted(other, StunClass::Success, 0U, StunIntegrity::Sha256, key).span())
+            .kind == StunReplyKind::Ignored);
+    {
+        u8 bare[128];
+        StunWriter writer(bare, kStunMethodBinding, StunClass::Success, second.id);
+        REQUIRE(writer.add_integrity_sha256(key));
+        CHECK(second.judge(client, second_attempt, writer.bytes()).kind == StunReplyKind::Ignored);
+    }
+    // Every response discarded: the end is IntegrityViolated, not TimedOut (section 9.1.4).
+    CHECK(second.run_out() == StunOutcome::IntegrityViolated);
+
+    // Over a reliable transport the first discard ends the transaction.
+    StunAttempt reliable_attempt;
+    Sent reliable(client, reliable_attempt, true);
+    CHECK(reliable
+              .judge(client, reliable_attempt,
+                     Scripted(reliable.id, StunClass::Success, 0U, StunIntegrity::Sha256, text("wrong")).span())
+              .kind == StunReplyKind::Discarded);
+    CHECK(reliable.transaction.outcome() == StunOutcome::IntegrityViolated);
+
+    // A truncated SHA-256 tag verifies only where the usage allows truncation.
+    {
+        StunAttempt truncated_attempt;
+        Sent truncated(client, truncated_attempt);
+        u8 bytes[128];
+        StunWriter writer(bytes, kStunMethodBinding, StunClass::Success, truncated.id);
+        REQUIRE(writer.add_integrity_sha256(key, 16U));
+        REQUIRE(writer.add_fingerprint());
+        CHECK(truncated.judge(client, truncated_attempt, writer.bytes()).kind == StunReplyKind::Discarded);
+        config.min_sha256 = 16U;
+        StunClient lenient(config);
+        config.min_sha256 = kStunSha256Bytes;
+        StunAttempt lenient_attempt;
+        Sent allowed(lenient, lenient_attempt);
+        StunWriter again(bytes, kStunMethodBinding, StunClass::Success, allowed.id);
+        REQUIRE(again.add_integrity_sha256(key, 16U));
+        REQUIRE(again.add_fingerprint());
+        CHECK(allowed.judge(lenient, lenient_attempt, again.bytes()).kind == StunReplyKind::Accepted);
+    }
+
+    // An external indication of SHA-1 alone (ICE, RFC 8445): only MESSAGE-INTEGRITY, and only it back.
+    config.integrity = StunIntegrity::Sha1;
+    StunClient ice(config);
+    StunAttempt ice_attempt;
+    Sent check(ice, ice_attempt);
+    CHECK(check.message.integrity() == StunIntegrity::Sha1);
+    CHECK(check.judge(ice, ice_attempt, Scripted(check.id, StunClass::Success, 0U, StunIntegrity::Both, key).span())
+              .kind == StunReplyKind::Discarded);
+    CHECK(check.judge(ice, ice_attempt, Scripted(check.id, StunClass::Success, 0U, StunIntegrity::Sha1, key).span())
+              .kind == StunReplyKind::Accepted);
+}
+
+TEST_CASE("STUN client: section 6.3.4's error classes after authentication", "[net][stun][net-reach]")
+{
+    StunClientConfig config;
+    config.mechanism = StunMechanism::ShortTerm;
+    config.username = text("evtj:h6vY");
+    config.password = text(kPassword);
+    config.integrity = StunIntegrity::Sha256;
+    const u16 priority[] = {0x0024U};
+    config.understood = priority;
+    StunClient client(config);
+    const ConstSpan<u8> key = text(kPassword);
+
+    const auto judged = [&](u16 error, StunClass klass, auto extra)
+    {
+        StunAttempt attempt;
+        Sent sent(client, attempt);
+        return sent.judge(client, attempt, Scripted(sent.id, klass, error, StunIntegrity::Sha256, key, extra).span());
+    };
+    const auto none = [](StunWriter&) {};
+    StunReply reply = judged(420U, StunClass::Error,
+                             [](StunWriter& writer)
+                             {
+                                 const u16 listed[] = {0x7FFFU};
+                                 REQUIRE(writer.add_types(kStunAttributeUnknownAttributes, listed));
+                             });
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Rejected && reply.error == 420U));
+    const u16 codes[] = {300U, 400U, 401U, 438U, 600U, 699U};
+    for (const u16 code : codes)
+    {
+        reply = judged(code, StunClass::Error, none);
+        CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Rejected && reply.error == code));
+    }
+    // Comprehension-required attributes neither RFC 8489 nor the usage defines fail a success and an error alike;
+    // ones the usage understands and comprehension-optional ones do not.
+    reply = judged(0U, StunClass::Success, [](StunWriter& writer) { REQUIRE(writer.add(0x7FFFU, text("abcd"))); });
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::UnknownAttributes));
+    reply = judged(500U, StunClass::Error, [](StunWriter& writer) { REQUIRE(writer.add(0x0042U, text("abcd"))); });
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::UnknownAttributes));
+    reply = judged(0U, StunClass::Success,
+                   [](StunWriter& writer)
+                   {
+                       REQUIRE(writer.add(0x0024U, text("abcd")));
+                       REQUIRE(writer.add(0xC001U, text("abcd")));
+                   });
+    CHECK(reply.kind == StunReplyKind::Accepted);
+    // An error response without ERROR-CODE, or with a malformed one.
+    reply = judged(0U, StunClass::Error, none);
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::NoErrorCode));
+    reply = judged(0U, StunClass::Error,
+                   [](StunWriter& writer) { REQUIRE(writer.add(kStunAttributeErrorCode, text("x"))); });
+    CHECK(reply.failure == StunFailure::NoErrorCode);
+
+    // 5xx: resent in new transactions at most four times (section 6.3.4), counted across them.
+    StunAttempt attempt;
+    for (u32 resend = 0U; resend < StunAttempt::kMaxServerErrors; ++resend)
+    {
+        Sent sent(client, attempt);
+        const u16 code = static_cast<u16>(500U + resend);
+        reply =
+            sent.judge(client, attempt, Scripted(sent.id, StunClass::Error, code, StunIntegrity::Sha256, key).span());
+        CHECK((reply.kind == StunReplyKind::Retry && reply.error == code));
+        CHECK(sent.transaction.outcome() == StunOutcome::Answered);
+    }
+    Sent last(client, attempt);
+    reply = last.judge(client, attempt, Scripted(last.id, StunClass::Error, 599U, StunIntegrity::Sha256, key).span());
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::ServerErrors));
+    // The RTT sample follows Karn's rule: none after a retransmission.
+    StunAttempt late_attempt;
+    Sent late(client, late_attempt);
+    CHECK(late.transaction.on_timer(late.transaction.deadline_ns()));
+    reply = late.judge(client, late_attempt,
+                       Scripted(late.id, StunClass::Success, 0U, StunIntegrity::Sha256, key).span(), 900'000'000U);
+    CHECK((reply.kind == StunReplyKind::Accepted && reply.rtt_ns == 0U));
+
+    // No credentials (a public server): responses are taken as they come, a 401 is a failure.
+    StunClient anyone(StunClientConfig{});
+    StunAttempt open_attempt;
+    Sent plain(anyone, open_attempt);
+    CHECK(plain.message.integrity() == StunIntegrity::None);
+    CHECK(!plain.message.fingerprinted());
+    CHECK(plain.judge(anyone, open_attempt, Scripted(plain.id, StunClass::Error, 401U, StunIntegrity::None, key).span())
+              .failure == StunFailure::Rejected);
+    Sent public_binding(anyone, open_attempt);
+    CHECK(public_binding
+              .judge(anyone, open_attempt,
+                     Scripted(public_binding.id, StunClass::Success, 0U, StunIntegrity::None, key).span())
+              .kind == StunReplyKind::Accepted);
+}
+
+TEST_CASE("STUN client: the long-term challenge, bid-down checks and retries", "[net][stun][net-reach]")
+{
+    StunClientConfig config;
+    config.mechanism = StunMechanism::LongTerm;
+    config.username = text("user");
+    config.password = text("pass");
+    StunClient client(config);
+
+    // The first request carries no credentials (section 9.2.3.1).
+    StunAttempt attempt;
+    Sent first(client, attempt);
+    CHECK(attempt.sent == StunIntegrity::None);
+    StunAttribute attribute;
+    CHECK(!first.message.find(kStunAttributeUsername, attribute));
+    CHECK(!first.message.find(kStunAttributeRealm, attribute));
+    CHECK(!client.challenged());
+
+    // 401 with the nonce cookie (password algorithms, username anonymity) and a list: the first supported entry of
+    // the server's order is chosen, SHA-256 here.
+    const Scripted challenge(first.id, StunClass::Error, 401U, StunIntegrity::None, {},
+                             [](StunWriter& writer)
+                             {
+                                 REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                                 add_nonce(writer, kBothFeatures, "first");
+                                 add_password_algorithms(writer, kOffered.span());
+                             });
+    StunReply reply = first.judge(client, attempt, challenge.span());
+    CHECK((reply.kind == StunReplyKind::Retry && reply.error == 401U && reply.rtt_ns == 20'000'000U));
+    CHECK(client.challenged());
+    CHECK(client.integrity() == StunIntegrity::Sha256);
+
+    // The retry: USERHASH, REALM and NONCE copied, PASSWORD-ALGORITHMS echoed byte for byte with PASSWORD-ALGORITHM,
+    // and MESSAGE-INTEGRITY-SHA256 alone under the SHA-256 key.
+    const StunKey sha256 = long_term(kStunPasswordSha256, "example.org");
+    Sent second(client, attempt);
+    u8 hash[kStunUserhashBytes];
+    REQUIRE(stun_userhash(text("user"), text("example.org"), hash) == StunTextError::None);
+    CHECK(same(attribute_of(second.message, kStunAttributeUserhash), ConstSpan<u8>(hash, kStunUserhashBytes)));
+    CHECK(!second.message.find(kStunAttributeUsername, attribute));
+    CHECK(same(attribute_of(second.message, kStunAttributeRealm), text("example.org")));
+    CHECK(same(attribute_of(second.message, kStunAttributePasswordAlgorithms), kOffered.span()));
+    CHECK(same(attribute_of(second.message, kStunAttributePasswordAlgorithm), Hex("0002 0000").span()));
+    CHECK(second.message.integrity() == StunIntegrity::Sha256);
+    CHECK(second.message.verify(StunIntegrity::Sha256, sha256.span()) == StunVerdict::Valid);
+    u32 features = 0U;
+    CHECK(stun_nonce_features(attribute_of(second.message, kStunAttributeNonce), features));
+
+    // 438 with a new nonce: retried with it; a 438 repeating the nonce the request carried fails.
+    const auto stale = [](const StunId& id, const char* rest)
+    {
+        return Scripted(id, StunClass::Error, 438U, StunIntegrity::None, {},
+                        [rest](StunWriter& writer)
+                        {
+                            REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                            add_nonce(writer, kBothFeatures, rest);
+                            add_password_algorithms(writer, kOffered.span());
+                        });
+    };
+    reply = second.judge(client, attempt, stale(second.id, "second").span());
+    CHECK((reply.kind == StunReplyKind::Retry && reply.error == 438U));
+    Sent third(client, attempt);
+    ConstSpan<u8> nonce = attribute_of(third.message, kStunAttributeNonce);
+    CHECK(same(nonce.subspan(kStunNonceCookieBytes), text("second")));
+    reply = third.judge(client, attempt, stale(third.id, "second").span());
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::StaleNonce));
+
+    // An authenticated success; one under another key, or bearing the bid-down sign, is discarded.
+    StunAttempt next_attempt;
+    Sent next(client, next_attempt);
+    CHECK(next.judge(client, next_attempt,
+                     Scripted(next.id, StunClass::Success, 0U, StunIntegrity::Sha256, text("wrong")).span())
+              .kind == StunReplyKind::Discarded);
+    CHECK(next.judge(client, next_attempt,
+                     Scripted(next.id, StunClass::Success, 0U, StunIntegrity::Sha256, sha256.span(),
+                              [](StunWriter& writer) { add_nonce(writer, kStunFeaturePasswordAlgorithms, "x"); })
+                         .span())
+              .kind == StunReplyKind::Discarded);
+    CHECK(next.judge(client, next_attempt,
+                     Scripted(next.id, StunClass::Success, 0U, StunIntegrity::Sha256, sha256.span()).span())
+              .kind == StunReplyKind::Accepted);
+
+    // A 400 without integrity is as if never received: the transaction ends TimedOut, not IntegrityViolated.
+    StunAttempt bad_attempt;
+    Sent bad(client, bad_attempt);
+    CHECK(
+        bad.judge(client, bad_attempt, Scripted(bad.id, StunClass::Error, 400U, StunIntegrity::None, {}).span()).kind ==
+        StunReplyKind::Discarded);
+    CHECK(bad.run_out() == StunOutcome::TimedOut);
+
+    // A 401 to these credentials in the same realm: nothing to change, no retry. In a new realm: a new key, while a
+    // request sealed before it still verifies its answer under the key it was sealed with.
+    StunAttempt before_attempt;
+    Sent before(client, before_attempt);
+    StunAttempt refused_attempt;
+    Sent refused(client, refused_attempt);
+    reply = refused.judge(client, refused_attempt, stale(refused.id, "third").span()); // a fresh nonce: retried
+    CHECK(reply.kind == StunReplyKind::Retry);
+    Sent refused_again(client, refused_attempt);
+    const auto unauthenticated = [](const StunId& id, const char* realm)
+    {
+        return Scripted(id, StunClass::Error, 401U, StunIntegrity::None, {},
+                        [realm](StunWriter& writer)
+                        {
+                            REQUIRE(writer.add_text(kStunAttributeRealm, text(realm)));
+                            add_nonce(writer, kBothFeatures, "realm");
+                            add_password_algorithms(writer, kOffered.span());
+                        });
+    };
+    reply = refused_again.judge(client, refused_attempt, unauthenticated(refused_again.id, "example.org").span());
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Refused));
+    StunAttempt moved_attempt;
+    Sent moved(client, moved_attempt);
+    reply = moved.judge(client, moved_attempt, unauthenticated(moved.id, "other.example").span());
+    CHECK(reply.kind == StunReplyKind::Retry);
+    Sent moved_again(client, moved_attempt);
+    CHECK(moved_again.message.verify(StunIntegrity::Sha256, long_term(kStunPasswordSha256, "other.example").span()) ==
+          StunVerdict::Valid);
+    CHECK(before
+              .judge(client, before_attempt,
+                     Scripted(before.id, StunClass::Success, 0U, StunIntegrity::Sha256, sha256.span()).span())
+              .kind == StunReplyKind::Accepted);
+
+    // Four challenge retries at most for one request.
+    StunAttempt looping;
+    for (u32 round = 0U; round < StunAttempt::kMaxChallenges; ++round)
+    {
+        Sent sent(client, looping);
+        const char* rests[] = {"a", "b", "c", "d"};
+        CHECK(sent.judge(client, looping, stale(sent.id, rests[round]).span()).kind == StunReplyKind::Retry);
+    }
+    Sent capped(client, looping);
+    reply = capped.judge(client, looping, stale(capped.id, "e").span());
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Challenges));
+}
+
+TEST_CASE("STUN client: long challenge text is echoed whole, and seal refusals", "[net][stun][net-reach]")
+{
+    StunClientConfig config;
+    config.mechanism = StunMechanism::LongTerm;
+    config.username = text("user");
+    config.password = text("pass");
+    StunClient client(config);
+
+    // A realm of 200 characters and a nonce of 700 bytes: past what a sender writes as text (127 characters) yet
+    // within what a receiver reads (763 bytes), so they are copied as received, byte for byte (section 9.2.5).
+    u8 realm[200];
+    std::memset(realm, 'r', sizeof(realm));
+    u8 nonce[700];
+    std::memset(nonce, 'n', sizeof(nonce));
+    const ConstSpan<u8> long_realm(realm, sizeof(realm));
+    const ConstSpan<u8> long_nonce(nonce, sizeof(nonce));
+    StunAttempt attempt;
+    Sent first(client, attempt);
+    const Scripted challenge(first.id, StunClass::Error, 401U, StunIntegrity::None, {},
+                             [&](StunWriter& writer)
+                             {
+                                 REQUIRE(writer.add(kStunAttributeRealm, long_realm));
+                                 REQUIRE(writer.add(kStunAttributeNonce, long_nonce));
+                             });
+    CHECK(first.judge(client, attempt, challenge.span()).kind == StunReplyKind::Retry);
+    Sent second(client, attempt);
+    CHECK(same(attribute_of(second.message, kStunAttributeRealm), long_realm));
+    CHECK(same(attribute_of(second.message, kStunAttributeNonce), long_nonce));
+    StunKey key;
+    REQUIRE(stun_long_term_key(kStunPasswordMd5, text("user"), long_realm, text("pass"), key) == StunTextError::None);
+    CHECK(second.message.verify(StunIntegrity::Sha1, key.span()) == StunVerdict::Valid);
+    CHECK(second.message.verify(StunIntegrity::Sha256, key.span()) == StunVerdict::Valid);
+
+    // A nonce one byte past the reader's text limit cannot be taken.
+    StunClient other(config);
+    StunAttempt other_attempt;
+    Sent refused(other, other_attempt);
+    u8 too_long[kStunMaxReadText + 1U];
+    std::memset(too_long, 'n', sizeof(too_long));
+    const Scripted past(refused.id, StunClass::Error, 401U, StunIntegrity::None, {},
+                        [&](StunWriter& writer)
+                        {
+                            REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                            REQUIRE(writer.add(kStunAttributeNonce, ConstSpan<u8>(too_long, sizeof(too_long))));
+                        });
+    const StunReply reply = refused.judge(other, other_attempt, past.span());
+    CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Unusable));
+    CHECK(!other.challenged());
+    // The bid-down sign on any other response is ignored, also before credentials were sent (section 9.2.5).
+    StunAttempt plain_attempt;
+    Sent plain(other, plain_attempt);
+    const Scripted signed_down(plain.id, StunClass::Success, 0U, StunIntegrity::None, {},
+                               [](StunWriter& writer) { add_nonce(writer, kStunFeaturePasswordAlgorithms, "n"); });
+    CHECK(plain.judge(other, plain_attempt, signed_down.span()).kind == StunReplyKind::Discarded);
+    CHECK(plain.run_out() == StunOutcome::IntegrityViolated);
+
+    // seal is false when the request cannot be written: storage too small for the credentials, a USERNAME of 509
+    // bytes (section 14.3 keeps it under 509).
+    StunId id;
+    REQUIRE(stun_new_id(id));
+    u8 small[kStunHeaderBytes + 8U];
+    StunWriter cramped(small, kStunMethodBinding, StunClass::Request, id);
+    StunAttempt cramped_attempt;
+    CHECK(!client.seal(cramped, cramped_attempt));
+    u8 name[kStunMaxUsername + 1U];
+    std::memset(name, 'u', sizeof(name));
+    StunClientConfig short_term;
+    short_term.mechanism = StunMechanism::ShortTerm;
+    short_term.username = ConstSpan<u8>(name, sizeof(name));
+    short_term.password = text(kPassword);
+    StunClient long_name(short_term);
+    u8 bytes[2048];
+    StunWriter writer(bytes, kStunMethodBinding, StunClass::Request, id);
+    StunAttempt long_name_attempt;
+    CHECK(!long_name.seal(writer, long_name_attempt));
+    short_term.username = ConstSpan<u8>(name, kStunMaxUsername);
+    StunClient longest_name(short_term);
+    StunWriter fits(bytes, kStunMethodBinding, StunClass::Request, id);
+    CHECK(longest_name.seal(fits, long_name_attempt));
+}
+
+TEST_CASE("STUN client: challenges it must not retry, and an RFC 5389 server", "[net][stun][net-reach]")
+{
+    StunClientConfig config;
+    config.mechanism = StunMechanism::LongTerm;
+    config.username = text("user");
+    config.password = text("pass");
+
+    const auto first_reply = [&config](auto extra, u16 error = 401U)
+    {
+        StunClient client(config);
+        StunAttempt attempt;
+        Sent sent(client, attempt);
+        return sent.judge(client, attempt,
+                          Scripted(sent.id, StunClass::Error, error, StunIntegrity::None, {}, extra).span());
+    };
+    const auto failure = [&first_reply](auto extra)
+    {
+        return first_reply(extra).failure;
+    };
+    // The nonce cookie promises PASSWORD-ALGORITHMS that are absent: a bid-down, never retried (section 9.2.5).
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, kStunFeaturePasswordAlgorithms, "n");
+              }) == StunFailure::BidDown);
+    // A list without a supported algorithm; one supported only with parameters; a malformed list; one too long.
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, kBothFeatures, "n");
+                  add_password_algorithms(writer, Hex("0007 0000").span());
+              }) == StunFailure::NoAlgorithm);
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, kBothFeatures, "n");
+                  add_password_algorithms(writer, Hex("0002 0004 01020304").span());
+              }) == StunFailure::NoAlgorithm);
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, kBothFeatures, "n");
+                  add_password_algorithms(writer, Hex("0002 00").span());
+              }) == StunFailure::Unusable);
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, kBothFeatures, "n");
+                  u8 list[kStunMaxReadText + 4U] = {};
+                  for (usize at = 0U; at < sizeof(list); at += 4U)
+                  {
+                      list[at + 1U] = 2U; // SHA-256, repeated past what the client keeps to echo
+                  }
+                  add_password_algorithms(writer, ConstSpan<u8>(list, sizeof(list)));
+              }) == StunFailure::Unusable);
+    // No REALM, no NONCE, a realm OpaqueString is not applied to (non-ASCII), a realm past the reader's text limit.
+    CHECK(failure([](StunWriter& writer) { add_nonce(writer, 0U, "n"); }) == StunFailure::Unusable);
+    CHECK(failure([](StunWriter& writer) { REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org"))); }) ==
+          StunFailure::Unusable);
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("\xC3\xA9xample.org")));
+                  add_nonce(writer, 0U, "n");
+              }) == StunFailure::Unusable);
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  u8 realm[kStunMaxReadText + 1U];
+                  std::memset(realm, 'r', sizeof(realm));
+                  REQUIRE(writer.add(kStunAttributeRealm, ConstSpan<u8>(realm, sizeof(realm))));
+                  add_nonce(writer, 0U, "n");
+              }) == StunFailure::Unusable);
+    // An unknown comprehension-required attribute fails a challenge before it is taken.
+    CHECK(failure(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, 0U, "n");
+                  REQUIRE(writer.add(0x7FFEU, text("abcd")));
+              }) == StunFailure::UnknownAttributes);
+    // A 438 to a request that carried no nonce.
+    CHECK(first_reply(
+              [](StunWriter& writer)
+              {
+                  REQUIRE(writer.add_text(kStunAttributeRealm, text("example.org")));
+                  add_nonce(writer, 0U, "n");
+              },
+              438U)
+              .failure == StunFailure::Rejected);
+
+    // An RFC 5389 server: no cookie, no list. The retry carries USERNAME, no algorithm attributes and both integrity
+    // attributes under the MD5 key; its MESSAGE-INTEGRITY answer makes later requests SHA-1 only.
+    StunClient client(config);
+    StunAttempt attempt;
+    Sent first(client, attempt);
+    StunAttempt concurrent_attempt;
+    Sent concurrent(client, concurrent_attempt);
+    const auto plain = [](const StunId& id, const char* nonce)
+    {
+        return Scripted(id, StunClass::Error, 401U, StunIntegrity::None, {},
+                        [nonce](StunWriter& writer)
+                        {
+                            REQUIRE(writer.add_text(kStunAttributeRealm, text("\"example.org\"")));
+                            REQUIRE(writer.add_text(kStunAttributeNonce, text(nonce)));
+                        });
+    };
+    CHECK(first.judge(client, attempt, plain(first.id, "f00d").span()).kind == StunReplyKind::Retry);
+    // A second request's challenge arrives after the first was learnt: retried with the newer credentials as they are.
+    CHECK(concurrent.judge(client, concurrent_attempt, plain(concurrent.id, "beef").span()).kind ==
+          StunReplyKind::Retry);
+    Sent second(client, attempt);
+    StunAttribute attribute;
+    CHECK(same(attribute_of(second.message, kStunAttributeUsername), text("user")));
+    CHECK(same(attribute_of(second.message, kStunAttributeRealm), text("\"example.org\"")));
+    CHECK(same(attribute_of(second.message, kStunAttributeNonce), text("f00d")));
+    CHECK(!second.message.find(kStunAttributePasswordAlgorithms, attribute));
+    CHECK(!second.message.find(kStunAttributePasswordAlgorithm, attribute));
+    CHECK(!second.message.find(kStunAttributeUserhash, attribute));
+    const StunKey md5 = long_term(kStunPasswordMd5, "example.org");
+    CHECK(second.message.integrity() == StunIntegrity::Both);
+    CHECK(second.message.verify(StunIntegrity::Sha1, md5.span()) == StunVerdict::Valid);
+    CHECK(second.message.verify(StunIntegrity::Sha256, md5.span()) == StunVerdict::Valid);
+    CHECK(
+        second
+            .judge(client, attempt, Scripted(second.id, StunClass::Success, 0U, StunIntegrity::Sha1, md5.span()).span())
+            .kind == StunReplyKind::Accepted);
+    CHECK(client.integrity() == StunIntegrity::Sha1);
+    StunAttempt third_attempt;
+    Sent third(client, third_attempt);
+    CHECK(third.message.integrity() == StunIntegrity::Sha1);
+    // A 401 without a nonce cookie or REALM to a credentialed request cannot be taken.
+    CHECK(third
+              .judge(client, third_attempt,
+                     Scripted(third.id, StunClass::Error, 401U, StunIntegrity::None, {},
+                              [](StunWriter& writer) { REQUIRE(writer.add_text(kStunAttributeNonce, text("n"))); })
+                         .span())
+              .failure == StunFailure::Unusable);
 }

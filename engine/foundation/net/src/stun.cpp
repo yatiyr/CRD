@@ -845,7 +845,8 @@ cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endp
         {
             error = iana::kStunErrorBadRequest;
         }
-        else if (!config.credentials->password(name, key) || request.verify(used, key, config.min_sha256) != StunVerdict::Valid)
+        else if (!config.credentials->password(name, key) ||
+                 request.verify(used, key, config.min_sha256) != StunVerdict::Valid)
         {
             error = iana::kStunErrorUnauthenticated;
         }
@@ -908,6 +909,353 @@ bool stun_binding_address(const StunMessage& response, cont::ConstSpan<u16> unde
            response.unknown_required(understood, {}) == 0U &&
            response.find(iana::kStunAttributeXorMappedAddress, mapped) &&
            stun_read_address(response, mapped, true, out);
+}
+
+// ---- The client ----
+
+namespace
+{
+constexpr u16 kBothAlgorithms[] = {iana::kStunPasswordMd5, iana::kStunPasswordSha256};
+
+[[nodiscard]] bool carries(StunIntegrity set, StunIntegrity one) noexcept
+{
+    return (static_cast<u8>(set) & static_cast<u8>(one)) != 0U;
+}
+
+[[nodiscard]] bool equal(cont::ConstSpan<u8> a, const u8* b, usize size) noexcept
+{
+    return a.size() == size && (size == 0U || std::memcmp(a.data(), b, size) == 0);
+}
+
+// An error response's well-formed ERROR-CODE, else 0.
+[[nodiscard]] u16 error_of(const StunMessage& response) noexcept
+{
+    StunAttribute attribute;
+    StunErrorCode error;
+    return (response.klass() == StunClass::Error && response.find(iana::kStunAttributeErrorCode, attribute) &&
+            stun_read_error_code(attribute, error))
+               ? error.code
+               : u16{0U};
+}
+
+// Section 9.2.5's bid-down sign: a NONCE whose cookie sets the password algorithms bit, and no PASSWORD-ALGORITHMS.
+[[nodiscard]] bool bid_down(const StunMessage& response) noexcept
+{
+    StunAttribute nonce;
+    StunAttribute list;
+    u32 features = 0U;
+    return response.find(iana::kStunAttributeNonce, nonce) && stun_nonce_features(nonce.value, features) &&
+           (features & kStunFeaturePasswordAlgorithms) != 0U &&
+           !response.find(iana::kStunAttributePasswordAlgorithms, list);
+}
+
+[[nodiscard]] bool read_text(const StunMessage& message, u16 type, cont::ConstSpan<u8>& out) noexcept
+{
+    StunAttribute attribute;
+    return message.find(type, attribute) && stun_read_text(attribute, out) && !out.empty();
+}
+} // namespace
+
+StunClient::StunClient(const StunClientConfig& config) noexcept : m_config(config)
+{
+    if (m_config.algorithms.empty())
+    {
+        m_config.algorithms = kBothAlgorithms;
+    }
+    if (config.mechanism == StunMechanism::ShortTerm && config.integrity != StunIntegrity::None)
+    {
+        m_integrity = config.integrity;
+    }
+}
+
+StunClient::~StunClient()
+{
+    crypto::secure_zero(cont::Span<u8>(m_key.bytes, kStunSha256Bytes));
+    crypto::secure_zero(cont::Span<u8>(m_old_key.bytes, kStunSha256Bytes));
+}
+
+StunIntegrity StunClient::integrity() const noexcept
+{
+    const bool keyed = m_config.mechanism == StunMechanism::ShortTerm ||
+                       (m_config.mechanism == StunMechanism::LongTerm && challenged());
+    return keyed ? m_integrity : StunIntegrity::None;
+}
+
+cont::ConstSpan<u8> StunClient::key(const StunAttempt& attempt) const noexcept
+{
+    if (m_config.mechanism == StunMechanism::ShortTerm)
+    {
+        return m_config.password;
+    }
+    return (attempt.generation >= m_key_generation) ? m_key.span() : m_old_key.span();
+}
+
+bool StunClient::seal(StunWriter& writer, StunAttempt& attempt) noexcept
+{
+    const StunIntegrity sent = integrity();
+    if (m_config.mechanism == StunMechanism::ShortTerm)
+    {
+        static_cast<void>(writer.add_text(iana::kStunAttributeUsername, m_config.username));
+    }
+    else if (sent != StunIntegrity::None)
+    {
+        // Section 9.2.5: USERHASH under the nonce cookie's anonymity, REALM and NONCE copied from the challenge, and
+        // its PASSWORD-ALGORITHMS echoed with the one chosen.
+        if (m_userhash)
+        {
+            static_cast<void>(writer.add(iana::kStunAttributeUserhash, m_hash));
+        }
+        else
+        {
+            static_cast<void>(writer.add_text(iana::kStunAttributeUsername, m_config.username));
+        }
+        static_cast<void>(writer.add(iana::kStunAttributeRealm, cont::ConstSpan<u8>(m_realm, m_realm_size)));
+        static_cast<void>(writer.add(iana::kStunAttributeNonce, cont::ConstSpan<u8>(m_nonce, m_nonce_size)));
+        if (m_algorithms_size != 0U)
+        {
+            u8 chosen[4] = {}; // the algorithm and an empty parameter length: MD5 and SHA-256 take none
+            wire_store<u16>(chosen, 0U, m_algorithm);
+            const cont::ConstSpan<u8> offered(m_algorithms, m_algorithms_size);
+            static_cast<void>(writer.add(iana::kStunAttributePasswordAlgorithms, offered));
+            static_cast<void>(writer.add(iana::kStunAttributePasswordAlgorithm, chosen));
+        }
+    }
+    attempt.sent = sent;
+    attempt.generation = m_generation;
+    if (carries(sent, StunIntegrity::Sha1))
+    {
+        static_cast<void>(writer.add_integrity_sha1(key(attempt)));
+    }
+    if (carries(sent, StunIntegrity::Sha256))
+    {
+        static_cast<void>(writer.add_integrity_sha256(key(attempt)));
+    }
+    if (m_config.fingerprint)
+    {
+        static_cast<void>(writer.add_fingerprint());
+    }
+    return writer.ok();
+}
+
+StunFailure StunClient::learn(const StunMessage& challenge) noexcept
+{
+    cont::ConstSpan<u8> realm;
+    cont::ConstSpan<u8> nonce;
+    const bool fresh_realm = read_text(challenge, iana::kStunAttributeRealm, realm);
+    if (!fresh_realm)
+    {
+        realm = cont::ConstSpan<u8>(m_realm, m_realm_size);
+    }
+    if (realm.empty() || !read_text(challenge, iana::kStunAttributeNonce, nonce))
+    {
+        return StunFailure::Unusable; // a 438 may leave REALM out; a 401 must carry both (section 9.2.4)
+    }
+    // The first algorithm of the server's list this client supports (section 9.2.5); without a list, MD5.
+    StunAttribute list;
+    u16 algorithm = 0U;
+    const bool listed = challenge.find(iana::kStunAttributePasswordAlgorithms, list);
+    if (listed)
+    {
+        if (list.value.empty() || list.value.size() > kStunMaxReadText)
+        {
+            return StunFailure::Unusable;
+        }
+        usize at = 0U;
+        StunPasswordAlgorithm entry;
+        bool malformed = false;
+        while (algorithm == 0U && stun_next_password_algorithm(list.value, at, entry, malformed))
+        {
+            for (const u16 supported : m_config.algorithms)
+            {
+                if (entry.algorithm == supported && entry.parameters.empty() && supported != 0U)
+                {
+                    algorithm = supported;
+                }
+            }
+        }
+        if (malformed)
+        {
+            return StunFailure::Unusable;
+        }
+        if (algorithm == 0U)
+        {
+            return StunFailure::NoAlgorithm;
+        }
+    }
+    u32 features = 0U;
+    const bool anonymous = stun_nonce_features(nonce, features) && (features & kStunFeatureUsernameAnonymity) != 0U;
+    StunKey key;
+    u8 hash[kStunUserhashBytes] = {};
+    const u16 hashed = listed ? algorithm : iana::kStunPasswordMd5;
+    if (stun_long_term_key(hashed, m_config.username, realm, m_config.password, key) != StunTextError::None ||
+        (anonymous && stun_userhash(m_config.username, realm, hash) != StunTextError::None))
+    {
+        crypto::secure_zero(cont::Span<u8>(key.bytes, kStunSha256Bytes));
+        return StunFailure::Unusable;
+    }
+    ++m_generation;
+    if (!equal(key.span(), m_key.bytes, m_key.size))
+    {
+        m_old_key = m_key;
+        m_key = key;
+        m_key_generation = m_generation;
+    }
+    crypto::secure_zero(cont::Span<u8>(key.bytes, kStunSha256Bytes));
+    if (fresh_realm)
+    {
+        std::memcpy(m_realm, realm.data(), realm.size());
+        m_realm_size = realm.size();
+    }
+    std::memcpy(m_nonce, nonce.data(), nonce.size());
+    m_nonce_size = nonce.size();
+    m_algorithm = algorithm;
+    m_algorithms_size = listed ? list.value.size() : 0U;
+    if (listed)
+    {
+        std::memcpy(m_algorithms, list.value.data(), list.value.size());
+        m_integrity = StunIntegrity::Sha256; // section 9.2.5: every later request MESSAGE-INTEGRITY-SHA256 only
+    }
+    m_userhash = anonymous;
+    if (anonymous)
+    {
+        std::memcpy(m_hash, hash, kStunUserhashBytes);
+    }
+    return StunFailure::None;
+}
+
+StunFailure StunClient::challenge(StunAttempt& attempt, const StunMessage& response, bool stale) noexcept
+{
+    // Section 6.3.4 before the mechanism's processing, then section 9.2.5's bid-down check before any retry.
+    if (response.unknown_required(m_config.understood, {}) != 0U)
+    {
+        return StunFailure::UnknownAttributes;
+    }
+    if (bid_down(response))
+    {
+        return StunFailure::BidDown;
+    }
+    const bool credentialed = attempt.sent != StunIntegrity::None;
+    if (stale && !credentialed)
+    {
+        return StunFailure::Rejected; // a 438 answers a nonce, and this request carried none
+    }
+    if (attempt.challenges >= StunAttempt::kMaxChallenges)
+    {
+        return StunFailure::Challenges;
+    }
+    ++attempt.challenges;
+    // Credentials learnt after this request was sealed are newer than its challenge: retry with them.
+    if (attempt.generation != m_generation)
+    {
+        return StunFailure::None;
+    }
+    cont::ConstSpan<u8> value;
+    if (stale && read_text(response, iana::kStunAttributeNonce, value) && equal(value, m_nonce, m_nonce_size))
+    {
+        return StunFailure::StaleNonce;
+    }
+    // A 401 to credentials sent is retried only when they change: this client has one username and password, so
+    // only a new realm changes them (section 9.2.5).
+    if (!stale && credentialed)
+    {
+        if (!read_text(response, iana::kStunAttributeRealm, value))
+        {
+            return StunFailure::Unusable;
+        }
+        if (equal(value, m_realm, m_realm_size))
+        {
+            return StunFailure::Refused;
+        }
+    }
+    return learn(response);
+}
+
+StunReply StunClient::on_response(StunAttempt& attempt, StunTransaction& transaction, const StunMessage& response,
+                                  u64 now_ns) noexcept
+{
+    StunReply reply;
+    // Without FINGERPRINT where the usage requires it, the datagram is not taken as STUN (section 7).
+    if (!transaction.matches(response) || (m_config.fingerprint && !response.fingerprinted()))
+    {
+        return reply;
+    }
+    const u16 error = error_of(response);
+    const bool long_term = m_config.mechanism == StunMechanism::LongTerm;
+    if (long_term && (error == iana::kStunErrorUnauthenticated || error == iana::kStunErrorStaleNonce))
+    {
+        reply.rtt_ns = transaction.on_answer(now_ns);
+        reply.error = error;
+        reply.failure = challenge(attempt, response, error == iana::kStunErrorStaleNonce);
+        reply.kind = (reply.failure == StunFailure::None) ? StunReplyKind::Retry : StunReplyKind::Failed;
+        return reply;
+    }
+    reply.kind = StunReplyKind::Discarded;
+    // Section 9.2.5: a 400 without integrity is as if never received (the transaction may still time out).
+    if (long_term && error == iana::kStunErrorBadRequest && response.integrity() == StunIntegrity::None)
+    {
+        return reply;
+    }
+    // Integrity (sections 9.1.4 and 9.2.5): a response to a request that carried one must carry what the request
+    // did (one algorithm sent, the same back) and verify; the bid-down sign is an integrity failure too (decision
+    // S80.9). Either is discarded: retransmissions go on, and the transaction ends IntegrityViolated.
+    if (attempt.sent != StunIntegrity::None)
+    {
+        const StunIntegrity received = response.integrity();
+        bool valid = received != StunIntegrity::None &&
+                     (attempt.sent == StunIntegrity::Both || received == attempt.sent) &&
+                     !(long_term && bid_down(response));
+        constexpr StunIntegrity each[] = {StunIntegrity::Sha1, StunIntegrity::Sha256};
+        for (const StunIntegrity which : each)
+        {
+            if (valid && carries(received, which))
+            {
+                valid = response.verify(which, key(attempt), m_config.min_sha256) == StunVerdict::Valid;
+            }
+        }
+        if (!valid)
+        {
+            transaction.on_discarded();
+            return reply;
+        }
+        // Sections 9.1.5 and 9.2.3.2: later requests carry only what the server answered with.
+        if (attempt.sent == StunIntegrity::Both && attempt.generation == m_generation)
+        {
+            m_integrity = carries(received, StunIntegrity::Sha256) ? StunIntegrity::Sha256 : StunIntegrity::Sha1;
+        }
+    }
+    else if (long_term && bid_down(response))
+    {
+        transaction.on_discarded();
+        return reply;
+    }
+    reply.rtt_ns = transaction.on_answer(now_ns);
+    reply.error = error;
+    reply.kind = StunReplyKind::Failed;
+    if (response.unknown_required(m_config.understood, {}) != 0U)
+    {
+        reply.failure = StunFailure::UnknownAttributes;
+    }
+    else if (response.klass() == StunClass::Success)
+    {
+        reply.kind = StunReplyKind::Accepted;
+    }
+    else if (error == 0U)
+    {
+        reply.failure = StunFailure::NoErrorCode;
+    }
+    else if (error >= 500U && error <= 599U)
+    {
+        // Section 6.3.4: a 5xx may be resent, at most four times.
+        const bool again = attempt.server_errors < StunAttempt::kMaxServerErrors;
+        attempt.server_errors += again ? 1U : 0U;
+        reply.kind = again ? StunReplyKind::Retry : StunReplyKind::Failed;
+        reply.failure = again ? StunFailure::None : StunFailure::ServerErrors;
+    }
+    else
+    {
+        reply.failure = StunFailure::Rejected;
+    }
+    return reply;
 }
 
 } // namespace crd::net

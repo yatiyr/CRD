@@ -13,9 +13,11 @@ crd_fuzz_target(crd-fuzz-net-endpoint
     SOURCES fuzz_endpoint.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-endpoint")
 
 # STUN (NET-REACH).
-#   crd-fuzz-net-stun   any datagram as a STUN message, to the Binding server and as a transaction's times: what the
-#                       reader accepts it accepts again and rewrites to the same attributes under fresh integrity; every
-#                       value read writes back the same; an answer is a response to the request inside its storage.
+#   crd-fuzz-net-stun   any datagram as a STUN message, to the Binding server, as a transaction's times and as the
+#                       response a client of each mechanism judges: what the reader accepts it accepts again and
+#                       rewrites to the same attributes under fresh integrity; every value read writes back the same;
+#                       an answer is a response to the request inside its storage; the client's requests verify under
+#                       its key and its retries stop within their limits.
 crd_fuzz_target(crd-fuzz-net-stun
     SOURCES fuzz_stun.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-stun")
 
