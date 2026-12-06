@@ -1499,79 +1499,101 @@ TEST_CASE("congestion: slow start without pacing grows by at most eight datagram
 }
 
 TEST_CASE("congestion: HyStart++ enters its conservative phase on a rise in the round's minimum RTT, leaves it when "
-          "the rise goes, and reaches avoidance after five rounds",
+          "the rise goes unless its data ran out, and reaches avoidance after five rounds",
           "[net][net-path][congestion]")
 {
-    for (const bool resume : {false, true})
+    // Arms: 0 five CSS rounds to avoidance; 1 the rise goes; 2 and 3 it goes in a round whose data ran out (2) or after
+    // one (3), which from version 14 resumes nothing (the sender's own stop drained the queue) and version 13 resumes.
+    for (const u32 arm : {0U, 1U, 2U, 3U})
     {
-        Controller reno(policy_of(CongestionAlgorithm::NewReno, true));
-        // Round 1 is the first packet; round 2 the rest of the first flight, every sample 100 ms.
-        reno.send(0U, 9U, 0U);
-        for (u64 n = 0U; n <= 9U; ++n)
+        for (const u32 version : {kCongestionInterfaceVersion, 13U})
         {
-            reno.ack(n, 0U, 100U * kMs, 100U * kMs);
-        }
-        CHECK(reno->window() == 24000U);
-        // Round 3 at 120 ms: past 100 + 12.5 ms once eight samples are in, so CSS from the eighth on (a quarter).
-        reno.send(10U, 19U, 100U * kMs);
-        reno->on_limited(CongestionHold::Window, 100U * kMs);
-        reno.ack(10U, 100U * kMs, 220U * kMs, 120U * kMs); // ends round 2, whose minimum stays 100 ms
-        CHECK(reno->state().phase == CongestionPhase::SlowStart);
-        for (u64 n = 11U; n <= 17U; ++n)
-        {
-            reno.ack(n, 100U * kMs, 220U * kMs, 120U * kMs);
-        }
-        CHECK(reno->state().phase == CongestionPhase::SlowStart);
-        CHECK(reno->window() == 33600U);
-        reno.ack(18U, 100U * kMs, 220U * kMs, 120U * kMs);
-        CHECK(reno->state().phase == CongestionPhase::ConservativeSlowStart);
-        CHECK(reno->window() == 33900U);
-        reno.ack(19U, 100U * kMs, 220U * kMs, 120U * kMs);
-        CHECK(reno->window() == 34200U);
-        CHECK(reno->state().slow_start_threshold == kCongestionMaxWindow);
-
-        if (resume)
-        {
-            // A sample under the baseline once the round holds eight: the rise was not lasting.
-            reno.send(20U, 29U, 220U * kMs);
-            reno->on_limited(CongestionHold::Window, 220U * kMs);
-            reno.ack(20U, 220U * kMs, 320U * kMs, 100U * kMs);
-            CHECK(reno->state().phase == CongestionPhase::SlowStart);
-            CHECK(reno->window() == 35400U);
-            continue;
-        }
-        // Five CSS rounds, a quarter of every acknowledged byte each, then avoidance with the threshold there.
-        u64 now = 220U * kMs;
-        for (u64 first = 20U; first <= 50U; first += 10U)
-        {
-            reno.send(first, first + 9U, now);
-            reno->on_limited(CongestionHold::Window, now);
-            for (u64 n = first; n <= first + 9U; ++n)
+            if (version != kCongestionInterfaceVersion && arm < 2U)
             {
-                reno.ack(n, now, now + 120U * kMs, 120U * kMs);
+                continue;
             }
-            now += 120U * kMs;
+            CongestionPolicy policy = policy_of(CongestionAlgorithm::NewReno, true);
+            policy.version = version;
+            Controller reno(policy);
+            // Round 1 is the first packet; round 2 the rest of the first flight, every sample 100 ms.
+            reno.send(0U, 9U, 0U);
+            for (u64 n = 0U; n <= 9U; ++n)
+            {
+                reno.ack(n, 0U, 100U * kMs, 100U * kMs);
+            }
+            CHECK(reno->window() == 24000U);
+            // Round 3 at 120 ms: past 100 + 12.5 ms once eight samples are in, so CSS from the eighth on (a quarter).
+            reno.send(10U, 19U, 100U * kMs);
+            reno->on_limited(CongestionHold::Window, 100U * kMs);
+            if (arm == 3U)
+            {
+                reno->on_app_limited(reno->window()); // round 2's data ran out, its flight over half the window
+            }
+            reno.ack(10U, 100U * kMs, 220U * kMs, 120U * kMs); // ends round 2, whose minimum stays 100 ms
+            CHECK(reno->state().phase == CongestionPhase::SlowStart);
+            for (u64 n = 11U; n <= 17U; ++n)
+            {
+                reno.ack(n, 100U * kMs, 220U * kMs, 120U * kMs);
+            }
+            CHECK(reno->state().phase == CongestionPhase::SlowStart);
+            CHECK(reno->window() == 33600U);
+            reno.ack(18U, 100U * kMs, 220U * kMs, 120U * kMs);
             CHECK(reno->state().phase == CongestionPhase::ConservativeSlowStart);
+            CHECK(reno->window() == 33900U);
+            reno.ack(19U, 100U * kMs, 220U * kMs, 120U * kMs);
+            CHECK(reno->window() == 34200U);
+            CHECK(reno->state().slow_start_threshold == kCongestionMaxWindow);
+
+            if (arm != 0U)
+            {
+                // A sample under the baseline once the round holds eight: the rise was not lasting, unless the data ran
+                // out in this round or the one before (from version 14).
+                reno.send(20U, 29U, 220U * kMs);
+                reno->on_limited(CongestionHold::Window, 220U * kMs);
+                if (arm == 2U)
+                {
+                    reno->on_app_limited(reno->window());
+                }
+                reno.ack(20U, 220U * kMs, 320U * kMs, 100U * kMs);
+                const bool resumed = arm == 1U || version < 14U;
+                CHECK(reno->state().phase ==
+                      (resumed ? CongestionPhase::SlowStart : CongestionPhase::ConservativeSlowStart));
+                CHECK(reno->window() == (resumed ? 35400U : 34500U));
+                continue;
+            }
+            // Five CSS rounds, a quarter of every acknowledged byte each, then avoidance with the threshold there.
+            u64 now = 220U * kMs;
+            for (u64 first = 20U; first <= 50U; first += 10U)
+            {
+                reno.send(first, first + 9U, now);
+                reno->on_limited(CongestionHold::Window, now);
+                for (u64 n = first; n <= first + 9U; ++n)
+                {
+                    reno.ack(n, now, now + 120U * kMs, 120U * kMs);
+                }
+                now += 120U * kMs;
+                CHECK(reno->state().phase == CongestionPhase::ConservativeSlowStart);
+            }
+            reno.send(60U, 69U, now);
+            reno->on_limited(CongestionHold::Window, now);
+            reno.ack(60U, now, now + 120U * kMs, 120U * kMs);
+            CHECK(reno->state().phase == CongestionPhase::Avoidance);
+            CHECK(reno->window() == 34200U + 41U * 300U);
+            CHECK(reno->state().slow_start_threshold == reno->window());
+            reno.ack(61U, now, now + 121U * kMs, 120U * kMs);
+            CHECK(reno->window() == 46500U + kMss * kMss / 46500U);
+            // A loss sets the threshold: HyStart++ runs in the first slow start alone, so a round of RTTs far above the
+            // last round's grows by every byte.
+            reno->on_lost(packet(62U, now), now + 200U * kMs);
+            reno->on_persistent_congestion(now + 200U * kMs);
+            reno.send(70U, 79U, now + 300U * kMs);
+            for (u64 n = 70U; n <= 79U; ++n)
+            {
+                reno.ack(n, now + 300U * kMs, now + 600U * kMs, 300U * kMs);
+            }
+            CHECK(reno->state().phase == CongestionPhase::SlowStart);
+            CHECK(reno->window() == 2U * kMss + 10U * kMss);
         }
-        reno.send(60U, 69U, now);
-        reno->on_limited(CongestionHold::Window, now);
-        reno.ack(60U, now, now + 120U * kMs, 120U * kMs);
-        CHECK(reno->state().phase == CongestionPhase::Avoidance);
-        CHECK(reno->window() == 34200U + 41U * 300U);
-        CHECK(reno->state().slow_start_threshold == reno->window());
-        reno.ack(61U, now, now + 121U * kMs, 120U * kMs);
-        CHECK(reno->window() == 46500U + kMss * kMss / 46500U);
-        // A loss sets the threshold: HyStart++ runs in the first slow start alone, so a round of RTTs far above the
-        // last round's grows by every byte.
-        reno->on_lost(packet(62U, now), now + 200U * kMs);
-        reno->on_persistent_congestion(now + 200U * kMs);
-        reno.send(70U, 79U, now + 300U * kMs);
-        for (u64 n = 70U; n <= 79U; ++n)
-        {
-            reno.ack(n, now + 300U * kMs, now + 600U * kMs, 300U * kMs);
-        }
-        CHECK(reno->state().phase == CongestionPhase::SlowStart);
-        CHECK(reno->window() == 2U * kMss + 10U * kMss);
     }
 }
 
