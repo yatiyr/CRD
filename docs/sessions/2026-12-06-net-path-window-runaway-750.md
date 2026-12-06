@@ -34,34 +34,38 @@ release.
 drops within 5%, reductions unchanged (probe classification is untouched); 1 ms NewReno at 20 ms and 256 KiB near the
 exact host's 65%; exact and 50 us rows identical.
 
-## Arm G's result: held (gates 1 and 2 and five cases miss)
+## Arm G's result: held (gates 1 to 3 miss; the prediction missed on two 750 us rows)
 
-- Met: every 750 us row keeps HEAD's rate, drops and reductions to the digit, its window 7.6 to 15.3 MB where HEAD's
-  reached 1.17 GB; the table's 500 and 1,000 us rows end at 2.0 to 11.0 MB (HEAD up to 1.16 GB). Grid: 65 rows move,
-  drops fall on 59 (33,756 to 25,750 in all) and rise on 6 (100 Mbit/s 1 ms 512 KiB rows +1 and +2, 1 Gbit/s 0.1 ms
-  512 KiB 481 to 832).
-- Missed: gate 1 as written (its bound left out slow start's growth step past twice the flight and a 60 Hz turn's
-  whole burst; kept as written, not restated). Gate 2: five rows lose over 2% of HEAD's rate, two of them under 98% of
-  the exact host (NewReno 100 Mbit/s, 40 ms, 1 ms turns, 128 KiB 92.9 to 84.1 against 87.2; CUBIC 100 Mbit/s 0.2 ms
-  60 Hz 256 KiB 90.1 to 84.3 against 100.0), and drops on several artefact rows stay over the exact host's though under
-  HEAD's (gate 2 held those to the exact host alone). NewReno 1 Gbit/s 20 ms 256 KiB 1 ms 88.0 to 66.3 (exact 65.0).
-  In the table, NewReno's 500 us rows at 40 ms fall 84.4 to 57.6 and 94.2 to 59.6 (exact 50.8, 51.9) though HEAD's
-  windows there (4.6 and 5.3 MB) fit the path, and CUBIC's 256 KiB one 91.4 to 86.0: the worst miss.
-- Cases: the 64 KiB 500 us case (27.0 against 29.7 MB/s), and four version 13 lesson assertions (the scratch arm read
-  `drained_turn()`, which includes versions 13 to 16; a landed rule is version 17's).
-- Not reached: 250 us hosts (outside `drained_turn()`) still run to 1.21 GB on 16 grid rows.
-- Held as `build/track-c-arm-g-held.diff` (rule, the table case, the grid's largest window). Tree restored; the track
-  release tree rebuilt from HEAD.
+- Windows: six of eight 750 us rows keep HEAD's rate, drops and reductions to the digit, their windows 7.6 to 15.3 MB
+  (HEAD 1.17 GB); the 40 ms 256 KiB pair moves (NewReno 86.1% to 76.7%, cuts 5 to 2; CUBIC 86.1% to 83.4%, 5 to 4;
+  windows 3.8 and 4.2 MB). Table 500 and 1,000 us rows end at 2.0 to 11.0 MB (HEAD up to 1.16 GB).
+- Grid: 65 rows move; drops fall on 59 (33,756 to 25,750) and rise on 6 (1 Gbit/s 0.1 ms 512 KiB 481 to 832). Five
+  lose over 2% of HEAD's rate, two under 98% of the exact host (NewReno 100 Mbit/s 40 ms 1 ms 128 KiB 92.9 to 84.1
+  against 87.2; CUBIC 100 Mbit/s 0.2 ms 60 Hz 256 KiB 90.1 to 84.3 against 100.0); NewReno 1 Gbit/s 20 ms 256 KiB 1 ms
+  88.0 to 66.3 (exact 65.0). Table: NewReno's 500 us rows at 40 ms fall 94.2 to 59.6 and 84.4 to 57.6 (exact 51.9,
+  50.8). Gate 1 as written also misses (its bound left out slow start's step past twice the flight and a 60 Hz turn's
+  burst; kept, not restated).
+- The table's largest windows were not read (Catch2 wrapped the line); gate 1 and the artefact test there used
+  end-of-run windows, which can sit far under the peak (the grid's 1 ms row: 2.6 MB at the end, 16.9 MB at its peak).
+- Cases (release, 465): 3 fail, 16 assertions: the 64 KiB 500 us executor assertion (27.0 against 29.7 MB/s), the
+  version 15 whole-turn case's 1 ms 1 Gbit/s 20 ms 256 KiB row (66.3% against 85%), and 14 in the version 13 lesson case
+  (the scratch arm read `drained_turn()`, versions 13 to 16; a landed rule is version 17's).
+- 250 us hosts (outside `drained_turn()`) still reach 1.21 GB on 16 grid rows.
+- Held as `build/track-c-arm-g-held.diff`; tree restored, track release tree rebuilt from HEAD (executor case passes).
+- Chain labels: this batch defined "750 us over 20 ms" and "RFC 9002 7.8 with 2196 `Flow`" (one mechanism, above) and
+  closed the served 500 us item; the other labels stay as carried.
 
 ## Next
 
 1. CI: 47668094613's macOS lane (the kqueue set's first run), then 47651431097. Fix every red first.
-2. Regression (first priority), carried verbatim: arm H's misses, each with a new oracle and its rule first (the 2 ms
-   fits jittered row's -1.55% with fewer demotions, the exact 1 ms 1 MiB row's 0.46%, the served jittered 500 us host's
-   minimum RTT and the dark-path tie); land H only with every gate met, including the 4 MiB never-fills board, the
-   loopback and netem boards, libFuzzer with the new invariant, and the debug and clang lanes.
-3. Window runaway (this chain, next rotation): a growth rule for every host the cap or pacer holds (250 us included),
-   judged per row against HEAD and the exact host with one rule fixed first, and the 64 KiB 500 us case's mechanism.
+2. Regression (first priority), as the credit-step note's Next 3: arm H's misses, each with a new oracle, rule first;
+   land H only with every gate met (the 4 MiB never-fills board, loopback and netem boards, libFuzzer, debug and clang).
+3. Window runaway (this chain's next rotation): first re-read the table's peak windows (HEAD and G) unwrapped; then a
+   growth rule for every host the cap or pacer holds (250 us included), judged per row against HEAD and the exact host
+   by one rule fixed first, with the 500 us 40 ms rows' and the 64 KiB 500 us case's mechanism traced.
 4. Rotation after it: ACK_FREQUENCY on by default with its four connection tests.
 5. Carried from the credit-step note's Next 4: the 2 ms and 3 ms 1 MiB rows' lesson, the 1 MiB 1 ms row's 130,000 to
-   140,000, the grid, the stamped 1 ms row, the trace's `A` events, the DS trace's short instants; BBR (one in three).
+   140,000, the grid, the stamped 1 ms row, the trace's `A` events, the DS trace's short instants; the DS note's Next
+   4-5 (the jittered 1 ms estimator, version 12's mislabel, the in-phase tie, the 60 Hz short cap, 750 us 119.33; the
+   cap band's credit resonance, a standing-queue proof, the frame-host note's Next 3, the version 14 guard note's
+   Next 2-4, the coarse share's host interleave, random-loss 1% and 0.01% rounds, BBR one in three).
