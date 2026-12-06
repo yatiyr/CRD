@@ -1,4 +1,4 @@
-# 2026-12-06: NET-PATH, DS's lesson reads a real queue but under-reads it; no drain estimator separates the rows
+# 2026-12-06: NET-PATH, DS's lesson counts stale stands; three offline drain estimators, none clean
 
 <!-- doc-role: evidence -->
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
@@ -11,11 +11,13 @@ queued preflight, 47662505071 cancelled, 47664157520 pending). No engine code la
 live on main. Held: `build/track-c-ds-instants-trace.diff` (DS's own stand per instant, app-limited events) and the
 `build/track-c-ds-*.py` joins. The tree was restored and rebuilt from HEAD; the executor case passes.
 
-**1. DS's fits-row lesson is a real queue, under-read.** The 8 instants behind its 99,262 reading (98,624 taught at
-1221 ms) all sat on a busy link (125.0 MB/s each, least queue 134,112 to 369,743 bytes), so a past-waits stand is a
-queue proof. Three of them acknowledged only 0.46 to 0.53 ms of departures (57,074 to 65,873 bytes) over a 1 ms ACK
-gap, and the counted instants are not contiguous (67 and 8 ms skips), so the next instant, which repays the deficit,
-is never counted: the value is a selection bias, not a sender-limited read.
+**1. DS's fits-row lesson counts stale stands.** The 8 instants behind its 99,262 reading (98,624 taught at 1221
+ms) acknowledged departures at 125.0 MB/s (least queue 134,112 to 369,743 bytes), but 6 of the row's 10 counted
+instants hold no head of their own and count on an earlier head's stand (2.80 to 2.94 ms over the base). Three
+of them acknowledged only 0.46 to 0.53 ms of departures (57,074 to 65,873 bytes) over a 1 ms gap, and the next heads
+read 0.95 to 1.03 ms over (no stand): the queue ran out inside the gap, which the departure join does not see.
+Offline, counting only instants with a standing head of their own gives the fits row no reading (what it needs) and
+the 1 MiB row 157,328 at 1116 ms, then 149,826 and 151,163 (deduced, not run).
 
 **2. The fits row needs no lesson; the 1 MiB row needs the cap in 125,000 to 140,000.** Pins, MB/s (drops): fits
 120.0 (0) at every pin from 140,000 to 400,000; 1 MiB 118.8 (0) at 140,000, 110.3 (190) at 160,000, 105.9 (615) at
@@ -35,9 +37,11 @@ ACK compression) while its 90th percentile reads 105 to 125. Per the no-grind ru
 
 1. CI: 47651431097 and 47664157520. Fix every red first.
 2. Rotation (owed next, the other slot): ACK_FREQUENCY on by default; the macOS kqueue ready set and hang-up wake.
-3. Regression, a new oracle only: a link-rate reading free of ACK coverage (the receiver's own receive stamps,
-   `build/track-c-receive-ts-full-held.diff`, against finding 1's three short instants), rule and prediction first;
-   it must teach the 1 MiB row 125,000 to 140,000 before 1092 ms and teach the fits row nothing under 125,000.
+3. Regression, a new oracle only, rule and prediction first: own-head stands (finding 1) plus a reading that
+   teaches the 1 MiB row 125,000 to 140,000 before its queue overflows; gates: jittered 2 and 3 ms rows 99.3, 105.1,
+   101.0, 89.6 MB/s; jittered 1 ms rows 118.9 and 117.3 with no drop; 60 Hz jittered 11.92 with at most 138 drops;
+   750 us first slow start, exact rows byte-identical; then the grid and the stamped 1 ms row. Also attribute the
+   trace's `A` events to the sender (`this`, time) and check the short instants against credit stalls.
 4. Startup chain, carried: the jittered 1 ms estimator, version 12's mislabel, the in-phase tie, RFC 9002 7.8 with
    2196 `Flow`, 750 us over 20 ms, the short cap that halves 60 Hz, 750 us 119.33.
 5. Carried: the cap band's credit resonance (the 114,000 to 116,000 flip); a standing-queue proof; the growth rule;
