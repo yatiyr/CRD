@@ -28,3 +28,20 @@ two turns' frames is offset by its neighbour's, the bunching the mean exists for
   E x H is judged on the 60 Hz rows against the same bounds (H's own other misses stand apart).
 - Predictions: E's first lesson before the first loss on both 60 Hz rows, at most 20 drops each, rate at 98% or more;
   E x H at most HEAD's drops; controls identical.
+
+## Results (`build/track-c-span-first-reading-trace.diff`; HEAD reproduces every held row to the digit)
+
+MB/s (drops), 60 Hz exact unserved, exact served, jittered served; first lesson in s:
+- HEAD 11.97 (114), 11.96 (107), 11.92 (138); lessons at 2.671, 2.767, 3.059 (after the loss).
+- **E 11.95 (8), 11.96 (8), 11.78 (99)**: two-turn readings at 1.988 and 2.067 s, lessons at 2.054 and 2.133 s on
+  the exact hosts; the jittered host reads at 2.740 s, still after its loss. The 50 us host on this path drops 70.
+- H 11.94 (177), 11.93 (197), 11.93 (220); E x H 11.39 (104), 11.38 (125), 11.85 (132).
+- Controls byte-identical under E: jittered 1 ms fits 118.93/0 and 1 MiB 117.26/0, exact 1 ms 1 MiB 120.54/128,
+  750 us unserved 130 and served 186 first drops, served 500 us 132 and unserved 47.
+- Grid (`[.grid]`, 400 rows): 394 identical; the six 100 Mbit/s 60 Hz 512 KiB rows on 1, 2 and 20 ms paths drop
+  879 against 881 and 453 against 472 with one reduction fewer, NewReno's 20 ms row 91.33% against 86.81%.
+  `[congestion]` and the executor case pass under E.
+
+**E meets every gate** (drops at most HEAD's, rates 99.8, 100.0 and 98.8% of HEAD's); its prediction missed on the
+jittered row (99, not 20 or fewer: its stands begin after the loss). **E x H misses** (exact rates 95.2%, served exact
+125 drops against 107); H stays held. E lands as congestion version 17.
