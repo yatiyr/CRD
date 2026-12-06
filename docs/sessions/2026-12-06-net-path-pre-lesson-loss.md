@@ -130,3 +130,14 @@ P3 plus, from version 18, the ceiling's return bounded by what the link drains a
 (turn_drain; unbounded with no reading): a length proven before the link slowed is no longer the path's. On the 60 Hz
 row the drain is the ceiling (204,608), so the prediction stays 11.98 with 99 drops; the stale-probe rows at or
 inside version 17's swing; gates and swing rule as for P2.
+
+P4 result: identical to P3 on every row, held. Traced (NewReno 1 ms, quartered at 2 s): the lesson at 2.012 s is
+version 16's one train (64,800) over a turn that now drains 31,250; its turn's packets lost 31,200 to 36,000 bytes in
+are judged against 64,800, so not probes, the ceiling stays 64,800 and the cap's return outruns the slowed link.
+
+## Arm P5 (committed before its run)
+
+P3 with the lesson's turn judged by what the lesson read the link to drain, in whole datagrams (TurnDrain's reading,
+at most the cap it taught), not by a one-train cap set above it; P4's ceiling bound dropped. Prediction: the 60 Hz row
+as P3 (its reading is its cap, 204,608); the stale probe's lesson turns judged as version 17 judges them, so its rows
+identical to version 17's or inside their swing. Gates and swing rule as for P2.
