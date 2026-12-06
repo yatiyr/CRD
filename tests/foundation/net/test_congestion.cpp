@@ -2612,9 +2612,79 @@ TEST_CASE("congestion: a host that wakes once a turn bursts that turn's whole da
     }
 }
 
-// The window controllers' grid, the oracle a change to their trains, bursts or growth is judged on against the
-// commit before it: every row's link share, drops and reductions, printed one row a line for a diff of two builds.
-// Hidden (it runs 400 ten-second flows); run it with `crd-net-tests "[.grid]"`.
+TEST_CASE("congestion: a 1 ms host's NewReno over 1 Gbit/s, 20 ms and a 256 KiB queue keeps an exact-timer host's share "
+          "of the link, and version 14 grows its window past twice its flight there",
+          "[net][net-path][congestion]")
+{
+    // NewReno halved under the path's 2.5 MB bandwidth-delay product regains a datagram a round trip, so a sender its
+    // window holds keeps about two thirds of the link (the exact-timer host). The 1 ms host's peer is that host on the
+    // same path in the same run: it keeps 98% of its share (the standing two-run 2%) and drops no more datagrams, which
+    // version 10's one train a turn does not. A window that grows (RFC 9002 section 7.8) only while the largest flight
+    // of the two smoothed round trips before reached half of it stays at or under 1024/1024 of twice that flight;
+    // version 14's 1 ms host grows a window no flight fills, which carries its halvings (2026-12-06). HEAD (version 14,
+    // abbe538d), read before any change: the exact-timer host 813 MB (65%), 2,439 drops, 789/1024; the 1 ms host
+    // 1,099 MB (88%), 224 drops, 4,248/1024; version 10's 996.6 us host 633 MB (51%), and version 7's 119 MB.
+    struct Run
+    {
+        u64 acked = 0U;
+        u64 dropped = 0U;
+        u64 worst = 0U; // the largest window before a growth, in 2^-10 of twice that flight
+    };
+    const auto run = [](u32 version, u64 turn_ns)
+    {
+        constexpr u64 kBuckets = 10U * kSecond / kMs; // the largest flight at an ACK frame, each millisecond
+        static u64 flights[kBuckets];
+        CongestionPolicy policy = policy_of(CongestionAlgorithm::NewReno, true);
+        policy.version = version;
+        crd::net::testing::Flow flow(policy, 125000000U, 10U * kMs, 262144U);
+        flow.set_turn(turn_ns);
+        Run out;
+        u64 window = flow.ctl->window();
+        for (u64& flight : flights)
+        {
+            flight = 0U;
+        }
+        flow.run(10U * kSecond,
+                 [&]
+                 {
+                     const u64 at = flow.now / kMs;
+                     flights[at] = (flow.in_flight > flights[at]) ? flow.in_flight : flights[at];
+                     const u64 grown = flow.ctl->window();
+                     if (grown > window)
+                     {
+                         const u64 back = 2U * flow.rtt.smoothed_ns / kMs;
+                         u64 most = 0U;
+                         for (u64 earlier = (at > back) ? at - back : 0U; earlier <= at; ++earlier)
+                         {
+                             most = (flights[earlier] > most) ? flights[earlier] : most;
+                         }
+                         const u64 ratio = (most == 0U) ? ~u64{0} : window * 1024U / (2U * most);
+                         out.worst = (ratio > out.worst) ? ratio : out.worst;
+                     }
+                     window = grown;
+                 });
+        out.acked = flow.acked_bytes;
+        out.dropped = flow.dropped;
+        return out;
+    };
+    const Run exact = run(kCongestionInterfaceVersion, 0U);
+    const Run coarse = run(kCongestionInterfaceVersion, kMs);
+    const Run ten = run(10U, 996563U); // a 1 ms timer that measured 996.6 us
+    const Run seven = run(7U, kMs);
+    const Run fourteen = run(14U, kMs);
+    INFO("exact " << exact.acked << " bytes, " << exact.dropped << " drops, window " << exact.worst
+                  << "/1024\n1 ms " << coarse.acked << ", " << coarse.dropped << ", " << coarse.worst
+                  << "/1024\nversion 10 " << ten.acked << ", " << ten.dropped << "\nversion 7 " << seven.acked << ", "
+                  << seven.dropped << "\nversion 14 " << fourteen.acked
+                  << ", " << fourteen.dropped << ", " << fourteen.worst << "/1024");
+    CHECK(coarse.acked * 100U >= exact.acked * 98U);
+    CHECK(coarse.dropped <= exact.dropped);
+    CHECK_FALSE(ten.acked * 100U >= exact.acked * 98U); // the teeth: one train a turn
+    CHECK_FALSE(seven.acked * 100U >= exact.acked * 98U);
+    CHECK(exact.worst <= 1024U);
+    CHECK(fourteen.worst > 1024U);
+}
+
 TEST_CASE("congestion: a host on a 1 ms timer shares a drop-tail bottleneck evenly with another half a turn apart, and "
           "beside an exact-timer host keeps at least version 7's share",
           "[net][net-path][congestion]")
@@ -2669,6 +2739,9 @@ TEST_CASE("congestion: a host on a 1 ms timer shares a drop-tail bottleneck even
     }
 }
 
+// The window controllers' grid, the oracle a change to their trains, bursts or growth is judged on against the
+// commit before it: every row's link share, drops and reductions, printed one row a line for a diff of two builds.
+// Hidden (it runs 400 ten-second flows); run it with `crd-net-tests "[.grid]"`.
 TEST_CASE("congestion: the window controllers' grid of rates, paths, queues and host turns", "[.grid]")
 {
     constexpr u64 rates[] = {12500000U, 125000000U};
