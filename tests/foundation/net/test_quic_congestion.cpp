@@ -2033,17 +2033,19 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         pair.net->data_queued[0] = 0U;
         pair.net->data_past_step[0] = 0U;
         Run out;
-        u64 seen_marks = pair.net->congested[0];
+        u64 seen_marks = pair.net->data_past_step[0];
         u64 first_mark_ns = kNeverNs;
         u64 reductions = pair.client.congestion().state().reductions;
-        // Each cycle runs from one reduction to the next: its first mark is the first datagram CE-marked at the
-        // bottleneck after the last reduction, and its peak the most its data datagrams found queued.
+        // Each cycle runs from one reduction to the next: its first mark is the first data datagram CE-marked at the
+        // bottleneck after the last reduction (an ACK-only one is reported only with the next ACK the server owes),
+        // and its peak the most its data datagrams found queued.
         REQUIRE(pair.net->run_until(
             [&]
             {
                 Net& net = *pair.net;
-                first_mark_ns = (net.congested[0] != seen_marks && first_mark_ns == kNeverNs) ? net.now : first_mark_ns;
-                seen_marks = net.congested[0];
+                const bool marked = net.data_past_step[0] != seen_marks; // ECT(1) past the step: marked CE
+                first_mark_ns = (marked && first_mark_ns == kNeverNs) ? net.now : first_mark_ns;
+                seen_marks = net.data_past_step[0];
                 const u64 now_reductions = pair.client.congestion().state().reductions;
                 if (now_reductions != reductions)
                 {
@@ -2105,8 +2107,8 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         tall[asking] += prague.tall;
         // Every cut lands on the ACK that reports its cycle's first mark: within the path's least round trip, the
         // queue the marked datagram found (at most the step and three datagrams, checked below) and the second
-        // datagram of a pair the server waits for. 51.5 to 51.7 ms unasked, 51.5 to 53.0 asking, against 55.3; a
-        // Prague answering a round late takes 103.8 to 104.5.
+        // datagram of a pair the server waits for. 51.5 to 51.7 ms in both arms against 55.3; a Prague answering a
+        // round late takes 103.8 to 104.5.
         CHECK(prague.slowest <= prague.min_rtt + (kStep + 5U * prague.datagram) * 1000U * kMs / kRate);
         CHECK(prague.marks > 0U);
         CHECK(prague.overflowed == 0U);
