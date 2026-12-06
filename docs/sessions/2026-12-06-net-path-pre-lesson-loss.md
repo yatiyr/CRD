@@ -73,3 +73,17 @@ Arm W2: the floor covers only packets sent up to and including the lesson's inst
 the one its own turn sent behind the queue it read); every later loss is judged as version 17 judges it.
 Predictions: jittered 60 Hz as G (its floored losses left at or before 2.957692952 s); the stale probe identical to
 version 17 on every row, or else W2 is held.
+
+## Arm W2 result, and arm P (committed before P's run)
+
+W2 keeps G's rows but still misses the quartered 1 ms rows (NewReno 1,719 against 1,435, CUBIC 1,894 against 1,464,
+CUBIC 750 us 1,448 against 1,218): a floor read before the link slowed is stale whatever its window. Held with F, G
+and W. The trace names a second cause on the 60 Hz row: version 17's packet sent at 2.957692952 s, 198,720 bytes in,
+is lost after the cut to 198,720 and judged against the length proven after the cut (198,720), so it reads as a
+probe's loss: the ceiling (204,608) is cleared and the hold doubled, and the cap regrows a datagram at a time.
+Arm P: a loss is judged by the length proven when its packet left, after a loss's cut as already after a drain
+lesson (the proven length before the last non-probe cut, for a packet that left before it). No floor: every cut
+stands, and the ceiling brings the cap back once a round proves the cut length. Gates as before; the grid and the
+stale probe each row at or above version 17 on acked and at or under it on drops and reductions.
+Predictions: jittered 60 Hz cut to 198,720 at 3.009 s, back to 204,608 within two rounds, 11.92 or more with 99
+drops; the other executor rows identical; any grid row that moves gains.
