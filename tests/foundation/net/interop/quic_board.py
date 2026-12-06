@@ -50,8 +50,8 @@ run's qdisc counters prove. Over a link one more table reads each bulk run on it
 losses for the slope's difference of two runs): its wall rate at each size, over the AIMD response function (a lossy
 link's), its losses of data, its sender's reductions per data loss, window and smoothed RTT at the close (msquic's
 client also reports the packets it declared lost and the spurious ones, from its connection statistics), each the
-median of the rounds; on a lossless link the window and RTT at the close are each sender's slow start exit and the
-queue it left (2026-12-06).
+median of the rounds; on a lossless link the window and RTT at the close are where each sender's slow start left
+them, its flight bounded by the window or by the stream credit (2026-12-06).
 `--sent-packets` sets crd-net's sent-packet storage on its arms, and `--fixed-windows` holds their stream windows and
 send buffers at `--window` (they tune by default); msquic has no such switch, and doubles a stream's window while the
 stream drains it within a smoothed RTT, up to the connection's 16 windows (stream_recv.c), so a fixed row holds
