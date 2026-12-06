@@ -39,11 +39,13 @@
 // initial window or, while its flight is held back outside a recovery period, a millisecond of its pacing rate, at most
 // its train cap and at least that window, and the cap stays within that window and one train of whole datagrams
 // (packets carry the train offsets the input picks); on a host whose measured turn (a millisecond or more) at that rate
-// passes a train, that turn's whole datagrams instead. The sampler's delivered bytes are what was acknowledged. The
-// pacer's release time is never before now, its credit stays within one burst above zero and the last send's burst
-// below, and is positive at its release time. A coupled NewReno is its coupling's one member until a swap, and a twin
-// uncoupled NewReno fed every same event keeps its state, window and pacing rate to the byte (RFC 6356: one path is
-// Reno).
+// passes a train, that turn's whole datagrams instead. CUBIC's and NewReno's cap falls at an ACK frame only by the turn
+// drain's lesson (from version 13, on a host turning every half a send quantum or more), to one train or more of whole
+// datagrams; the coarse-turn seeds reach it by both of its readings. The sampler's delivered bytes are what was
+// acknowledged. The pacer's release time is never before now, its credit stays within one burst above zero and the
+// last send's burst below, and is positive at its release time. A coupled NewReno is its coupling's one member until a
+// swap, and a twin uncoupled NewReno fed every same event keeps its state, window and pacing rate to the byte (RFC
+// 6356: one path is Reno).
 #include <crd/core/platform.hpp>
 #include <crd/core/wide_multiply.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -169,6 +171,12 @@ template <typename Event> void each(World& w, Event event)
 {
     const u64 minimum = w.policy.minimum_packets * w.datagram;
     return (minimum > 3000U) ? minimum : 3000U;
+}
+
+// The whole datagrams of one host train (one UDP payload's worth, as the host's segmentation sends them).
+[[nodiscard]] u64 one_train(u64 datagram)
+{
+    return (u64{crd::net::kMaxUdpPayloadV4} / datagram) * datagram;
 }
 
 // The window a controller starts with: RFC 9002's, or SCReAM's reference window or GCC's window at least its floor.
@@ -323,7 +331,7 @@ void check(const World& w)
         // millisecond of the rate when more, though under a train.
         const u64 initial = congestion_initial_window(w.policy, w.datagram);
         const u64 cap = (w.policy.version >= 8U) ? state.train_cap : initial;
-        const u64 train = (u64{crd::net::kMaxUdpPayloadV4} / w.datagram) * w.datagram;
+        const u64 train = one_train(w.datagram);
         CRD_FUZZ_REQUIRE(cap >= initial && (cap <= train || cap == initial || state.host_turn_ns != 0U));
         CRD_FUZZ_REQUIRE(cap <= crd::net::kCongestionMaxWindow || cap == initial);
         CRD_FUZZ_REQUIRE(w.policy.version >= 8U || (state.train_cap == 0U && state.host_turn_ns == 0U));
@@ -432,6 +440,7 @@ void run(World& w, u8 op, u8 parameter)
         case 1U: // an ACK frame of up to four packets, with or without an RTT sample, with receive times when bit 5 is
         case 2U: // set: the RTT bits' milliseconds after sending each later packet, on a clock bit 4 puts 2^62 ns ahead
         {
+            const u64 cap = w.ctl->state().train_cap;
             w.delivery.on_ack_begin();
             for (u8 k = 0U; k <= (parameter & 3U); ++k)
             {
@@ -461,6 +470,12 @@ void run(World& w, u8 op, u8 parameter)
             w.max_rate = (sample.rate > w.max_rate) ? sample.rate : w.max_rate;
             each(w, [&](CongestionController& c) { c.on_ack_end(rtt, sampled, w.in_flight, w.now); });
             CRD_FUZZ_REQUIRE(!is_bbr(w) || !sample.acked || w.ctl->window() >= 4U * w.datagram);
+            // CUBIC's and NewReno's train cap falls at an ACK frame only by the turn drain's lesson: from version 13,
+            // on a host turning every half a send quantum or more, to the whole datagrams of one train or more.
+            const CongestionState after = w.ctl->state();
+            CRD_FUZZ_REQUIRE(is_bbr(w) || is_prague(w) || is_scream(w) || is_gcc(w) || after.train_cap >= cap ||
+                             (w.policy.version >= 13U && 2U * after.host_turn_ns >= kCongestionSendQuantumNs &&
+                              after.train_cap >= one_train(w.datagram) && after.train_cap % w.datagram == 0U));
             may_grow = true;
             break;
         }
@@ -916,5 +931,49 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
             put(probe, 0x08U, static_cast<u8>(0x10U + 4U * round));
         }
         sink.add((mode == 0x02U) ? "gcc-probe-alr" : "gcc-probe-initial", probe, at);
+    }
+    // CUBIC with pacing on a host turning every millisecond: 20 rounds whose trains reach the train cap as it grows,
+    // each acknowledged a turn after it left, then a queue standing three turns deep. The turn drain's lesson cuts the
+    // cap: on 1,200-byte datagrams to one train (version 16: a turn drains less than one while the heads stand past
+    // both ends' turn waits), on 17,456-byte ones to what a turn drains (version 13: five datagrams, past one train).
+    constexpr u8 drain_steps[2] = {0x00U, 0xFEU};
+    for (const u8 step : drain_steps)
+    {
+        const u64 datagram = 1200U + u64{step} * 64U;
+        const u64 train = one_train(datagram);
+        const u8 fillers = (step == 0U) ? u8{2U} : u8{3U}; // small trains beside the head and the cap's
+        CongestionPolicy policy;
+        policy.initial_packets = 10U;
+        u8 drain[2U + 2U * 381U] = {0x24U, step}; // the wide one's 381 operations
+        at = 2U;
+        // The cap as the controller holds it: it doubles at the end of every fourth round from the second (the
+        // growth, its probe, the round that proves it and the one that judges it) to one train, and past one only
+        // once eight paced gaps have measured the turn (from the ninth round).
+        u64 cap = congestion_initial_window(policy, datagram);
+        for (u8 round = 0U; round < 43U; ++round)
+        {
+            put(drain, 0x07U, 0x00U); // the pacer holds the flight: the head's gap is the turn
+            put(drain, 0x00U, 0x00U); // the train's head
+            for (u8 i = 0U; i < fillers; ++i)
+            {
+                put(drain, 0x00U, 0x41U);
+            }
+            const u64 reach = (round < 20U && cap / datagram <= 63U) ? cap / datagram - 1U : 63U;
+            put(drain, 0x00U, static_cast<u8>(0x40U | reach)); // a train reaching the cap
+            put(drain, 0x08U, 0x02U);                          // 1 ms
+            if (round < 20U || round >= 23U)
+            {
+                put(drain, 0x01U, 0x07U); // the oldest round's packets, a 1 ms smoothed RTT
+                if (fillers > 2U)
+                {
+                    put(drain, 0x01U, 0x04U);
+                }
+            }
+            if (round % 4U == 1U && round < 20U && (cap < train || round >= 8U))
+            {
+                cap = (cap < train && 2U * cap > train) ? train : 2U * cap;
+            }
+        }
+        sink.add((step == 0U) ? "cubic-turn-drain-train" : "cubic-turn-drain-wide", drain, at);
     }
 }
