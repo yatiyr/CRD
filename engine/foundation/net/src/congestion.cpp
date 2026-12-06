@@ -1021,7 +1021,13 @@ private:
                 }
             }
         }
-        else if (measured && m_round_min_ns < m_css_baseline_ns)
+        // RFC 9406 section 4.3: a round whose RTT fell under the baseline shows the rise was not lasting. From version
+        // 14 not when the data ran out this round or the one before (the application's, or the peer's credit): the
+        // queue then drained because the sender stopped, not because the path had room. A sender held by a 144 KiB
+        // receive window over a deep buffer resumed slow start twice and dropped 212 to 295 datagrams where the same
+        // run's unheld sender dropped 2 to 4 (2026-12-06).
+        else if (measured && m_round_min_ns < m_css_baseline_ns &&
+                 (m_policy.version < 14U || !(m_dried || m_dried_before)))
         {
             m_css_baseline_ns = kNeverNs; // the delay rise was not lasting: slow start resumes
             m_phase = CongestionPhase::SlowStart;

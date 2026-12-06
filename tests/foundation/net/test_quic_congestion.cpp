@@ -1173,6 +1173,7 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
         u64 dropped = 0U;
         u64 cautious_window = 0U; // the window and the largest flight before it as HyStart++'s cautious phase began
         u64 cautious_flight = 0U;
+        u64 returns = 0U; // HyStart++'s cautious phase handed back to slow start (RFC 9406 section 4.3)
     };
     const auto run = [](const CongestionPolicy& policy, u32 first)
     {
@@ -1185,8 +1186,13 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
         Run out;
         bool waiting = false;
         u64 flight_most = 0U;
+        CongestionPhase phase = CongestionPhase::SlowStart;
         const auto step = [&]
         {
+            const CongestionPhase now_phase = pair.client.congestion().state().phase;
+            out.returns +=
+                (phase == CongestionPhase::ConservativeSlowStart && now_phase == CongestionPhase::SlowStart) ? 1U : 0U;
+            phase = now_phase;
             const QuicStreamSet& set = pair.client.streams();
             const u64 stream = set.send_credit(kStream);
             const u64 connection = set.connection_credit().limit();
@@ -1233,6 +1239,30 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
             CHECK(tuned.peak <= u64{4U} << 20U);
             CHECK(tuned.rate * 100U >= reference.rate * 96U);
             CHECK(reference.rate * 100U >= kRate * 90U);
+            CHECK(reference.returns == 0U);
+            if (!hystart)
+            {
+                continue;
+            }
+            // From interface version 14 a credit wait's drained queue does not resume slow start (congestion.cpp,
+            // RFC 9406 section 4.3). Version 13 runs unchanged: first windows of 128 and 144 KiB resume it once and
+            // twice and drop 63 to 295 datagrams; at version 14 neither resumes and they drop 0 to 5, within the
+            // 8 over the reference that first windows which never resume it drop (160 to 256 KiB: 0 to 12, HEAD
+            // 50109c48). Bounds fixed from version 13 before version 14 ran.
+            for (const u32 first : {128U << 10U, 144U << 10U})
+            {
+                CongestionPolicy earlier = policy;
+                earlier.version = 13U;
+                const Run before = run(earlier, first);
+                const Run after = run(policy, first);
+                INFO("first " << first << ": version 13 returns " << before.returns << ", drops " << before.dropped
+                              << "; version 14 returns " << after.returns << ", drops " << after.dropped);
+                CHECK(before.returns >= 1U);
+                CHECK(before.dropped > reference.dropped + 8U);
+                CHECK(after.returns == 0U);
+                CHECK(after.dropped <= reference.dropped + 8U);
+                CHECK(after.rate * 100U >= reference.rate * 96U);
+            }
         }
     }
 }
