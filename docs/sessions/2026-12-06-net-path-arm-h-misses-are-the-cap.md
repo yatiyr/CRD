@@ -17,15 +17,16 @@ and minimum RTT 952,823; H: 90.38, 118.80, 119.99 with 128, 480,810 and 963,000)
 fits jittered 120.14 and 120.14, exact 1 ms 1 MiB 119.96 and 120.01, 3 ms fits jittered 95.0 and 116.7, 0 drops each.
 At a fixed cap H costs nothing on any missed row, so its misses come from the cap's own reading.
 
-**Oracle 2, credit and ACKs.** The sender's turn ends are the pacer's on every row (2 ms: 426 and 428 of 435), credit
-3 and 3; second-half ACK frames 11,621 and 11,631, server datagrams 182 and 185. Not credit and not ACK load.
+**Oracle 2, credit and ACKs.** The sender's turn ends are the pacer's on every row (2 ms: 426 of 435 and 428 of 437),
+3 and 3 with nothing sendable; second-half ACK frames 11,621 and 11,631, server datagrams 182 and 185. Not credit and
+not ACK load.
 
 **Oracle 3, the lessons (`longest > turn_drain()`, each `L` drain / longest train / cap).** 1 ms fits jittered:
 identical in both arms (one, 107,456 / 126,592), so its 0.1% is not a lesson. 2 ms fits jittered: HEAD one (80,960),
-H a second at 1.37 s, 95,680 / 97,152: a train one datagram (1,472 bytes) past the reading. Exact 1 ms 1 MiB: HEAD three
-at 125,120 (trains 5,888 and 7,360 past it); H five, two of them reading 123,648, one datagram under the link's 125,120
-a turn, against trains exactly one datagram past. The drain is read in whole datagrams an ACK instant, and H's moved
-instants read it one datagram low; a train one datagram past such a reading proves no outrun.
+H a second at 1.37 s, 95,680 / 97,152, a train one datagram (1,472 bytes) past a reading 23% under the link's
+125,000 a turn (the regression's known under-read; 3 ms: 85,376). Exact 1 ms 1 MiB: HEAD three at 125,120 (trains
+5,888 and 7,360 past it); H five, three of them reading 123,648 (against trains 1,472, 2,944 and 1,472 past). The
+hypothesis tested: a train one datagram past the reading proves no outrun.
 
 ## Arm R (rule and prediction, committed before its run)
 
@@ -46,23 +47,27 @@ landing (a version 17 rule): every grid row R moves at 98% of HEAD's rate or mor
   (85,376 / 86,848), so the prediction of HEAD with R identical missed on that row.
 - Grid: 20 rows move, every one with more drops (1 Gbit/s, 20 ms, 512 KiB, 1 ms NewReno: 92.6% and 0 drops to 74.3%
   and 188; 100 us 256 KiB: 437 to 538 drops, 1 to 36 reductions). Cases: the version 13 lesson case fails 17
-  assertions (its exact simulator reads the drain exactly, and a train one MSS past it is a real outrun: cap 127,200
-  against 125,000 + 1,000, reductions 32 against version 12's 9), plus H's two (tie, turn premise).
-- So a train one datagram past the reading is a real outrun where the reading is exact; the defect is the reading. A
-  1 Gbit/s link drains 84.92 datagrams of 1,472 bytes a 1 ms turn, and an ACK instant reads whole datagrams: 84 or 85.
-  The lesson needs the drain at a resolution under a datagram (bytes over a busy span), rounded up to whole
-  datagrams for the cap.
+  assertions, all in its version 12 and 13 runs, which the scratch R reached (cap 127,200 against 125,000 + 1,000,
+  reductions 32 against version 12's 9); a version 17 rule would not touch them. The grid refutes R.
+- Read after the run: `TurnDrain::bytes` is the mean of the last standing turns rounded down to whole datagrams. A
+  1 Gbit/s link drains 84.92 datagrams of 1,472 bytes a 1 ms turn, so a mean anywhere from 123,648 to 125,119 reads
+  84 (123,648), a cap under the link; HEAD's means passed 125,120. Rounding the mean up (85, 125,120) is the
+  candidate; whether H's turns drained 125,000 there is read first from the bottleneck's departures (`Q` lines).
 - Tree restored; track release tree rebuilt from HEAD; the executor case passes (3,521,320 assertions).
 
 ## Next
 
 1. CI: 47639041061's last 9 jobs, then 47668094613's macOS lane (the kqueue set's first run) and 47651431097.
-2. Regression (first priority), rule first: the drain read over a busy span at sub-datagram resolution, rounded up to
-   whole datagrams (the carried "span rate over a proven-busy span"); predicted to keep the version 13 case's exact
-   reading and remove H's 1 MiB 1 ms misses. Then H's 1 ms fits jittered 0.1% (its lessons are identical: trace its
-   cap growth rounds), the dark-path tie and the served 500 us turn premise (which turn and sample set each).
+2. Regression (first priority), rule first: the bottleneck's departures per turn on H's exact 1 MiB row, then the
+   drain's mean rounded up to whole datagrams (the version 13 case's 125 MSS reads the same either way); the 2 and
+   3 ms rows' 23 to 32% under-read stays the carried span rate over a proven-busy span, and HEAD's own one-datagram
+   lesson on the 3 ms row (85,376 / 86,848; 82.15 against 84.19 without it) is read with it. Then H's 1 ms fits jittered 0.1% (its lessons are identical: trace its
+   cap growth rounds), the dark-path tie and the served 500 us turn premise (which turn and sample set each). H
+   lands only with every gate met, those not yet run included: the 4 MiB never-fills board, the loopback and netem
+   boards, libFuzzer with its invariant, the debug and clang lanes.
 3. Carried from the runaway note's Next 3 to 5, every item: the window runaway (peaks unwrapped, a growth rule for
-   every host the cap or pacer holds, 250 us included); ACK_FREQUENCY on by default with its four connection tests;
+   every host the cap or pacer holds, 250 us included, judged by one rule fixed first, with the 500 us 40 ms rows' and
+   the 64 KiB 500 us case's mechanism traced); ACK_FREQUENCY on by default with its four connection tests;
    the 2 ms and 3 ms 1 MiB rows' lesson, the 1 MiB 1 ms row's 130,000 to 140,000, the grid, the stamped 1 ms row,
    the trace's `A` events, the DS trace's short instants, the jittered 1 ms estimator, version 12's mislabel, the
    in-phase tie, the 60 Hz short cap, 750 us 119.33, the cap band's credit resonance, a standing-queue proof, the
