@@ -33,3 +33,21 @@ almost nothing on the jittered 3 ms rows (no mean, as arm O) and withholds the j
 exact rows it reads 118,000 to 126,000, outside the band: killed by its own criterion. `AD`: the jittered rows as HEAD
 (the under-read lesson still cuts them). `ADS`: 3 ms jittered rows over their gates, the 1 ms 1 MiB row's 53 drops
 fewer but not none: held.
+
+**Results, stage 1: both killed.** (b) on the jittered rows counted instants on an idle link: 76 of 80 (2 ms rows),
+139 of 152 (3 ms rows), 28 and 34 of 103 and 81 (1 ms rows), heads under half a turn queued on 77, 139, 59 and 69;
+on every exact row it counted nothing (8 heads never all stand), so it reads no real queue at all. Its 1 ms means
+(167,530 and 174,535) pass the link: bunched instants. Latch (a) fired on exact hosts: the served 500 us host (gaps
+500 and 1,000 us), Prague's 60 Hz and 500 us rows (16.7 and 33.3 ms), the grid (50 and 100 us) and `[congestion]`;
+a skipped turn is a gap of two. Jittered rows latched before their first lesson (1,019 to 1,037 ms); 60 Hz jittered
+latched; 750 us and exact 1 to 3 ms did not. Predictions missed on all three counts.
+**Pin sweep** (MB/s, no drops unless named): jittered 3 ms fits 105.7, 108.9, 109.9 at 110,000 to 114,000, then
+96.0 at 116,000 and 94.7 to 95.7 up to 200,000; 113.4 (38 drops) at 250,000 and 112.7 (109) at 400,000. Its 1 MiB
+twin stays 104.8 to 109.5. The flip sits between 114,000 and 116,000; exact 3 ms rises smoothly to 118.8.
+
+**Stage 2 rule, committed before its run.** Latch (a') replaces (a): a window is irregular when any of its 8 gaps
+lies more than shortest / 32 from a whole number of shortest gaps (a skipped turn is not irregular). Arms `D` and
+`DS` as above on (a'). Teeth: every exact row, served 500 and 750 us, 60 Hz exact and the executor case's checks equal
+HEAD. Predictions: (a') never latches on those and latches on every jittered row before its lesson; `D` leaves the
+jittered 2 and 3 ms rows within 2 MB/s of HEAD (the under-read lesson still sets the cap): held; `DS` puts the 3 ms
+jittered rows over their gates with no drop, and the 1 ms 1 MiB row's 53 drops (arm S) fall but not to none: held.
