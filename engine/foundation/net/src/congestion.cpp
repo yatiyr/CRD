@@ -192,6 +192,7 @@ public:
         {
             m_base_ns = min_u64(m_base_ns, head_ns);
             m_standing = head_ns >= m_base_ns + turn_ns / 2U;
+            m_past_waits = head_ns >= m_base_ns + turn_ns / 2U + 2U * turn_ns;
         }
     }
     // Persistent congestion: the base is the next head's (RFC 9002 section 5.2 takes the next sample as the minimum).
@@ -199,6 +200,7 @@ public:
     {
         m_base_ns = kNeverNs;
         m_standing = false;
+        m_past_waits = false;
     }
     // The bytes a turn drains in whole `datagram`s while a queue stands; kCongestionMaxWindow while none does or
     // before kHostTurnGaps standing turns were measured.
@@ -210,6 +212,11 @@ public:
         }
         return min_u64(m_drain, kCongestionMaxWindow) / datagram * datagram;
     }
+    // The last head stood half a turn past both ends' waits for their turns (up to a turn each, the peer's taken as
+    // no coarser than this host's), which a head on an idle link never does: a jittered 1 ms host's heads stand 0.89
+    // to 1.92 ms over the base with the link half idle, a served 500 us host's 2 ms and more over a median queue of
+    // 275 KB (2026-12-06).
+    [[nodiscard]] bool past_waits() const noexcept { return m_past_waits; }
 
 private:
     // The ACK instant m_at_ns ends at `now_ns`: its bytes count when a queue stood at it and at the one before.
@@ -237,6 +244,7 @@ private:
     u64 m_drain = 0U;               // the last kHostTurnGaps' mean, 0 before one
     u32 m_turns = 0U;               // counted, to kHostTurnGaps
     bool m_standing = false;        // the last head's stood half a turn or more over the base
+    bool m_past_waits = false;      // and past both ends' turn waits (past_waits)
     bool m_standing_before = false; // as of the ACK instant before m_at_ns
 };
 
@@ -958,11 +966,24 @@ private:
     }
 
     // What the link drains a turn while a queue stands (TurnDrain) on such a host, when that passes a send quantum's
-    // datagrams: a turn that drains a quantum or less paces its trains apart. kCongestionMaxWindow otherwise.
+    // datagrams: a turn that drains a quantum or less paces its trains apart. kCongestionMaxWindow otherwise. From
+    // version 16 a turn that drains a quantum or less teaches one quantum while the queue stands past both ends' turn
+    // waits: a 500 us host on a 1 Gbit/s link drains 62,500 bytes a turn, under the 64,768 of a train, so its cap grew
+    // to 259,072 in its first slow start and its trains outran the link (207 drops before its first reduction, against
+    // the 50 us host's 194; 132 with this, 2026-12-06). A stand under the waits proves no queue: a jittered 1 ms host's
+    // heads stand there from the turns alone, and a lesson read from them cut its rate from 118.9 to 88.1 MB/s.
     [[nodiscard]] u64 turn_drain() const noexcept
     {
         const u64 bytes = m_drain.bytes(m_datagram);
-        return (drained_turn() && bytes > m_quantum_max) ? bytes : kCongestionMaxWindow;
+        if (!drained_turn() || bytes == kCongestionMaxWindow)
+        {
+            return kCongestionMaxWindow;
+        }
+        if (bytes > m_quantum_max)
+        {
+            return bytes;
+        }
+        return (m_policy.version >= 16U && m_drain.past_waits()) ? m_quantum_max : kCongestionMaxWindow;
     }
 
     void reduce_window(u64 now_ns, bool undoable) noexcept

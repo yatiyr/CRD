@@ -1394,6 +1394,20 @@ TEST_CASE("congestion: from version 13 a coarse host's train cap learns what a t
             CHECK(thirteen.reductions == twelve.reductions);
             CHECK(thirteen.cap == twelve.cap);
         }
+        // From version 16 a turn that drains under a train teaches one train while its heads stand past both ends'
+        // turn waits, as the 500 us host's do here (1.5 ms over the base); its trains here are a train already, so
+        // nothing moves (a 500 us host whose cap grew past a train is the QUIC executor case's), nor for the 2 ms
+        // host, whose turn drains past a train.
+        for (const u64 turn : {kMs / 2U, 2U * kMs})
+        {
+            INFO("version 16, turn " << turn);
+            const Run fifteen = run(algorithm, 15U, kMs, turn);
+            const Run sixteen = run(algorithm, 16U, kMs, turn);
+            CHECK(sixteen.acked == fifteen.acked);
+            CHECK(sixteen.dropped == fifteen.dropped);
+            CHECK(sixteen.reductions == fifteen.reductions);
+            CHECK(sixteen.cap == fifteen.cap);
+        }
     }
 }
 

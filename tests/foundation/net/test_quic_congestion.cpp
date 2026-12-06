@@ -790,17 +790,21 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // its first reduction (194): its trains a turn outran the link, so the queue they left grew until a probe
     // overflowed it, where version 12 learnt that from the losses alone (750 us: 338). From version 13 the cap learns
     // what a turn drains (750 us: 130; 500 us 175 and 177, which read the handshake's Initial ACK gap of 9.6 us as
-    // their turn for 3 ms under version 12: 163 and 164, 2026-12-06).
+    // their turn for 3 ms under version 12: 163 and 164, 2026-12-06). A served 500 us host's turn drains under a train
+    // and taught nothing before version 16 (207 drops; 132 from it, and 47 unserved).
     const Transfer fifty = transfer({50000U, kGigabit, 1U << 20U, 50000U});
     for (const Shape& shape : {Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
                                Shape{500000U, kGigabit, 1U << 20U, 50000U, false, 5U, true},
                                Shape{750000U, kGigabit, 1U << 20U, 50000U, false, 0U, true},
+                               Shape{500000U, kGigabit, 1U << 20U, 50000U, true, 0U, true},
+                               Shape{500000U, kGigabit, 1U << 20U, 50000U, true, 5U, true},
+                               Shape{750000U, kGigabit, 1U << 20U, 50000U, true, 0U, true},
                                Shape{50000U, 10U * kGigabit, 1U << 20U, 20000U, false, 0U, true}})
     {
         const Transfer polled = transfer(shape);
-        INFO("turn " << shape.turn_ns << ", jitter " << shape.jitter << ": " << polled.rate << " bytes a second, "
-                     << polled.reductions << " reductions, " << polled.drops << " drops; again " << polled.again << ", "
-                     << polled.again_lost << " drops");
+        INFO("turn " << shape.turn_ns << ", jitter " << shape.jitter << ", served " << shape.served << ": "
+                     << polled.rate << " bytes a second, " << polled.reductions << " reductions, " << polled.drops
+                     << " drops; again " << polled.again << ", " << polled.again_lost << " drops");
         CHECK(polled.turn_ns <= shape.turn_ns);
         CHECK(polled.turn_ns * 100U >= shape.turn_ns * (100U - shape.jitter));
         CHECK(2U * polled.turn_ns >= polled.min_rtt_ns);
@@ -816,6 +820,12 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
             CHECK(polled.first <= fifty.first);
         }
     }
+    // Version 15's served 500 us host, whose turn drains under a train, learns nothing from it.
+    CongestionPolicy fifteen;
+    fifteen.version = 15U;
+    const Transfer untaught = transfer({500000U, kGigabit, 1U << 20U, 50000U, true, 0U, false, fifteen});
+    INFO("version 15 served at 500 us: " << untaught.first << " drops in the first slow start");
+    CHECK(untaught.first > fifty.first);
     CongestionPolicy ten;
     ten.version = 10U;
     const Transfer one_train = transfer({750000U, kGigabit, 1U << 20U, 50000U, false, 0U, false, ten});
