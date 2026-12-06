@@ -29,3 +29,21 @@ differs from U the cause is on the sender's side. If `imm` is 0 in the measured 
 Prediction: delay and reordering act only on a lone packet or a gap, neither on this lossless, unreordered path at
 0.6 ms a datagram: A2, A4 and A32 stay with A. A16 returns to U if IMMEDIATE_ACK is sent in the measured half;
 otherwise A17 stays with A (the sender's side).
+
+## Result, step 1 (`build/track-c-p2/`, rows per run)
+
+Reproduced: 1 of 90 unasked, 2 of 88 asking. No same-seed neighbour 3.5 us apart repeats (0 of 124). Tall cycles
+of about 1,390 an arm: U 5, A 10, A1 8, A2 2, A4 4, A16 10, A32 0, A17 7. A does not differ from U (10 against 5
+runs, 5 under the bound 7.7), so by the rule Prague's creep leaves the default's holders. No ACK_FREQUENCY frame is
+sent in the measured half and one IMMEDIATE_ACK a run (the transfer's end): A16 matches A in 107 runs and in every
+tall count. By the letter A2 meets the lever test (2 against A's 10, U's 5); A32 differs from both (0), the wrong
+direction for a lever. Yet A32 matches A in 53 runs and those hold none of A's 10 tall runs (chance 0.5%): where the
+idle ACK never fires asking had no tall cycle.
+
+## Step 2 (rule and prediction, committed before its run)
+
+Trace each idle ACK by end and time, with each cycle's cut and peak (A, one process); arms A64 (idle off at the
+client only) and A128 (server only). Prediction: the client's idle fires, acknowledging the server's credit updates
+at once (it writes ACKs rarely), and the server's never does in the measured half: A128 matches A in every run and
+A64 matches A32 in every run. The idle ACK is a lever, not a perturbation, if A's tall cycles hold a client idle ACK
+in a larger share than all of A's cycles do, by the sign test's bound on the counts.
