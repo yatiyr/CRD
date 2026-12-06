@@ -100,16 +100,18 @@ namespace crd::net
 // acknowledge its data; 14 resumes slow start from HyStart++'s cautious phase only after rounds whose data did not run
 // out; 15 bursts the whole turn of a host turning every send quantum or longer though it carries less than a train; 16
 // teaches a train cap one train where a turn drains less while a train head stands past both ends' turn waits; 17 reads
-// a host turning slower than a send quantum's first drain over the turns that span eight quanta, two at least. A
-// policy of an earlier version still runs (a GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a
+// a host turning slower than a send quantum's first drain over the turns that span eight quanta, two at least; 18
+// judges a loss of a packet a drain lesson's own turn sent by the drain that lesson read. A policy of an earlier
+// version still runs (a GCC of version 5 does not probe, a NewReno of version 6 is not coupled, a
 // CUBIC of version 7 bursts its initial window and restarts at its pacing gain, a window controller of version 8 has no
 // release quantum, a Prague of version 9 bursts 250 us of its rate on any host, a window controller of version 10 one
 // train a turn on a host turning finer than a millisecond, one of version 11 cuts from the window a window its data
 // left unused, one of version 12 learns its train cap from losses alone and its turn from every ACK frame, one of
 // version 13 resumes slow start after a round whose RTT fell because its data ran out, one of version 14 bursts such a
 // turn under a train a millisecond of its rate, the initial window at least, one of version 15 learns nothing from a
-// turn that drains less than a train, one of version 16 reads a coarse host's first drain over eight turns).
-inline constexpr u32 kCongestionInterfaceVersion = 17U;
+// turn that drains less than a train, one of version 16 reads a coarse host's first drain over eight turns, one of
+// version 17 judges such a packet by the length proven at its loss).
+inline constexpr u32 kCongestionInterfaceVersion = 18U;
 inline constexpr u64 kCongestionMaxWindow = u64{1} << 32U; // bytes: past 100 Gbit/s over 300 ms
 // A send quantum (draft-ietf-ccwg-bbr section 5.6.3): a millisecond of the pacing rate, at most one train. A host
 // whose turn (CongestionState::host_turn_ns) is a quantum or longer is a coarse one, which bursts its turn's datagrams.

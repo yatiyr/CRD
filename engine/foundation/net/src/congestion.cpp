@@ -82,6 +82,9 @@ static_assert(kMaxUdpPayloadV4 / kQuicMinInitialDatagram <= kMaxTrainDatagrams);
     return max_u64(u64{kMaxUdpPayloadV4} / datagram, 1U) * datagram;
 }
 
+// A window's datagrams fit a u32 (a drain lesson's read is kept as a count).
+static_assert(kCongestionMaxWindow / kQuicMinInitialDatagram <= 0xFFFFFFFFU);
+
 // The whole datagrams of `datagram` bytes a host turn of `turn_ns` carries at `rate` bytes a second, for a turn that
 // counts as a host's own: a send quantum or longer, or from version 11 any (0 for a finer turn before it). The turn is
 // coarse when this passes one train (congestion_turn_coarse), and the most it sends at once is this or a train,
@@ -838,6 +841,7 @@ private:
         m_probe_out = false;
         m_drain_taught_ns = 0U;
         m_drain_proven = 0U;
+        m_drain_read = 0U;
     }
 
     // The train cap is what the path's losses teach (RFC 9002 section 7.7: a sender may burst past the initial window
@@ -856,7 +860,16 @@ private:
     // long, to kTrainHoldMaxRounds. Any other loss past the initial window's bytes shows the queue fuller than it was:
     // the cap falls to the bytes before it, a congestion event follows as for any loss, the wait starts short again,
     // and the cap doubles back to the length proven before as soon as a round proves it. A loss within the initial
-    // window's bytes, or before version 8, teaches nothing. True for a loss of the probe's.
+    // window's bytes, or before version 8, teaches nothing. A packet is judged by the length proven when it left: one
+    // that left before the link's drain taught the cap (grow_train) by the length proven before, and from version 18
+    // one the lesson's own turn sent by the drain the lesson read, in whole datagrams and at most the cap it taught,
+    // whatever a cut since took. A jittered 60 Hz host taught 204,608 bytes lost a packet of its lesson's turn 198,720
+    // bytes in after a loss sent before the lesson had cut the cap to 198,720; judged against that, it read as a
+    // probe's, cleared the ceiling and doubled the hold, and the cap regrew a datagram a round for 1.15 s (11.78 MB/s
+    // where version 16, taught after the loss, kept 11.92); judged by the drain, the ceiling returns it in 83 ms
+    // (11.98). A one-train lesson above the drain (version 16's) is no length a turn proves: a host whose link
+    // quartered under one judged its turn's losses past the drain against the train, kept the ceiling and outran the
+    // link (2026-12-06). True for a loss of the probe's.
     [[nodiscard]] bool teach_train(const CongestionPacket& packet, u64 now_ns) noexcept
     {
         if (packet.train < m_initial || !trains())
@@ -868,9 +881,11 @@ private:
             return true; // the period of a probe whose loss already taught the cap
         }
         const bool drained = m_train_drain != 0U && packet.sent_ns >= m_probe_since_ns;
-        // A packet that left before the link's drain taught the cap is judged by the length proven when it left.
-        const u64 proven =
-            (packet.sent_ns < m_drain_taught_ns) ? max_u64(m_train_proven, m_drain_proven) : m_train_proven;
+        // The length proven when it left.
+        const bool before_lesson = packet.sent_ns < m_drain_taught_ns;
+        const bool lesson_turn = m_policy.version >= 18U && packet.sent_ns == m_drain_taught_ns;
+        u64 proven = before_lesson ? max_u64(m_train_proven, m_drain_proven) : m_train_proven;
+        proven = lesson_turn ? max_u64(proven, u64{m_drain_read} * m_datagram) : proven;
         const bool probe = drained || packet.train >= proven;
         m_train_ceiling = probe ? 0U : max_u64(m_train_ceiling, m_train_proven);
         m_train_cap = drained ? max_u64(min_u64(m_train_before, turn_drain()), m_initial)
@@ -933,6 +948,7 @@ private:
             m_drain_taught_ns = now_ns;
             m_drain_proven = m_train_proven;
             m_train_cap = max_u64(turn_drain(), m_initial);
+            m_drain_read = static_cast<u32>(min_u64(m_train_cap, m_drain.bytes(m_datagram)) / m_datagram);
             m_train_proven = m_train_cap;
             m_train_before = m_train_cap;
             m_train_drain = 0U;
@@ -1131,6 +1147,7 @@ private:
     u32 m_train_hold = kTrainHoldRounds; // rounds at the cap a growth waits after the last loss
     u32 m_train_wait = 0U;               // what is left of it
     u32 m_train_drain = 0U;              // rounds left until a proven probe's drain is judged
+    u32 m_drain_read = 0U;               // the datagrams the last drain lesson read a turn drains, its cap's at most
     u64 m_probe_since_ns = kNeverNs;     // when the probe out began, kNeverNs for none
     u64 m_taught_since_ns = kNeverNs;    // the last probe whose loss taught the cap, from when it began
     u64 m_taught_until_ns = 0U;          // to that loss

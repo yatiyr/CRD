@@ -1444,6 +1444,19 @@ TEST_CASE("congestion: from version 13 a coarse host's train cap learns what a t
         CHECK(frames[1].dropped < frames[0].dropped);
         CHECK(frames[1].reductions < frames[0].reductions);
         CHECK(frames[1].acked >= frames[0].acked);
+        // From version 18 a packet a lesson's own turn sent is judged by the drain the lesson read. On these exact
+        // turns no such packet is lost after a cut, so each run is version 17's to the byte (the QUIC executor case's
+        // jittered 60 Hz host is one that is, and gains).
+        for (const u64 turn : {3U * kMs / 4U, kMs, 2U * kMs, 4U * kMs})
+        {
+            INFO("version 18, turn " << turn);
+            const Run seventeen = run(algorithm, 17U, kMs, turn);
+            const Run eighteen = run(algorithm, 18U, kMs, turn);
+            CHECK(eighteen.acked == seventeen.acked);
+            CHECK(eighteen.dropped == seventeen.dropped);
+            CHECK(eighteen.reductions == seventeen.reductions);
+            CHECK(eighteen.cap == seventeen.cap);
+        }
     }
 }
 

@@ -773,10 +773,16 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
     // turns the first slow start's trains took to fill the queue): on exact frames that slow start drops no more than
     // a host polled every 50 us on the same path (8 and 8 against 70; version 16 114 and 107), and with frames 5% early
     // or late, whose first reading comes inside its loss episode, no more than version 16 (99 against 138, 2026-12-06).
+    // There version 17 lost its rate (11.78 MB/s against version 16's 11.92): a packet its lesson's turn sent, lost
+    // after a cut, read as a probe's loss and the cap regrew a datagram a round; from version 18 it is judged by the
+    // drain the lesson read and the rate is at least version 16's with drops at most version 17's (11.98, 99).
     const Transfer frame_fifty = transfer({50000U, 12500000U, 1U << 20U, kMs});
     CongestionPolicy sixteen;
     sixteen.version = 16U;
     const Transfer frame_sixteen = transfer({16666667U, 12500000U, 1U << 20U, kMs, true, 5U, false, sixteen});
+    CongestionPolicy seventeen;
+    seventeen.version = 17U;
+    const Transfer frame_seventeen = transfer({16666667U, 12500000U, 1U << 20U, kMs, true, 5U, false, seventeen});
     for (const Frames frames : {Frames{false, 0U}, Frames{true, 0U}, Frames{true, 5U}})
     {
         const Transfer frame = transfer({16666667U, 12500000U, 1U << 20U, kMs, frames.served, frames.jitter});
@@ -788,6 +794,13 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         CHECK(frame.reductions <= 8U);
         CHECK(frame.drops <= 1000U);
         CHECK(frame.first <= ((frames.jitter == 0U) ? frame_fifty.first : frame_sixteen.first));
+        if (frames.jitter != 0U)
+        {
+            INFO("version 16 " << frame_sixteen.rate << " bytes a second, version 17 " << frame_seventeen.rate << " and "
+                               << frame_seventeen.drops << " drops");
+            CHECK(frame.rate >= frame_sixteen.rate);
+            CHECK(frame.drops <= frame_seventeen.drops);
+        }
     }
     // A host polling finer than a millisecond whose turn is half the minimum RTT or more locks the same way: a turn
     // every 500 us over a 100 us path held each turn to the initial window, 23% of 1 Gbit/s, and one every 50 us over
