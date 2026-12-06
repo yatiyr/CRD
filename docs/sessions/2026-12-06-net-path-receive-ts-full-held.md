@@ -7,8 +7,11 @@ Row: [NET-PATH](../ROADMAP.md#slice-net-path), Next 2 of the [macOS waits note](
 User decision (2026-11-01): "I WANT NET DONE PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2
 linux-gcc-release; no cloud machine. **No engine code landed; version 13's regression is still live on main.**
 
-**CI.** Push runs skip the macOS lane, so a complete run was dispatched on 8b9d163c (47637874725) for crd-net's first
-macOS build; its result is in the Next below.
+**CI.** Push runs skip the macOS lane, so a complete run was dispatched on 8b9d163c (47637874725). crd-net's first
+macOS build failed on six sign conversions: Apple Clang reports as `AppleClang`, so the clang-only
+`-Wno-sign-conversion` does not reach it. 33110b88 fixes them in the source (the macOS check is kept); WSL clang 18 with
+the warning on flags all six on HEAD and none after, and release `[net][ingress]`, `[http2]`, every
+`test_quic_connection` case and the admission corpus replay pass. 47619381047 passed. Complete run 47639041061 holds it.
 
 **Gates, written before any arm value:** HEAD's four phase bounds (99.3, 105.1, 101.0, 89.6 MB/s); jittered drops and
 reductions at or under the exact host's; the exact rows at 98% of HEAD (108.8, 120.5, 111.7, 117.3); the jittered 1 ms
@@ -34,8 +37,8 @@ per-ACK count variable, the lesson and loss trace).
 
 ## Next
 
-1. CI: 47637874725's macOS lane (crd-net's first Apple Clang build and run): fix every red, and read the three
-   fine-wait cases' times. Then MSVC, clang-cl, ARM64 and ASan for 61c45b5a onward. Fix any red first.
+1. CI: 47639041061's macOS lane (crd-net's link and first test run on Apple Clang): fix every red, and read the three
+   fine-wait cases' times. Then 47635552720 (MSVC, clang-cl, ARM64 and ASan for 61c45b5a onward). Fix any red first.
 2. Rotation (due next): the next other NET-PATH Remaining item with no batch since 2026-12-03.
 3. The regression: hold the st1 lesson (114,816) against the simulated bottleneck's own bytes served in each counted
    turn, to name which counted turns idled; the remedy follows from that count, not from another head.
