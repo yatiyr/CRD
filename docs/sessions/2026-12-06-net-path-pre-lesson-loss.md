@@ -87,3 +87,13 @@ stands, and the ceiling brings the cap back once a round proves the cut length. 
 stale probe each row at or above version 17 on acked and at or under it on drops and reductions.
 Predictions: jittered 60 Hz cut to 198,720 at 3.009 s, back to 204,608 within two rounds, 11.92 or more with 99
 drops; the other executor rows identical; any grid row that moves gains.
+
+## Arm P result, and arm P2 (committed before P2's run)
+
+P lifts the jittered 60 Hz row to 11.98 (99) but moves 94 of the grid's 400 rows both ways (G1 100 Mbit/s 20 ms
+1 ms 128 KiB 830 to 1,476 drops), five executor transfers (one check fails) and 22 `[congestion]` checks: held.
+Arm P2: only the drain lesson's own rule moves. A packet sent at or before the lesson's instant (version 17: before
+it) is judged by the length proven before the lesson: the one its own turn sent left behind the queue the lesson
+read, as the trains before it did. Gates as before (executor, grid and stale probe at or above version 17 on each
+row). Predictions: jittered 60 Hz cut to 198,720 at 3.009 s and back to 204,608 by the ceiling within two clean
+rounds, 11.92 or more with 99 drops; any other row that moves (a loss of a packet its lesson's turn sent) no worse.
