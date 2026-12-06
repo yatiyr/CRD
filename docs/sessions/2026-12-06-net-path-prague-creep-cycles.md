@@ -16,15 +16,16 @@ datagram they arrive singly and the queue creeps about 100 bytes a pair to the c
 window (at most 461 bytes short): the queue gains what leaves the pipe, no pacer past the window. That run's 4,168
 and asking seed 0's are one 11-pair creep, to the byte.
 
-**Restated.** Read before the rule: both arms' run maxima on both path lengths and one asking per-cycle trace; not
-read: either arm's response times or cycle counts. The case runs seeds 0 to 3 on the 50 ms path and one 7 us longer,
-unasked and both asking (16 runs; 4 s release and debug), and checks each cut within the least RTT plus the
-step, three datagrams and a pair of its cycle's first marked data datagram (55.3 ms; an ACK-only mark waits for the
-next ACK owed: 53.0 and 55.2 ms when counted), and per arm at most one cycle in four past twice the step. HEAD: 51.5
-to 51.7 ms both arms; 1 of 90 and 2 of 88 cycles, about 20 times under the bound. Teeth (`-mutant-late.diff`,
-`-mutant-increase.diff`): a round-late answer reads 103.8 to 104.5 ms and 16 of 16, 42 of 53 cycles; twice the
-additive increase 40 of 92, 42 of 90 cycles (responses pass). A run's maximum keeps only the existing bound of the
-step and three datagrams (6,416); the 4,000 it replaces failed HEAD at +7 us.
+**Restated.** Read before the rule: both arms' run maxima on both path lengths, and every cycle's peak and
+cut-to-mark time of three runs (two unasked, one asking). The case runs seeds 0 to 3 on the 50 ms path and one 7 us
+longer, unasked and both asking (16 runs; 4 s release and debug), and checks each cut within the least RTT plus the
+step, three datagrams and a pair of its cycle's first mark (55.3 ms), and per arm at most one cycle in four past
+twice the step. The first mark moved from any datagram to a data datagram after both arms were read with it (53.0
+asking here, 55.2 unasked on the fresh set below); the bound did not move. An ACK-only mark reported with the next
+ACK owed is inferred, not traced. HEAD: 51.5 to 51.7 ms both arms; 1 of 90 and 2 of 88 cycles, about 20 times under
+the bound. Teeth (`-mutant-late.diff`, `-mutant-increase.diff`): a round-late answer 103.8 to 104.5 ms, 16 of 16 and
+42 of 53 cycles; twice the additive increase 40 of 92 and 42 of 90 (responses pass). A run's maximum keeps only the
+bound of the step and three datagrams (6,416); the 4,000 failed HEAD at +7 us.
 
 **Arms compared, rule written and committed (8d5bb07f) before the run:** the case's runs over 8 path lengths it
 does not hold (+3 to +52 us, 7 apart), 32 runs an arm. Asking clears the creep if its cycles past twice the step are
@@ -42,7 +43,8 @@ against 2 of 448: the default stays off for it.
    the turn-wait bound for a peer without the extension (version 16's coarser peer).
 3. ACK_FREQUENCY default: why asking starts Prague's creep earlier (7 of 442 cycles past twice the step against 2 of
    448; the asked delay and reordering threshold per cycle); BBR's larger window asking; the grid's `ack_every` arm;
-   a `--ack-frequency` board round; the CPU clause at msquic's ACK rate. Then the version 13 note's Next 3.
+   a late-reported mark's datagram traced (size, frames); a `--ack-frequency` board round; the CPU clause at
+   msquic's ACK rate. Then the version 13 note's Next 3.
 4. macOS, once green: the stream host's ready set on kqueue; an entry of no interest woken by its hang-up.
 5. Carried: the growth rule; the frame-host note's Next 3; the version 14 guard note's Next 2-4; the coarse share's
    host interleave; the random-loss 1% row and 0.01% rounds; BBR (one in three, the replay's 225 KB Startup).
