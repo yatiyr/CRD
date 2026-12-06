@@ -675,9 +675,11 @@ protected:
         // millisecond of the rate, floored at the initial window, held a 60 Hz host to 10 datagrams a turn, 58,880
         // bytes a round where its 118,752-byte window paced 148,440 (2026-12-06).
         const u64 most = turn_most(rate);
-        const u64 whole = (m_policy.version >= 15U) ? turn_reach(m_policy, m_turn.ns(), rate, m_datagram)
-                          : (most > m_quantum_max)  ? most
-                                                    : 0U;
+        u64 whole = (most > m_quantum_max) ? most : 0U;
+        if (m_policy.version >= 15U)
+        {
+            whole = turn_reach(m_policy, m_turn.ns(), rate, m_datagram);
+        }
         const u64 quantum = max_u64(whole, quantum_bytes(rate));
         const bool proven = m_probe_out || m_phase == CongestionPhase::Recovery;
         return min_u64(min_u64(quantum, proven ? m_train_proven : m_train_cap), most);

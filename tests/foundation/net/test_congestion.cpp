@@ -2674,8 +2674,8 @@ TEST_CASE("congestion: a 1 ms host's NewReno over 1 Gbit/s, 20 ms and a 256 KiB 
     };
     const auto run = [](u32 version, u64 turn_ns)
     {
-        constexpr u64 kBuckets = 10U * kSecond / kMs; // the largest flight at an ACK frame, each millisecond
-        static u64 flights[kBuckets];
+        constexpr u64 buckets = 10U * kSecond / kMs; // the largest flight at an ACK frame, each millisecond
+        static u64 flights[buckets];
         CongestionPolicy policy = policy_of(CongestionAlgorithm::NewReno, true);
         policy.version = version;
         crd::net::testing::Flow flow(policy, 125000000U, 10U * kMs, 262144U);
