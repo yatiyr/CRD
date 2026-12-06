@@ -1,0 +1,35 @@
+# 2026-12-06: NET-PATH, a 60 Hz host's ceiling with the lesson pinned, and S's latch off whole-turn paths
+
+<!-- doc-role: evidence -->
+> Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
+
+Row: [NET-PATH](../ROADMAP.md#slice-net-path), version 13's regression (the
+[ask-default note](2026-12-06-net-path-ask-default-holders.md)'s Next 2, the
+[60 Hz note](2026-12-06-net-path-coarse-stands-whole-turns.md)'s Next 3). User decision (2026-11-01): "I WANT NET DONE
+PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine. **CI:** nothing to fix:
+47639041061 has 32 jobs passed (its required-result job queued); 47668094613 and 47651431097 wait in preflight;
+47690049801 (e9cc0a47d, the first run with `kAsksByDefault`) is pending.
+
+**Offline, from the held 60 Hz traces.** HEAD's exact row sends its first 259,072-byte train (the link drains 208,333
+a turn) at 1.754 s and holds its queue within 3 KB of the 512 KiB buffer by 1.921 s, ten turns later; its first drain
+is published at 2.438 s and its first lesson at 2.671 s. Eight counted gaps are 133 ms at 60 Hz, so no licence change
+alone publishes before the queue fills.
+
+## Rule, bounds and predictions (committed before the run)
+
+Binary: `build/track-c-span-reading-trace.diff` (applies to HEAD unchanged). HEAD must first reproduce 114 and 138
+drops on the 60 Hz exact and jittered rows (`CRD_ROW_SPEC` 16666667,12500000,1048576,1000000,{0,0 | 1,5},0).
+- Run 1, the ceiling a lesson before the first loss could reach: `CRD_PIN_CAP` at the link's 208,333 bytes a turn in
+  whole datagrams, rounded down (207,552), on both rows under HEAD and under H. Bounds from HEAD: at most 114 and 138
+  drops, rate at 98% of HEAD's 11.97 and 11.92 MB/s or more; the 50 us host's 70 the target. If pinned HEAD meets
+  them, the lesson's timing is the 60 Hz lever; if not, it is not, and a sooner lesson is the wrong arm. If pinned H
+  equals pinned HEAD (drops and rate within 1%), H's 177 and 220 are the cap's overshoot arriving sooner, and the
+  half-step fall against the steady credit needs no arm of its own; otherwise it is H's own defect.
+- Run 2, S's latch: a jittered (5%) 1 ms host on a 1.5 ms path, fits and 1 MiB windows, under HEAD, S, H and S x H,
+  with the exact 1.5 ms rows and the 50 us host as controls (`CRD_ROUNDS` for every lesson). A 1.5 ms path puts both
+  ends' waits half a turn from any turn edge, so heads stand only on a queue. If HEAD reads no lesson under the
+  link's 123,648 bytes and holds 98% of the exact row's rate there, the licence should follow how the path's delay
+  sits against the turns, not the latch's jitter alone.
+
+Predictions: pinned HEAD and pinned H both at 0 drops, rates 11.9 or more (the host never offers more than the link a
+turn); run 2's HEAD at the exact row's rate with no lesson under 123,648, S equal to HEAD or worse.
