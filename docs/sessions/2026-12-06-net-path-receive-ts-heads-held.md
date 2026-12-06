@@ -33,7 +33,8 @@ Executor case, NewReno, 32 MiB, each arm read unstamped (st0) and stamped (st1) 
 packet stamped is the next arm. A peer without the extension still leaves the jittered host's heads with a wait of
 up to a turn at each end, so the held oracle cannot land on D alone.
 
-Held: `build/track-c-receive-ts-heads-held.diff` (the arrival plumbing, arms D2, G, C, T and the full turn, the lesson and loss trace).
+Held: `build/track-c-receive-ts-heads-held.diff` (the arrival plumbing, arms D2, G, C, T and the full turn, the
+lesson and loss trace).
 
 ## Next
 
