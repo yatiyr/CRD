@@ -1607,7 +1607,7 @@ public:
     explicit RawRun(const Identity& identity, crd::u32 sent_packets = 2048U, const QuicDatagramLimits& datagrams = {},
                     QuicConnectionIds* ids = nullptr, ConstSpan<u32> versions = {}, u64 receive_timestamps = 0U,
                     QuicAddressDiscovery server_discovery = QuicAddressDiscovery::Off, bool server_multipath = false,
-                    u64 server_max_path_id = 0U, bool server_ack_frequency = false)
+                    u64 server_max_path_id = 0U, bool server_ack_frequency = kAsksByDefault)
         : server(allocator,
                  server_config(identity, sent_packets, datagrams, ids, versions, receive_timestamps, server_discovery,
                                server_multipath, server_max_path_id, server_ack_frequency)),
@@ -2383,9 +2383,8 @@ TEST_CASE("QUIC connection: ACK_FREQUENCY's refusals, and both frames unknown to
     for (const QuicFrame& frame : {frequency_frame(0U, 20000U), immediate})
     {
         INFO(static_cast<int>(frame.kind));
-        // Section 3: a side that sent no min_ack_delay, as a connection is by default, knows neither frame (RFC 9000
-        // section 12.4).
-        RawRun off(identity);
+        // Section 3: a side that sent no min_ack_delay (ack_frequency off) knows neither frame (RFC 9000 section 12.4).
+        RawRun off(identity, 2048U, {}, nullptr, {}, 0U, QuicAddressDiscovery::Off, false, 0U, false);
         off.handshake();
         off.drain();
         QuicTransportParameters offered;
@@ -7012,7 +7011,7 @@ struct MultipathPair
     explicit MultipathPair(u64 client_limit = 2U, u64 server_limit = 2U, bool disable_migration = false,
                            bool server_offers = true, u32 sent_frames = 1024U, bool datagrams = false,
                            u32 redundant = 0U, bool outcomes = true, const QuicStreamLimits& streams = stream_limits(),
-                           bool ack_frequency = false)
+                           bool ack_frequency = kAsksByDefault)
         : client_host(allocator, 0U, ConstSpan<u8>(kClientCid, sizeof(kClientCid))),
           server_host(allocator, 1U, ConstSpan<u8>(kServerCid, sizeof(kServerCid))),
           client(allocator, made(QuicSide::Client, client_limit, true, false, client_host, sent_frames, datagrams,
@@ -7035,7 +7034,7 @@ struct MultipathPair
 
     QuicConnectionConfig made(QuicSide side, u64 limit, bool offers, bool disable_migration, Host& host,
                               u32 sent_frames, bool datagrams, u32 redundant, bool outcomes,
-                              const QuicStreamLimits& streams, bool ack_frequency = false) const
+                              const QuicStreamLimits& streams, bool ack_frequency = kAsksByDefault) const
     {
         const usize seed = (side == QuicSide::Server) ? 1U : 0U;
         QuicConnectionConfig config = hosted(config_for(side, identity, QuicVersion::V1, seed), host, 4U);

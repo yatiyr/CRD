@@ -57,6 +57,8 @@ using namespace crd::net::testing;
 constexpr u8 kClientCid[8] = {0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7};
 constexpr u8 kInitialDcid[8] = {0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7};
 constexpr u64 kStream = 0U; // the client's first bidirectional stream
+// The Pair's `ack_frequency` that follows the engine's default: both ends ask, or neither.
+const u32 kAskingByDefault = kAsksByDefault ? 3U : 0U;
 
 // The sent-packet storage and frame ledger each end holds in flight (the suite's unless a case names its own).
 struct Storage
@@ -198,11 +200,12 @@ struct Pair
     std::unique_ptr<Net> net;
 
     // `client_times` and `server_times`: the receive timestamps each end asks for (0: none). `ack_frequency`: which
-    // ends send min_ack_delay (draft-ietf-quic-ack-frequency-14), a bit each, the client's first.
+    // ends send min_ack_delay (draft-ietf-quic-ack-frequency-14), a bit each, the client's first (by default both or
+    // neither, as the engine's default).
     // `datagrams`: both ends' DATAGRAM frames (none by default).
     explicit Pair(const CongestionPolicy& policy, usize seed = 0U, bool ecn = true, u64 client_times = 0U,
-                  u64 server_times = 0U, Storage storage = {}, Windows windows = {}, u32 ack_frequency = 0U,
-                  const QuicDatagramLimits& datagrams = {})
+                  u64 server_times = 0U, Storage storage = {}, Windows windows = {},
+                  u32 ack_frequency = kAskingByDefault, const QuicDatagramLimits& datagrams = {})
         : client(allocator, with(bulk_config(QuicSide::Client, identity, seed, storage, windows), policy, ecn,
                                  client_times, (ack_frequency & 1U) != 0U, datagrams)),
           server(allocator, with(bulk_config(QuicSide::Server, identity, seed + 1U, storage, windows), policy, ecn,
@@ -1185,9 +1188,9 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
         u64 cautious_flight = 0U;
         u64 returns = 0U; // HyStart++'s cautious phase handed back to slow start (RFC 9406 section 4.3)
     };
-    const auto run = [](const CongestionPolicy& policy, u32 first)
+    const auto run = [](const CongestionPolicy& policy, u32 first, u32 asking = kAskingByDefault)
     {
-        Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{first, 16U << 20U, 16U << 20U, 0U, 32U << 20U});
+        Pair pair(policy, 0U, true, 0U, 0U, Storage{}, Windows{first, 16U << 20U, 16U << 20U, 0U, 32U << 20U}, asking);
         pair.net->path[0].rate = kRate;
         pair.net->path[0].buffer = 8U * kBdp;
         pair.confirm();
@@ -1258,20 +1261,23 @@ TEST_CASE("QUIC congestion: a stream's receive window tuned from 16 KiB over a d
             // RFC 9406 section 4.3). Version 13 runs unchanged: first windows of 128 and 144 KiB resume it once and
             // twice and drop 63 to 295 datagrams; at version 14 neither resumes and they drop 0 to 5, within the
             // 8 over the reference that first windows which never resume it drop (160 to 256 KiB: 0 to 12, HEAD
-            // 50109c48). Bounds fixed from version 13 before version 14 ran.
+            // 50109c48). Bounds fixed from version 13 before version 14 ran. Measured with RFC 9000's ACK every second
+            // packet: asked for its acknowledgement frequency, version 13 resumes in none of these rows (2026-12-06),
+            // so the claim is held where version 13 shows it, against a reference with the same ACKs.
+            const Run unasked = (kAskingByDefault == 0U) ? reference : run(policy, 16U << 20U, 0U);
             for (const u32 first : {128U << 10U, 144U << 10U})
             {
                 CongestionPolicy earlier = policy;
                 earlier.version = 13U;
-                const Run before = run(earlier, first);
-                const Run after = run(policy, first);
+                const Run before = run(earlier, first, 0U);
+                const Run after = run(policy, first, 0U);
                 INFO("first " << first << ": version 13 returns " << before.returns << ", drops " << before.dropped
                               << "; version 14 returns " << after.returns << ", drops " << after.dropped);
                 CHECK(before.returns >= 1U);
-                CHECK(before.dropped > reference.dropped + 8U);
+                CHECK(before.dropped > unasked.dropped + 8U);
                 CHECK(after.returns == 0U);
-                CHECK(after.dropped <= reference.dropped + 8U);
-                CHECK(after.rate * 100U >= reference.rate * 96U);
+                CHECK(after.dropped <= unasked.dropped + 8U);
+                CHECK(after.rate * 100U >= unasked.rate * 96U);
             }
         }
     }
@@ -1293,7 +1299,8 @@ TEST_CASE("QUIC congestion: a sender its tuned receive window holds over a path 
     //
     // Measured (2026-12-06, HEAD 6525f887; MSVC debug reads the same): version 14 resumes never and keeps 99.85 to
     // 100.6% of version 13's rate; 10 Mbit/s CUBIC drops 66 and 28 against 70 and 62, NewReno 53 and 25 against 53
-    // and 39; 100 Mbit/s 45 against 178 (CUBIC) and 163 (NewReno).
+    // and 39; 100 Mbit/s 45 against 178 (CUBIC) and 163 (NewReno). Both read with RFC 9000's ACK every second
+    // packet: asked for its acknowledgement frequency, version 13 resumes in none of these rows (2026-12-06).
     struct Run
     {
         u64 rate = 0U;
@@ -1302,7 +1309,8 @@ TEST_CASE("QUIC congestion: a sender its tuned receive window holds over a path 
     };
     const auto run = [](const CongestionPolicy& policy, u64 link, usize seed)
     {
-        Pair pair(policy, seed, true, 0U, 0U, Storage{}, Windows{16U << 10U, 16U << 20U, 16U << 20U, 0U, 32U << 20U});
+        Pair pair(policy, seed, true, 0U, 0U, Storage{}, Windows{16U << 10U, 16U << 20U, 16U << 20U, 0U, 32U << 20U},
+                  0U);
         pair.net->path[0].rate = link;
         pair.net->path[0].buffer = link / 1000U * 50U;
         pair.net->path[1].jitter_ns = 20U * kMs;
@@ -3871,7 +3879,7 @@ bool reads_more_after(const LeoRun& a, const LeoRun& b)
 // product, its handovers the link's (by default the first 3 s after confirmation and then every 15 s, Starlink's
 // period); both ends ask for `times` receive timestamps an ACK frame, and `ack_frequency` is the Pair's.
 LeoRun leo_transfer(const CongestionPolicy& policy, u64 total, const LeoLink& link, Aware aware, u64 times = 0U,
-                    u32 ack_frequency = 0U)
+                    u32 ack_frequency = kAskingByDefault)
 {
     Pair pair(policy, link.seed, false, times, times, Storage{}, Windows{}, ack_frequency);
     for (Path& path : pair.net->path)

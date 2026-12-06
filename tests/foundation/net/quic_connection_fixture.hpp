@@ -107,6 +107,11 @@ struct Identity
 
 inline constexpr u8 kSeeds[4][crypto::kPrfKeyBytes] = {{0x01}, {0x02}, {0x03}, {0x04}};
 
+// Whether a connection asks for its acknowledgement frequency by default (QuicConnectionConfig::ack_frequency). The
+// harnesses follow it, so the suite measures the engine's default and turning it on is one line; a case whose claim
+// rests on RFC 9000's ACK every second packet sets the option off itself and says why.
+inline const bool kAsksByDefault = QuicConnectionConfig{}.ack_frequency;
+
 inline QuicConnectionConfig config_for(crypto::QuicSide side, const Identity& identity, crypto::QuicVersion version,
                                        usize seed = 0U)
 {
