@@ -73,7 +73,10 @@ void TcpPoller::interest(u32 token, u8 interests) noexcept
     epoll_event event{};
     event.events = epoll_events(interests);
     event.data.u32 = token;
-    if (::epoll_ctl(m_native->epoll, EPOLL_CTL_MOD, native(handle), &event) == 0)
+    // A paused slot leaves the set and comes back when it resumes: epoll reports an error or hang-up whatever the
+    // events, so a paused slot left in the set would end every wait at once with a report of nothing.
+    const int change = (interests == 0U) ? EPOLL_CTL_DEL : ((current == 0U) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD);
+    if (::epoll_ctl(m_native->epoll, change, native(handle), &event) == 0)
     {
         current = interests;
     }

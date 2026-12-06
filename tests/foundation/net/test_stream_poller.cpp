@@ -528,6 +528,34 @@ TEST_CASE("TcpPoller: a reset is reported, and read as a reset", "[net][tcp][pol
     CHECK(result.error == SocketError::Reset);
 }
 
+TEST_CASE("TcpPoller: a paused slot's reset waits for its resume, and the wait goes on to its time",
+          "[net][tcp][poller]")
+{
+    // epoll reports an error or hang-up whatever a registration asks, so a paused slot left registered would end every
+    // wait at once with a report of nothing: a host that paused a slot would spin until it resumed.
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+    constexpr u64 wait_ns = 20'000'000U;
+    Accepted pair;
+    pair.poller.interest(1U, 0U);
+    pair.poller.close(0U, true);
+    std::this_thread::sleep_for(kLater);
+    for (usize turn = 0U; turn < 3U; ++turn)
+    {
+        StreamReady reports[kReports];
+        const auto start = std::chrono::steady_clock::now();
+        const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), wait_ns);
+        const auto spent = std::chrono::steady_clock::now() - start;
+        CHECK(count == 0U);
+        CHECK(spent >= std::chrono::nanoseconds(wait_ns) - clock_floor);
+    }
+    pair.poller.interest(1U, kStreamReadable);
+    const Woken woken = wait_long(pair.poller, 1U, kStreamReadable);
+    CHECK(woken.ready == kStreamReadable);
+    CHECK(woken.spent < kPrompt);
+    u8 got[4] = {};
+    CHECK(pair.server->read(Span<u8>(got)).error == SocketError::Reset);
+}
+
 TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()", "[net][tcp][poller]")
 {
     Endpoint address;
