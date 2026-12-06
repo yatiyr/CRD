@@ -40,19 +40,27 @@ not measured. A second variant of G on the same rows would not answer it.
 
 - **S refutes the runaway as unfairness (prediction missed); G is refuted.** Beside an exact-timer host HEAD's coarse
   flows take 212 to 355 thousandths (500, 750 and 1,000 us; both controllers; 10 and 20 ms one way), G's 135 to 300.
-  The exact competitor's own use is the same under both (NewReno 10 ms 500 us: 548 and 554 of 1,000), so HEAD's rate
-  comes from link the competitor leaves, not from it. By the rule, HEAD's solo rates stand and G's loss is a
-  regression. Controls: two exact hosts 494 to 511; same-turn pairs 466 to 594; G cuts the pairs' use (NewReno 20 ms
-  1,000 us 867 to 599, 750 us 761 to 630).
+  The exact competitor's own use is within about 3% under both on 11 of 12 rows (NewReno 10 ms 500 us: 548 and 554
+  of 1,000; the exception CUBIC 10 ms 750 us, 679 against 732), so HEAD's rate comes from link the competitor leaves.
+  By the rule HEAD's solo rates stand (but see L below). Controls: two exact hosts 494 to 511; same-turn pairs 466 to
+  500 except the 1 ms pairs at 10 ms (HEAD 594 and 556, G 568: outside the predicted band, carried); G cuts the pairs'
+  use (NewReno 20 ms 1,000 us 867 to 599, 750 us 761 to 630).
 - **T met for G, missed for HEAD.** NewReno 500 us, 20 ms, 256 KiB: HEAD's first two cuts (34.2 to 17.3 MB, then
   8.6 MB) leave the 5.3 MB flight unbound and the third (4.3 MB) binds; under G the first (5.52 MB) meets the flight and
   the second (2.77 MB) halves it, which a datagram a 40 ms round takes about 85 s to regain: 84.43% to 57.59% (exact
   host 50.80%).
 - **P, peaks unwrapped.** HEAD peaks: 750 us 0.51 to 1.17 GB, 1,000 us 16.9 MB to 1.16 GB, 250 us 101 to 202 MB, 500 us
   22.5 to 40.2 MB, exact and 50 us 5.4 to 10.7 MB. G: 500 us 6.3 to 11.5 MB, 750 us 7.6 to 15.3, 1,000 us 6.0 to
-  11.0; 250 us unchanged (prediction met). G's largest rate moves: 500 us rows (NewReno 20 ms 84.43 to 57.59 and
-  94.16 to 59.61), the 750 us 20 ms 256 KiB pair (86.07 to 76.74 and 83.38) and NewReno 1,000 us 10 ms 256 KiB (87.95
-  to 66.30).
+  11.0; 250 us unchanged (met; their peaks, 101 to 202 MB, missed the predicted 1 GB). G's largest losses: 500 us rows (NewReno 20 ms 84.43 to 57.59 and 94.16
+  to 59.61), the 750 us 20 ms 256 KiB pair (86.07 to 76.74 and 83.38) and NewReno 1,000 us 10 ms 256 KiB (87.95 to
+  66.30); gains: 500 us 10 ms 256 KiB (NewReno 67.24 to 71.47, CUBIC 88.91 to 95.56), CUBIC 500 us 20 ms 512 KiB (86.95
+  to 88.77). Drops fall on all twelve rows whose rate moves.
+- **L (added after the results, rule before its run).** On the traced row both arms end window-bound after the first
+  slow start (HEAD at 4.32 MB, G at 2.77 MB), and NewReno's climb back takes about 33 and 85 s, so a 10 s run reads
+  where the halvings land. Rerun at 120 s the rows G moved most (NewReno 500 us 20 ms 256 and 512 KiB, NewReno and
+  CUBIC 750 us 20 ms 256 KiB, NewReno 1,000 us 10 ms 256 KiB), HEAD, G and the exact host on each path. Rule: a row
+  where G reads at least 98% of HEAD at 120 s lost only the first climb's timing; under 98% G loses steady rate.
+  Prediction: G stays under 98% of HEAD on the NewReno 500 us rows; every HEAD row stays above the exact host's.
 - The 64 KiB 500 us executor case was not traced (G refuted). Tree restored; release tree rebuilt from HEAD; the
   executor case passes.
 
