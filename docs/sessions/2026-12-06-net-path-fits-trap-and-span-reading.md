@@ -28,3 +28,6 @@ eighth steps), even with the cap back at 116,288 to 122,176. 60 Hz under L teach
   106,000 to 181,000), within 1% of HEAD's reading on the exact rows; on the 2 and 3 ms rows' slow-start lessons and
   the 2 ms 1 MiB second (117,760) within 2% unless the counted instants themselves are wrong (jitter fakes the
   stand at both ends), which this run then names.
+- Added after the discriminator, before its run: HEAD's licence with eighth steps (`CRD_D8`, no arm) on 60 Hz exact
+  and jittered and both 1 ms 1 MiB rows, the cells a licence scoped to irregular hosts leaves to HEAD's lessons.
+  Predicted 60 Hz drops at most HEAD's 114 and 138 (its one lesson is what bounds them); the 1 MiB rows recorded.
