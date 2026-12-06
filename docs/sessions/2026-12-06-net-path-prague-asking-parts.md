@@ -69,9 +69,21 @@ detects (20 over a bound of 15.5). Rule: if A differs from U, the creep stays a 
 its cause when A64 differs from A and not from U. The creep leaves the holders only if A differs from U neither on
 this set nor on every distinct run pooled (the earlier sets, step 1 and this, by their totals).
 
+## Result, step 3 (`build/track-c-p4/`)
+
+No neighbour repeats (0 of 508). Tall cycles: U 0 of 5,259, A 1 of 5,215, A64 1 of 5,228 (A64 matches A run by
+run); the largest data peak 3,975 unasked, 4,007 asking. The 2:1 premise does not carry to these lengths: past
++110 us the creep almost never reaches twice the step in either arm. Pooled over every distinct run asking has 16
+against unasked's 6 (bound 9.4): they differ, so by the rule Prague's creep stays a holder, its tall cycles all on
+paths within 108.5 us of the case's. The client's idle ACK is not named: on the short set removing it gives 0
+(below unasked's 5), here it changes nothing. Step 1's "leaves the holders" is withdrawn. Tree restored; release
+tree rebuilt from HEAD.
+
 ## Next
 
 1. CI: 47639041061's last 6 jobs, 47668094613's macOS lane (the kqueue set's first run), 47651431097.
-2. ACK_FREQUENCY default, what still holds it: BBR's larger window asking; the grid's `ack_every` arm; a
-   `--ack-frequency` board round; the CPU clause at msquic's ACK rate; the late-reported ACK-only mark traced.
+2. ACK_FREQUENCY default, what still holds it: Prague's creep on paths within 108.5 us of the case's (traced per
+   cycle there: the idle ACK's trigger and datagram, which step 1's A2 and A32 moved below unasked); BBR's larger
+   window asking; the grid's `ack_every` arm; a `--ack-frequency` board round; the CPU clause at msquic's ACK rate;
+   the late-reported ACK-only mark traced.
 3. Regression (first priority next): every item of the [drain note](2026-12-06-net-path-drain-nearest.md)'s Next 3.
