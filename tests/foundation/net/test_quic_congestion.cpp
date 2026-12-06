@@ -2005,16 +2005,24 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         u64 marks = 0U;
         u64 overflowed = 0U;
         u64 datagram = 0U; // the path's datagram, which the search found
+        usize cycles = 0U; // reductions over the second half
+        usize tall = 0U;   // of those, cycles whose data found more than twice the step queued
+        u64 slowest = 0U;  // the longest from a cycle's first mark at the bottleneck to its reduction
+        u64 min_rtt = 0U;
         CongestionState state;
     };
-    const auto run = [](CongestionAlgorithm algorithm, usize seed)
+    const auto run = [](CongestionAlgorithm algorithm, usize seed, u64 longer_ns, u32 ack_frequency)
     {
         CongestionPolicy policy;
         policy.algorithm = algorithm;
-        Pair pair(policy, seed);
+        Pair pair(policy, seed, true, 0U, 0U, {}, {}, ack_frequency);
         pair.net->path[0].rate = kRate;
         pair.net->path[0].buffer = 2U * kBdp;
         pair.net->path[0].ce_queue = kStep;
+        for (Path& path : pair.net->path)
+        {
+            path.delay_ns += longer_ns;
+        }
         pair.confirm();
         Bulk bulk{pair.client, pair.server, 8U << 20U};
         REQUIRE(pair.net->run_until([&] { return bulk.read >= bulk.total / 2U || bulk.step(); }));
@@ -2024,11 +2032,38 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         pair.net->max_data_queued[0] = 0U;
         pair.net->data_queued[0] = 0U;
         pair.net->data_past_step[0] = 0U;
-        REQUIRE(pair.net->run_until([&] { return bulk.step(); }));
         Run out;
+        u64 seen_marks = pair.net->congested[0];
+        u64 first_mark_ns = kNeverNs;
+        u64 reductions = pair.client.congestion().state().reductions;
+        // Each cycle runs from one reduction to the next: its first mark is the first datagram CE-marked at the
+        // bottleneck after the last reduction, and its peak the most its data datagrams found queued.
+        REQUIRE(pair.net->run_until(
+            [&]
+            {
+                Net& net = *pair.net;
+                first_mark_ns = (net.congested[0] != seen_marks && first_mark_ns == kNeverNs) ? net.now : first_mark_ns;
+                seen_marks = net.congested[0];
+                const u64 now_reductions = pair.client.congestion().state().reductions;
+                if (now_reductions != reductions)
+                {
+                    const u64 peak = net.max_data_queued[0];
+                    const u64 response = (first_mark_ns != kNeverNs) ? net.now - first_mark_ns : 0U;
+                    out.tall += (peak > 2U * kStep) ? 1U : 0U;
+                    out.max_data_queued = (peak > out.max_data_queued) ? peak : out.max_data_queued;
+                    out.slowest = (response > out.slowest) ? response : out.slowest;
+                    net.max_data_queued[0] = 0U;
+                    ++out.cycles;
+                    first_mark_ns = kNeverNs;
+                    reductions = now_reductions;
+                }
+                return bulk.step();
+            }));
         out.goodput = (bulk.read - half_read) * 1000U * kMs / (pair.net->now - half_ns);
         out.max_queued = pair.net->max_queued[0];
-        out.max_data_queued = pair.net->max_data_queued[0];
+        const u64 last_peak = pair.net->max_data_queued[0];
+        out.max_data_queued = (last_peak > out.max_data_queued) ? last_peak : out.max_data_queued;
+        out.min_rtt = pair.client.recovery().rtt(0U).min_ns;
         out.data = pair.net->data_queued[0];
         out.past_step = pair.net->data_past_step[0];
         out.marks = pair.net->congested[0];
@@ -2039,27 +2074,43 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         CHECK(pair.client.state() == QuicConnectionState::Established);
         return out;
     };
-    const Run cubic = run(CongestionAlgorithm::Cubic, 3U);
+    const Run cubic = run(CongestionAlgorithm::Cubic, 3U, 0U, 0U);
     INFO("CUBIC goodput " << cubic.goodput << " max queue " << cubic.max_queued << " window " << cubic.state.window
                           << " reductions " << cubic.state.reductions << " marks " << cubic.marks << " overflowed "
                           << cubic.overflowed);
     CHECK(cubic.marks == 0U); // ECT(0) is classic traffic: the drop-tail queue, unmarked
     CHECK(cubic.goodput >= kRate * 90U / 100U);
-    // Each entropy seed paces its own trajectory. Any datagram samples the queue, an acknowledgement just behind a full
-    // one included (3,416 to 4,512 bytes over the four seeds); the data datagrams found 3,416 to 3,683.
-    for (usize seed = 0U; seed < 4U; ++seed)
+    // Each entropy seed paces its own trajectory (the seeds repeat every four), and so does a path 7 us longer, in both
+    // ACK arms: unasked, and both ends asking (draft-ietf-quic-ack-frequency-14). Within a cycle the sender's datagrams
+    // arrive two together, the first under the step and the second marked; once the window has grown a datagram they
+    // arrive singly and the queue creeps up (about 100 bytes a pair) until the cut. A cycle's peak is therefore set by
+    // when that creep starts inside the round the marks take to act: no single run's maximum is a property of Prague
+    // (2,000 bytes past the step was one: 4,168 bytes on the longer path, seed 1, unasked, 2026-12-06), but how fast it
+    // answers a mark, and how often a creep runs that long, are.
+    usize cycles[2] = {};
+    usize tall[2] = {};
+    for (usize run_index = 0U; run_index < 16U; ++run_index)
     {
-        const Run prague = run(CongestionAlgorithm::Prague, seed);
-        INFO("seed " << seed << ": Prague goodput " << prague.goodput << " max queue " << prague.max_queued
-                     << " found by data " << prague.max_data_queued << ", past the step " << prague.past_step << " of "
-                     << prague.data << " alpha " << prague.state.alpha);
+        const usize seed = run_index % 4U;
+        const u64 longer_ns = ((run_index / 4U) % 2U) * 7000U;
+        const usize asking = run_index / 8U;
+        const Run prague = run(CongestionAlgorithm::Prague, seed, longer_ns, asking != 0U ? 3U : 0U);
+        INFO("asking " << asking << ", seed " << seed << " +" << longer_ns << " ns: Prague goodput " << prague.goodput
+                       << " max queue " << prague.max_queued << " found by data " << prague.max_data_queued
+                       << ", past the step " << prague.past_step << " of " << prague.data << " alpha "
+                       << prague.state.alpha << ", " << prague.tall << " of " << prague.cycles
+                       << " cycles past twice the step, slowest response " << prague.slowest << " ns (min RTT "
+                       << prague.min_rtt << ")");
+        cycles[asking] += prague.cycles;
+        tall[asking] += prague.tall;
+        // Every cut lands on the ACK that reports its cycle's first mark: within the path's least round trip, the
+        // queue the marked datagram found (at most the step and three datagrams, checked below) and the second
+        // datagram of a pair the server waits for. 51.5 to 51.7 ms unasked, 51.5 to 53.0 asking, against 55.3; a
+        // Prague answering a round late takes 103.8 to 104.5.
+        CHECK(prague.slowest <= prague.min_rtt + (kStep + 5U * prague.datagram) * 1000U * kMs / kRate);
         CHECK(prague.marks > 0U);
         CHECK(prague.overflowed == 0U);
         CHECK(prague.goodput >= kRate * 93U / 100U);
-        // Never a classic sawtooth: the sender's datagrams arrive two together (within 0.2 ms), the first just under
-        // the step, a round's additive increase adds less than a datagram before the marks reduce, and a datagram
-        // behind the pair finds both.
-        CHECK(prague.max_data_queued <= 2U * kStep);
         CHECK(prague.max_queued <= kStep + 3U * prague.datagram);
         // The marks' reduction of alpha / 2 a round trip is regrown at a datagram a round, and the queue stands past
         // the step for part of the round the marks take to act: about one data datagram in ten finds it there (9.0 to
@@ -2069,6 +2120,13 @@ TEST_CASE("QUIC Prague: through an L4S step the queue stays near the step at a f
         CHECK(prague.state.alpha < kCongestionAlphaOne / 4U); // a small, steady fraction of marks
         CHECK(prague.state.classic == 0U);
         CHECK(cubic.max_queued >= 20U * prague.max_queued);
+    }
+    // A creep reaches twice the step only when it starts early in the round the marks take to act: 1 of 90 cycles
+    // unasked and 2 of 88 asking. Twice Prague's additive increase makes it 40 of 92, a round-late answer 16 of 16.
+    for (usize asking = 0U; asking < 2U; ++asking)
+    {
+        INFO("asking " << asking << ": " << tall[asking] << " of " << cycles[asking] << " cycles past twice the step");
+        CHECK(tall[asking] * 4U <= cycles[asking]);
     }
 }
 

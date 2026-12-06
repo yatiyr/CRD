@@ -1,0 +1,43 @@
+# 2026-12-06: NET-PATH, Prague's L4S step checked per cycle in both ACK arms
+
+<!-- doc-role: evidence -->
+> Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
+
+Row: [NET-PATH](../ROADMAP.md#slice-net-path), the rotation's other slot (ACK_FREQUENCY by default, the
+[dark tie note](2026-12-06-net-path-dark-tie-carried.md)'s Next 3). User decision (2026-11-01): "I WANT NET DONE
+PROPERLY AND GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine; no engine code changed.
+**CI:** nothing to fix: 47635552720 has 2 Windows jobs running and none failed; 47639041061 (macOS) and 47643686865
+are queued; every push run since a48f31604 (version 16) was cancelled, so none has run it yet.
+
+**Finding (trace: `build/track-c-prague-creep-trace.diff`).** The case's seeds repeat every four, so it sampled four
+trajectories. Over 8 path lengths (+0 to +49 us) by 4 seeds, unasked HEAD's largest queue found by data is 3,542 to
+4,168 bytes (median 3,711), asking 3,472 to 4,238 (median 3,689); the 2 x step bound (4,000) fails unasked HEAD at
++7 us, seed 1. Per datagram at the bottleneck: pairs arrive together, the first under the step, the second marked;
+once the window grows a datagram they arrive singly and the queue creeps about 100 bytes a pair until the cut. That
+run's 4,168 and asking seed 0's are the same 11-pair creep, to the byte; in the three traced runs every cut lands
+one round after its cycle's first mark. Each arm tried (the server ignoring the asks, keeping the unasked delay or
+reordering threshold) only moves the creep's phase; IMMEDIATE_ACK changes nothing. A run's maximum is a phase sample.
+
+**Restated, rule fixed from the mechanism and read on HEAD before the asking arm:** the case runs seeds 0 to 3 on
+the 50 ms path and one 7 us longer, unasked and both ends asking (16 runs, 4 s release), and per cycle checks:
+each cut within the least RTT plus the step, three datagrams and a pair of its first mark (55.3 ms; unasked 51.5
+to 51.7, asking 51.5 to 53.0), and per arm at most one cycle in four past twice the step (1 of 90, 2 of 88).
+Every other check is unchanged and now covers 16 runs. **Teeth:** a Prague answering one round late reads 103.8 to
+104.5 ms and 16 of 16 cycles (also goodput and classic fail); twice the additive increase 40 of 92 cycles (also
+past-step and two responses at 55.9 ms). A run's maximum keeps only the existing step-plus-three-datagrams bound
+(6,416): the 4,000 it replaces failed HEAD at +7 us.
+
+## Next
+
+1. CI: 47639041061's macOS lane (Apple Clang's first crd-net tests; fine-wait times), 47635552720, then the first
+   finished run holding a48f31604 (this push's or the next schedule's). Fix every red first.
+2. The regression: why exact 2 ms fits loses rate under a cap past the link with no loss (link idle per turn, flight
+   against window at caps 108,928 and 132,480); a cap at what the longest recent turn drains (prediction first); the
+   link's rate over a proven-busy span; the stamped 1 ms fits row (105.5 against 118.9); a stamped `past_waits` bound;
+   the turn-wait bound for a peer without the extension (version 16's coarser peer).
+3. ACK_FREQUENCY default: why two asking runs answer a mark 0.6 to 1.3 ms later (a CE datagram's ACK under the asked
+   delay; read the draft's ECN rule first); BBR's larger window asking; the grid's `ack_every` arm; a
+   `--ack-frequency` board round; the CPU clause at msquic's ACK rate. Then the version 13 note's Next 3.
+4. macOS, once green: the stream host's ready set on kqueue; an entry of no interest woken by its hang-up.
+5. Carried: the growth rule; the frame-host note's Next 3; the version 14 guard note's Next 2-4; the coarse share's
+   host interleave; the random-loss 1% row and 0.01% rounds; BBR (one in three, the replay's 225 KB Startup).
