@@ -76,8 +76,9 @@ void check_rewrite(const StunMessage& message, ConstSpan<u8> key)
     CRD_FUZZ_REQUIRE(again.parse(writer.bytes()) == StunRefusal::None);
     CRD_FUZZ_REQUIRE(again.integrity() == StunIntegrity::Both && again.fingerprinted());
     CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha1, key) == StunVerdict::Valid);
-    CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha256, key) == StunVerdict::Valid);
-    CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha256, text("another key")) == StunVerdict::Invalid);
+    CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha256, key, 20U) == StunVerdict::Valid);
+    CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha256, key) == StunVerdict::Invalid); // truncated, not allowed
+    CRD_FUZZ_REQUIRE(again.verify(StunIntegrity::Sha256, text("another key"), 20U) == StunVerdict::Invalid);
     usize mine = 0U;
     usize theirs = 0U;
     StunAttribute a;

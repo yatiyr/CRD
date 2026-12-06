@@ -291,7 +291,7 @@ usize StunMessage::unknown_required(cont::ConstSpan<u16> understood, cont::Span<
     return count;
 }
 
-StunVerdict StunMessage::verify(StunIntegrity which, cont::ConstSpan<u8> key) const noexcept
+StunVerdict StunMessage::verify(StunIntegrity which, cont::ConstSpan<u8> key, usize min_sha256) const noexcept
 {
     const bool sha1 = which == StunIntegrity::Sha1;
     const usize at = sha1 ? m_sha1 : m_sha256;
@@ -300,6 +300,10 @@ StunVerdict StunMessage::verify(StunIntegrity which, cont::ConstSpan<u8> key) co
         return StunVerdict::Absent;
     }
     const usize length = wire_load<u16>(m_bytes, at + 2U);
+    if (!sha1 && length < min_sha256)
+    {
+        return StunVerdict::Invalid;
+    }
     // The header with its length ending at this attribute, then everything between the header and the attribute.
     u8 header[kStunHeaderBytes];
     std::memcpy(header, m_bytes.data(), kStunHeaderBytes);
@@ -841,7 +845,7 @@ cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endp
         {
             error = iana::kStunErrorBadRequest;
         }
-        else if (!config.credentials->password(name, key) || request.verify(used, key) != StunVerdict::Valid)
+        else if (!config.credentials->password(name, key) || request.verify(used, key, config.min_sha256) != StunVerdict::Valid)
         {
             error = iana::kStunErrorUnauthenticated;
         }

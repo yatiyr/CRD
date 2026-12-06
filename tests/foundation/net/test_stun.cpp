@@ -228,8 +228,12 @@ TEST_CASE("STUN: RFC 8489's long-term key, USERHASH and SHA-256 integrity", "[ne
         const StunMessage message = parsed(writer.bytes());
         CHECK(message.integrity() == StunIntegrity::Both);
         CHECK(message.verify(StunIntegrity::Sha1, sha256.span()) == StunVerdict::Valid);
-        CHECK(message.verify(StunIntegrity::Sha256, sha256.span()) == StunVerdict::Valid);
-        CHECK(message.verify(StunIntegrity::Sha256, key.span()) == StunVerdict::Invalid);
+        // Truncated tags verify only where the usage allows them (section 14.6).
+        CHECK(message.verify(StunIntegrity::Sha256, sha256.span()) ==
+              ((bytes == kStunSha256Bytes) ? StunVerdict::Valid : StunVerdict::Invalid));
+        CHECK(message.verify(StunIntegrity::Sha256, sha256.span(), bytes) == StunVerdict::Valid);
+        CHECK(message.verify(StunIntegrity::Sha256, sha256.span(), kStunMinSha256Bytes) == StunVerdict::Valid);
+        CHECK(message.verify(StunIntegrity::Sha256, key.span(), bytes) == StunVerdict::Invalid);
         CHECK(message.verify(StunIntegrity::None, key.span()) == StunVerdict::Absent);
     }
     // The refusals: unprepared or control text, empty parts, an unknown algorithm, text too long.
@@ -607,6 +611,10 @@ TEST_CASE("STUN: a transaction's retransmissions, timeout and outcomes", "[net][
     CHECK(rto.rto_ns(fast, 23U) < 200U * ms);
     CHECK(rto.rto_ns(timers, 23U) == 500U * ms);
     CHECK(rto.rto_ns(fast, 22U + StunRto::kStaleNs + 1U) == 500U * ms);
+    // A transaction without a sample keeps the estimate fresh from its own end.
+    rto.on_transaction(22U + StunRto::kStaleNs);
+    CHECK(rto.rto_ns(fast, 22U + StunRto::kStaleNs + 1U) < 200U * ms);
+    CHECK(rto.rto_ns(fast, 23U + (2U * StunRto::kStaleNs)) == 500U * ms);
 }
 
 namespace
@@ -707,13 +715,17 @@ TEST_CASE("STUN: the Binding server answers, authenticates and refuses", "[net][
         CHECK(error_of(answer(writer.bytes(), config, out)) == 400U);
     }
     {
-        // SHA-256 integrity is answered with SHA-256 (section 9.1.3).
+        // SHA-256 integrity is answered with SHA-256 (section 9.1.3), whole; a truncated tag is refused unless the
+        // usage allows truncation (section 14.6).
         StunWriter writer(request, kStunMethodBinding, StunClass::Request, id);
         REQUIRE(writer.add_text(kStunAttributeUsername, text("evtj:h6vY")));
         REQUIRE(writer.add_integrity_sha1(text(kPassword)));
         REQUIRE(writer.add_integrity_sha256(text(kPassword), 16U));
         REQUIRE(writer.add_fingerprint());
+        CHECK(error_of(answer(writer.bytes(), config, out)) == 401U);
+        config.min_sha256 = 16U;
         message = parsed(answer(writer.bytes(), config, out));
+        config.min_sha256 = kStunSha256Bytes;
         CHECK(message.klass() == StunClass::Success);
         CHECK(message.integrity() == StunIntegrity::Sha256);
         CHECK(message.verify(StunIntegrity::Sha256, text(kPassword)) == StunVerdict::Valid);

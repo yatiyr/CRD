@@ -25,18 +25,14 @@ nothing to fix.
   planned (quic.recovery, quic.multipath, path.dplpmtud, path.l4s-architecture), which check-registers failed, are
   implemented with their evidence and stale notes corrected.
 
-Sources read: RFC 8489 (SHA-256 3a1c97ec...), RFC 5769 (d1c05315...), RFC 9443 (fa426484...) and RFC 9287
-(7555af12...), fetched from rfc-editor.org on 2026-12-07.
+Read 2026-12-07 from rfc-editor.org: RFC 8489 (3a1c97ec...), 5769 (d1c05315...), 9443 (fa426484...), 9287 (7555af12...).
 
 ## Evidence (win-debug, this PC)
 
-- `crd-net-tests "[stun]"`: 11 cases, 50,362 assertions, all passed; `[websocket],[webtransport]` with them: 101
-  cases passed after the base64 and UTF-8 moves.
+- `crd-net-tests "[stun]"`: 11 cases, 50,378 assertions; with `[websocket],[webtransport]`, 101 cases passed.
 - `crd-crypto-tests "[net-reach]"` with the MAC and HKDF Wycheproof cases: 3 cases passed (HMAC-SHA-1 170 vectors).
 - `crd-core-tests "[base64],[utf8]"`: passed. `crd-fuzz-net-stun` replays its 6 seeds clean.
 - LLVM 22 tidy: every changed file parsed and clean.
-- RFC 8489 B.1's printed MESSAGE-INTEGRITY-SHA256 reproduces only over a header stating 156 bytes while its
-  attributes total 136 (decision S80.7); its USERHASH matches.
 
 ## Next
 

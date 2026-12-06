@@ -149,8 +149,10 @@ public:
 
     // Checks MESSAGE-INTEGRITY (Sha1) or MESSAGE-INTEGRITY-SHA256 (Sha256) under `key` (sections 14.5 and 14.6: the
     // HMAC of the message up to the attribute, its length rewritten to end there), in time independent of where the
-    // tags differ.
-    [[nodiscard]] StunVerdict verify(StunIntegrity which, cont::ConstSpan<u8> key) const noexcept;
+    // tags differ. A MESSAGE-INTEGRITY-SHA256 shorter than `min_sha256` is Invalid: section 14.6 keeps the full 32
+    // bytes unless the usage allows truncation (to as little as 16).
+    [[nodiscard]] StunVerdict verify(StunIntegrity which, cont::ConstSpan<u8> key,
+                                     usize min_sha256 = kStunSha256Bytes) const noexcept;
 
 private:
     cont::ConstSpan<u8> m_bytes;
@@ -283,6 +285,8 @@ public:
     [[nodiscard]] u64 rto_ns(const StunTimers& timers, u64 now_ns) const noexcept;
     // A sample from a transaction answered without a retransmission (Karn's rule: StunTransaction gives none other).
     void on_sample(u64 rtt_ns, u64 now_ns) noexcept;
+    // A transaction that ended without a sample (answered after a retransmission, or failed) still keeps the
+    // estimate from going stale: staleness counts from the last transaction to the server, not the last sample.
     void on_transaction(u64 now_ns) noexcept { m_last_ns = now_ns; }
 
 private:
@@ -351,6 +355,7 @@ struct StunServerConfig
     cont::ConstSpan<u8> software;                 // SOFTWARE on every response (valid text); empty for none
     const StunCredentials* credentials = nullptr; // short-term credentials required (ICE); null for none
     cont::ConstSpan<u16> understood;              // the usage's comprehension-required attributes (ICE's PRIORITY)
+    usize min_sha256 = kStunSha256Bytes;          // the shortest MESSAGE-INTEGRITY-SHA256 the usage allows
     bool fingerprint = false;                     // FINGERPRINT required on requests and written on responses
 };
 
