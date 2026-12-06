@@ -38,3 +38,36 @@ or over 117.3; jittered 3 ms rows within 3 MB/s of HEAD (82.1, 81.8), failing. E
 (113.4, 106.9, no drop); exact 2 ms as E; the 750 us first slow start still taught (trains 129,536 against 93,750,
 0.72); the jittered 1 ms rows (118.9, 117.3, no drop) are the risk: if their lessons are sender-limited they read as
 arm S (100.6; 53 drops) and the arm is held.
+
+**Results** (HEAD reproduces to the digit; MB/s, drops where any). Rows: exact 2 ms fits, 2 ms 1 MiB, then jittered
+2 ms fits, 2 ms 1 MiB, 3 ms fits, 3 ms 1 MiB (gates 99.3, 105.1, 101.0, 89.6), then the kept jittered 1 ms rows.
+Exact 3 ms rows read 118.2 and 109.6 on every arm.
+
+| arm | exact 2 ms | jittered 2 and 3 ms | jittered 1 ms |
+|---|---|---|---|
+| HEAD | 111.7 (67), 117.3 (18) | 91.8, 90.4, 82.1, 81.8 | 118.9, 117.3 |
+| E | 103.3 (67), 106.1 (18) | 85.2, 82.7, 84.4, 84.5 | 108.9, 118.9 (15) |
+| E+O | 103.3 (67), 106.1 (18) | **99.8, 103.2, 116.1, 107.1** | 104.2, 118.8 (53) |
+| O | 111.7 (67), 117.3 (18) | 113.8 (69), 100.8, **116.1, 106.4** | 108.0, 118.8 (53) |
+
+**Both missed; held** (`build/track-c-offered-trains-held.diff`). E's prediction failed on its own terms: the exact
+2 ms lesson read 123,648 as replayed, but at turn_most the cap is whole and stops growing, and a credit-bound turn
+skipped every 11 left 103.3 where HEAD's 108,928 probed up to 111.7. O did what it was built for on the 3 ms rows
+(no lesson: 116.1 and 106.4 against gates 101.0 and 89.6, no drop) and left both exact rows as HEAD. It fails on the
+1 ms rows: their only lesson (107,456 at 1069 ms, from instants bunching two turns, 245,824 bytes, against trains of
+64,768 to 129,536: offered 70,656) is itself a sender-limited under-read, yet it is what ends their first slow start
+before the queue overflows; under O the window that fits learns 46 ms later at 163,392 (108.0) and 1 MiB never (53 drops). A lesson thus
+does two jobs: end slow start early, and set the cap; the 1 ms rows need the first, the 3 ms rows refuse the second.
+
+## Next
+
+1. CI: 47651431097 and 47656330884 (version 16's first hosted runs). Fix every red first.
+2. The regression, rule first: pin the jittered 1 ms rows' cap at 110,000 to 130,000 from their HEAD lesson instant
+   (is an early lesson at the link's value enough there?); then arm O with a sender-limited reading ending slow start
+   at the link's delivery-rate turn instead of cutting the cap; the stamped 1 ms row and turn-wait bound after.
+3. Rotation: ACK_FREQUENCY default (Prague's earlier creep asking, BBR's window, `ack_every`, a late mark's datagram,
+   a board round, the CPU clause); then the version 13 note's Next 3.
+4. macOS (green now): the stream host's kqueue ready set; an entry of no interest woken by its hang-up.
+5. Carried: the cap band's credit resonance on the fits rows (2a); a standing-queue proof jittered turns cannot fake;
+   the growth rule; the frame-host note's Next 3; the version 14 guard note's Next 2-4; the coarse share's host
+   interleave; the random-loss 1% row and 0.01% rounds; BBR (one in three, the replay's 225 KB Startup).
