@@ -61,8 +61,8 @@ landing (a version 17 rule): every grid row R moves at 98% of HEAD's rate or mor
 2. Regression (first priority), rule first: the bottleneck's departures per turn on H's exact 1 MiB row, then the
    drain's mean rounded up to whole datagrams (the version 13 case's 125 MSS reads the same either way); the 2 and
    3 ms rows' 23 to 32% under-read stays the carried span rate over a proven-busy span, and HEAD's own one-datagram
-   lesson on the 3 ms row (85,376 / 86,848; 82.15 against 84.19 without it) is read with it. Then H's 1 ms fits jittered 0.1% (its lessons are identical: trace its
-   cap growth rounds), the dark-path tie and the served 500 us turn premise (which turn and sample set each). H
+   lesson on the 3 ms row (85,376 / 86,848; 82.15 against 84.19 without it) is read with it. Then H's 1 ms fits
+   jittered 0.1% (its lessons are identical: trace its cap growth rounds), the dark-path tie and the served 500 us turn premise (which turn and sample set each). H
    lands only with every gate met, those not yet run included: the 4 MiB never-fills board, the loopback and netem
    boards, libFuzzer with its invariant, the debug and clang lanes.
 3. Carried from the runaway note's Next 3 to 5, every item: the window runaway (peaks unwrapped, a growth rule for
