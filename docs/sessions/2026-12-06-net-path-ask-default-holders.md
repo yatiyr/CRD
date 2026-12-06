@@ -32,3 +32,21 @@ Prediction: the threshold. On a 1 ms host the smoothed RTT over min_rtt is the t
 `quic_queued_packets` reads as queue, so the ask goes to 32 packets an ACK and a turn's 85 arrivals return two or three
 ACK frames. A1 and A4 return to U on the jittered rows; A2 and A3 stay with A (the asked delay, about 0.75 ms, is under
 a turn; the path neither reorders nor drops below the queue).
+
+## Result, step 1 (`build/track-c-ask-default-arms.diff`)
+
+Jittered 1 ms host, fits and 1 MiB windows (MB/s; same for NewReno and CUBIC): U 118.9 and 117.3, A 93.3 and 97.3, A1
+118.9 and 117.3 (identical counts), A2 and A3 as A, A4 108.2 and 118.8 (16 drops, 1 reduction against U's none). The
+served 5% jittered 500 us host: U 248 drops (150 first), A 334 (231), A1 and A4 as U. The threshold is the lever there,
+as predicted; A4's turn-net share only partly. Asking cuts no ACK frame on these rows (the server writes one a turn:
+335 a run unasked, 425 asking). Not predicted: the served 750 us host's first slow start drops 251 under A and under
+every arm (U 186), so A1 still fails it (the 50 us host's 194 under A1, 185 under A). Elsewhere asking is level or
+better (unserved 500 us at 64 KiB: 32.7 to 39.8 MB/s).
+
+## Step 2 (rule and prediction, committed before its run)
+
+Arms on the whole case, both ends asking: A5 asks RFC 9000's own rule (threshold 1, the peer's 25 ms, reordering 1),
+leaving the frame, the receiver's idle ACK (section 6.1) and the sender's asked delay; A6 is A5 without the idle ACK;
+A7 is A1 without it; A8 is A without it. The 750 us served row's lever is the idle ACK if A6 and A7 return to U's 186
+first drops and A5 stays at 251; if A6 stays at 251 the cause is the frame or the sender's side.
+Prediction: the idle ACK (A6 and A7 at 186; A8 still fails the jittered rows by the threshold).
