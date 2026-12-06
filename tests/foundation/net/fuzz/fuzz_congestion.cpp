@@ -772,7 +772,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     sink.add("reno-avoidance", reno, at);
     // The same NewReno coupled (byte 0's bit 3), its twin beside it: a loss, rounds of avoidance, a second loss and
     // its spurious acknowledgement, more avoidance, a Retry's reset, then a swap away from coupling.
-    u8 coupled[2U + 2U * 260U] = {};
+    u8 coupled[2U + 2U * 269U] = {}; // reno's 40 operations and 229 more
     std::memcpy(coupled, reno, at);
     coupled[0] = 0x39U;
     for (u8 round = 0U; round < 32U; ++round)
