@@ -9,8 +9,8 @@ downloads we need to do everything properly, I will contect a lawyer later!" and
 STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine. **CI:** nothing to read: 47668094613 and
 47651431097 are queued preflights, 47665208611 and the first dispatch 47667509389 were cancelled before any job ran.
 No engine code landed; version 13's regression is still live on main. Held: `build/track-c-turn-ends-trace.diff`
-(`CRD_TURNS`: what ended each send instant, both credits; `U`: the receiver's steps). The tree and the release tree were rebuilt from HEAD; the executor
-case passes.
+(`CRD_TURNS`: what ended each send instant, both credits; `U`: the receiver's steps). The tree and the release
+tree were rebuilt from HEAD; the executor case passes.
 
 **1. No lesson arm qualifies (offline, the DS traces).** Over the 1 MiB row's busy span (92 to 112 ms) every ACK
 instant together reads the link, 125.1 MB/s; instants picked by their own head's past-waits stand read 116.7, and
