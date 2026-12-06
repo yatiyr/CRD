@@ -45,3 +45,25 @@ MB/s (drops), 60 Hz exact unserved, exact served, jittered served; first lesson 
 **E meets every gate** (drops at most HEAD's, rates 99.8, 100.0 and 98.8% of HEAD's); its prediction missed on the
 jittered row (99, not 20 or fewer: its stands begin after the loss). **E x H misses** (exact rates 95.2%, served exact
 125 drops against 107); H stays held. E lands as congestion version 17.
+
+## Landed: congestion version 17
+
+`first_drain_turns` (eight send quanta of turns, two to eight) sets the standing turns `TurnDrain` counts before its
+first reading; versions up to 16 count eight. Linux release: `[congestion]`, the executor case and all of
+crd-net-tests pass (1,324 cases, 8 skipped); the grid equals arm E's to the row; the guards (19), the congestion,
+QUIC connection and recovery corpora replay, and 200 s of libFuzzer on each (212,737, 7,456 and 233,140 runs) find
+nothing; MSVC win-debug builds and passes the controller case. New checks: the 60 Hz exact rows' first slow start
+at or under the 50 us host's (version 16 fails them, 114 and 107 against 67), the jittered one at or under
+version 16's; at the controller, hosts of 750 us and 1 ms identical to version 16, 2 and 4 ms no worse, 60 Hz with
+fewer drops and reductions.
+
+## Next
+
+1. CI: a complete run for 1a370d031 onward (the macOS fix's first hosted proof), the run that carries win-tidy and
+   MSVC on `kAsksByDefault`, 47639041061's required-result job, 47668094613 and 47651431097. Fix any red first.
+2. Regression, rule first: H beside version 17 (95.2% exact 60 Hz rate, 125 served drops against 107); the jittered
+   60 Hz host's stands only after its loss (99 against the 50 us host's 70); H under S x H's gates plus the 1.5 ms
+   rows; H's 1.12% pinned 60 Hz jittered cost; cause (2) under H on a 2.5 ms jittered row. Carried: the served
+   500 us premise, jittered 1 ms 1 MiB's late first lesson, S x H's unrun gates.
+3. Rotation (next slot): the startup chain, then the coarse host's fair share on a shared bottleneck; ACK_FREQUENCY's
+   default items as the ask-default note's Next 4.

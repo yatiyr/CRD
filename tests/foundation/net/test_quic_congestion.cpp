@@ -769,14 +769,25 @@ TEST_CASE("QUIC congestion: a connection an executor serves once a turn measures
         bool served;
         u64 jitter;
     };
+    // From version 17 the drain a frame's turn teaches is first read over two turns, not eight (133 ms, past the ten
+    // turns the first slow start's trains took to fill the queue): on exact frames that slow start drops no more than
+    // a host polled every 50 us on the same path (8 and 8 against 70; version 16 114 and 107), and with frames 5% early
+    // or late, whose queue stands only after the loss, no more than version 16 (99 against 138, 2026-12-06).
+    const Transfer frame_fifty = transfer({50000U, 12500000U, 1U << 20U, kMs});
+    CongestionPolicy sixteen;
+    sixteen.version = 16U;
+    const Transfer frame_sixteen = transfer({16666667U, 12500000U, 1U << 20U, kMs, true, 5U, false, sixteen});
     for (const Frames frames : {Frames{false, 0U}, Frames{true, 0U}, Frames{true, 5U}})
     {
         const Transfer frame = transfer({16666667U, 12500000U, 1U << 20U, kMs, frames.served, frames.jitter});
         INFO("60 Hz, served " << frames.served << ", jitter " << frames.jitter << ": " << frame.rate
-                              << " bytes a second, " << frame.reductions << " reductions, " << frame.drops << " drops");
+                              << " bytes a second, " << frame.reductions << " reductions, " << frame.drops << " drops, "
+                              << frame.first << " in the first slow start; 50 us " << frame_fifty.first
+                              << ", version 16 jittered " << frame_sixteen.first);
         CHECK(frame.rate * 10U >= 12500000U * 9U);
         CHECK(frame.reductions <= 8U);
         CHECK(frame.drops <= 1000U);
+        CHECK(frame.first <= ((frames.jitter == 0U) ? frame_fifty.first : frame_sixteen.first));
     }
     // A host polling finer than a millisecond whose turn is half the minimum RTT or more locks the same way: a turn
     // every 500 us over a 100 us path held each turn to the initial window, 23% of 1 Gbit/s, and one every 50 us over

@@ -1408,6 +1408,42 @@ TEST_CASE("congestion: from version 13 a coarse host's train cap learns what a t
             CHECK(sixteen.reductions == fifteen.reductions);
             CHECK(sixteen.cap == fifteen.cap);
         }
+        // From version 17 the first drain reading counts the standing turns that span eight send quanta, two at
+        // least: a host turning every quantum or finer counts eight as before, and a slower one costs nothing here.
+        for (const u64 turn : {3U * kMs / 4U, kMs, 2U * kMs, 4U * kMs})
+        {
+            INFO("version 17, turn " << turn);
+            const Run sixteen = run(algorithm, 16U, kMs, turn);
+            const Run seventeen = run(algorithm, 17U, kMs, turn);
+            if (turn <= kMs)
+            {
+                CHECK(seventeen.acked == sixteen.acked);
+                CHECK(seventeen.dropped == sixteen.dropped);
+                CHECK(seventeen.reductions == sixteen.reductions);
+                CHECK(seventeen.cap == sixteen.cap);
+            }
+            CHECK(seventeen.acked >= sixteen.acked);
+            CHECK(seventeen.dropped <= sixteen.dropped);
+            CHECK(seventeen.reductions <= sixteen.reductions);
+        }
+        // A host turning once a 60 Hz frame over 100 Mbit/s, a 20 ms path and a 512 KiB queue counted eight turns,
+        // 133 ms, while its trains filled the queue, and learnt the link's turn from the loss; two turns teach it
+        // before, with fewer drops and reductions and no less delivered.
+        Run frames[2] = {};
+        for (const u32 version : {16U, 17U})
+        {
+            CongestionPolicy policy = policy_of(algorithm, true);
+            policy.version = version;
+            crd::net::testing::Flow flow(policy, 12500000U, 20U * kMs, 524288U);
+            flow.set_turn(16666667U);
+            flow.run(10U * kSecond);
+            frames[version - 16U] =
+                Run{flow.acked_bytes, flow.dropped, flow.ctl->state().reductions, flow.ctl->state().train_cap};
+        }
+        INFO("60 Hz: version 16 dropped " << frames[0].dropped << ", version 17 " << frames[1].dropped);
+        CHECK(frames[1].dropped < frames[0].dropped);
+        CHECK(frames[1].reductions < frames[0].reductions);
+        CHECK(frames[1].acked >= frames[0].acked);
     }
 }
 

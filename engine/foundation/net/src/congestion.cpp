@@ -97,6 +97,21 @@ static_assert(kMaxUdpPayloadV4 / kQuicMinInitialDatagram <= kMaxTrainDatagrams);
 
 // The shortest gap between distinct instants over the last kHostTurnGaps gaps, published at each kHostTurnGaps-th.
 constexpr u32 kHostTurnGaps = 8U;
+
+// The standing turns a coarse host's first drain reading (TurnDrain) takes from version 17: as many as span
+// kHostTurnGaps send quanta, two at least (a turn that reads two turns' frames is offset by its neighbour's) and
+// kHostTurnGaps at most. The queue a path holds is time, so the reading must come within a span of time: a host
+// turning once a 60 Hz frame took 133 ms to count eight, past the ten turns its trains took to overflow a 512 KiB
+// queue on 100 Mbit/s, and dropped 114 datagrams in its first slow start (8 from two turns, the 50 us host 70).
+[[nodiscard]] constexpr u32 first_drain_turns(u64 turn_ns) noexcept
+{
+    if (turn_ns == 0U)
+    {
+        return kHostTurnGaps;
+    }
+    const u64 turns = (u64{kHostTurnGaps} * kCongestionSendQuantumNs + turn_ns - 1U) / turn_ns;
+    return static_cast<u32>(min_u64(max_u64(turns, 2U), kHostTurnGaps));
+}
 class ShortestGap
 {
 public:
@@ -175,14 +190,16 @@ private:
 // queue standing at both ends of each gap, their bytes over their gaps (the rate) times their mean gap (the turn) is
 // their mean, the bytes a turn drains. Bunched ACK frames bias neither, where the largest single turn read 239.6 MB/s
 // on a 125 MB/s link whose host turns came 5% early or late: a turn that reads two turns' frames has a gap of two
-// (2026-12-05).
+// (2026-12-05). The first reading is published after `first_turns` such turns (first_drain_turns) and refined by the
+// count that goes on to kHostTurnGaps.
 class TurnDrain
 {
 public:
     // `bytes` acknowledged at `now_ns` by a host turning every `turn_ns`; `head_ns` is the RTT of a train head among
     // them, 0 for none.
-    void on_acked(u64 bytes, u64 head_ns, u64 turn_ns, u64 now_ns) noexcept
+    void on_acked(u64 bytes, u64 head_ns, u64 turn_ns, u32 first_turns, u64 now_ns) noexcept
     {
+        m_first_turns = first_turns;
         if (now_ns != m_at_ns)
         {
             next_turn(now_ns);
@@ -203,7 +220,7 @@ public:
         m_past_waits = false;
     }
     // The bytes a turn drains in whole `datagram`s while a queue stands; kCongestionMaxWindow while none does or
-    // before kHostTurnGaps standing turns were measured.
+    // before the first reading.
     [[nodiscard]] u64 bytes(u64 datagram) const noexcept
     {
         if (!m_standing || m_drain == 0U)
@@ -225,7 +242,12 @@ private:
         if (m_standing_before && m_standing)
         {
             m_sum_bytes += m_bytes;
-            if (++m_turns == kHostTurnGaps)
+            ++m_turns;
+            if (m_drain == 0U && m_turns >= m_first_turns)
+            {
+                m_drain = m_sum_bytes / m_turns;
+            }
+            if (m_turns == kHostTurnGaps)
             {
                 m_drain = m_sum_bytes / kHostTurnGaps;
                 m_sum_bytes = 0U;
@@ -241,11 +263,13 @@ private:
     u64 m_at_ns = kNeverNs;         // the ACK instant being counted
     u64 m_bytes = 0U;               // what it acknowledged
     u64 m_sum_bytes = 0U;           // the standing turns' bytes so far
-    u64 m_drain = 0U;               // the last kHostTurnGaps' mean, 0 before one
+    u64 m_drain = 0U;               // the first reading, then each kHostTurnGaps' mean; 0 before one
     u32 m_turns = 0U;               // counted, to kHostTurnGaps
     bool m_standing = false;        // the last head's stood half a turn or more over the base
     bool m_past_waits = false;      // and past both ends' turn waits (past_waits)
     bool m_standing_before = false; // as of the ACK instant before m_at_ns
+    // The standing turns counted before the first reading.
+    u32 m_first_turns = kHostTurnGaps;
 };
 
 // The integer cube root, rounded down (Hacker's Delight, figure 11-5).
@@ -400,7 +424,8 @@ public:
         if (drained_turn() && packet.space == QuicSpace::Application)
         {
             const bool head = packet.train == 0U && now_ns > packet.sent_ns;
-            m_drain.on_acked(packet.bytes, head ? now_ns - packet.sent_ns : 0U, m_turn.ns(), now_ns);
+            const u32 first = (m_policy.version >= 17U) ? first_drain_turns(m_turn.ns()) : kHostTurnGaps;
+            m_drain.on_acked(packet.bytes, head ? now_ns - packet.sent_ns : 0U, m_turn.ns(), first, now_ns);
         }
         m_restart_round = false; // the restarted flight's ACK clock runs again
         m_cold_round = false;
