@@ -64,3 +64,15 @@ What A1 still asks is the quarter-RTT delay and reordering 3. A9: threshold 1 an
 A10: threshold 1 and reordering 1 (the quarter-RTT delay). The lever is the one whose arm returns the served 750 us
 row to 186 first drops; both at 251 names the frame's presence or the pair. Prediction: reordering (A10 at 186): the
 first slow start's drops leave gaps, and reordering 3 holds a gap's ACK until three packets pass it.
+
+## Result, step 3
+
+A9 and A10 both drop 251 first on the served 750 us row (every other row as A1): neither the delay nor reordering
+alone. By the rule that leaves the pair or the frame's presence.
+
+## Step 4 (rule and prediction, committed before its run)
+
+A11 sends one ACK_FREQUENCY frame asking RFC 9000's own rule (threshold 1, 25 ms, reordering 1) at the first chance,
+so the receiver is asked (its idle ACK on) and nothing else changes. If A11 drops 251 the row moves with one frame's
+bytes and the asked state, not with any asked value, and its check needs a mode-robust form before the default can
+flip; if 186, the delay and reordering together are the lever. Prediction: 251.
