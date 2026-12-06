@@ -27,6 +27,10 @@ Every other check is unchanged and now covers 16 runs. **Teeth:** a Prague answe
 past-step and two responses at 55.9 ms). A run's maximum keeps only the existing step-plus-three-datagrams bound
 (6,416): the 4,000 it replaces failed HEAD at +7 us.
 
+**Arms compared, rule written before the run:** the case's 16 runs over 8 path lengths it does not hold (+3 to +52
+us, 7 apart), 32 runs an arm. Asking clears the creep if its cycles past twice the step are at most unasked's plus
+3 and its slowest answer at most unasked's plus one pair (1.472 ms). Result: RESULT.
+
 ## Next
 
 1. CI: 47639041061's macOS lane (Apple Clang's first crd-net tests; fine-wait times), 47635552720, then the first
