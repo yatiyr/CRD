@@ -5,7 +5,8 @@
 
 Row: [NET-PATH](../ROADMAP.md#slice-net-path), Next 2 of the
 [macOS waits note](2026-12-06-net-path-macos-fine-waits.md). User decision (2026-11-01): "I WANT NET DONE PROPERLY AND
-GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine. **No engine code landed; version 13's regression is still live on main.**
+GOLD STANDARD AND WITHOUT ANY DEFERS!" WSL2 linux-gcc-release; no cloud machine.
+**No engine code landed; version 13's regression is still live on main.**
 
 **CI.** Push runs skip the macOS lane, so a complete run was dispatched on 8b9d163c (47637874725). crd-net's first
 macOS build failed on six sign conversions: Apple Clang reports as `AppleClang`, so the clang-only
