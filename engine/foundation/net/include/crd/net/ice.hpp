@@ -313,6 +313,9 @@ public:
     // Whether application data may go from `base` to `remote` now (RFC 7675, RFC 8445 section 12.1): a valid pair
     // answered authentically within the consent expiry, only the selected pair once there is one, never once failed.
     [[nodiscard]] bool consent(const Endpoint& base, const Endpoint& remote, u64 now_ns) const noexcept;
+    // Whether a pair of the agent, checked or valid, runs from `base` to `remote`, whatever its state or consent: the
+    // path a QUIC connection over it is bound to (IceHost's PathConsent).
+    [[nodiscard]] bool carries(const Endpoint& base, const Endpoint& remote) const noexcept;
 
     [[nodiscard]] usize pair_count() const noexcept { return m_pairs.size(); }
     [[nodiscard]] IcePairInfo pair_info(usize index) const noexcept;

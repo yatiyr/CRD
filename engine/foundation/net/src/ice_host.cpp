@@ -5,6 +5,7 @@
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 namespace crd::net
@@ -77,6 +78,22 @@ isize IceHost::socket_of(const Endpoint& base) const noexcept
         }
     }
     return -1;
+}
+
+bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
+{
+    return socket < m_sockets.size() &&
+           std::ranges::any_of(
+               cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
+               { return entry.agent != nullptr && entry.agent->carries(m_bases[socket], peer); });
+}
+
+bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept
+{
+    return socket < m_sockets.size() &&
+           std::ranges::any_of(
+               cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
+               { return entry.agent != nullptr && entry.agent->consent(m_bases[socket], peer, now_ns); });
 }
 
 isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept

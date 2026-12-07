@@ -345,6 +345,8 @@ public:
     bool dead[2] = {};  // per client socket: its network carries nothing
     bool stuck[2] = {}; // per client socket: the host takes no datagram from it (Busy)
     usize sent_from[2] = {}; // datagrams each client socket sent
+    usize sent_to[kMaxServers] = {}; // datagrams the client sent each server, before the path
+    usize sent_by[kMaxServers] = {}; // datagrams each server sent the client, before the path
 
     CountingAllocator client_allocator;
     ConnectionIdTable client_routes;
@@ -413,6 +415,7 @@ private:
                     ++stray;
                     continue;
                 }
+                ++sent_to[to];
                 enqueue(to, out.datagram.view(), socket.local);
             }
             socket.sent_count = 0U;
@@ -420,6 +423,7 @@ private:
         for (usize index = 0U; index < m_servers; ++index)
         {
             VirtualSocket& socket = m_server[index]->socket;
+            sent_by[index] += socket.sent_count;
             for (usize sent = 0U; sent < socket.sent_count; ++sent)
             {
                 const VirtualSocket::Outbound& out = socket.sent[sent];
@@ -1643,7 +1647,10 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK(socket == 1); // the better candidate's socket, not socket 0
     CHECK(client_agent.consent(base, remote, hosts.clock.monotonic_ns()));
 
-    // QUIC over the selected pair: the connection opens on the base's socket, and both loops keep demultiplexing.
+    // QUIC over the selected pair, each host guarded by its ICE host (RFC 7675 section 5.1): the connection opens on
+    // the base's socket, and both loops keep demultiplexing.
+    hosts.client.guard_paths(client_ice);
+    hosts.server.guard_paths(server_ice);
     const u64 stun_before = hosts.server_loop.counters().multiplexed;
     QuicClientConnect request;
     request.server = remote;
@@ -1665,6 +1672,33 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK(server_ice.counters().unmatched == 0U);
     CHECK(client_ice.counters().unmatched == 0U);
     CHECK(client_ice.counters().send_dropped == 0U);
+    CHECK(hosts.client.counters().consent_refused == 0U);
+    CHECK(hosts.server.counters().consent_refused == 0U);
+
+    // The server ends its session: its connection's datagrams stop at once, though the client's pings still arrive.
+    // QUIC datagrams are counted (STUN answers already on their way may land), after what was in flight settled.
+    const auto quic_heard = [](const IoLoop& loop) { return loop.counters().received - loop.counters().multiplexed; };
+    QuicConnection* const live = hosts.client.connection(handle);
+    REQUIRE(live != nullptr);
+    server_ice.remove(0U);
+    REQUIRE_FALSE(hosts.serve_until([] { return false; }, 1U));
+    const u64 heard = quic_heard(hosts.client_loop);
+    const u64 server_heard = quic_heard(hosts.server_loop);
+    live->ping();
+    hosts.client.wake(handle);
+    CHECK(hosts.serve_until([&] { return hosts.server.counters().consent_refused != 0U; }, 5U));
+    CHECK(quic_heard(hosts.server_loop) > server_heard);
+    CHECK(quic_heard(hosts.client_loop) == heard);
+    // The client ends its own: nothing more reaches the server, QUIC or STUN.
+    client_ice.remove(0U);
+    REQUIRE_FALSE(hosts.serve_until([] { return false; }, 1U));
+    const u64 server_after = hosts.server_loop.counters().received;
+    live->ping();
+    hosts.client.wake(handle);
+    CHECK(hosts.serve_until([&] { return hosts.client.counters().consent_refused != 0U; }, 5U));
+    REQUIRE_FALSE(hosts.serve_until([] { return false; }, 1U));
+    CHECK(hosts.server_loop.counters().received == server_after);
+    CHECK(quic_heard(hosts.client_loop) == heard);
 
     // A greasing QUIC host cannot share its sockets with STUN.
     IoLoopConfig shared;
@@ -1675,8 +1709,6 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK_FALSE(IoLoop(hosts.allocator, server_sockets, hosts.clock, hosts.client_ingress, greasing, shared,
                        &server_ice)
                     .ready());
-    server_ice.remove(0U);
-    client_ice.remove(0U);
 }
 
 TEST_CASE("QUIC hosts: streams over real UDP sockets leave in segmented trains and arrive as coalesced ones",
@@ -1890,6 +1922,87 @@ TEST_CASE("QUIC client: a path open the server's limit refuses is served at once
     network->set_clock(network->now); // the loop's next turn, with no connection timer due
     REQUIRE(network->run_until([&] { return served.counters().paths_blocked == 1U; }));
     CHECK(network->now - asked < 100U * kMs);
+}
+
+// A path consent the test sets (an IceHost's part): it carries the paths to `peer` and grants them while `consents`.
+class SetConsent final : public PathConsent
+{
+public:
+    explicit SetConsent(const Endpoint& carried) : peer(carried) {}
+
+    [[nodiscard]] bool carries(u32, const Endpoint& at) const noexcept override
+    {
+        ++asked;
+        return at == peer;
+    }
+    [[nodiscard]] bool granted(u32, const Endpoint& at, u64) const noexcept override
+    {
+        ++grants;
+        return consents && at == peer;
+    }
+
+    Endpoint peer;
+    bool consents = true;
+    mutable usize asked = 0U;
+    mutable usize grants = 0U;
+};
+
+TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer's consent lapses, its close and a new "
+          "connection there included, while a connection on another path carries on",
+          "[net][net-reach][quic-client][ice-host]")
+{
+    Identity identity;
+    auto network = std::make_unique<Network>(identity, Setup{}, client_config(identity, QuicVersion::V1, {}), 2U);
+    SetConsent client_consent(server_at(0U));
+    SetConsent server_consent(kClientAt);
+    network->client.guard_paths(client_consent);
+    network->server(0U).server.guard_paths(server_consent);
+    const QuicHandle carried = network->connect(0U, 11U);
+    const QuicHandle direct = network->connect(1U, 12U);
+    REQUIRE(network->run_until([&] { return network->app.echoed(carried) && network->app.echoed(direct); }));
+    // Each connection was asked about once, before its first datagram: the pair's is guarded, the other is free.
+    CHECK(client_consent.asked == 2U);
+    CHECK(server_consent.asked == 1U);
+    CHECK(client_consent.grants != 0U);
+    CHECK(network->client.counters().consent_refused == 0U);
+    CHECK(network->server(0U).server.counters().consent_refused == 0U);
+
+    // The server's consent lapses: the client's ping still arrives, and the server's acknowledgement never leaves.
+    server_consent.consents = false;
+    const usize answered = network->sent_by[0];
+    network->live(carried).ping();
+    network->wake(carried);
+    REQUIRE(network->run_until([&] { return network->server(0U).server.counters().consent_refused != 0U; }));
+    CHECK(network->sent_by[0] == answered);
+
+    // The client's lapses too: from that instant nothing leaves for server 0, while the free connection's ping reaches
+    // server 1 and is answered.
+    client_consent.consents = false;
+    const usize to_carried = network->sent_to[0];
+    const usize to_direct = network->sent_to[1];
+    const usize from_direct = network->sent_by[1];
+    network->live(carried).ping();
+    network->wake(carried);
+    network->live(direct).ping();
+    network->wake(direct);
+    REQUIRE(network->run_until(
+        [&] { return network->client.counters().consent_refused != 0U && network->sent_by[1] > from_direct; }));
+    CHECK(network->sent_to[0] == to_carried);
+    CHECK(network->sent_to[1] > to_direct);
+    CHECK_FALSE(network->app.state(direct).closed);
+    // Its close never leaves either, nor its closing state's resends: the connection ends silently on its own side.
+    const u64 refused = network->client.counters().consent_refused;
+    network->live(carried).close(0U, {}, network->now);
+    network->wake(carried);
+    REQUIRE(network->run_until([&] { return network->app.state(carried).closed; }));
+    CHECK(network->sent_to[0] == to_carried);
+    CHECK(network->client.counters().consent_refused > refused);
+
+    // A new connection on the lapsed path is guarded from its first datagram: its Initial never leaves.
+    const QuicHandle again = network->connect(0U, 13U);
+    REQUIRE(network->run_until([&] { return network->app.state(again).closed; }));
+    CHECK(client_consent.asked == 3U);
+    CHECK(network->sent_to[0] == to_carried);
 }
 
 TEST_CASE("QUIC client: a move to a socket whose network carries nothing reverts to the first, and the streams finish",

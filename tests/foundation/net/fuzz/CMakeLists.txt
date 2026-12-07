@@ -43,7 +43,8 @@ crd_fuzz_target(crd-fuzz-net-ice-gather
 #                           input delivers, duplicates, drops and forges into (any first byte, flipped replays,
 #                           sessions removed): QUIC handed only QUIC's first bytes and the IceHost only STUN, every
 #                           datagram sent a STUN Binding message, new transactions 5 ms apart across sessions before
-#                           any completes, no busy-loop deadline.
+#                           any completes, no busy-loop deadline, and a QUIC path granted exactly when a live
+#                           session's agent consents there and only where a live session's pair carries it.
 crd_fuzz_target(crd-fuzz-net-ice-host
     SOURCES fuzz_ice_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-host")
 

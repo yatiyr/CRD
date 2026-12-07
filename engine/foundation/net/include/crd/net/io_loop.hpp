@@ -124,6 +124,29 @@ protected:
     MultiplexHandler& operator=(MultiplexHandler&&) noexcept = default;
 };
 
+// RFC 7675's consent on a socket shared with STUN, which a QUIC host enforces (QuicHost::guard_paths; contract:
+// docs/design/network-foundation.md#ice-host): the reachability layer (IceHost) names the paths ICE pairs carry, and
+// grants a path while its peer consents to it. Consent is the 5-tuple's (RFC 7675 section 1): any live session whose
+// agent holds it on the path grants it. Sockets are numbered as in the loop's set.
+class PathConsent
+{
+public:
+    virtual ~PathConsent() = default;
+    // Whether a pair of a live session runs to `peer` from socket `socket`, whatever its consent now: a connection on
+    // such a path is guarded for its life.
+    [[nodiscard]] virtual bool carries(u32 socket, const Endpoint& peer) const noexcept = 0;
+    // Whether datagrams may go to `peer` from socket `socket` at `now_ns`: false on a path no live session consents
+    // to, from the instant consent expires or is revoked, and once every session carrying it is gone.
+    [[nodiscard]] virtual bool granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept = 0;
+
+protected:
+    PathConsent() = default;
+    PathConsent(const PathConsent&) = default;
+    PathConsent(PathConsent&&) noexcept = default;
+    PathConsent& operator=(const PathConsent&) = default;
+    PathConsent& operator=(PathConsent&&) noexcept = default;
+};
+
 // Datagrams one send() of a SendQueue::flush hands a socket at most: two of the host's longest trains, so a call
 // carries whole trains however a quantum's lie in it. A QUIC host's queue defaults to this many slots, so a send
 // instant of two trains leaves in one call: at 64 slots the loopback board's sender, whose instants carry about 80

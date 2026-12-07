@@ -224,6 +224,7 @@ void QuicHost::enlist(u32 index, QuicConnection& connection, u64 now_ns) noexcep
     slot.connection = &connection;
     slot.peer = connection.path().peer;
     slot.socket = connection.path().socket;
+    slot.guard = Guard::Untried;
     index_peer(index);
     ++m_live;
     schedule(index, now_ns);
@@ -476,6 +477,17 @@ void QuicHost::serve(u32 index, u64 now_ns) noexcept
 bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
 {
     QuicConnection& connection = *slot.connection;
+    if (slot.guard == Guard::Untried && m_consent != nullptr)
+    {
+        // Before its first datagram (RFC 7675 section 5.1), and never again: a lapsed path stays guarded.
+        slot.guard = m_consent->carries(slot.socket, slot.peer) ? Guard::Consented : Guard::Free;
+    }
+    const bool guarded = slot.guard == Guard::Consented;
+    // The last path consent was asked for in this drain and its answer: consent changes only with time and with a
+    // STUN datagram, neither of which passes within one drain, so a train of datagrams on one path asks once.
+    QuicPath asked;
+    bool granted = false;
+    bool any_asked = false;
     bool flushed = false;
     for (;;)
     {
@@ -486,6 +498,20 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         if (written != 0U)
         {
             const QuicPath& path = connection.sent_path();
+            if (guarded)
+            {
+                if (!any_asked || !(path == asked))
+                {
+                    asked = path;
+                    granted = m_consent->granted(path.socket, path.peer, now_ns);
+                    any_asked = true;
+                }
+                if (!granted)
+                {
+                    ++m_counters.consent_refused; // written, never queued: lost on the path as the peer asked
+                    continue;
+                }
+            }
             if (!m_queue.push(written, path.peer, connection.marking(), path.socket))
             {
                 ++m_counters.send_dropped; // a path on a socket the set lacks

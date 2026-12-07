@@ -11,7 +11,8 @@
 // byte is QUIC's (64 to 127, 192 to 255); the IceHost only STUN ones, each counted. Every datagram an IceHost sends is
 // a STUN Binding message no longer than kIceHostDatagram. A host's new transactions (checks, 5xx resends, consent
 // requests) leave at least 5 ms apart (section 14.2's floor across sessions). A turn never asks to run again at the
-// time it ran.
+// time it ran. Each host grants a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent
+// consents to it, and only a path a live session's pair carries.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -228,7 +229,26 @@ struct World
     Host b;
     FixedArray<Packet, 64> wire;
     bool removed[kMaxSessions] = {};
+    usize sessions = 0U;
 };
+
+// RFC 7675 in the host: socket `socket` of `host` (based at `base`) grants each address exactly when a live session's
+// agent of `side` consents there, and carries every address it grants.
+void check_consent(const World& world, const Host& host, usize side, u32 socket, const Endpoint& base)
+{
+    for (const Endpoint& peer : kEndpoints)
+    {
+        bool consented = false;
+        for (usize index = 0U; index < world.sessions; ++index)
+        {
+            const bool live = side == 1U || !world.removed[index];
+            consented = consented || (live && world.agents[side][index]->consent(base, peer, world.clock.now));
+        }
+        const bool granted = host.ice.granted(socket, peer, world.clock.now);
+        CRD_FUZZ_REQUIRE(granted == consented);
+        CRD_FUZZ_REQUIRE(!granted || host.ice.carries(socket, peer));
+    }
+}
 
 // What a host sent: STUN Binding messages, and section 14.2's floor on its new transactions.
 void collect(World& world, Host& host)
@@ -293,6 +313,9 @@ void turn(World& world)
     }
     collect(world, world.a);
     collect(world, world.b);
+    check_consent(world, world.a, 0U, 0U, kEndpoints[0]);
+    check_consent(world, world.a, 0U, 1U, kEndpoints[1]);
+    check_consent(world, world.b, 1U, 0U, kEndpoints[2]);
 }
 
 } // namespace
@@ -308,6 +331,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     Reader input{data, size};
     const usize sessions = 1U + input.byte() % kMaxSessions;
     World world(heap);
+    world.sessions = sessions;
     CRD_FUZZ_REQUIRE(world.a.ice.ready() && world.a.loop.ready() && world.b.ice.ready() && world.b.loop.ready());
     IceGathered a_hosts[2];
     for (usize index = 0U; index < 2U; ++index)

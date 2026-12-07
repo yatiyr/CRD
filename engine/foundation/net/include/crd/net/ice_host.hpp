@@ -89,7 +89,7 @@ struct IceHostCounters
     u64 send_dropped = 0U; // dropped: their socket held back, unknown, or refused by the host for good
 };
 
-class IceHost final : public MultiplexHandler
+class IceHost final : public MultiplexHandler, public PathConsent
 {
 public:
     // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
@@ -121,6 +121,12 @@ public:
     [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
     [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
     [[nodiscard]] const IceFloor& floor() const noexcept { return m_floor; }
+
+    // RFC 7675 section 5.1 enforced by the QUIC host beside this one (QuicHost::guard_paths), from the socket's base:
+    // a path some session's pair carries (IceAgent::carries), granted while some session's agent consents to it
+    // (IceAgent::consent). A removed session carries and grants nothing.
+    [[nodiscard]] bool carries(u32 socket, const Endpoint& peer) const noexcept override;
+    [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept override;
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;

@@ -1418,12 +1418,20 @@ TEST_CASE("ICE: consent freshness keeps, loses and is revoked", "[net][ice][net-
                                     scripted(answer, consent.message, StunClass::Error, 403U, Endpoint{}, {}), at,
                                     revoked->out));
     CHECK(a.state() == IceState::Completed);
+    Endpoint selected_base;
+    Endpoint selected_remote;
+    REQUIRE(a.selected(selected_base, selected_remote));
+    CHECK(a.consent(selected_base, selected_remote, at));
     static_cast<void>(a.on_datagram(consent.transmit.from, consent.transmit.to,
                                     scripted(answer, consent.message, StunClass::Error, 403U, Endpoint{},
                                              revoked->sides[1].agent->local_password()),
                                     at, revoked->out));
     CHECK(a.state() == IceState::Failed);
     CHECK(a.failure() == IceFailure::ConsentRevoked);
+    // Revoked at that instant, while the pair still carries a QUIC connection over it, which then sends nothing.
+    CHECK_FALSE(a.consent(selected_base, selected_remote, at));
+    CHECK(a.carries(selected_base, selected_remote));
+    CHECK_FALSE(a.carries(selected_remote, selected_base));
 }
 
 TEST_CASE("ICE: a failed nomination fails the checklist", "[net][ice][net-reach]")
@@ -1641,6 +1649,10 @@ TEST_CASE("ICE: a peer that nominates more than once gets its best pair selected
     CHECK(!one.check_from("198.51.100.30:6000", one.host, true, 200U * kMs).bytes.empty());
     CHECK(!one.agent->consent(one.host, endpoint("198.51.100.20:6000"), 200U * kMs));
     CHECK(one.agent->consent(one.host, endpoint("198.51.100.30:6000"), 200U * kMs));
+    // Both pairs still carry a connection's path, the unselected one too (its sends are refused), a stranger's none.
+    CHECK(one.agent->carries(one.host, endpoint("198.51.100.20:6000")));
+    CHECK(one.agent->carries(one.host, endpoint("198.51.100.30:6000")));
+    CHECK_FALSE(one.agent->carries(one.host, endpoint("198.51.100.40:6000")));
     Endpoint base;
     Endpoint remote;
     REQUIRE(one.agent->selected(base, remote));

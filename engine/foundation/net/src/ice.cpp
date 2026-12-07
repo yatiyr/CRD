@@ -1399,17 +1399,27 @@ bool IceAgent::selected(Endpoint& base, Endpoint& remote) const noexcept
 
 bool IceAgent::consent(const Endpoint& base, const Endpoint& remote, u64 now_ns) const noexcept
 {
+    const auto fresh = [&](const Valid& valid)
+    {
+        return m_local[valid.local].base == base && m_remote[valid.remote].candidate.address == remote &&
+               now_ns < valid.answered_ns + m_config.timers.consent_expiry_ns;
+    };
     // Section 12.1: any valid pair before a pair is selected, only the selected one after.
-    const Valid* chosen = (m_state == IceState::Completed) ? &m_valid[static_cast<usize>(m_selected)] : nullptr;
-    return m_state != IceState::Failed &&
-           std::ranges::any_of(m_valid,
-                               [&](const Valid& valid)
-                               {
-                                   return (chosen == nullptr || &valid == chosen) &&
-                                          m_local[valid.local].base == base &&
-                                          m_remote[valid.remote].candidate.address == remote &&
-                                          now_ns < valid.answered_ns + m_config.timers.consent_expiry_ns;
-                               });
+    if (m_state == IceState::Completed)
+    {
+        return fresh(m_valid[static_cast<usize>(m_selected)]);
+    }
+    return m_state != IceState::Failed && std::ranges::any_of(m_valid, fresh);
+}
+
+bool IceAgent::carries(const Endpoint& base, const Endpoint& remote) const noexcept
+{
+    const auto runs = [&](usize local, usize peer)
+    {
+        return m_local[local].base == base && m_remote[peer].candidate.address == remote;
+    };
+    return std::ranges::any_of(m_pairs, [&](const Pair& pair) { return runs(pair.local, pair.remote); }) ||
+           std::ranges::any_of(m_valid, [&](const Valid& valid) { return runs(valid.local, valid.remote); });
 }
 
 IcePairInfo IceAgent::pair_info(usize index) const noexcept

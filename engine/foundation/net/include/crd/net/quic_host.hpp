@@ -104,7 +104,8 @@ struct QuicHostCounters
     u64 too_big = 0U;         // Packet Too Big reports a connection to their address matched (on_too_big)
     u64 too_big_refused = 0U; // and those none did: forged, stale or for a packet already acknowledged
     u64 datagrams_sent = 0U;
-    u64 send_dropped = 0U; // datagrams the host refused for good
+    u64 send_dropped = 0U;    // datagrams the host refused for good
+    u64 consent_refused = 0U; // datagrams of a guarded connection dropped on a path without consent (guard_paths)
 };
 
 class QuicHost : public IngressHandler
@@ -127,6 +128,13 @@ public:
     [[nodiscard]] QuicConnection* connection(QuicHandle handle) noexcept;
     // Serves the connection in the next turn (the application wrote to it outside on_service).
     void wake(QuicHandle handle) noexcept;
+    // RFC 7675 section 5.1 in the host (`consent`, the loop's IceHost, outlives the host): a connection whose path an
+    // ICE pair carries when its first datagram leaves is guarded for its life, and from then on a datagram of it leaves
+    // only on a path `consent` grants; any other, its close and its probes included, is dropped and counted as the
+    // path would drop it, so no byte reaches a peer that withdrew consent. Any other connection keeps QUIC's own
+    // rules. The loop's stateless answers (resets, Version Negotiation, Retry) and a server's refusals
+    // stay outside: each answers its address's own datagram and is never larger (RFC 9000 sections 8.1 and 10.3).
+    void guard_paths(const PathConsent& consent) noexcept { m_consent = &consent; }
 
     [[nodiscard]] u32 live() const noexcept { return m_live; }
     // The sockets of the host's set: a connection's paths name sockets 0 to sockets() - 1.
@@ -186,6 +194,14 @@ protected:
     [[nodiscard]] QuicHostEvents& events() noexcept { return m_events; }
 
 private:
+    // Whether a connection's datagrams wait for consent (guard_paths).
+    enum class Guard : u8
+    {
+        Untried,   // not yet asked: no datagram left while the host was guarded
+        Free,      // no ICE pair carried its first path
+        Consented, // each datagram's path must be granted
+    };
+
     struct Slot
     {
         QuicConnection* connection = nullptr; // live: in `cell`
@@ -195,6 +211,7 @@ private:
         u32 generation = 0U;
         u32 next_free = kNoConnection;
         u32 same_peer = kNoConnection; // the next live slot whose bound peer is this one's (m_peer_paths)
+        Guard guard = Guard::Untried;
     };
 
     // Serves the connection of slot `index` before its datagrams are sent: the application's turn and what the host
@@ -224,6 +241,7 @@ private:
     const crypto::QuicResetKey& m_reset;
     QuicHostEvents& m_events;
     QuicHostLimits m_limits;
+    const PathConsent* m_consent = nullptr;
     ConnectionIdTable m_peer_tokens; // every connection's live stateless reset tokens to its slot
     ConnectionIdTable m_peer_paths;  // each bound peer address to the first of its slots (Slot::same_peer)
     SendQueue m_queue;
