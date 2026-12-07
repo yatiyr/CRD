@@ -1755,7 +1755,7 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
         REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
         REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
     };
-    const auto signal = [&](IceAgent& client_agent, IceAgent& server_agent)
+    const auto exchange = [&](IceAgent& client_agent, IceAgent& server_agent)
     {
         for (const IceCandidate& candidate : client_events.signalled)
         {
@@ -1782,14 +1782,14 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     credentials(client_first, server_first);
     REQUIRE(server_ice.add(IceSession{&server_first, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
     REQUIRE(client_ice.add(IceSession{&client_first, nullptr}, ConstSpan<IceGathered>(client_hosts)) == 0);
-    signal(client_first, server_first);
+    exchange(client_first, server_first);
     REQUIRE(hosts.serve_until([&] { return completed(client_first, server_first); }, 10U));
     Endpoint base;
     Endpoint remote;
     REQUIRE(client_first.selected(base, remote));
     REQUIRE(client_ice.socket_of(base) == 1);
-    const Endpoint server_at = server_socket.local_endpoint();
-    REQUIRE(remote == server_at);
+    const Endpoint server_address = server_socket.local_endpoint();
+    REQUIRE(remote == server_address);
     QuicClientConnect request;
     request.server = remote;
     request.socket = 1U;
@@ -1819,7 +1819,7 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     credentials(client_next, server_next);
     REQUIRE(client_ice.restart(0U, IceSession{&client_next, nullptr}, ConstSpan<IceGathered>(client_hosts, 1U)) == 1);
     REQUIRE(server_ice.restart(0U, IceSession{&server_next, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 1);
-    signal(client_next, server_next);
+    exchange(client_next, server_next);
     usize rounds = 0U;
     while (!completed(client_next, server_next) && rounds < 100U)
     {
@@ -1831,10 +1831,19 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     CHECK(completed(client_first, server_first));
     REQUIRE(client_next.selected(base, remote));
     REQUIRE(client_ice.socket_of(base) == 0);
-    CHECK(remote == server_at);
+    CHECK(remote == server_address);
 
-    // The client moves its data to the selected pair's socket and retires the previous generation (S83 decision 6).
+    // The client moves its data to the selected pair's socket and retires the previous generation once the new path
+    // is validated (S83 decision 6): a validation that failed would fall back to the previous pair.
     REQUIRE(hosts.client.migrate(handle, 0U, hosts.clock.monotonic_ns()) == QuicMigration::Started);
+    CHECK(answered());
+    CHECK(hosts.serve_until(
+        [&]
+        {
+            const QuicPaths& paths = live->paths();
+            return paths.path(paths.active()).socket == 0U && paths.validated(paths.active());
+        },
+        5U));
     client_ice.remove(0U);
     CHECK(answered());
     CHECK(live->path().socket == 0U);
@@ -1868,8 +1877,8 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(hosts.server.counters().consent_refused == 0U);
     u32 hint = 0U;
-    CHECK_FALSE(client_ice.granted(1U, server_at, hosts.clock.monotonic_ns(), hint));
-    CHECK(client_ice.granted(0U, server_at, hosts.clock.monotonic_ns(), hint));
+    CHECK_FALSE(client_ice.granted(1U, server_address, hosts.clock.monotonic_ns(), hint));
+    CHECK(client_ice.granted(0U, server_address, hosts.clock.monotonic_ns(), hint));
     CHECK(client_ice.counters().send_dropped == 0U);
     CHECK(hosts.client_loop.counters().foreign == 0U);
     CHECK(hosts.server_loop.counters().foreign == 0U);

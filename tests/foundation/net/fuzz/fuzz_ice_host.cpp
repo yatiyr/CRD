@@ -249,7 +249,7 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
             consented = consented || (agent != nullptr && agent->consent(base, peer, world.clock.now));
         }
         // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
-        u32 hint = kIceMaxSessions;
+        u32 hint = ~0U; // out of every range
         const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
         CRD_FUZZ_REQUIRE(granted == consented);
         const auto live = [&](u32 index)
