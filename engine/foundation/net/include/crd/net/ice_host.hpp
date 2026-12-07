@@ -126,7 +126,7 @@ public:
     // a path some session's pair carries (IceAgent::carries), granted while some session's agent consents to it
     // (IceAgent::consent). A removed session carries and grants nothing.
     [[nodiscard]] bool carries(u32 socket, const Endpoint& peer) const noexcept override;
-    [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept override;
+    [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept override;
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
@@ -137,7 +137,9 @@ private:
         IceAgent* agent = nullptr; // null: a free entry
         IceGatherer* gatherer = nullptr;
         IceState state = IceState::Running;
-        bool gathered = false; // on_gathered was told
+        bool gathered = false;   // on_gathered was told
+        u64 due_ns = 0U;         // the earlier of its agent's and gatherer's deadlines when last polled
+        u64 revision = kNeverNs; // their revisions' sum then: a change since polls it at once
     };
 
     [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;
@@ -147,6 +149,8 @@ private:
     void report(u32 session) noexcept;
     void send(const IceTransmit& transmit) noexcept;
     void poll_session(u32 session, u64 now_ns) noexcept;
+    // The sum of the session's agent's and gatherer's revisions, which changes whenever either does.
+    [[nodiscard]] static u64 revision_of(const Entry& entry) noexcept;
 
     SocketSet m_sockets;
     IceHostEvents& m_events;

@@ -218,6 +218,7 @@ cont::ConstSpan<u8> IceAgent::local_password() const noexcept
 
 bool IceAgent::set_remote_credentials(cont::ConstSpan<u8> ufrag, cont::ConstSpan<u8> password) noexcept
 {
+    ++m_revision;
     if (m_remote_ufrag_size != 0U || ufrag.size() < kIceMinUfrag || ufrag.size() > kIceMaxCredential ||
         password.size() < kIceMinPassword || password.size() > kIceMaxCredential || !ice_chars(ufrag) ||
         !ice_chars(password))
@@ -345,6 +346,7 @@ void IceAgent::foundation_of(Local& local) noexcept
 
 bool IceAgent::add_local(const IceGathered& gathered, IceCandidate& out) noexcept
 {
+    ++m_revision;
     const bool own_base = gathered.type == IceCandidateType::Host || gathered.type == IceCandidateType::Relayed;
     if (!m_ready || m_local_ended || m_state != IceState::Running || m_local.full() ||
         gathered.type == IceCandidateType::PeerReflexive || !usable(gathered.address) ||
@@ -381,6 +383,7 @@ bool IceAgent::add_local(const IceGathered& gathered, IceCandidate& out) noexcep
 
 bool IceAgent::add_remote(const IceCandidate& candidate, u32 component) noexcept
 {
+    ++m_revision;
     IceFoundation foundation;
     if (!m_ready || m_remote_ended || component != 1U || candidate.priority == 0U || candidate.priority > 0x7FFFFFFFU ||
         !usable(candidate.address) || !foundation.assign(candidate.foundation.span()))
@@ -533,6 +536,7 @@ void IceAgent::enqueue(Pair& pair) noexcept
 IceTransmit IceAgent::on_datagram(const Endpoint& base, const Endpoint& source, cont::ConstSpan<u8> datagram,
                                   u64 now_ns, cont::Span<u8> out) noexcept
 {
+    ++m_revision;
     IceTransmit reply;
     StunMessage message;
     if (!m_ready || message.parse(datagram) != StunRefusal::None || message.method() != iana::kStunMethodBinding)
@@ -1107,6 +1111,7 @@ u64 IceAgent::consent_period() noexcept
 
 IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
 {
+    ++m_revision;
     IceTransmit transmit;
     if (!m_ready || m_state == IceState::Failed)
     {

@@ -357,6 +357,12 @@ if(CRD_BUILD_QUIC_VS_MSQUIC)
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/quic_board.py" --check --cross
                      --cerid "$<TARGET_FILE:crd-quic-board>" --msquic "$<TARGET_FILE:crd-msquic-quic-board>")
     set_tests_properties(crd-net-quic-board-check PROPERTIES TIMEOUT 300 LABELS "net;quic-interop")
+    # And the guarded arm's: each end shares its socket with STUN, runs ICE over two sessions first, and its connection
+    # is guarded by RFC 7675 consent, each end proven guarded with nothing refused (NET-REACH).
+    add_test(NAME crd-net-quic-board-guarded-check
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/quic_board.py" --check --workload bytes
+                     --guarded 2 --cerid "$<TARGET_FILE:crd-quic-board>")
+    set_tests_properties(crd-net-quic-board-guarded-check PROPERTIES TIMEOUT 300 LABELS "net;quic-interop")
     message(STATUS "[quic-vs-msquic] QUIC interoperability against msquic ${msquic_version}")
 endif()
 

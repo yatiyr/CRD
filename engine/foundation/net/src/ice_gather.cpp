@@ -231,6 +231,7 @@ isize IceGatherer::find_base(const Endpoint& address) const noexcept
 
 bool IceGatherer::add_base(const IceGathered& host) noexcept
 {
+    ++m_revision;
     if (host.type != IceCandidateType::Host || host.address.port == 0U || !(host.address == host.base) ||
         find_base(host.address) >= 0 || m_bases.full() || m_stopped)
     {
@@ -286,6 +287,7 @@ IceTransmit IceGatherer::start(Binding& binding, u64 now_ns, cont::Span<u8> out)
 
 IceTransmit IceGatherer::poll(u64 now_ns, cont::Span<u8> out) noexcept
 {
+    ++m_revision;
     IceTransmit transmit;
     if (m_stopped)
     {
@@ -405,6 +407,7 @@ bool IceGatherer::report(u8 base_slot, u8 server_slot, u32 mapping, const Endpoi
 IceGatherResult IceGatherer::on_datagram(const Endpoint& base, const Endpoint& source, cont::ConstSpan<u8> datagram,
                                          u64 now_ns, IceGathered& out) noexcept
 {
+    ++m_revision;
     StunMessage message;
     if (m_stopped || message.parse(datagram) != StunRefusal::None ||
         (message.klass() != StunClass::Success && message.klass() != StunClass::Error))
@@ -485,6 +488,7 @@ IceGatherResult IceGatherer::on_datagram(const Endpoint& base, const Endpoint& s
 bool IceGatherer::on_observed_address(const Endpoint& base, const Endpoint& peer, const Endpoint& observed,
                                       IceGathered& out) noexcept
 {
+    ++m_revision;
     const isize base_slot = find_base(base);
     if (base_slot < 0 || m_stopped || observed == base || observed.port == 0U || observed.address.is_unspecified())
     {
@@ -531,6 +535,7 @@ bool IceGatherer::done() const noexcept
 
 void IceGatherer::stop() noexcept
 {
+    ++m_revision;
     m_stopped = true;
     for (Binding& binding : m_bindings)
     {

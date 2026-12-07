@@ -244,8 +244,17 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
             const bool live = side == 1U || !world.removed[index];
             consented = consented || (live && world.agents[side][index]->consent(base, peer, world.clock.now));
         }
-        const bool granted = host.ice.granted(socket, peer, world.clock.now);
+        // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
+        u32 hint = kIceMaxSessions;
+        const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
         CRD_FUZZ_REQUIRE(granted == consented);
+        CRD_FUZZ_REQUIRE(granted == (hint < world.sessions));
+        for (u32 start = 0U; start <= world.sessions; ++start)
+        {
+            u32 other = start;
+            CRD_FUZZ_REQUIRE(host.ice.granted(socket, peer, world.clock.now, other) == granted);
+            CRD_FUZZ_REQUIRE(granted ? other < world.sessions : other == start);
+        }
         CRD_FUZZ_REQUIRE(!granted || host.ice.carries(socket, peer));
     }
 }

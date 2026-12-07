@@ -60,8 +60,12 @@ one host; `--cerid-version` and `--baseline-version` run crd-net's arms and the 
 version (CongestionPolicy::version; without --baseline the baseline arm is --cerid's own program), so one program's
 two versions pair with no build or layout between them; `--ack-frequency` adds an offload arm whose ends ask each
 other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each
-implementation's server with the other's client, which show how a pair's summed cost moves with each end; `--workload`
-runs one workload alone. The arms run interleaved, `rounds` times, every other round in reverse order, and the board
+implementation's server with the other's client, which show how a pair's summed cost moves with each end;
+`--guarded N` adds an offload arm whose crd-net ends share their sockets with STUN and run ICE first, N sessions an end,
+the last paired, and guard the connection by RFC 7675 consent (QuicHost::guard_paths): every datagram asks for consent,
+the first past the N - 1 sessions that never pair, and each end must report its connection guarded, no datagram
+refused, STUN carried and nothing foreign (bytes and bursts, one connection; NET-REACH, 2026-12-07); `--workload` runs
+one workload alone. The arms run interleaved, `rounds` times, every other round in reverse order, and the board
 keeps each arm's best round and its median. Every run must report every connection established, every byte
 delivered, and AES-128-GCM and version 1 on every connection; crd-net also reports its group (msquic's handshake
 information leaves the group out; its OpenSSL list puts secp256r1 first).
@@ -214,7 +218,7 @@ class Link:
 
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
-                 ack_frequency=False, server=None, host_buffer=False, version=0):
+                 ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -226,6 +230,7 @@ class Arm:
         self.server = server    # a crossed pair's server, another implementation's arm; None: this one's program
         self.host_buffer = host_buffer  # crd-net's sockets keep the host's default receive buffer, not its most
         self.version = version  # crd-net's congestion interface version, 0 for the program's
+        self.guarded = guarded  # crd-net's ICE sessions on each end's socket shared with STUN, 0 for a plain socket
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -256,6 +261,8 @@ class Arm:
             command += ['--receive-buffer', '0']
         if end.version:
             command += ['--congestion-version', str(end.version)]
+        if end.guarded:
+            command += ['--guarded', str(end.guarded)]
         return command
 
 
@@ -319,6 +326,16 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         return cpu_of(client_usage), cpu_of(server_usage), int(reports[0]['work_ns']) / 1e9, counts
 
 
+def check_guarded(arm, name, report, connections):
+    """A guarded end ran its connections over ICE: each guarded by its IceHost, consent never refused, STUN carried on
+    the shared socket and nothing foreign on it."""
+    for key, holds in (('guarded', lambda value: value == connections), ('consent_refused', lambda value: value == 0),
+                       ('multiplexed', lambda value: value > 0), ('foreign', lambda value: value == 0)):
+        value = report.get(key, '')
+        if not value.isdigit() or not holds(int(value)):
+            raise AssertionError(f'{arm.name}: the {name} reported {key}={value or None}')
+
+
 def check(arm, statuses, reports, connections, size, hold, bursts, detail):
     client, server = reports
     if any(os.waitstatus_to_exitcode(status) != 0 for status in statuses):
@@ -340,6 +357,8 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
         if end.offload is not None and report.get('exchanges') != str(connections * bursts):
             raise AssertionError(f'{arm.name}: the {name} did {report.get("exchanges")} exchanges, not '
                                  f'{connections * bursts}')
+        if end.guarded:
+            check_guarded(arm, name, report, connections)
         if hold and report.get('peak_live') != str(connections):
             raise AssertionError(f'{arm.name}: the {name} held {report.get("peak_live")} connections at once, not '
                                  f'{connections}: {detail}')
@@ -660,6 +679,9 @@ def parser():
     parser.add_argument('--host-buffer', action='store_true',
                         help="an arm whose crd-net sockets keep the host's default receive buffer (its other arms take "
                         "the engine's, the most the host grants, as msquic's socket asks)")
+    parser.add_argument('--guarded', type=int, default=0,
+                        help="an arm whose crd-net ends share their sockets with STUN and guard the connection by "
+                        "RFC 7675 consent from that many ICE sessions, the last paired (bytes and bursts only)")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -676,6 +698,8 @@ def main():
     arguments = options.parse_args()
     if arguments.cross and not arguments.msquic:
         options.error('--cross pairs crd-net with msquic: give --msquic')
+    if arguments.guarded and arguments.workload not in ('bytes', 'bursts'):
+        options.error('--guarded runs one connection: give --workload bytes or bursts')
     if arguments.netem and os.environ.get(NETNS) != '1':
         # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
         environment = dict(os.environ, **{NETNS: '1'})
@@ -702,6 +726,9 @@ def main():
     if arguments.host_buffer:
         arms.insert(1, Arm("crd-net, host's buffer", arguments.cerid, offload=True, trims=True, sent_packets=sent,
                            fixed=fixed, host_buffer=True, version=version))
+    if arguments.guarded:
+        arms.insert(1, Arm('crd-net, guarded', arguments.cerid, offload=True, trims=True, sent_packets=sent,
+                           fixed=fixed, version=version, guarded=arguments.guarded))
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)

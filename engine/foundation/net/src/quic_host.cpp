@@ -225,6 +225,7 @@ void QuicHost::enlist(u32 index, QuicConnection& connection, u64 now_ns) noexcep
     slot.peer = connection.path().peer;
     slot.socket = connection.path().socket;
     slot.guard = Guard::Untried;
+    slot.consent_hint = 0U;
     index_peer(index);
     ++m_live;
     schedule(index, now_ns);
@@ -481,6 +482,7 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
     {
         // Before its first datagram (RFC 7675 section 5.1), and never again: a lapsed path stays guarded.
         slot.guard = m_consent->carries(slot.socket, slot.peer) ? Guard::Consented : Guard::Free;
+        m_counters.guarded += (slot.guard == Guard::Consented) ? 1U : 0U;
     }
     const bool guarded = slot.guard == Guard::Consented;
     bool flushed = false;
@@ -493,7 +495,7 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         if (written != 0U)
         {
             const QuicPath& path = connection.sent_path();
-            if (guarded && !m_consent->granted(path.socket, path.peer, now_ns))
+            if (guarded && !m_consent->granted(path.socket, path.peer, now_ns, slot.consent_hint))
             {
                 ++m_counters.consent_refused; // written, never queued: lost on the path as the peer asked
                 continue;

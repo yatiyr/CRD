@@ -88,12 +88,33 @@ bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
                { return entry.agent != nullptr && entry.agent->carries(m_bases[socket], peer); });
 }
 
-bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept
+bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept
 {
-    return socket < m_sockets.size() &&
-           std::ranges::any_of(
-               cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
-               { return entry.agent != nullptr && entry.agent->consent(m_bases[socket], peer, now_ns); });
+    if (socket >= m_sockets.size())
+    {
+        return false;
+    }
+    const auto consents = [&](u32 session)
+    {
+        const IceAgent* const agent = m_sessions[session].agent;
+        return agent != nullptr && agent->consent(m_bases[socket], peer, now_ns);
+    };
+    // The session that granted the caller's last question first: a guarded connection's paths are one session's
+    // pairs, so a datagram asks one agent, not every session's (2026-12-07: 64 sessions cost the board's guarded
+    // sender 16% of its MiB per CPU-second walking them).
+    if (hint < m_session_end && consents(hint))
+    {
+        return true;
+    }
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        if (session != hint && consents(session))
+        {
+            hint = session;
+            return true;
+        }
+    }
+    return false;
 }
 
 isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept
@@ -306,6 +327,11 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     ++m_counters.unmatched;
 }
 
+u64 IceHost::revision_of(const Entry& entry) noexcept
+{
+    return entry.agent->revision() + ((entry.gatherer != nullptr) ? entry.gatherer->revision() : 0U);
+}
+
 void IceHost::poll_session(u32 session, u64 now_ns) noexcept
 {
     const cont::Span<u8> out(m_scratch);
@@ -335,13 +361,18 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     SendFlush flushed = m_queue.flush(m_sockets);
     m_counters.sent += flushed.sent;
     m_counters.send_dropped += flushed.dropped;
-    // In turn from the session after the one that last spent the floor, which then waits for every other's turn.
+    // In turn from the session after the one that last spent the floor, which then waits for every other's turn. A
+    // session is polled only when due or changed since its last poll (a datagram, the application's candidates): an
+    // idle one costs a comparison a turn, not a poll (2026-12-07: polling 64 sessions every turn cost the loopback
+    // board's guarded ends 1% to 2% of their CPU). Another session spending the floor only delays a deadline, so one
+    // kept from before is at worst early, and the poll then finds nothing to send.
     const u32 sessions = m_session_end;
     const u32 first = (m_turn < sessions) ? m_turn : 0U;
     for (u32 step = 0U; step < sessions; ++step)
     {
         const u32 session = (first + step) % sessions;
-        if (session >= m_session_end || m_sessions[session].agent == nullptr)
+        if (session >= m_session_end || m_sessions[session].agent == nullptr ||
+            (now_ns < m_sessions[session].due_ns && m_sessions[session].revision == revision_of(m_sessions[session])))
         {
             continue;
         }
@@ -358,15 +389,20 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
     for (u32 session = 0U; session < m_session_end; ++session)
     {
-        const Entry& entry = m_sessions[session];
+        Entry& entry = m_sessions[session];
         if (entry.agent == nullptr)
         {
             continue;
         }
-        const u64 agent = entry.agent->deadline_ns();
-        next = (agent < next) ? agent : next;
-        const u64 gatherer = (entry.gatherer != nullptr) ? entry.gatherer->deadline_ns() : kNeverNs;
-        next = (gatherer < next) ? gatherer : next;
+        const u64 revision = revision_of(entry);
+        if (entry.revision != revision)
+        {
+            const u64 agent = entry.agent->deadline_ns();
+            const u64 gatherer = (entry.gatherer != nullptr) ? entry.gatherer->deadline_ns() : kNeverNs;
+            entry.due_ns = (gatherer < agent) ? gatherer : agent;
+            entry.revision = revision;
+        }
+        next = (entry.due_ns < next) ? entry.due_ns : next;
     }
     return next;
 }

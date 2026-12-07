@@ -41,6 +41,24 @@ Endpoint at(u8 a, u8 b, u8 c, u8 d, crd::u16 port)
     return Endpoint{IpAddress::v4(a, b, c, d), port};
 }
 
+// IceHost::granted asked with every hint, stale and out of range among them: one answer whatever the hint; a hint
+// that grants keeps its place, and one that does not is moved only on a grant.
+bool granted_by_any_hint(const IceHost& ice, u32 socket, const Endpoint& peer, u64 now_ns)
+{
+    u32 first = kIceMaxSessions;
+    const bool answer = ice.granted(socket, peer, now_ns, first);
+    bool same = true;
+    for (u32 start = 0U; start <= kIceMaxSessions; ++start)
+    {
+        u32 hint = start;
+        same = same && ice.granted(socket, peer, now_ns, hint) == answer;
+        u32 kept = hint;
+        same = same && (answer ? ice.granted(socket, peer, now_ns, kept) && kept == hint : hint == start);
+    }
+    CHECK(same);
+    return answer;
+}
+
 // Session i's own STUN server, so the wire can tell whose gathering request it carries.
 Endpoint server_of(usize session)
 {
@@ -532,22 +550,40 @@ TEST_CASE("ICE host: a path its pairs carry is granted while a session's peer co
         return any;
     };
     CHECK(wire->a.ice.carries(socket, remote));
-    CHECK(wire->a.ice.granted(socket, remote, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now));
     // A stranger's path and a socket outside the set are carried by nothing and granted nothing.
     const Endpoint stranger = at(198, 51, 100, 9, 6000U);
     CHECK_FALSE(wire->a.ice.carries(socket, stranger));
-    CHECK_FALSE(wire->a.ice.granted(socket, stranger, wire->clock.now));
+    CHECK_FALSE(granted_by_any_hint(wire->a.ice, socket, stranger, wire->clock.now));
     CHECK_FALSE(wire->a.ice.carries(2U, remote));
-    CHECK_FALSE(wire->a.ice.granted(2U, remote, wire->clock.now));
+    CHECK_FALSE(granted_by_any_hint(wire->a.ice, 2U, remote, wire->clock.now));
     // Both of A's bases pair with B: the other base's path is carried, and granted exactly when a session selected it.
     CHECK(wire->a.ice.carries(1U - socket, remote));
-    CHECK(wire->a.ice.granted(1U - socket, remote, wire->clock.now) == consented(1U - socket, remote));
+    CHECK(granted_by_any_hint(wire->a.ice, 1U - socket, remote, wire->clock.now) == consented(1U - socket, remote));
     // B's side carries and grants its selected pair (A's NAT mapping) the same way.
     Endpoint b_base;
     Endpoint b_remote;
     REQUIRE(wire->bs[0].agent->selected(b_base, b_remote));
     CHECK(wire->b.ice.carries(0U, b_remote));
-    CHECK(wire->b.ice.granted(0U, b_remote, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, b_remote, wire->clock.now));
+    // A connection's hint names the session that granted its last datagram; that session removed, the path is granted
+    // exactly while another session consents there, and the hint moves to it.
+    u32 hint = kIceMaxSessions;
+    REQUIRE(wire->a.ice.granted(socket, remote, wire->clock.now, hint));
+    const u32 first = hint;
+    bool others = false;
+    for (usize index = 0U; index < kSessions; ++index)
+    {
+        others = others ||
+                 (index != first && wire->as[index].agent->consent(wire->a_locals[socket], remote, wire->clock.now));
+    }
+    wire->a.ice.remove(first);
+    CHECK(wire->a.ice.granted(socket, remote, wire->clock.now, hint) == others);
+    CHECK((hint != first) == others);
+    CHECK(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now) == others);
+    REQUIRE(wire->a.ice.add(IceSession{wire->as[first].agent.get(), nullptr}, ConstSpan<IceGathered>{}) ==
+            static_cast<isize>(first));
+    CHECK(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now));
 
     // B ends every session: its paths are carried and granted by nothing at once (fail closed), and A's consent
     // requests go unanswered, so A's grant on each base ends exactly when its last agent's consent there expires,
@@ -557,25 +593,26 @@ TEST_CASE("ICE host: a path its pairs carry is granted while a session's peer co
         wire->b.ice.remove(index);
     }
     CHECK_FALSE(wire->b.ice.carries(0U, b_remote));
-    CHECK_FALSE(wire->b.ice.granted(0U, b_remote, wire->clock.now));
+    CHECK_FALSE(granted_by_any_hint(wire->b.ice, 0U, b_remote, wire->clock.now));
     const u64 removed = wire->clock.now;
     u64 lapsed = 0U;
-    REQUIRE(wire->run(40U * kSecond,
-                      [&]
-                      {
-                          bool any = false;
-                          for (u32 on = 0U; on < 2U; ++on)
-                          {
-                              const bool granted = wire->a.ice.granted(on, remote, wire->clock.now);
-                              CHECK(granted == consented(on, remote));
-                              any = any || granted;
-                          }
-                          lapsed = any ? 0U : wire->clock.now;
-                          return !any;
-                      }));
+    const auto lapse = [&]
+    {
+        bool any = false;
+        for (u32 on = 0U; on < 2U; ++on)
+        {
+            const bool granted = granted_by_any_hint(wire->a.ice, on, remote, wire->clock.now);
+            CHECK(granted == consented(on, remote));
+            any = any || granted;
+        }
+        lapsed = any ? 0U : wire->clock.now;
+        return !any;
+    };
+    REQUIRE(wire->run(40U * kSecond, lapse));
     CHECK(lapsed > removed + 23U * kSecond); // each last answer came at most one period (6 s) before the removal
     CHECK(lapsed <= removed + 30U * kSecond);
-    REQUIRE_FALSE(wire->run(2U * kSecond, [&] { return wire->a.ice.granted(socket, remote, wire->clock.now); }));
+    REQUIRE_FALSE(
+        wire->run(2U * kSecond, [&] { return granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now); }));
     CHECK(wire->as[0].agent->failure() == IceFailure::ConsentExpired);
     CHECK(wire->a.ice.carries(socket, remote)); // still carried: a new connection there is guarded and refused too
 
@@ -587,7 +624,7 @@ TEST_CASE("ICE host: a path its pairs carry is granted while a session's peer co
     CHECK_FALSE(wire->a.ice.carries(socket, remote));
     REQUIRE(wire->a.ice.add(IceSession{wire->as[0].agent.get(), nullptr}, ConstSpan<IceGathered>{}) == 0);
     CHECK(wire->a.ice.carries(socket, remote));
-    CHECK_FALSE(wire->a.ice.granted(socket, remote, wire->clock.now));
+    CHECK_FALSE(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now));
 }
 
 TEST_CASE("ICE host: a session removed takes its grant with it while its peer still consents",
@@ -600,7 +637,7 @@ TEST_CASE("ICE host: a session removed takes its grant with it while its peer st
     Endpoint remote;
     REQUIRE(wire->as[0].agent->selected(base, remote));
     const u32 socket = static_cast<u32>(wire->a.ice.socket_of(base));
-    REQUIRE(wire->a.ice.granted(socket, remote, wire->clock.now));
+    REQUIRE(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now));
     for (u32 index = 0U; index < kSessions; ++index)
     {
         REQUIRE(wire->as[index].agent->state() == IceState::Completed);
@@ -609,7 +646,7 @@ TEST_CASE("ICE host: a session removed takes its grant with it while its peer st
     // Every agent still holds consent, but none is the host's any more: the path is refused at once.
     CHECK(wire->as[0].agent->consent(base, remote, wire->clock.now));
     CHECK_FALSE(wire->a.ice.carries(socket, remote));
-    CHECK_FALSE(wire->a.ice.granted(socket, remote, wire->clock.now));
+    CHECK_FALSE(granted_by_any_hint(wire->a.ice, socket, remote, wire->clock.now));
 }
 
 TEST_CASE("ICE host: a request naming no session and a response none awaits are dropped unanswered",
@@ -678,6 +715,33 @@ TEST_CASE("ICE host: a socket the host stalls holds back no other base, and its 
         CHECK(base == wire->a_locals[0]);
         CHECK(wire->a.events.candidates[index] == 3U); // the stalled base's mapping was never learnt
     }
+}
+
+TEST_CASE("ICE host: a session with nothing due is not polled until the application changes its agent, and then at "
+          "the next turn",
+          "[net][ice][ice-host][net-reach]")
+{
+    auto wire = std::make_unique<Wire>();
+    IceGathered host;
+    host.address = wire->a_locals[0];
+    host.base = wire->a_locals[0];
+    IceAgent& agent = *wire->as[0].agent;
+    REQUIRE(wire->a.ice.add(IceSession{&agent, nullptr}, ConstSpan<IceGathered>(&host, 1U)) == 0);
+    // No remote candidate: nothing is due, and a second later still nothing is sent.
+    CHECK(wire->a.ice.on_timers(wire->clock.now) == kNeverNs);
+    const u64 sent = wire->a.ice.counters().sent;
+    wire->clock.now += kSecond;
+    CHECK(wire->a.ice.on_timers(wire->clock.now) == kNeverNs);
+    CHECK(wire->a.ice.counters().sent == sent);
+    // The peer's candidate trickles in through the agent alone: the next turn checks it, at once.
+    IceGathered peer_host;
+    peer_host.address = wire->b_locals[0];
+    peer_host.base = wire->b_locals[0];
+    IceCandidate candidate;
+    REQUIRE(wire->bs[0].agent->add_local(peer_host, candidate));
+    REQUIRE(agent.add_remote(candidate));
+    static_cast<void>(wire->a.ice.on_timers(wire->clock.now));
+    CHECK(wire->a.ice.counters().sent == sent + 1U);
 }
 
 TEST_CASE("ICE host: sessions are refused when they cannot be served, and leave the floor when removed",

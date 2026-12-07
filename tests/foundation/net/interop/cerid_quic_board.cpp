@@ -4,7 +4,7 @@
 //
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
-//                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N]
+//                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -32,6 +32,11 @@
 //                (QuicConnectionConfig::ack_frequency, draft-ietf-quic-ack-frequency-14); 0, the default, neither
 //   receive-buffer the socket's receive buffer asked of the host (UdpOptions::receive_buffer_bytes): by default the
 //                engine's, the most the host grants, as msquic's socket asks (INT32_MAX); 0 keeps the host's default
+//   guarded      N (1 to kIceMaxSessions, one connection): each end's socket is shared with STUN (RFC 9443) and an
+//                IceHost holds N ICE sessions on it, the last paired with the other end's last; the client opens its
+//                connection on the selected pair once ICE completed, and each QUIC host is guarded by its IceHost
+//                (QuicHost::guard_paths), so every datagram asks for RFC 7675 consent: the first past N - 1 sessions
+//                that never pair, the rest the session its hint names. 0, the default: a plain socket, no ICE
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -51,7 +56,9 @@
 // message being one datagram or one segmented or coalesced train (one buffer the host's stack carries whole on Linux),
 // and the loop's `waits` for its next event, the `wait_timeouts` among them that no datagram ended, and the time they
 // asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while the other works. Why a connection ended
-// unestablished goes to standard error. The CPU time and memory are the driver's to measure.
+// unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
+// for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
+// dropped as neither STUN nor QUIC (`foreign`). The CPU time and memory are the driver's to measure.
 
 #include <crd/containers/span.hpp>
 #include <crd/containers/string_view.hpp>
@@ -61,6 +68,8 @@
 #include <crd/crypto/tls.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/net/connection_table.hpp>
+#include <crd/net/ice.hpp>
+#include <crd/net/ice_host.hpp>
 #include <crd/net/ingress.hpp>
 #include <crd/net/io_loop.hpp>
 #include <crd/net/quic_client.hpp>
@@ -73,6 +82,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 namespace
 {
@@ -82,7 +92,8 @@ using namespace crd_net_interop;
 
 constexpr u64 kRunNs = 300000000000U;
 constexpr u64 kMaxWaitNs = 10000000U;
-constexpr u64 kMaxGapMs = 10000U; // a third of the idle timeout
+constexpr u64 kMaxGapMs = 10000U;    // a third of the idle timeout
+constexpr u64 kIceNs = 10000000000U; // a guarded client's ICE completes within it
 // Live connections at most, closing ones included: a full server refuses a new one (CONNECTION_REFUSED), and each
 // closing one holds its slot for three PTOs (RFC 9000 section 10.2), about a tenth of a second at the board's rates.
 constexpr u32 kSlots = 4096U;
@@ -116,6 +127,7 @@ struct Options
     bool ack_frequency = false;
     u64 receive_buffer = kMostSocketBuffer;
     u64 congestion_version = kCongestionInterfaceVersion; // an earlier one runs as a policy of that version would
+    u64 guarded = 0U;                                     // ICE sessions on each end's shared socket; 0: none
 };
 
 // One live connection's place in the work, by its slot.
@@ -473,6 +485,7 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
         config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
     }
     config.ack_frequency = options.ack_frequency;
+    config.grease_quic_bit = options.guarded == 0U; // never on a socket shared with STUN (RFC 9443 section 3)
     config.congestion.version = static_cast<u32>(options.congestion_version);
     return config;
 }
@@ -551,6 +564,132 @@ bool open_socket(const Options& options, u64 port, UdpSocket& socket) noexcept
     return error == SocketError::None;
 }
 
+// A guarded end's reachability (--guarded N): an IceHost on the end's socket with N sessions, each an agent on the
+// socket's host candidate, the last paired with the other end's last. Every agent's credentials come from a fixed seed
+// of its end and index, so each end derives the other's paired agent, as signalling would carry it: the client takes
+// the server's credentials and host candidate, the server the client's credentials, and learns its candidate from the
+// checks (peer reflexive, RFC 8445 section 7.3.1.3). The other N - 1 agents have no remote candidate: they never
+// pair, and a connection's first consent question walks past them (IceHost::granted).
+class Reach final : public IceHostEvents
+{
+public:
+    Reach(crd::memory::IAllocator& allocator, const SocketSet& sockets, const UdpSocket& socket, bool client,
+          u64 sessions, u64 server_port)
+        : m_host(allocator, sockets, *this, IceHostConfig{})
+    {
+        IceGathered host;
+        host.address = socket.local_endpoint();
+        host.base = host.address;
+        for (u64 index = 0U; index < sessions; ++index)
+        {
+            m_agents[index] = agent(client, index, m_seeds[index]);
+            if (!m_agents[index]->ready() ||
+                m_host.add(IceSession{m_agents[index].get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) < 0)
+            {
+                return;
+            }
+            m_agents[index]->end_of_local_candidates();
+        }
+        u8 seed[kPrfKeyBytes] = {};
+        const std::unique_ptr<IceAgent> peer = agent(!client, sessions - 1U, seed);
+        IceAgent& paired = *m_agents[sessions - 1U];
+        m_paired = &paired;
+        if (!peer->ready() || !paired.set_remote_credentials(peer->local_ufrag(), peer->local_password()))
+        {
+            return;
+        }
+        if (client)
+        {
+            IceGathered server;
+            server.address = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(server_port)};
+            server.base = server.address;
+            IceCandidate candidate;
+            if (!peer->add_local(server, candidate) || !paired.add_remote(candidate))
+            {
+                return;
+            }
+            paired.end_of_remote_candidates();
+        }
+        m_ready = m_host.ready();
+    }
+
+    [[nodiscard]] bool ready() const noexcept { return m_ready; }
+    [[nodiscard]] IceHost& host() noexcept { return m_host; }
+    [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
+
+    void on_candidate(u32, const IceCandidate&) noexcept override {}
+    void on_gathered(u32) noexcept override {}
+    void on_state(u32, IceState) noexcept override {}
+
+private:
+    // The agent of `client`'s end at `index`, from its seed (written to `seed`, which outlives the agent).
+    static std::unique_ptr<IceAgent> agent(bool client, u64 index, u8 (&seed)[kPrfKeyBytes])
+    {
+        seed[0] = client ? 0xC1U : 0x5EU;
+        seed[1] = static_cast<u8>(index);
+        IceConfig config;
+        config.role = client ? IceRole::Controlling : IceRole::Controlled;
+        config.entropy_seed = ConstSpan<u8>(seed);
+        return std::make_unique<IceAgent>(config);
+    }
+
+    IceHost m_host;
+    std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
+    u8 m_seeds[kIceMaxSessions][kPrfKeyBytes] = {};
+    const IceAgent* m_paired = nullptr;
+    bool m_ready = false;
+};
+
+// The loop's configuration: a guarded end's one socket is shared with STUN.
+IoLoopConfig loop_config(const Options& options) noexcept
+{
+    IoLoopConfig config;
+    config.multiplexed = (options.guarded != 0U) ? 1U : 0U;
+    return config;
+}
+
+// A guarded end's host and loop counters, after report_loop's.
+void report_reach(const QuicHostCounters& counters, const IoLoop& loop) noexcept
+{
+    std::printf("guarded=%llu\nconsent_refused=%llu\nmultiplexed=%llu\nforeign=%llu\n",
+                static_cast<unsigned long long>(counters.guarded),
+                static_cast<unsigned long long>(counters.consent_refused),
+                static_cast<unsigned long long>(loop.counters().multiplexed),
+                static_cast<unsigned long long>(loop.counters().foreign));
+}
+
+// A guarded client's ICE before its connection: the loop serves the checks until the paired agent completes, and the
+// connection then opens toward the selected pair's remote on its base's socket.
+bool connect_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, Reach& reach,
+                 QuicClientConnect& request) noexcept
+{
+    const u64 deadline = clock.monotonic_ns() + kIceNs;
+    while (reach.paired().state() == IceState::Running)
+    {
+        const u64 next = loop.poll();
+        const u64 now = clock.monotonic_ns();
+        if (now >= deadline)
+        {
+            break;
+        }
+        if (next > now)
+        {
+            static_cast<void>(sockets.wait_readable(next - now < kMaxWaitNs ? next - now : kMaxWaitNs));
+        }
+    }
+    Endpoint base;
+    Endpoint remote;
+    const crd::isize socket = reach.paired().selected(base, remote) ? reach.host().socket_of(base) : -1;
+    if (reach.paired().state() != IceState::Completed || socket < 0)
+    {
+        std::fputs("crd-quic-board: ICE did not complete\n", stderr);
+        return false;
+    }
+    request.server = remote;
+    request.socket = static_cast<u32>(socket);
+    return true;
+}
+
 int run_server(crd::memory::IAllocator& allocator, const Options& options, const TlsContext& context)
 {
     UdpSocket socket;
@@ -580,9 +719,16 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     config.connection = connection_config(options, context);
     config.connections = kSlots;
     config.new_tokens = false; // as the other board peers: no token for a later connection
+    const std::unique_ptr<Reach> reach =
+        (options.guarded != 0U) ? std::make_unique<Reach>(allocator, sockets, socket, false, options.guarded, 0U)
+                                : nullptr;
     QuicServer server(allocator, sockets, clock, ingress, routes, reset, &tokens, board, config);
-    IoLoop loop(allocator, sockets, clock, ingress, server, IoLoopConfig{});
-    if (!server.ready() || !loop.ready())
+    IoLoop loop(allocator, sockets, clock, ingress, server, loop_config(options), reach ? &reach->host() : nullptr);
+    if (reach)
+    {
+        server.guard_paths(reach->host());
+    }
+    if (!server.ready() || !loop.ready() || (reach && !reach->ready()))
     {
         std::fputs("crd-quic-board: the server could not be made\n", stderr);
         return 1;
@@ -594,6 +740,10 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     board.report();
     std::printf("refused=%llu\n", static_cast<unsigned long long>(server.counters().refused));
     report_loop(socket, loop, waits);
+    if (reach)
+    {
+        report_reach(server.counters(), loop);
+    }
     return result;
 }
 
@@ -619,15 +769,27 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     QuicClientConfig config;
     config.connection = connection_config(options, context);
     config.connections = kSlots;
+    const std::unique_ptr<Reach> reach =
+        (options.guarded != 0U)
+            ? std::make_unique<Reach>(allocator, sockets, socket, true, options.guarded, options.port)
+            : nullptr;
     QuicClient client(allocator, sockets, ingress, routes, reset, board, config);
-    IoLoop loop(allocator, sockets, clock, ingress, client, IoLoopConfig{});
-    if (!client.ready() || !loop.ready())
+    IoLoop loop(allocator, sockets, clock, ingress, client, loop_config(options), reach ? &reach->host() : nullptr);
+    if (!client.ready() || !loop.ready() || (reach && !reach->ready()))
     {
         std::fputs("crd-quic-board: the client could not be made\n", stderr);
         return 1;
     }
     QuicClientConnect request;
     request.server = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(options.port)};
+    if (reach)
+    {
+        client.guard_paths(reach->host());
+        if (!connect_ice(clock, sockets, loop, *reach, request))
+        {
+            return 1;
+        }
+    }
     const auto start = [&](u64 now_ns)
     {
         while (board.may_start())
@@ -656,6 +818,10 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     const int result = drive(clock, sockets, loop, board, start, waits);
     board.report();
     report_loop(socket, loop, waits);
+    if (reach)
+    {
+        report_reach(client.counters(), loop);
+    }
     return result;
 }
 
@@ -663,7 +829,7 @@ int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
-               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N]\n",
+               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]\n",
                stderr);
     return 2;
 }
@@ -745,6 +911,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.bursts = number;
         }
+        else if (std::strcmp(name, "--guarded") == 0)
+        {
+            options.guarded = number;
+        }
         else if (std::strcmp(name, "--gap") == 0)
         {
             options.gap_ns = number <= kMaxGapMs ? number * 1000000U : kRunNs;
@@ -761,8 +931,9 @@ bool parse(int argc, char** argv, Options& options)
            options.window >= 4096U && options.window <= kQuicMaxStreamBuffer &&
            (!options.client || options.port != 0U) && options.bursts != 0U &&
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
-           options.sent_packets <= kQuicMaxSentPackets && options.congestion_version <= kCongestionInterfaceVersion &&
-           congestion_policy_valid(congestion);
+           options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
+           (options.guarded == 0U || options.connections == 1U) &&
+           options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
 } // namespace
 

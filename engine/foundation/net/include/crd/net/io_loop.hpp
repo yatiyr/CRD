@@ -136,8 +136,11 @@ public:
     // such a path is guarded for its life.
     [[nodiscard]] virtual bool carries(u32 socket, const Endpoint& peer) const noexcept = 0;
     // Whether datagrams may go to `peer` from socket `socket` at `now_ns`: false on a path no live session consents
-    // to, from the instant consent expires or is revoked, and once every session carrying it is gone.
-    [[nodiscard]] virtual bool granted(u32 socket, const Endpoint& peer, u64 now_ns) const noexcept = 0;
+    // to, from the instant consent expires or is revoked, and once every session carrying it is gone. `hint` is the
+    // caller's own (one per connection, any value at first): the session that granted its last question, asked first
+    // and moved to whichever grants, so a connection's question costs one session however many the host holds. The
+    // answer never depends on it.
+    [[nodiscard]] virtual bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept = 0;
 
 protected:
     PathConsent() = default;

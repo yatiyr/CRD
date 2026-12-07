@@ -79,6 +79,9 @@ public:
     // `out`; empty bytes when none is. Call until it returns none, then again at deadline_ns().
     [[nodiscard]] IceTransmit poll(u64 now_ns, cont::Span<u8> out) noexcept;
     [[nodiscard]] u64 deadline_ns() const noexcept;
+    // Changes with every call that may change what the gatherer sends or when (each non-const one but pacer()), as
+    // IceAgent::revision.
+    [[nodiscard]] u64 revision() const noexcept { return m_revision; }
 
     // A STUN datagram received on the local socket `base` from `source`. A Binding response of this gatherer's from
     // the server its request went to (RFC 5389 section 12.1's classic answer, MAPPED-ADDRESS, taken too; ALTERNATE-
@@ -155,6 +158,7 @@ private:
     IcePacer* m_pacer = &m_own_pacer;
     bool m_ready = false;
     bool m_stopped = false;
+    u64 m_revision = 0U;
     cont::FixedArray<Endpoint, kIceMaxServers> m_servers; // the configured servers, then the QUIC peers that reported
     StunRto m_rto[kIceMaxServers];
     cont::FixedArray<Base, kIceMaxLocal> m_bases;

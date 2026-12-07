@@ -281,7 +281,11 @@ public:
     // address and base those of a known candidate), the table is full, or after end_of_local_candidates() or
     // completion (sections 13 of RFC 8838: nothing is trickled after either).
     bool add_local(const IceGathered& gathered, IceCandidate& out) noexcept;
-    void end_of_local_candidates() noexcept { m_local_ended = true; }
+    void end_of_local_candidates() noexcept
+    {
+        m_local_ended = true;
+        ++m_revision;
+    }
 
     // A trickled remote candidate (RFC 8838 section 11): paired with the local candidates. False when malformed (a
     // priority outside 1 to 2^31 - 1, a foundation not 1 to 32 ice-chars, no port), already known, of a component
@@ -289,7 +293,11 @@ public:
     // the table is full. One with a learnt peer-reflexive candidate's address takes that candidate's place (section 11
     // item 4.A), and so the priority of its pairs.
     bool add_remote(const IceCandidate& candidate, u32 component = 1U) noexcept;
-    void end_of_remote_candidates() noexcept { m_remote_ended = true; }
+    void end_of_remote_candidates() noexcept
+    {
+        m_remote_ended = true;
+        ++m_revision;
+    }
 
     // A datagram ice_demultiplex classed as STUN, received on the local socket `base` from `source`. Returns the
     // response to send (from `base` to `source`, written into `out`), or empty bytes.
@@ -299,6 +307,9 @@ public:
     // bytes when none is. Call until it returns none, then again at deadline_ns().
     [[nodiscard]] IceTransmit poll(u64 now_ns, cont::Span<u8> out) noexcept;
     [[nodiscard]] u64 deadline_ns() const noexcept;
+    // Changes with every call that may change what the agent sends or when (each non-const one but pacer()): until
+    // it does, deadline_ns() holds, so a host polls an agent only when it changed or is due (IceHost::on_timers).
+    [[nodiscard]] u64 revision() const noexcept { return m_revision; }
     // Whether `response` answers a check or consent request of this agent still taking answers: a host of several
     // sessions routes responses by it (requests by their username's first fragment, local_ufrag()).
     [[nodiscard]] bool awaits(const StunMessage& response) const noexcept;
@@ -450,6 +461,7 @@ private:
     usize m_remote_ufrag_size = 0U;
     usize m_remote_password_size = 0U;
     u8 m_username[kIceMaxCredential + 1U + sizeof(m_ufrag)] = {}; // "RFRAG:LFRAG" for this agent's checks
+    u64 m_revision = 0U;
     bool m_local_ended = false;
     bool m_remote_ended = false;
     u32 m_foundations = 0U;   // local foundations assigned

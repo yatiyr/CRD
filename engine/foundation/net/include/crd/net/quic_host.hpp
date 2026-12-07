@@ -105,6 +105,7 @@ struct QuicHostCounters
     u64 too_big_refused = 0U; // and those none did: forged, stale or for a packet already acknowledged
     u64 datagrams_sent = 0U;
     u64 send_dropped = 0U;    // datagrams the host refused for good
+    u64 guarded = 0U;         // connections an ICE pair carried when their first datagram left (guard_paths)
     u64 consent_refused = 0U; // datagrams of a guarded connection dropped on a path without consent (guard_paths)
 };
 
@@ -212,6 +213,7 @@ private:
         u32 next_free = kNoConnection;
         u32 same_peer = kNoConnection; // the next live slot whose bound peer is this one's (m_peer_paths)
         Guard guard = Guard::Untried;
+        u32 consent_hint = 0U; // the PathConsent's hint for the connection's datagrams
     };
 
     // Serves the connection of slot `index` before its datagrams are sent: the application's turn and what the host

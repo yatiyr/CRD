@@ -1676,6 +1676,8 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK(server_ice.counters().unmatched == 0U);
     CHECK(client_ice.counters().unmatched == 0U);
     CHECK(client_ice.counters().send_dropped == 0U);
+    CHECK(hosts.client.counters().guarded == 1U);
+    CHECK(hosts.server.counters().guarded == 1U);
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(hosts.server.counters().consent_refused == 0U);
 
@@ -1940,9 +1942,13 @@ public:
         ++asked;
         return at == peer;
     }
-    [[nodiscard]] bool granted(u32 socket, const Endpoint& at, u64) const noexcept override
+    [[nodiscard]] bool granted(u32 socket, const Endpoint& at, u64, u32& hint) const noexcept override
     {
         ++grants;
+        // A connection's first question brings the host's 0; each later one the hint this answer left.
+        hints = hints && (hint == 0U || hint == kHint);
+        kept += (hint == kHint) ? 1U : 0U;
+        hint = kHint;
         return consents && at == peer && ((sockets >> socket) & 1U) != 0U;
     }
 
@@ -1951,6 +1957,9 @@ public:
     u32 sockets = ~0U;
     mutable usize asked = 0U;
     mutable usize grants = 0U;
+    mutable usize kept = 0U; // questions that brought back the hint an earlier answer left
+    mutable bool hints = true;
+    static constexpr u32 kHint = 7U;
 };
 
 TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer's consent lapses, its close and a new "
@@ -1970,6 +1979,11 @@ TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer
     CHECK(client_consent.asked == 2U);
     CHECK(server_consent.asked == 1U);
     CHECK(client_consent.grants != 0U);
+    // Each guarded datagram's question brought back the hint the last answer left for its connection.
+    CHECK(client_consent.hints);
+    CHECK(client_consent.kept + 1U == client_consent.grants);
+    CHECK(network->client.counters().guarded == 1U);
+    CHECK(network->server(0U).server.counters().guarded == 1U);
     CHECK(network->client.counters().consent_refused == 0U);
     CHECK(network->server(0U).server.counters().consent_refused == 0U);
 
