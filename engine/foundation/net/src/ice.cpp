@@ -145,9 +145,8 @@ IceAgent::IceAgent(const IceConfig& config) noexcept
         m_config.timers.consent_interval_ns = kMinConsentIntervalNs;
     }
     m_role = config.peer_lite ? IceRole::Controlling : config.role;
-    m_seeded = !config.entropy_seed.empty();
-    m_ready =
-        !m_seeded || m_entropy.init(crypto::AlgorithmId::Siphash24, config.entropy_seed) == crypto::CryptoError::None;
+    m_pacer = (config.pacer != nullptr) ? config.pacer : &m_own_pacer;
+    m_ready = m_entropy.init(config.entropy_seed);
     u8 tiebreaker[8];
     m_ready = m_ready && draw(m_ufrag) && draw(m_password) && draw(tiebreaker);
     for (u8& c : m_ufrag)
@@ -167,7 +166,14 @@ IceAgent::~IceAgent()
     crypto::secure_zero(cont::Span<u8>(m_remote_password, sizeof(m_remote_password)));
 }
 
-bool IceAgent::draw(cont::Span<u8> out) noexcept
+bool IceEntropy::init(cont::ConstSpan<u8> seed) noexcept
+{
+    m_seeded = !seed.empty();
+    m_counter = 0U;
+    return !m_seeded || m_key.init(crypto::AlgorithmId::Siphash24, seed) == crypto::CryptoError::None;
+}
+
+bool IceEntropy::draw(cont::Span<u8> out) noexcept
 {
     if (!m_seeded)
     {
@@ -176,9 +182,9 @@ bool IceAgent::draw(cont::Span<u8> out) noexcept
     for (usize at = 0U; at < out.size(); at += 8U)
     {
         u8 input[8];
-        wire_store<u64>(input, 0U, m_entropy_counter++);
+        wire_store<u64>(input, 0U, m_counter++);
         u64 value = 0U;
-        if (m_entropy.hash(input, value) != crypto::CryptoError::None)
+        if (m_key.hash(input, value) != crypto::CryptoError::None)
         {
             return false;
         }
@@ -978,7 +984,7 @@ IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) no
     {
         pair.state = IcePairState::InProgress;
     }
-    m_next_check_ns = now_ns + m_config.timers.ta_ns;
+    m_pacer->next_ns = now_ns + m_config.timers.ta_ns;
     transmit.from = m_local[pair.local].candidate.address;
     transmit.to = m_remote[pair.remote].candidate.address;
     transmit.bytes = write_check(check, out);
@@ -1192,7 +1198,7 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
         return transmit;
     }
     nominate(now_ns);
-    if (checkable() && now_ns >= m_next_check_ns)
+    if (checkable() && now_ns >= m_pacer->next_ns)
     {
         const isize index = next_check();
         if (index >= 0)
@@ -1357,7 +1363,7 @@ u64 IceAgent::deadline_ns() const noexcept
     }
     if (checkable() && check_ready())
     {
-        earliest(m_next_check_ns);
+        earliest(m_pacer->next_ns);
     }
     return deadline;
 }

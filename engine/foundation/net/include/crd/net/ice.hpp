@@ -160,6 +160,29 @@ enum class IcePairState : u8
     Failed,
 };
 
+// Section 14.2's Ta budget: one new STUN transaction (a gathering request or a check) per Ta in one session. The
+// session's IceGatherer and IceAgent share one, so trickled gathering and checks never together exceed it; each
+// spends it at its own Ta.
+struct IcePacer
+{
+    u64 next_ns = 0U; // when the next new transaction may go
+};
+
+// The session's randomness: the CSPRNG, or for a deterministic run (tests, the fuzz targets, NET-SIM) a SipHash PRF
+// over a counter under a kPrfKeyBytes seed, as QUIC's entropy_seed.
+class IceEntropy
+{
+public:
+    // False when the seed is not a PRF key.
+    [[nodiscard]] bool init(cont::ConstSpan<u8> seed) noexcept;
+    [[nodiscard]] bool draw(cont::Span<u8> out) noexcept;
+
+private:
+    crypto::PrfKey m_key;
+    u64 m_counter = 0U;
+    bool m_seeded = false;
+};
+
 struct IceTimers
 {
     u64 ta_ns = 50'000'000U; // section 14.2: one new check per Ta
@@ -180,6 +203,7 @@ struct IceConfig
     IceTimers timers;
     cont::ConstSpan<u8> software;     // SOFTWARE on responses (valid text); empty for none
     cont::ConstSpan<u8> entropy_seed; // kPrfKeyBytes for a deterministic run (tests, NET-SIM); empty: the CSPRNG
+    IcePacer* pacer = nullptr;        // the session's Ta budget shared with its IceGatherer; null: the agent's own
 };
 
 // A datagram to send: from the local socket `from` (a base) to `to`.
@@ -320,7 +344,7 @@ private:
         const IceAgent& m_agent;
     };
 
-    [[nodiscard]] bool draw(cont::Span<u8> out) noexcept;
+    [[nodiscard]] bool draw(cont::Span<u8> out) noexcept { return m_entropy.draw(out); }
     [[nodiscard]] u64 draw_u64() noexcept;
 
     [[nodiscard]] u64 priority_of(u32 local, u32 remote) const noexcept;
@@ -368,9 +392,9 @@ private:
     IceConfig m_config;
     Credentials m_credentials;
     StunClient m_client;
-    crypto::PrfKey m_entropy;
-    u64 m_entropy_counter = 0U;
-    bool m_seeded = false;
+    IceEntropy m_entropy;
+    IcePacer m_own_pacer;
+    IcePacer* m_pacer = &m_own_pacer;
     bool m_ready = false;
 
     IceRole m_role = IceRole::Controlling;
@@ -395,7 +419,6 @@ private:
     cont::FixedArray<Pair, kIceMaxPairs> m_pairs;
     cont::FixedArray<Valid, kIceMaxPairs> m_valid;
 
-    u64 m_next_check_ns = 0U; // when Ta lets the next ordinary or triggered check go
     u64 m_first_valid_ns = kNeverNs;
     bool m_nominating = false; // controlling: a nomination is in flight or done
     isize m_selected = -1;     // the selected valid pair

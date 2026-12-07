@@ -35,9 +35,9 @@ target_link_libraries(crd-net
         crd-time # HostClock, the I/O loop's clock in a process (io_loop.cpp)
 )
 
-# Winsock for the UDP sockets (udp.cpp).
+# Winsock for the UDP sockets (udp.cpp); the IP helper for the host's addresses (host_addresses.cpp).
 if(WIN32)
-    target_link_libraries(crd-net PRIVATE ws2_32)
+    target_link_libraries(crd-net PRIVATE ws2_32 iphlpapi)
 endif()
 
 target_compile_features(crd-net PUBLIC cxx_std_20)

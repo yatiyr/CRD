@@ -71,6 +71,8 @@ TARGETS = {
                      'executable': 'tests/net/fuzz/crd-fuzz-net-endpoint'},
     'net-ice': {'corpus': 'tests/foundation/net/fuzz/corpus-ice',
                 'executable': 'tests/net/fuzz/crd-fuzz-net-ice'},
+    'net-ice-gather': {'corpus': 'tests/foundation/net/fuzz/corpus-ice-gather',
+                       'executable': 'tests/net/fuzz/crd-fuzz-net-ice-gather'},
     'net-stun': {'corpus': 'tests/foundation/net/fuzz/corpus-stun',
                  'executable': 'tests/net/fuzz/crd-fuzz-net-stun'},
     'net-http3': {'corpus': 'tests/foundation/net/fuzz/corpus-http3',

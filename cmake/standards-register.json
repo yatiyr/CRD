@@ -2176,7 +2176,22 @@
       "review": "2027-10-27",
       "evidence": [],
       "deprecation": null,
-      "note": "Design S81 (docs/design/network-foundation.md#ice). RFC 8445's sections 5.1.1.3 to 5.1.3, 6 to 12, 14 and 19.5.1 read on 2026-12-07 for the agent (rfc-editor.org text, SHA-256 60bb913e8c8b2007f284105eef2faa2ea7e359dd4b73d7992557b3b11180065e; gathering, lite and restart are read with their slices); its codepoints checked that day against IANA's stun-parameters.xml (SHA-256 8f64831a9326cf02b53f78b6fe7a22764a210128f28adf6468c17d8f546a5853) through register-review.py's reader. Stays planned until the row's gathering, restart, lite and interop slices prove the rest."
+      "note": "Design S81 (docs/design/network-foundation.md#ice). RFC 8445's sections 5.1.1.3 to 5.1.3, 6 to 12, 14 and 19.5.1 read on 2026-12-07 for the agent (rfc-editor.org text, SHA-256 60bb913e8c8b2007f284105eef2faa2ea7e359dd4b73d7992557b3b11180065e; gathering, lite and restart are read with their slices); its codepoints checked that day against IANA's stun-parameters.xml (SHA-256 8f64831a9326cf02b53f78b6fe7a22764a210128f28adf6468c17d8f546a5853) through register-review.py's reader. Stays planned until the row's gathering, restart, lite and interop slices prove the rest. Gathering (design S82, docs/design/network-foundation.md#ice-gathering): sections 5.1.1.1, 5.1.1.2, 5.1.1.4, 5.1.2.2 and 14.3 read on 2026-12-07 from the same text, with RFC 7721 (sections 3 and 4 and table 1 on location tracking; SHA-256 912e018bd148cd8550efd371fbc7b451a07ad120665dd8ab91696d84733f1311) for the privacy rule and RFC 5389's section 12 (SHA-256 2dc3c8879619d8d63d7cfd4edd68d0df59a31647a5110ebf807e2ca57d84eae3) for the classic Binding answer section 5.1.1.2 requires."
+    },
+    {
+      "id": "reach.ice-multihomed",
+      "title": "ICE multihomed and IPv4/IPv6 dual-stack guidelines",
+      "kind": "guidance",
+      "state": "planned",
+      "owner": "net",
+      "rows": ["NET-REACH"],
+      "spec": {"type": "rfc", "ref": "RFC 8421", "status": "current", "added": "2026-12-07"},
+      "cryptography": [],
+      "source": {"ref": "docs/design/network-foundation.md#ice-gathering", "read": "2026-12-07", "verified": false},
+      "review": "2027-10-27",
+      "evidence": [],
+      "deprecation": null,
+      "note": "Design S82 (docs/design/network-foundation.md#ice-gathering): host candidates ordered by interface kind (section 3), IPv6 first with IPv4 intermingled after section 4's head start Hi = (N_4 + N_6) / N_4, through unique local preferences (section 5). RFC 8421 read whole on 2026-12-07 (rfc-editor.org text, SHA-256 425046c25f13ba49e48bde16415eabee28317d35a3b923bd21b5ee745f5259b6). Stays planned with reach.ice until the row's remaining slices close."
     },
     {
       "id": "reach.ice-consent",

@@ -29,6 +29,15 @@ crd_fuzz_target(crd-fuzz-net-stun
 crd_fuzz_target(crd-fuzz-net-ice
     SOURCES fuzz_ice.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice")
 
+# ICE gathering (NET-REACH).
+#   crd-fuzz-net-ice-gather   host address lists through ice_host_candidates, and a gatherer's Binding responses,
+#                             forged datagrams and QUIC address reports of the input's choosing: only kept addresses
+#                             with unique descending preferences, only attribute-free Binding requests from a base to a
+#                             server of its family, only server-reflexive candidates of a known base and server with
+#                             unique preferences, done stays done, nothing after stop, no busy-loop deadline.
+crd_fuzz_target(crd-fuzz-net-ice-gather
+    SOURCES fuzz_ice_gather.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-gather")
+
 # QUIC headers and admission stages S1 to S3 (4.2a).
 #   crd-fuzz-net-ingress   any datagram: header views inside it, varints in their shortest form, and through a server
 #                          only held connections routed, only full Initials admitted, every answer within three times

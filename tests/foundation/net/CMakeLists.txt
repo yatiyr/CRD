@@ -48,6 +48,7 @@ add_executable(crd-net-tests
     test_quic_frame.cpp
     test_quic_keyed.cpp
     test_ice.cpp
+    test_ice_gather.cpp
     test_quic_packet.cpp
     test_quic_path.cpp
     test_quic_path_control.cpp

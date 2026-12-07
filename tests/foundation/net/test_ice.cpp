@@ -4,6 +4,7 @@
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/net/ice.hpp>
+#include <crd/net/ice_gather.hpp>
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
 
@@ -55,14 +56,18 @@ struct Nat
     Behaviour mapping = Behaviour::Independent;
     Behaviour filtering = Behaviour::Independent;
     IpAddress external;
+    u64 timeout = 0U; // a mapping idle this long (no outbound datagram) is forgotten; 0: never
     struct Flow
     {
         Endpoint internal;
         Endpoint remote;
         Endpoint external;
+        u64 used = 0U;
     };
     FixedArray<Flow, 256> flows;
     u16 next_port = 40000U;
+
+    [[nodiscard]] bool live(const Flow& flow, u64 now) const { return timeout == 0U || now - flow.used < timeout; }
 
     [[nodiscard]] static bool same(Behaviour behaviour, const Endpoint& a, const Endpoint& b)
     {
@@ -70,8 +75,15 @@ struct Nat
                a == b;
     }
 
-    Endpoint map(const Endpoint& internal, const Endpoint& remote)
+    Endpoint map(const Endpoint& internal, const Endpoint& remote, u64 now = 0U)
     {
+        for (usize index = flows.size(); index > 0U; --index)
+        {
+            if (!live(flows[index - 1U], now))
+            {
+                flows.swap_remove(index - 1U);
+            }
+        }
         Endpoint external_endpoint;
         bool mapped = false;
         bool known = false;
@@ -92,16 +104,21 @@ struct Nat
         if (!known)
         {
             REQUIRE(!flows.full());
-            flows.push_back(Flow{internal, remote, external_endpoint});
+            flows.push_back(Flow{internal, remote, external_endpoint, now});
+        }
+        // RFC 4787 REQ-6: outbound traffic refreshes the mapping, and so every flow through it.
+        for (Flow& flow : flows)
+        {
+            flow.used = (flow.internal == internal && flow.external == external_endpoint) ? now : flow.used;
         }
         return external_endpoint;
     }
 
-    bool inbound(const Endpoint& to, const Endpoint& from, Endpoint& internal) const
+    bool inbound(const Endpoint& to, const Endpoint& from, Endpoint& internal, u64 now = 0U) const
     {
         for (const Flow& flow : flows)
         {
-            if (flow.external == to && same(filtering, flow.remote, from))
+            if (flow.external == to && same(filtering, flow.remote, from) && live(flow, now))
             {
                 internal = flow.internal;
                 return true;
@@ -122,6 +139,16 @@ struct Side
     Nat nat;
     FixedArray<IceCandidate, 8> signalled;
     FixedArray<u64, 64> consent_sent; // when this side sent a request after completing
+    // Live gathering: the gatherer asks stun_server() for the host's mapping and the candidates trickle as they come.
+    std::unique_ptr<IceGatherer> gatherer;
+    IceGatherConfig gather_config;
+    IcePacer pacer;
+    Endpoint servers[1];
+    bool local_ended = false;
+    // Section 14.2: while running, new transactions (first sends of an ID) go at least Ta apart.
+    FixedArray<StunId, 512> started;
+    u64 last_started = kNeverNs;
+    u32 unpaced = 0U;
 };
 
 struct Datagram
@@ -153,6 +180,7 @@ struct Net
     bool blocked[2] = {};
     u64 transcript = 0xCBF29CE484222325ULL; // FNV-1a over every datagram sent
     u32 sent = 0U;
+    bool live = false; // connect() gathers through IceGatherer and stun_server() instead of writing the candidates
     u8 out[2048] = {};
 
     Net(u8 seed_a, u8 seed_b, IceRole role_a = IceRole::Controlling, IceRole role_b = IceRole::Controlled)
@@ -180,6 +208,16 @@ struct Net
         for (Side& side : sides)
         {
             side.config.entropy_seed = side.seed;
+            if (live)
+            {
+                side.config.pacer = &side.pacer;
+                side.servers[0] = stun_server();
+                side.gather_config.servers = side.servers;
+                side.gather_config.entropy_seed = side.seed;
+                side.gather_config.pacer = &side.pacer;
+                side.gatherer = std::make_unique<IceGatherer>(side.gather_config);
+                REQUIRE(side.gatherer->ready());
+            }
             side.agent = std::make_unique<IceAgent>(side.config);
             REQUIRE(side.agent->ready());
         }
@@ -215,7 +253,7 @@ struct Net
         {
             IceGathered gathered;
             gathered.type = IceCandidateType::ServerReflexive;
-            gathered.address = side.nat.map(side.hosts[0], stun_server());
+            gathered.address = side.nat.map(side.hosts[0], stun_server(), now);
             gathered.base = side.hosts[0];
             gathered.server = stun_server();
             IceCandidate candidate;
@@ -223,6 +261,53 @@ struct Net
             side.signalled.push_back(candidate);
         }
         side.agent->end_of_local_candidates();
+    }
+
+    // A candidate side `index` gathered goes to its agent and trickles to the peer at once.
+    void trickle(usize index, const IceGathered& gathered)
+    {
+        Side& side = sides[index];
+        IceCandidate candidate;
+        if (side.agent->add_local(gathered, candidate))
+        {
+            REQUIRE(!side.signalled.full());
+            side.signalled.push_back(candidate);
+            CHECK(sides[1U - index].agent->add_remote(candidate));
+        }
+    }
+
+    // Live gathering's host candidates: each a base of the gatherer.
+    void gather_live(usize index)
+    {
+        Side& side = sides[index];
+        for (usize host = 0U; host < side.host_count; ++host)
+        {
+            IceGathered gathered;
+            gathered.address = side.hosts[host];
+            gathered.base = side.hosts[host];
+            gathered.local_preference = static_cast<u16>(65535U - host * kIceHostPreferenceStride);
+            trickle(index, gathered);
+            REQUIRE(side.gatherer->add_base(gathered));
+        }
+    }
+
+    // Live gathering's end of candidates once every first transaction ended, and no keepalives after completion.
+    void settle()
+    {
+        for (usize index = 0U; index < 2U && live; ++index)
+        {
+            Side& side = sides[index];
+            if (!side.local_ended && side.gatherer->done())
+            {
+                side.local_ended = true;
+                side.agent->end_of_local_candidates();
+                sides[1U - index].agent->end_of_remote_candidates();
+            }
+            if (side.agent->state() != IceState::Running)
+            {
+                side.gatherer->stop();
+            }
+        }
     }
 
     void signal(usize from, bool credentials = true, bool candidates = true, bool end = true)
@@ -246,9 +331,20 @@ struct Net
         }
     }
 
-    void connect()
+    void connect(bool credentials = true)
     {
         start();
+        if (live)
+        {
+            gather_live(0U);
+            gather_live(1U);
+            if (credentials)
+            {
+                signal(0U, true, false, false);
+                signal(1U, true, false, false);
+            }
+            return;
+        }
         gather(0U);
         gather(1U);
         signal(0U);
@@ -271,11 +367,29 @@ struct Net
         {
             side.consent_sent.push_back(now);
         }
+        bool repeat = false;
+        for (const StunId& id : side.started)
+        {
+            repeat = repeat || id == message.id();
+        }
+        if (message.klass() == StunClass::Request && !repeat && side.agent->state() == IceState::Running &&
+            !side.started.full())
+        {
+            side.started.push_back(message.id());
+            side.unpaced +=
+                (side.last_started != kNeverNs && now < side.last_started + side.config.timers.ta_ns) ? 1U : 0U;
+            side.last_started = now;
+        }
         if (blocked[index])
         {
             return;
         }
-        const Endpoint from = side.natted ? side.nat.map(transmit.from, transmit.to) : transmit.from;
+        emit(side.natted ? side.nat.map(transmit.from, transmit.to, now) : transmit.from, transmit.to, transmit.bytes);
+    }
+
+    // Puts a datagram on the wire, through the loss and duplication drawn.
+    void emit(const Endpoint& from, const Endpoint& to, ConstSpan<u8> bytes)
+    {
         const u32 copies = (duplicate_percent != 0U && draw() % 100U < duplicate_percent) ? 2U : 1U;
         for (u32 copy = 0U; copy < copies; ++copy)
         {
@@ -288,10 +402,10 @@ struct Net
             datagram.at = now + latency + ((jitter != 0U) ? draw() % jitter : 0U);
             datagram.order = order++;
             datagram.from = from;
-            datagram.to = transmit.to;
-            REQUIRE(transmit.bytes.size() <= sizeof(datagram.bytes));
-            std::memcpy(datagram.bytes, transmit.bytes.data(), transmit.bytes.size());
-            datagram.size = transmit.bytes.size();
+            datagram.to = to;
+            REQUIRE(bytes.size() <= sizeof(datagram.bytes));
+            std::memcpy(datagram.bytes, bytes.data(), bytes.size());
+            datagram.size = bytes.size();
             wire.push_back(datagram);
         }
     }
@@ -307,7 +421,7 @@ struct Net
                 if (to.address == side.nat.external)
                 {
                     index = candidate;
-                    return side.nat.inbound(to, from, base);
+                    return side.nat.inbound(to, from, base, now);
                 }
                 continue;
             }
@@ -326,8 +440,18 @@ struct Net
 
     void poll_all()
     {
+        settle();
         for (usize index = 0U; index < 2U; ++index)
         {
+            for (usize guard = 0U; live && guard < 1000U; ++guard)
+            {
+                const IceTransmit transmit = sides[index].gatherer->poll(now, out);
+                if (transmit.bytes.empty())
+                {
+                    break;
+                }
+                send(index, transmit);
+            }
             for (usize guard = 0U;; ++guard)
             {
                 REQUIRE(guard < 1000U);
@@ -360,6 +484,8 @@ struct Net
             {
                 const u64 deadline = side.agent->deadline_ns();
                 next = (deadline < next) ? deadline : next;
+                const u64 gathering = live ? side.gatherer->deadline_ns() : kNeverNs;
+                next = (gathering < next) ? gathering : next;
             }
             if (next >= until && wire.empty())
             {
@@ -405,11 +531,36 @@ struct Net
             }
             const Datagram datagram = wire[static_cast<usize>(best)];
             wire.swap_remove(static_cast<usize>(best));
+            const ConstSpan<u8> bytes(datagram.bytes, datagram.size);
+            if (datagram.to == stun_server())
+            {
+                u8 answer[256];
+                const ConstSpan<u8> reply = stun_answer_binding(bytes, datagram.from, StunServerConfig{}, answer);
+                if (!reply.empty())
+                {
+                    emit(stun_server(), datagram.from, reply);
+                }
+                continue;
+            }
             usize index = 0U;
             Endpoint base;
             if (!route(datagram.to, datagram.from, index, base))
             {
                 continue;
+            }
+            if (live)
+            {
+                IceGathered gathered;
+                const IceGatherResult result =
+                    sides[index].gatherer->on_datagram(base, datagram.from, bytes, now, gathered);
+                if (result == IceGatherResult::Candidate)
+                {
+                    trickle(index, gathered);
+                }
+                if (result != IceGatherResult::Ignored)
+                {
+                    continue;
+                }
             }
             const IceTransmit reply = sides[index].agent->on_datagram(
                 base, datagram.from, ConstSpan<u8>(datagram.bytes, datagram.size), now, out);
@@ -440,7 +591,7 @@ struct Net
             Endpoint remote;
             REQUIRE(sides[index].agent->selected(base, remote));
             Side& side = sides[index];
-            const Endpoint from = side.natted ? side.nat.map(base, remote) : base;
+            const Endpoint from = side.natted ? side.nat.map(base, remote, now) : base;
             usize peer = 0U;
             Endpoint arrives;
             REQUIRE(route(remote, from, peer, arrives));
@@ -847,50 +998,114 @@ TEST_CASE("ICE: every NAT class pair connects or fails as its mappings allow", "
     // Full cone, address restricted, port restricted, and symmetric (address and port dependent mapping).
     const Class classes[] = {{kinds[0], kinds[0]}, {kinds[0], kinds[1]}, {kinds[0], kinds[2]}, {kinds[2], kinds[2]}};
     u8 seed = 10U;
-    for (const Class a : classes)
+    // Written candidates, then candidates IceGatherer gathers from a STUN server and trickles as they come.
+    for (const bool live : {false, true})
     {
-        for (const Class b : classes)
+        for (const Class a : classes)
         {
-            auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 1U));
-            seed = static_cast<u8>(seed + 2U);
-            net->put_behind_nat(0U, a.mapping, a.filtering);
-            net->put_behind_nat(1U, b.mapping, b.filtering);
-            net->connect();
-            net->run(120U * kSecond, [&] { return net->ended(); });
-            // A symmetric NAT's mapping toward the peer is not the one its STUN server saw: the peer reaches it only
-            // through a filter that admits a new port from its address (independent or address dependent), the way
-            // the symmetric side learns the peer as peer reflexive. Two port-dependent filters with one symmetric
-            // mapping, or two symmetric NATs, leave no path without a relay.
-            const bool a_symmetric = a.mapping == Behaviour::AddressPort;
-            const bool b_symmetric = b.mapping == Behaviour::AddressPort;
-            const bool reachable = !(a_symmetric && b.filtering == Behaviour::AddressPort) &&
-                                   !(b_symmetric && a.filtering == Behaviour::AddressPort);
-            INFO("A mapping " << int(a.mapping) << " filtering " << int(a.filtering) << ", B mapping " << int(b.mapping)
-                              << " filtering " << int(b.filtering));
-            if (reachable)
+            for (const Class b : classes)
             {
-                REQUIRE(net->completed());
-                net->check_path();
-                // A symmetric side's mapping toward the peer is a peer-reflexive candidate it learnt from an answer.
-                for (usize index = 0U; index < 2U; ++index)
+                auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 1U));
+                seed = static_cast<u8>(seed + 2U);
+                net->live = live;
+                net->put_behind_nat(0U, a.mapping, a.filtering);
+                net->put_behind_nat(1U, b.mapping, b.filtering);
+                net->connect();
+                net->run(120U * kSecond, [&] { return net->ended(); });
+                // A symmetric NAT's mapping toward the peer is not the one its STUN server saw: the peer reaches it
+                // only through a filter that admits a new port from its address (independent or address dependent), the
+                // way the symmetric side learns the peer as peer reflexive. Two port-dependent filters with one
+                // symmetric mapping, or two symmetric NATs, leave no path without a relay.
+                const bool a_symmetric = a.mapping == Behaviour::AddressPort;
+                const bool b_symmetric = b.mapping == Behaviour::AddressPort;
+                const bool reachable = !(a_symmetric && b.filtering == Behaviour::AddressPort) &&
+                                       !(b_symmetric && a.filtering == Behaviour::AddressPort);
+                INFO((live ? "gathered: " : "written: ")
+                     << "A mapping " << int(a.mapping) << " filtering " << int(a.filtering) << ", B mapping "
+                     << int(b.mapping) << " filtering " << int(b.filtering));
+                if (reachable)
                 {
-                    const IceAgent& agent = *net->sides[index].agent;
-                    bool learnt = false;
-                    for (usize local = 0U; local < agent.local_count(); ++local)
+                    REQUIRE(net->completed());
+                    net->check_path();
+                    // A symmetric side's mapping toward the peer is a peer-reflexive candidate it learnt from an
+                    // answer.
+                    for (usize index = 0U; index < 2U; ++index)
                     {
-                        learnt = learnt || agent.local(local).type == IceCandidateType::PeerReflexive;
+                        const IceAgent& agent = *net->sides[index].agent;
+                        bool learnt = false;
+                        for (usize local = 0U; local < agent.local_count(); ++local)
+                        {
+                            learnt = learnt || agent.local(local).type == IceCandidateType::PeerReflexive;
+                        }
+                        CHECK(learnt == (net->sides[index].nat.mapping == Behaviour::AddressPort));
                     }
-                    CHECK(learnt == (net->sides[index].nat.mapping == Behaviour::AddressPort));
+                }
+                else
+                {
+                    CHECK(net->sides[0].agent->state() == IceState::Failed);
+                    CHECK(net->sides[0].agent->failure() == IceFailure::NoPath);
+                    CHECK(net->sides[1].agent->state() == IceState::Failed);
+                    CHECK(net->sides[1].agent->failure() == IceFailure::NoPath);
                 }
             }
-            else
-            {
-                CHECK(net->sides[0].agent->state() == IceState::Failed);
-                CHECK(net->sides[0].agent->failure() == IceFailure::NoPath);
-                CHECK(net->sides[1].agent->state() == IceState::Failed);
-                CHECK(net->sides[1].agent->failure() == IceFailure::NoPath);
-            }
         }
+    }
+}
+
+TEST_CASE("ICE: gathering's keepalives keep a server-reflexive candidate usable past the NAT's timeout",
+          "[net][ice][ice-gather][net-reach]")
+{
+    // Two port-restricted NATs forget a mapping after 30 s of silence. The peer's credentials arrive a minute after
+    // gathering: only the keepalives every 15 s keep each side's server-reflexive candidate (its only path) mapped.
+    for (const u64 refresh : {15U * kSecond, 3600U * kSecond})
+    {
+        auto net = std::make_unique<Net>(90U, 91U);
+        net->live = true;
+        for (usize index = 0U; index < 2U; ++index)
+        {
+            net->put_behind_nat(index, Behaviour::Independent, Behaviour::AddressPort);
+            net->sides[index].nat.timeout = 30U * kSecond;
+            net->sides[index].gather_config.refresh_ns = refresh;
+        }
+        net->connect(false);
+        net->run(60U * kSecond);
+        CHECK(net->sides[0].signalled.size() == 2U); // the host candidate and the server-reflexive one
+        CHECK(net->sides[1].signalled.size() == 2U);
+        net->signal(0U, true, false, false);
+        net->signal(1U, true, false, false);
+        net->run(120U * kSecond, [&] { return net->ended(); });
+        INFO("refresh every " << refresh / kSecond << " s");
+        if (refresh == 15U * kSecond)
+        {
+            REQUIRE(net->completed());
+            net->check_path();
+        }
+        else
+        {
+            CHECK(net->sides[0].agent->state() == IceState::Failed);
+            CHECK(net->sides[1].agent->state() == IceState::Failed);
+        }
+    }
+}
+
+TEST_CASE("ICE: gathering and checks share one Ta", "[net][ice][ice-gather][net-reach]")
+{
+    // Two STUN bindings' keepalives and both hosts' checks: with credentials known from the start, trickled candidates
+    // are checked while gathering still runs, and every new transaction of a side keeps Ta from the one before.
+    auto net = std::make_unique<Net>(92U, 93U);
+    net->live = true;
+    net->put_behind_nat(0U, Behaviour::Independent, Behaviour::Address);
+    net->put_behind_nat(1U, Behaviour::Independent, Behaviour::Independent);
+    net->sides[0].host_count = 2U;
+    net->sides[0].hosts[1] = endpoint("10.0.0.2:5001");
+    net->connect();
+    net->run(30U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    net->check_path();
+    for (const Side& side : net->sides)
+    {
+        CHECK(side.started.size() >= 3U); // gathering requests and checks
+        CHECK(side.unpaced == 0U);
     }
 }
 
