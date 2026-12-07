@@ -293,6 +293,10 @@ public:
         return *connection;
     }
 
+    // Puts what the sockets sent in the last turn on the path now, counted (sent_from, sent_to, sent_by), as the next
+    // turn would first: a count read after run_until then holds every datagram sent so far.
+    void take_sent() { send_all(); }
+
     // Wakes a connection the test wrote to or closed.
     void wake(QuicHandle handle)
     {
@@ -1924,7 +1928,8 @@ TEST_CASE("QUIC client: a path open the server's limit refuses is served at once
     CHECK(network->now - asked < 100U * kMs);
 }
 
-// A path consent the test sets (an IceHost's part): it carries the paths to `peer` and grants them while `consents`.
+// A path consent the test sets (an IceHost's part): it carries the paths to `peer` from any socket and grants them,
+// from the sockets of `sockets` (bit i: socket i), while `consents`.
 class SetConsent final : public PathConsent
 {
 public:
@@ -1935,14 +1940,15 @@ public:
         ++asked;
         return at == peer;
     }
-    [[nodiscard]] bool granted(u32, const Endpoint& at, u64) const noexcept override
+    [[nodiscard]] bool granted(u32 socket, const Endpoint& at, u64) const noexcept override
     {
         ++grants;
-        return consents && at == peer;
+        return consents && at == peer && ((sockets >> socket) & 1U) != 0U;
     }
 
     Endpoint peer;
     bool consents = true;
+    u32 sockets = ~0U;
     mutable usize asked = 0U;
     mutable usize grants = 0U;
 };
@@ -1969,6 +1975,7 @@ TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer
 
     // The server's consent lapses: the client's ping still arrives, and the server's acknowledgement never leaves.
     server_consent.consents = false;
+    network->take_sent();
     const usize answered = network->sent_by[0];
     network->live(carried).ping();
     network->wake(carried);
@@ -1978,6 +1985,7 @@ TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer
     // The client's lapses too: from that instant nothing leaves for server 0, while the free connection's ping reaches
     // server 1 and is answered.
     client_consent.consents = false;
+    network->take_sent();
     const usize to_carried = network->sent_to[0];
     const usize to_direct = network->sent_to[1];
     const usize from_direct = network->sent_by[1];
@@ -2003,6 +2011,75 @@ TEST_CASE("QUIC hosts: a connection over an ICE pair sends nothing once its peer
     REQUIRE(network->run_until([&] { return network->app.state(again).closed; }));
     CHECK(client_consent.asked == 3U);
     CHECK(network->sent_to[0] == to_carried);
+}
+
+TEST_CASE("QUIC hosts: a guarded connection's move to a path its peer never consented to sends nothing there, fails, "
+          "and the streams finish on the consented path",
+          "[net][net-reach][quic-client][ice-host][client-migration]")
+{
+    // QUIC's own migration does not lend consent: the PATH_CHALLENGE to the second socket's path is refused like any
+    // datagram there, written in the same drains as the first path's stream data.
+    Identity identity;
+    auto network = std::make_unique<Network>(identity, Setup{}, client_config(identity, QuicVersion::V1, {}), 1U, 2U);
+    SetConsent consent(server_at(0U));
+    consent.sockets = 1U; // socket 0 alone
+    network->client.guard_paths(consent);
+    const QuicHandle handle = network->connect(0U, 14U);
+    REQUIRE(network->run_until([&] { return network->live(handle).confirmed(); }));
+    REQUIRE(network->client.migrate(handle, 1U, network->now) == QuicMigration::Started);
+    REQUIRE(network->run_until([&] { return network->live(handle).counters().path_failures != 0U; }));
+    REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
+    CHECK(network->sent_from[1] == 0U);
+    CHECK(network->sent_from[0] != 0U);
+    CHECK(network->client.counters().consent_refused != 0U);
+    CHECK(network->live(handle).path().socket == 0U);
+    CHECK(network->served(0U, network->server(0U).app.last).path().peer == kClientAt);
+    CHECK_FALSE(network->app.state(handle).closed);
+}
+
+TEST_CASE("QUIC hosts: a guarded multipath connection whose second path loses consent sends nothing more there while "
+          "the first carries on, each datagram judged by its own path",
+          "[net][net-reach][quic-client][ice-host][multipath]")
+{
+    // RFC 10069 paths taken in turn: one drain writes for both paths, so each datagram's path is asked about, not the
+    // drain's first.
+    Identity identity;
+    Setup setup;
+    setup.multipath = true;
+    QuicClientConfig config = client_config(identity, QuicVersion::V1, {});
+    config.connection.parameters.has_initial_max_path_id = true;
+    config.connection.parameters.initial_max_path_id = 2U;
+    config.connection.path_choice = QuicPathChoice::Turns;
+    auto network = std::make_unique<Network>(identity, setup, config, 1U, 2U);
+    SetConsent consent(server_at(0U));
+    network->client.guard_paths(consent);
+    const QuicHandle handle = network->connect(0U, 15U);
+    REQUIRE(network->run_until(
+        [&] { return network->live(handle).confirmed() && network->live(handle).peer_cid_count(1U) != 0U; }));
+    u64 path_id = 0U;
+    REQUIRE(network->client.add_path(handle, 1U, network->now, path_id) == QuicMigration::Started);
+    REQUIRE(network->run_until(
+        [&]
+        {
+            const QuicPaths& paths = network->live(handle).paths(1U);
+            return paths.proven(paths.active()) && network->app.echoed(handle);
+        }));
+    REQUIRE(network->sent_from[1] != 0U);
+    CHECK(network->client.counters().consent_refused == 0U);
+
+    consent.sockets = 1U; // the second socket's path loses consent
+    network->take_sent();
+    const usize moved = network->sent_from[1];
+    for (usize round = 0U; round < 16U; ++round)
+    {
+        const usize answered = network->sent_by[0];
+        network->live(handle).ping();
+        network->wake(handle);
+        REQUIRE(network->run_until([&] { return network->sent_by[0] > answered; }));
+    }
+    CHECK(network->sent_from[1] == moved);
+    CHECK(network->client.counters().consent_refused != 0U);
+    CHECK_FALSE(network->app.state(handle).closed);
 }
 
 TEST_CASE("QUIC client: a move to a socket whose network carries nothing reverts to the first, and the streams finish",

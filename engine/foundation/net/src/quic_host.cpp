@@ -483,11 +483,6 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         slot.guard = m_consent->carries(slot.socket, slot.peer) ? Guard::Consented : Guard::Free;
     }
     const bool guarded = slot.guard == Guard::Consented;
-    // The last path consent was asked for in this drain and its answer: consent changes only with time and with a
-    // STUN datagram, neither of which passes within one drain, so a train of datagrams on one path asks once.
-    QuicPath asked;
-    bool granted = false;
-    bool any_asked = false;
     bool flushed = false;
     for (;;)
     {
@@ -498,19 +493,10 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         if (written != 0U)
         {
             const QuicPath& path = connection.sent_path();
-            if (guarded)
+            if (guarded && !m_consent->granted(path.socket, path.peer, now_ns))
             {
-                if (!any_asked || !(path == asked))
-                {
-                    asked = path;
-                    granted = m_consent->granted(path.socket, path.peer, now_ns);
-                    any_asked = true;
-                }
-                if (!granted)
-                {
-                    ++m_counters.consent_refused; // written, never queued: lost on the path as the peer asked
-                    continue;
-                }
+                ++m_counters.consent_refused; // written, never queued: lost on the path as the peer asked
+                continue;
             }
             if (!m_queue.push(written, path.peer, connection.marking(), path.socket))
             {
