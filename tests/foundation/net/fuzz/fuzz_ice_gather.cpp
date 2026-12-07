@@ -47,6 +47,19 @@ struct Reader
     [[nodiscard]] bool done() const { return at >= size; }
     u8 byte() { return (at < size) ? data[at++] : 0U; }
     u16 half() { return static_cast<u16>((byte() << 8U) | byte()); }
+
+    // The bytes `count` calls of byte() give, zeros past the end, copied at once (GCC's link-time ranges misread a
+    // byte() loop into a fixed array as a 16-byte store past it).
+    void take(u8* out, usize count)
+    {
+        const usize have = (count < size - at) ? count : size - at;
+        if (have != 0U)
+        {
+            std::memcpy(out, data + at, have);
+        }
+        std::memset(out + have, 0, count - have);
+        at += have;
+    }
 };
 
 constexpr Endpoint at(u8 a, u8 b, u8 c, u8 d, u16 port)
@@ -381,10 +394,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             {
                 u8 bytes[64];
                 const usize length = input.byte() % sizeof(bytes);
-                for (usize index = 0U; index < length; ++index)
-                {
-                    bytes[index] = input.byte();
-                }
+                input.take(bytes, length);
                 deliver(world, world.bases[input.byte() % 3U], kServers[input.byte() & 1U],
                         ConstSpan<u8>(bytes, length));
                 break;

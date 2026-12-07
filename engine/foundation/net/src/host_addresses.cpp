@@ -175,10 +175,16 @@ constexpr usize kMaxIpv6Flags = 128U;
             }
             break;
         }
-        int left = static_cast<int>(received);
-        for (const nlmsghdr* header = reinterpret_cast<const nlmsghdr*>(buffer); NLMSG_OK(header, left);
-             header = NLMSG_NEXT(header, left))
+        // NLMSG_OK and NLMSG_NEXT compare the unsigned nlmsg_len with a signed length (Clang's -Wsign-compare).
+        const usize total = static_cast<usize>(received);
+        for (usize offset = 0U; offset + sizeof(nlmsghdr) <= total;)
         {
+            const auto* header = reinterpret_cast<const nlmsghdr*>(buffer + offset);
+            if (header->nlmsg_len < sizeof(nlmsghdr) || header->nlmsg_len > total - offset)
+            {
+                break;
+            }
+            offset += NLMSG_ALIGN(header->nlmsg_len);
             if (header->nlmsg_seq != request.header.nlmsg_seq)
             {
                 continue;

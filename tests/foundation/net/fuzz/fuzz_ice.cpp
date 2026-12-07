@@ -317,7 +317,7 @@ void inject_answer(World& world, Reader& input)
     const u8 flags = input.byte();
     const u8 low = input.byte();
     const u8 high = input.byte();
-    const u16 error = static_cast<u16>(300U + ((high << 8U) | low) % 400U);
+    const u16 error = static_cast<u16>(300U + ((static_cast<u32>(high) << 8U) | low) % 400U);
     const Endpoint& mapped = endpoint_of(input.byte());
     if (world.last_request_size == 0U)
     {
