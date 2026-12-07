@@ -138,8 +138,8 @@ private:
         IceGatherer* gatherer = nullptr;
         IceState state = IceState::Running;
         bool gathered = false;   // on_gathered was told
-        u64 due_ns = 0U;         // the earlier of its agent's and gatherer's deadlines when last polled
-        u64 revision = kNeverNs; // their revisions' sum then: a change since polls it at once
+        u64 due_ns = 0U;         // the earlier of its agent's and gatherer's deadlines after its last poll
+        u64 revision = kNeverNs; // their revisions' sum then: a change since has it polled at the next turn
     };
 
     [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;

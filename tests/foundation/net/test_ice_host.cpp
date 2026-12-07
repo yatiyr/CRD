@@ -100,6 +100,10 @@ public:
 
     void on_gathered(u32 session) noexcept override
     {
+        if (ends_on_gathered != nullptr)
+        {
+            ends_on_gathered->end_of_local_candidates(); // the application's own end, inside the host's turn
+        }
         ++gathered[session];
         REQUIRE(signals.try_push_back(Signal{session, IceCandidate{}, true}));
     }
@@ -111,6 +115,7 @@ public:
     }
 
     FixedArray<Signal, 256> signals; // to the peer, delivered on the wire's next tick
+    IceAgent* ends_on_gathered = nullptr; // an agent whose local candidates the handler ends at once
     usize candidates[kIceMaxSessions] = {};
     usize gathered[kIceMaxSessions] = {};
     usize completed[kIceMaxSessions] = {};
@@ -742,6 +747,39 @@ TEST_CASE("ICE host: a session with nothing due is not polled until the applicat
     REQUIRE(agent.add_remote(candidate));
     static_cast<void>(wire->a.ice.on_timers(wire->clock.now));
     CHECK(wire->a.ice.counters().sent == sent + 1U);
+}
+
+TEST_CASE("ICE host: an agent the application changes from the host's own event is polled at the next turn",
+          "[net][ice][ice-host][net-reach]")
+{
+    // A's session gathers from a server that never answers, has no remote candidate and the peer's are ended; its
+    // application ends the local candidates from on_gathered, as ice_host.hpp suggests. Only A's loop runs.
+    auto wire = std::make_unique<Wire>();
+    Session& session = wire->as[0];
+    session.agent->end_of_remote_candidates();
+    wire->a.events.ends_on_gathered = session.agent.get();
+    IceGathered host;
+    host.address = wire->a_locals[0];
+    host.base = wire->a_locals[0];
+    REQUIRE(wire->a.ice.add(IceSession{session.agent.get(), session.gatherer.get()},
+                            ConstSpan<IceGathered>(&host, 1U)) == 0);
+    const u64 end = wire->clock.now + 60U * kSecond;
+    u64 polled_at = 0U;
+    u64 next = kNeverNs;
+    while (wire->a.events.gathered[0] == 0U && wire->clock.now < end)
+    {
+        polled_at = wire->clock.now;
+        next = wire->a.loop.poll();
+        wire->clock.now += kMs;
+    }
+    REQUIRE(wire->a.events.gathered[0] == 1U);
+    CHECK(session.agent->state() == IceState::Running);
+    // That turn asked for the next at once, and the next fails the agent (nothing paired, both sides ended), though
+    // no deadline of the agent's asked for a poll.
+    CHECK(next <= polled_at);
+    static_cast<void>(wire->a.loop.poll());
+    CHECK(session.agent->state() == IceState::Failed);
+    CHECK(wire->a.events.failed[0] == 1U);
 }
 
 TEST_CASE("ICE host: sessions are refused when they cannot be served, and leave the floor when removed",

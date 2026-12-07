@@ -353,6 +353,13 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
         }
         send(transmit);
     }
+    // What the polls left holds until the session changes again; the events come after, so a change their handlers
+    // make is one (on_timers then asks for the next turn at once).
+    Entry& entry = m_sessions[session];
+    const u64 gatherer = (entry.gatherer != nullptr) ? entry.gatherer->deadline_ns() : kNeverNs;
+    const u64 agent = entry.agent->deadline_ns();
+    entry.due_ns = (gatherer < agent) ? gatherer : agent;
+    entry.revision = revision_of(entry);
     report(session);
 }
 
@@ -389,20 +396,15 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
     for (u32 session = 0U; session < m_session_end; ++session)
     {
-        Entry& entry = m_sessions[session];
+        const Entry& entry = m_sessions[session];
         if (entry.agent == nullptr)
         {
             continue;
         }
-        const u64 revision = revision_of(entry);
-        if (entry.revision != revision)
-        {
-            const u64 agent = entry.agent->deadline_ns();
-            const u64 gatherer = (entry.gatherer != nullptr) ? entry.gatherer->deadline_ns() : kNeverNs;
-            entry.due_ns = (gatherer < agent) ? gatherer : agent;
-            entry.revision = revision;
-        }
-        next = (entry.due_ns < next) ? entry.due_ns : next;
+        // Changed since its poll (an event's handler, this turn): its deadline may not show what the change needs
+        // (ending the local candidates is judged only by a poll), so it is polled at the next turn.
+        const u64 due = (entry.revision == revision_of(entry)) ? entry.due_ns : now_ns;
+        next = (due < next) ? due : next;
     }
     return next;
 }
