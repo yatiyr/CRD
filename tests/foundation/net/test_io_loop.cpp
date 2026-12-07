@@ -1504,7 +1504,7 @@ TEST_CASE("A multiplexed socket hands STUN to the reachability layer before any 
     CHECK(stun == 4U);
     CHECK(quic == 128U);
     CHECK(rig.loop.counters().multiplexed == 4U);
-    CHECK(rig.loop.counters().foreign == 124U); // TURN channel data from no TURN server, DTLS, RTP, ZRTP
+    CHECK(rig.loop.counters().foreign == 124U); // 4 to 63 (ZRTP, DTLS) and 128 to 191 (RTP); 64 to 79 is QUIC's here
     CHECK(multiplex.first[0] == 0U);
     CHECK(multiplex.first[3] == 3U);
     CHECK(multiplex.size[2] == 64U);

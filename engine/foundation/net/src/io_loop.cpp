@@ -528,7 +528,9 @@ bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
         m_multiplex->on_stun(datagram, now_ns);
         return true;
     }
-    ++m_counters.foreign; // TURN channel data waits for the TURN slice's allocations; DTLS, RTP, ZRTP never ride here
+    // ZRTP, DTLS and RTP never ride a Cerid shared socket. TURN channel data (64 to 79) is told from QUIC only by its
+    // source, a TURN server the socket allocated on: until the TURN slice names them, those bytes are QUIC's.
+    ++m_counters.foreign;
     return true;
 }
 

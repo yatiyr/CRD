@@ -31,6 +31,8 @@ HEAD). 47730221899 pending, 47696320507 still running. Read from rfc-editor.org:
 ## Not proven here
 
 - The QUIC host does not yet stop on a lapsed consent itself (decision S83.4): the application closes the connection.
+- The 5 ms floor is per `IceHost`, not per process (decision S83.5). The loop's two new branches (`deliver`, `poll`)
+  are not measured on the loopback board.
 
 ## Next
 
