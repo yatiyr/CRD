@@ -104,6 +104,7 @@ public:
 
     void on_admit(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
     void on_early(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    [[nodiscard]] bool greases_quic_bit() const noexcept override { return m_config.connection.grease_quic_bit; }
 
     // Opens the raw UDP path for a client that holds the same secret (S55; its `local_id_bytes` is the ingress's
     // length): `client`'s address, or port 0 to take the address of the first of its packets that opens. No on_accept

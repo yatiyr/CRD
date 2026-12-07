@@ -100,6 +100,8 @@ public:
     void stop() noexcept;
 
     [[nodiscard]] usize binding_count() const noexcept { return m_bindings.size(); }
+    // The Ta budget the gatherer spends (IceGatherConfig::pacer, or its own): its agent's, joined to a host's floor.
+    [[nodiscard]] IcePacer& pacer() noexcept { return *m_pacer; }
 
 private:
     enum class Phase : u8

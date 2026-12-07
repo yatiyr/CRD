@@ -1688,23 +1688,30 @@ TEST_CASE("ICE: a lite peer, another session's fragment, server errors and full 
     CHECK(one.agent->remote_count() == 0U);
     CHECK(one.agent->pair_count() == 0U);
 
-    // A 5xx is resent in a new transaction at once, at most four times; the fifth fails the pair (RFC 8489 6.3.4).
+    // A 5xx is resent in a new transaction, at most four times; the fifth fails the pair (RFC 8489 6.3.4). Each is a
+    // new transaction, so Ta paces it as any other (section 14.2).
     one.remote("198.51.100.20:6000", 2130706431U, "1");
     Request sent(one.agent->poll(0U, one.out));
     u8 answer[512];
+    u64 at = 0U;
     for (u32 round = 0U; round < 4U; ++round)
     {
         static_cast<void>(one.agent->on_datagram(
             sent.transmit.from, sent.transmit.to,
-            scripted(answer, sent.message, StunClass::Error, 500U, Endpoint{}, text(one.peer_password)), kMs, one.out));
-        CHECK(one.agent->deadline_ns() == 0U);
+            scripted(answer, sent.message, StunClass::Error, 500U, Endpoint{}, text(one.peer_password)), at + kMs,
+            one.out));
+        const u64 due = at + 50U * kMs;
+        CHECK(one.agent->deadline_ns() == due);
+        CHECK(one.agent->poll(due - 1U, one.out).bytes.empty());
         const StunId previous = sent.message.id();
-        sent.take(one.agent->poll(kMs, one.out));
+        sent.take(one.agent->poll(due, one.out));
         CHECK(!(sent.message.id() == previous));
+        at = due;
     }
     static_cast<void>(one.agent->on_datagram(
         sent.transmit.from, sent.transmit.to,
-        scripted(answer, sent.message, StunClass::Error, 503U, Endpoint{}, text(one.peer_password)), kMs, one.out));
+        scripted(answer, sent.message, StunClass::Error, 503U, Endpoint{}, text(one.peer_password)), at + kMs,
+        one.out));
     CHECK(one.agent->pair_info(0U).state == IcePairState::Failed);
 
     // Under the pair limit a Failed pair gives its room to a newcomer, even one of lower priority (RFC 8838 item 6).

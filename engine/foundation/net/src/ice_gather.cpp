@@ -277,7 +277,7 @@ IceTransmit IceGatherer::start(Binding& binding, u64 now_ns, cont::Span<u8> out)
     }
     binding.transaction.start(id, false, rto_ns(binding, now_ns), m_config.stun, now_ns);
     binding.phase = Phase::InFlight;
-    m_pacer->next_ns = now_ns + m_config.ta_ns;
+    m_pacer->spend(now_ns, m_config.ta_ns);
     transmit.from = binding.base;
     transmit.to = binding.server;
     transmit.bytes = writer.bytes();
@@ -315,7 +315,7 @@ IceTransmit IceGatherer::poll(u64 now_ns, cont::Span<u8> out) noexcept
             end_transaction(binding, false, now_ns);
         }
     }
-    if (now_ns < m_pacer->next_ns)
+    if (!m_pacer->due(now_ns))
     {
         return transmit;
     }
@@ -357,11 +357,11 @@ u64 IceGatherer::deadline_ns() const noexcept
         }
         else if (binding.phase == Phase::Due)
         {
-            at = m_pacer->next_ns;
+            at = m_pacer->at();
         }
         else if (binding.phase == Phase::Refreshed)
         {
-            at = (binding.refresh_at_ns > m_pacer->next_ns) ? binding.refresh_at_ns : m_pacer->next_ns;
+            at = (binding.refresh_at_ns > m_pacer->at()) ? binding.refresh_at_ns : m_pacer->at();
         }
         deadline = (at < deadline) ? at : deadline;
     }

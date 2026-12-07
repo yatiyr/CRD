@@ -54,7 +54,27 @@ idle minutes.
   is the identity, and refuses the rest as unprepared until its PRECIS step lands.
 - A socket shared with STUN must not grease the QUIC bit (RFC 9443): a greased first byte could read as STUN.
 
+## One socket, two protocols (RFC 9443)
+
+ICE's checks must travel the exact 5-tuple the media or QUIC will use, or the NAT mapping they open is the wrong
+one, so the checks and the QUIC connection share one UDP socket. The receiver tells them apart by the first byte:
+0 to 3 is STUN (its top two bits are zero), 64 to 127 and 192 to 255 is QUIC (the QUIC bit, 0x40, set), and
+everything else (DTLS 20 to 63, RTP 128 to 191, TURN channel numbers 64 to 79 from a TURN server) belongs to other
+stacks. Two consequences: the demultiplexing must run before QUIC's admission (a STUN datagram read as a short
+header would draw a stateless reset), and QUIC must not grease the QUIC bit there (RFC 9287), or its packets would
+fall into the ranges of other protocols. Cerid's I/O loop does the split for each shared socket and refuses a QUIC
+host that greases; `IceHost` then routes STUN requests to their session by the username's first fragment and
+responses by their 96-bit transaction ID. Contract: [S83](../design/network-foundation.md#ice-host).
+
+## Pacing many sessions
+
+Each ICE session starts at most one new STUN transaction per Ta (50 ms); a process running many sessions must also
+keep all of them together under one transaction per 5 ms (RFC 8445 section 14.2). Cerid models both as one pacer per
+session joined to one floor per host, and the host polls its sessions starting after the one that last spent the
+floor, so twelve sessions each get their first transaction out within 60 ms rather than one session hogging the slots.
+
 ## Try it
 
 `crd-net-tests "[stun]"` runs RFC 5769's vectors and a Binding transaction over loopback sockets;
+`crd-net-tests "[ice-host]"` runs twelve sessions per host through a NAT and ICE then QUIC over loopback sockets;
 `crd-fuzz-net-stun <corpus-stun>` replays the fuzz seeds.

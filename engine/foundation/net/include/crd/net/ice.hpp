@@ -160,12 +160,46 @@ enum class IcePairState : u8
     Failed,
 };
 
+// Section 14.2's floor across sessions: the new transactions of every agent a host drives together go at most once per
+// `interval_ns` (5 ms), "as though there were one global Ta value for pacing all agents". The host's (IceHost) is
+// joined to each session's IcePacer.
+struct IceFloor
+{
+    u64 interval_ns = 5'000'000U;
+    u64 next_ns = 0U; // when the next new transaction of any session may go
+};
+
 // Section 14.2's Ta budget: one new STUN transaction (a gathering request or a check) per Ta in one session. The
 // session's IceGatherer and IceAgent share one, so trickled gathering and checks never together exceed it; each
-// spends it at its own Ta.
+// spends it at its own Ta. Joined to a host's IceFloor, every new transaction also waits for the floor and spends it:
+// a consent request (paced by its own period, not by Ta) the floor alone.
 struct IcePacer
 {
-    u64 next_ns = 0U; // when the next new transaction may go
+    u64 next_ns = 0U;          // when the session's next new transaction may go
+    IceFloor* floor = nullptr; // the host's floor across sessions; null: none (a session driven alone)
+
+    // When the next transaction Ta paces may go: the later of the session's Ta and the host's floor.
+    [[nodiscard]] u64 at() const noexcept
+    {
+        return (floor_at() > next_ns) ? floor_at() : next_ns;
+    }
+    [[nodiscard]] bool due(u64 now_ns) const noexcept { return now_ns >= at(); }
+    // When any new transaction may go by the host's floor alone.
+    [[nodiscard]] u64 floor_at() const noexcept { return (floor != nullptr) ? floor->next_ns : 0U; }
+    // A new transaction Ta paces went at `now_ns`: the session waits Ta, every session of the host the floor.
+    void spend(u64 now_ns, u64 ta_ns) noexcept
+    {
+        next_ns = now_ns + ta_ns;
+        spend_floor(now_ns);
+    }
+    // Another new transaction went at `now_ns`: every session of the host waits the floor.
+    void spend_floor(u64 now_ns) noexcept
+    {
+        if (floor != nullptr)
+        {
+            floor->next_ns = now_ns + floor->interval_ns;
+        }
+    }
 };
 
 // The session's randomness: the CSPRNG, or for a deterministic run (tests, the fuzz targets, NET-SIM) a SipHash PRF
@@ -265,6 +299,11 @@ public:
     // bytes when none is. Call until it returns none, then again at deadline_ns().
     [[nodiscard]] IceTransmit poll(u64 now_ns, cont::Span<u8> out) noexcept;
     [[nodiscard]] u64 deadline_ns() const noexcept;
+    // Whether `response` answers a check or consent request of this agent still taking answers: a host of several
+    // sessions routes responses by it (requests by their username's first fragment, local_ufrag()).
+    [[nodiscard]] bool awaits(const StunMessage& response) const noexcept;
+    // The Ta budget the agent spends (IceConfig::pacer, or its own): a host joins it to its IceFloor.
+    [[nodiscard]] IcePacer& pacer() noexcept { return *m_pacer; }
 
     [[nodiscard]] IceState state() const noexcept { return m_state; }
     [[nodiscard]] IceFailure failure() const noexcept { return m_failure; }

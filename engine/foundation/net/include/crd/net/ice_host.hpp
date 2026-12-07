@@ -1,0 +1,157 @@
+#pragma once
+
+// crd-net -- ICE on the host's sockets (NET-REACH; contract: docs/design/network-foundation.md#ice-host; RFC 8445
+// sections 5.1.1.1 and 14.2, RFC 9443 section 3). Drives S81's agents and S82's gatherers from the I/O loop, on the
+// sockets the session's QUIC connection then takes.
+//
+//   sockets    ice_open_sockets binds one UDP socket per host candidate (a UDP socket sends from the one address it
+//              binds), best first, at most kMaxSetSockets of them (decision S83.1): the set the I/O loop, its QUIC
+//              host and the IceHost serve together, every socket of it multiplexed (IoLoopConfig::multiplexed).
+//   receiving  the loop hands the IceHost every STUN datagram of the set (MultiplexHandler): a request goes to the
+//              session whose fragment its USERNAME names first (local_ufrag), a response to the session whose
+//              gatherer or agent sent its request; anything else is dropped and counted.
+//   sending    each turn the host polls its sessions in turn into a SendQueue of its own over the set, each datagram
+//              by the socket of its base; a datagram for a socket the queue holds back is dropped as the path would
+//              drop it (its transaction retransmits), so a stalled socket holds back no other base.
+//   pacing     one IceFloor across the sessions (section 14.2: 5 ms), joined to each session's IcePacer; the turn
+//              starts after the session that last spent it, so the floor is shared in turn.
+//   events     candidates to signal, gathering's end and each change of state, on the loop's thread. Completion
+//              and failure stop the session's gatherer (section 5.1.1.4: consent keeps the selected path alive).
+//   memory     the queue from the injected allocator at construction; nothing after.
+//   threads    the loop's thread: add(), remove() and observed_address() too.
+
+#include <crd/containers/span.hpp>
+#include <crd/core/types.hpp>
+#include <crd/net/endpoint.hpp>
+#include <crd/net/ice.hpp>
+#include <crd/net/ice_gather.hpp>
+#include <crd/net/io_loop.hpp>
+#include <crd/net/udp.hpp>
+
+namespace crd::memory
+{
+class IAllocator;
+}
+
+namespace crd::net
+{
+inline constexpr u32 kIceMaxSessions = 64U;
+// The longest STUN datagram the host sends: IPv6's minimum MTU less its headers, so a check is never fragmented.
+inline constexpr usize kIceHostDatagram = 1232U;
+
+// Binds a UDP socket to each host candidate of `candidates` (ice_host_candidates' order: best first), from `options`
+// (its bind and dual stack replaced), until `sockets` (at most kMaxSetSockets of them) are all bound. Each bound
+// candidate takes its socket's address and port as address and base and moves to the front, in order; a candidate
+// whose address no longer binds (a deprecated address gone) is left out. Returns the sockets bound: candidates and
+// sockets [0, n) belong together.
+[[nodiscard]] usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options,
+                                     cont::Span<UdpSocket> sockets) noexcept;
+
+struct IceSession
+{
+    IceAgent* agent = nullptr;
+    IceGatherer* gatherer = nullptr; // null: the session's host candidates alone (no STUN server)
+};
+
+// What the host tells the application, on the loop's thread.
+class IceHostEvents
+{
+public:
+    virtual ~IceHostEvents() = default;
+    // A local candidate of `session` for its peer (RFC 8838's trickle): a host candidate add() took, or a
+    // server-reflexive one gathered.
+    virtual void on_candidate(u32 session, const IceCandidate& candidate) noexcept = 0;
+    // Every binding of the session's gatherer ended its first transaction: once nothing else is gathered, the
+    // application ends the agent's local candidates and signals end-of-candidates. Once per session.
+    virtual void on_gathered(u32 session) noexcept = 0;
+    // The session's agent changed state: Completed (selected() names the pair) or Failed (failure()).
+    virtual void on_state(u32 session, IceState state) noexcept = 0;
+
+protected:
+    IceHostEvents() = default;
+    IceHostEvents(const IceHostEvents&) = default;
+    IceHostEvents(IceHostEvents&&) noexcept = default;
+    IceHostEvents& operator=(const IceHostEvents&) = default;
+    IceHostEvents& operator=(IceHostEvents&&) noexcept = default;
+};
+
+struct IceHostConfig
+{
+    u32 queued = 64U;          // datagrams waiting for the host at most
+    u64 floor_ns = 5'000'000U; // section 14.2: every session's new transactions together, once per 5 ms at most
+};
+
+struct IceHostCounters
+{
+    u64 received = 0U;     // STUN datagrams the loop handed on
+    u64 unmatched = 0U;    // of those, not STUN Binding, a request naming no session, or a response none awaits
+    u64 sent = 0U;         // datagrams the host took
+    u64 send_dropped = 0U; // dropped: their socket held back, unknown, or refused by the host for good
+};
+
+class IceHost final : public MultiplexHandler
+{
+public:
+    // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
+    // range (no queue slots, a floor under section 14.2's 5 ms), the socket set is empty or the allocator refused.
+    IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
+            const IceHostConfig& config) noexcept;
+    ~IceHost() override;
+    IceHost(const IceHost&) = delete;
+    IceHost& operator=(const IceHost&) = delete;
+    IceHost(IceHost&&) = delete;
+    IceHost& operator=(IceHost&&) = delete;
+
+    [[nodiscard]] bool ready() const noexcept { return m_queue.ready() && m_floor.interval_ns != 0U; }
+
+    // A session over `hosts`, its host candidates in ice_host_candidates' order, each based on a socket of the set:
+    // each goes to the agent (and is signalled through on_candidate unless concealed) and to the gatherer, and the
+    // session's pacer joins the host's floor. Its index, or -1 when the host is full or not ready, the agent is not
+    // ready, the gatherer spends another pacer than the agent's, another session holds the agent's fragment, or a
+    // host candidate's base is no socket of the set or the agent refuses it (nothing then is added).
+    [[nodiscard]] isize add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept;
+    // Ends `session`: nothing more is routed to or polled from it, and its pacer leaves the floor.
+    void remove(u32 session) noexcept;
+    // QUIC address discovery (S77): `peer`, the QUIC peer of a connection on `base`, reported `observed` as that
+    // base's address: a new server-reflexive candidate of `session`'s gatherer goes to its agent and on_candidate.
+    void observed_address(u32 session, const Endpoint& base, const Endpoint& peer, const Endpoint& observed) noexcept;
+
+    // The socket of the set whose address is `base` (the base of a selected pair: the socket a QUIC connection over it
+    // opens on, QuicClientConnect::socket); -1 for none.
+    [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
+    [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
+    [[nodiscard]] const IceFloor& floor() const noexcept { return m_floor; }
+
+    void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
+
+private:
+    struct Entry
+    {
+        IceAgent* agent = nullptr; // null: a free entry
+        IceGatherer* gatherer = nullptr;
+        IceState state = IceState::Running;
+        bool gathered = false; // on_gathered was told
+    };
+
+    [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;
+    // Hands a gathered candidate to the session's agent and the application.
+    void take_candidate(u32 session, const IceGathered& gathered) noexcept;
+    // Reports what changed in the session since it was last looked at: gathering's end, the agent's state.
+    void report(u32 session) noexcept;
+    void send(const IceTransmit& transmit) noexcept;
+    void poll_session(u32 session, u64 now_ns) noexcept;
+
+    SocketSet m_sockets;
+    IceHostEvents& m_events;
+    SendQueue m_queue;
+    IceFloor m_floor;
+    Endpoint m_bases[kMaxSetSockets];
+    Entry m_sessions[kIceMaxSessions];
+    u32 m_session_end = 0U; // one past the highest entry in use
+    u32 m_turn = 0U;        // the session the next turn polls first
+    IceHostCounters m_counters;
+    u8 m_scratch[kIceHostDatagram] = {};
+};
+
+} // namespace crd::net

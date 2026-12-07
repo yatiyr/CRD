@@ -72,6 +72,8 @@ struct QuicClientConfig
 struct QuicClientConnect
 {
     Endpoint server;
+    // The socket of the host's set the connection opens on: ICE's selected base (ice_host.hpp), else socket 0.
+    u32 socket = 0U;
     const crypto::TlsContext* tls = nullptr; // null: the configuration's (its server name and pins)
     // A token from elsewhere (an earlier process's NEW_TOKEN token for this server and version); empty: the one the
     // client remembers, if any.
@@ -146,6 +148,7 @@ public:
 
     void on_admit(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
     void on_early(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    [[nodiscard]] bool greases_quic_bit() const noexcept override { return m_config.connection.grease_quic_bit; }
 
 private:
     // What the client keeps per slot beside the host's.
@@ -172,7 +175,7 @@ private:
     void after_turn(u64 now_ns) noexcept override;
 
     // Builds and starts a connection for slot `index`; null when it refuses.
-    [[nodiscard]] QuicConnection* start(u32 index, const Endpoint& server, const QuicConnectionConfig& config,
+    [[nodiscard]] QuicConnection* start(u32 index, const QuicPath& path, const QuicConnectionConfig& config,
                                         cont::ConstSpan<u8> token, u64 now_ns) noexcept;
     void keep_token(const Endpoint& server, const QuicConnection& connection) noexcept;
     [[nodiscard]] QuicMigration move_to(QuicHandle handle, u32 socket, bool probe_only, u64 now_ns) noexcept;

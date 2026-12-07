@@ -95,7 +95,7 @@ QuicClientCounters QuicClient::counters() const noexcept
 QuicHandle QuicClient::connect(const QuicClientConnect& request, u64 now_ns) noexcept
 {
     const u32 index = (m_started != nullptr) ? free_slot() : kNoConnection;
-    if (index == kNoConnection || request.token.size() > kQuicMaxCarriedTokenBytes)
+    if (index == kNoConnection || request.token.size() > kQuicMaxCarriedTokenBytes || request.socket >= sockets())
     {
         ++m_counters.refused;
         return QuicHandle{};
@@ -110,7 +110,7 @@ QuicHandle QuicClient::connect(const QuicClientConnect& request, u64 now_ns) noe
         request.token.empty() ? find_token(request.server, static_cast<u32>(config.version)) : m_config.tokens;
     const cont::ConstSpan<u8> token =
         (kept != m_config.tokens) ? cont::ConstSpan<u8>(m_kept[kept].token, m_kept[kept].bytes) : request.token;
-    QuicConnection* const connection = start(index, request.server, config, token, now_ns);
+    QuicConnection* const connection = start(index, QuicPath{request.socket, request.server}, config, token, now_ns);
     if (connection == nullptr)
     {
         ++m_counters.refused;
@@ -150,10 +150,10 @@ QuicHandle QuicClient::open_keyed(const Endpoint& server, QuicKeyedStart start, 
     return handle;
 }
 
-QuicConnection* QuicClient::start(u32 index, const Endpoint& server, const QuicConnectionConfig& config,
+QuicConnection* QuicClient::start(u32 index, const QuicPath& path, const QuicConnectionConfig& config,
                                   cont::ConstSpan<u8> token, u64 now_ns) noexcept
 {
-    if (server.port == 0U)
+    if (path.peer.port == 0U)
     {
         return nullptr;
     }
@@ -170,7 +170,7 @@ QuicConnection* QuicClient::start(u32 index, const Endpoint& server, const QuicC
     built.token = token;
     QuicConnection* const connection =
         (crypto::random_bytes(cont::Span<u8>(dcid, sizeof(dcid))) == crypto::CryptoError::None)
-            ? build(index, built, QuicPath{0U, server})
+            ? build(index, built, path)
             : nullptr;
     if (connection == nullptr || !connection->connect(local_cid, cont::ConstSpan<u8>(dcid, sizeof(dcid)), now_ns))
     {
@@ -214,7 +214,7 @@ bool QuicClient::replace(u32 index, QuicConnection& connection, u64 now_ns) noex
     const u32 kept = find_token(server, close.retry_version);
     const cont::ConstSpan<u8> token =
         (kept != m_config.tokens) ? cont::ConstSpan<u8>(m_kept[kept].token, m_kept[kept].bytes) : cont::ConstSpan<u8>{};
-    QuicConnection* const successor = start(index, server, config, token, now_ns);
+    QuicConnection* const successor = start(index, connection.path(), config, token, now_ns);
     if (successor == nullptr)
     {
         return false;

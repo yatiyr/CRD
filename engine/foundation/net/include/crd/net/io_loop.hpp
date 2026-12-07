@@ -21,6 +21,12 @@
 //             them, so the loop holds no storage for it. An answer the host cannot take yet (Busy) waits in the
 //             queue; when the queue is full, a new answer is dropped and counted (answers are stateless; the client's
 //             retransmission asks again).
+//   sharing   a socket of IoLoopConfig::multiplexed carries STUN beside QUIC, as ICE's checks and consent share the
+//             path QUIC takes (RFC 9443 section 3; contract: docs/design/network-foundation.md#ice-host): each
+//             datagram is classed by its first byte before any admission stage reads it, STUN (0 to 3) handed whole to
+//             the loop's MultiplexHandler, QUIC (64 to 127, 192 to 255) on as above, anything else (DTLS, RTP, ZRTP,
+//             a cleared QUIC bit) dropped and counted. The loop refuses such a socket under a handler that greases the
+//             QUIC bit, which RFC 9443 forbids there.
 //   threads   a loop runs on one thread at a time; its ingress, table, socket and handler are its own (the server's
 //             HandshakeBuckets are shared, ingress.hpp).
 
@@ -86,6 +92,9 @@ public:
     virtual void on_too_big(const ReceivedDatagram& report, u64 now_ns) noexcept;
     // Runs what is due at `now_ns`; returns when it next needs to run, kNeverNs for no timer.
     [[nodiscard]] virtual u64 on_timers(u64 now_ns) noexcept = 0;
+    // Whether the handler's connections send grease_quic_bit (RFC 9287) and so may clear the QUIC bit: never on a
+    // socket shared with STUN (RFC 9443 section 3).
+    [[nodiscard]] virtual bool greases_quic_bit() const noexcept { return false; }
 
 protected:
     IngressHandler() = default;
@@ -93,6 +102,26 @@ protected:
     IngressHandler(IngressHandler&&) noexcept = default;
     IngressHandler& operator=(const IngressHandler&) = default;
     IngressHandler& operator=(IngressHandler&&) noexcept = default;
+};
+
+// What a socket shared with STUN hands on besides QUIC: the reachability layer (IceHost, ice_host.hpp).
+class MultiplexHandler
+{
+public:
+    virtual ~MultiplexHandler() = default;
+    // A whole STUN datagram (first byte 0 to 3) on a socket of IoLoopConfig::multiplexed; its bytes are valid for the
+    // call.
+    virtual void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept = 0;
+    // Runs what is due at `now_ns` after the ingress handler's timers, each turn; returns when it next needs to run,
+    // kNeverNs for no timer.
+    [[nodiscard]] virtual u64 on_timers(u64 now_ns) noexcept = 0;
+
+protected:
+    MultiplexHandler() = default;
+    MultiplexHandler(const MultiplexHandler&) = default;
+    MultiplexHandler(MultiplexHandler&&) noexcept = default;
+    MultiplexHandler& operator=(const MultiplexHandler&) = default;
+    MultiplexHandler& operator=(MultiplexHandler&&) noexcept = default;
 };
 
 // Datagrams one send() of a SendQueue::flush hands a socket at most: two of the host's longest trains, so a call
@@ -207,6 +236,7 @@ struct IoLoopConfig
     u32 batches_per_poll = 4U;      // per socket a turn: batch * batches_per_poll datagrams handed on at most
     u32 queued_answers = 64U;       // answers waiting for the host at most
     u64 max_wait_ns = 100000000U;   // the longest run() waits without a turn (100 ms)
+    u32 multiplexed = 0U;           // bit i: socket i carries STUN beside QUIC, for the loop's MultiplexHandler
 };
 
 struct IoLoopCounters
@@ -218,13 +248,16 @@ struct IoLoopCounters
     u64 receive_errors = 0U;
     u64 answers_sent = 0U;
     u64 answers_dropped = 0U; // the queue was full, or the host refused one for good
+    u64 multiplexed = 0U;     // STUN datagrams handed to the MultiplexHandler
+    u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC, or STUN cut short: dropped
 };
 
 class IoLoop
 {
 public:
+    // `multiplex` serves the sockets of config.multiplexed; it outlives the loop.
     IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const TransportClock& clock, Ingress& ingress,
-           IngressHandler& handler, const IoLoopConfig& config) noexcept;
+           IngressHandler& handler, const IoLoopConfig& config, MultiplexHandler* multiplex = nullptr) noexcept;
     ~IoLoop();
     IoLoop(const IoLoop&) = delete;
     IoLoop& operator=(const IoLoop&) = delete;
@@ -233,7 +266,8 @@ public:
 
     // False when the configuration is out of range (a zero count, slots under 1200 or over 65527 bytes; train_slots
     // counts only where a socket of the set coalesces), a socket holds less than slot_bytes of a datagram
-    // (SocketFeatures::receive_bytes), the socket set is empty or the allocator refused.
+    // (SocketFeatures::receive_bytes), the socket set is empty or the allocator refused; or config.multiplexed names
+    // a socket the set lacks, has no MultiplexHandler, or the handler greases the QUIC bit.
     [[nodiscard]] bool ready() const noexcept { return m_slots != nullptr; }
 
     // One turn (see the file comment); returns the monotonic time it next needs to run.
@@ -249,6 +283,8 @@ private:
     // One receive from `socket`; true when it filled every slot, so the host may hold more.
     [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
+    // A datagram on a multiplexed socket: true when it was not QUIC (handed to the MultiplexHandler, or dropped).
+    [[nodiscard]] bool demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept;
     void queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 unix_seconds) noexcept;
     void flush_answers() noexcept;
 
@@ -257,6 +293,7 @@ private:
     const TransportClock& m_clock;
     Ingress& m_ingress;
     IngressHandler& m_handler;
+    MultiplexHandler* m_multiplex = nullptr;
     IoLoopConfig m_config;
     ReceivedDatagram* m_slots = nullptr; // `batch` slots, with storage where a socket reads into it
     u8* m_buffers = nullptr;

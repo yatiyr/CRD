@@ -18,6 +18,8 @@
 #include "quic_host_fixture.hpp"
 #include "quic_stream_fixture.hpp"
 
+#include <crd/net/ice.hpp>
+#include <crd/net/ice_host.hpp>
 #include <crd/net/quic_client.hpp>
 #include <crd/net/quic_server.hpp>
 
@@ -611,18 +613,35 @@ QuicClientConfig real_client_config(const Identity& identity)
     return config;
 }
 
+// A host's configuration with its sockets shared with STUN (`shared`): no grease_quic_bit (RFC 9443 section 3).
+template <class Config> Config sharing(Config config, const MultiplexHandler* shared)
+{
+    config.connection.grease_quic_bit = config.connection.grease_quic_bit && shared == nullptr;
+    return config;
+}
+
+IoLoopConfig shared_loop(const SocketSet& sockets, const MultiplexHandler* shared)
+{
+    IoLoopConfig config;
+    config.multiplexed = (shared != nullptr) ? (1U << sockets.size()) - 1U : 0U;
+    return config;
+}
+
 // An echoing server host and a client host, each behind its own loop on real UDP sockets and the host's clock: the
 // server's are `server_sockets` (its second at `preferred`, its preferred address, when that has a port), the
-// client's `client_sockets`.
+// client's `client_sockets`; a loop given a MultiplexHandler shares all its sockets with it (ICE beside QUIC).
 struct RealHosts : HostKeys
 {
-    RealHosts(const SocketSet& server_sockets, const SocketSet& client_sockets, const Endpoint& preferred = {})
+    RealHosts(const SocketSet& server_sockets, const SocketSet& client_sockets, const Endpoint& preferred = {},
+              MultiplexHandler* server_shared = nullptr, MultiplexHandler* client_shared = nullptr)
         : server(allocator, server_sockets, clock, ingress, routes, reset, &tokens, echo,
-                 echo_server_config(identity, preferred)),
-          server_loop(allocator, server_sockets, clock, ingress, server, IoLoopConfig{}),
+                 sharing(echo_server_config(identity, preferred), server_shared)),
+          server_loop(allocator, server_sockets, clock, ingress, server, shared_loop(server_sockets, server_shared),
+                      server_shared),
           client(allocator, client_sockets, client_ingress, client_routes, client_reset, app,
-                 real_client_config(identity)),
-          client_loop(allocator, client_sockets, clock, client_ingress, client, IoLoopConfig{}),
+                 sharing(real_client_config(identity), client_shared)),
+          client_loop(allocator, client_sockets, clock, client_ingress, client,
+                      shared_loop(client_sockets, client_shared), client_shared),
           m_server_sockets(server_sockets), m_client_sockets(client_sockets)
     {
         REQUIRE(server.ready());
@@ -1545,6 +1564,119 @@ TEST_CASE("QUIC client: a client host is served over the host's loopback through
     }
     // The server's NEW_TOKEN token is remembered for its address.
     CHECK(hosts.serve_until([&] { return !hosts.client.token_for(request.server, QuicVersion::V1).empty(); }, 5U));
+}
+
+// What the ICE hosts of the shared-socket case tell their application: candidates to signal to the other side.
+class SignalledIce final : public IceHostEvents
+{
+public:
+    void on_candidate(u32, const IceCandidate& candidate) noexcept override
+    {
+        REQUIRE(signalled.try_push_back(candidate));
+    }
+    void on_gathered(u32) noexcept override {}
+    void on_state(u32, IceState state) noexcept override { last = state; }
+
+    crd::containers::FixedArray<IceCandidate, 8> signalled;
+    IceState last = IceState::Running;
+};
+
+TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and a QUIC connection takes the selected "
+          "pair's socket beside its consent checks",
+          "[net][4.2a][quic-client][ice][ice-host][net-reach]")
+{
+    // One host candidate each on the loopback, a socket bound to it (decision S83.1), shared by QUIC and ICE.
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_hosts[2] = {server_host, server_host};
+    UdpSocket server_socket;
+    UdpSocket client_sockets[2];
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(client_hosts), UdpOptions{}, Span<UdpSocket>(client_sockets)) == 2U);
+    client_hosts[0].local_preference = 65279U; // the client's second socket is its better candidate
+    DatagramSocket* const client_set[] = {&client_sockets[0], &client_sockets[1]};
+    const SocketSet server_sockets(server_socket);
+    const SocketSet client_sockets_set{ConstSpan<DatagramSocket*>(client_set)};
+
+    CountingAllocator ice_allocator;
+    SignalledIce server_events;
+    SignalledIce client_events;
+    IceHost server_ice(ice_allocator, server_sockets, server_events, IceHostConfig{});
+    IceHost client_ice(ice_allocator, client_sockets_set, client_events, IceHostConfig{});
+    REQUIRE(server_ice.ready());
+    REQUIRE(client_ice.ready());
+    RealHosts hosts(server_sockets, client_sockets_set, {}, &server_ice, &client_ice);
+
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent client_agent(controlling);
+    IceAgent server_agent(controlled);
+    REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
+    REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
+    REQUIRE(server_ice.add(IceSession{&server_agent, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
+    REQUIRE(client_ice.add(IceSession{&client_agent, nullptr}, ConstSpan<IceGathered>(client_hosts)) == 0);
+    for (const IceCandidate& candidate : client_events.signalled)
+    {
+        REQUIRE(server_agent.add_remote(candidate));
+    }
+    for (const IceCandidate& candidate : server_events.signalled)
+    {
+        REQUIRE(client_agent.add_remote(candidate));
+    }
+    client_agent.end_of_local_candidates();
+    client_agent.end_of_remote_candidates();
+    server_agent.end_of_local_candidates();
+    server_agent.end_of_remote_candidates();
+    CHECK(hosts.serve_until([&] { return client_events.last != IceState::Running && server_events.last !=
+                                                                                        IceState::Running; },
+                            10U));
+    REQUIRE(client_agent.state() == IceState::Completed);
+    REQUIRE(server_agent.state() == IceState::Completed);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(client_agent.selected(base, remote));
+    CHECK(remote == server_socket.local_endpoint());
+    const crd::isize socket = client_ice.socket_of(base);
+    CHECK(socket == 1); // the better candidate's socket, not socket 0
+    CHECK(client_agent.consent(base, remote, hosts.clock.monotonic_ns()));
+
+    // QUIC over the selected pair: the connection opens on the base's socket, and both loops keep demultiplexing.
+    const u64 stun_before = hosts.server_loop.counters().multiplexed;
+    QuicClientConnect request;
+    request.server = remote;
+    request.socket = static_cast<u32>(socket);
+    const QuicHandle handle = hosts.client.connect(request, hosts.clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    CHECK(hosts.serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    const QuicConnection* const connection = hosts.client.connection(handle);
+    REQUIRE(connection != nullptr);
+    CHECK(connection->confirmed());
+    CHECK(connection->path().socket == 1U);
+    CHECK(hosts.server.live() == 1U);
+    // Consent's first request comes 4 to 6 s after completion: wait for it while QUIC is idle on the same sockets.
+    CHECK(hosts.serve_until([&] { return hosts.server_loop.counters().multiplexed > stun_before; }, 8U));
+    CHECK(client_agent.state() == IceState::Completed);
+    CHECK(hosts.client_loop.counters().foreign == 0U);
+    CHECK(hosts.server_loop.counters().foreign == 0U);
+    CHECK(server_ice.counters().unmatched == 0U);
+    CHECK(client_ice.counters().unmatched == 0U);
+    CHECK(client_ice.counters().send_dropped == 0U);
+
+    // A greasing QUIC host cannot share its sockets with STUN.
+    IoLoopConfig shared;
+    shared.multiplexed = 1U;
+    QuicClient greasing(hosts.allocator, server_sockets, hosts.client_ingress, hosts.client_routes, hosts.client_reset,
+                        hosts.app, real_client_config(hosts.identity));
+    REQUIRE(greasing.greases_quic_bit());
+    CHECK_FALSE(IoLoop(hosts.allocator, server_sockets, hosts.clock, hosts.client_ingress, greasing, shared,
+                       &server_ice)
+                    .ready());
+    server_ice.remove(0U);
+    client_ice.remove(0U);
 }
 
 TEST_CASE("QUIC hosts: streams over real UDP sockets leave in segmented trains and arrive as coalesced ones",

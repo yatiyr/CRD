@@ -1,0 +1,357 @@
+// crd-net -- ICE on the host's sockets (NET-REACH; docs/design/network-foundation.md#ice-host).
+
+#include <crd/net/ice_host.hpp>
+#include <crd/net/quota.hpp>
+#include <crd/net/register_ids.hpp>
+#include <crd/net/stun.hpp>
+
+#include <cstring>
+
+namespace crd::net
+{
+namespace
+{
+constexpr u64 kMinFloorNs = 5'000'000U;  // section 14.2: never more often than once every 5 ms
+constexpr u64 kSendRetryNs = 1'000'000U; // a datagram the host was too busy to take is offered again within 1 ms
+} // namespace
+
+usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options, cont::Span<UdpSocket> sockets) noexcept
+{
+    const usize room = (sockets.size() < kMaxSetSockets) ? sockets.size() : kMaxSetSockets;
+    usize bound = 0U;
+    for (usize index = 0U; index < candidates.size() && bound < room; ++index)
+    {
+        IceGathered candidate = candidates[index];
+        if (candidate.type != IceCandidateType::Host)
+        {
+            continue;
+        }
+        options.bind = candidate.address;
+        options.dual_stack = false; // a socket bound to one IPv6 address carries no IPv4
+        SocketError error = SocketError::Failed;
+        UdpSocket socket = UdpSocket::open(options, error);
+        if (error != SocketError::None || !socket.is_open())
+        {
+            continue;
+        }
+        candidate.address = socket.local_endpoint();
+        candidate.base = candidate.address;
+        sockets[bound] = static_cast<UdpSocket&&>(socket);
+        candidates[bound] = candidate;
+        ++bound;
+    }
+    return bound;
+}
+
+IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
+                 const IceHostConfig& config) noexcept
+    : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size())
+{
+    if (!sockets.ready() || config.floor_ns < kMinFloorNs)
+    {
+        m_floor.interval_ns = 0U; // not ready
+        return;
+    }
+    m_floor.interval_ns = config.floor_ns;
+    for (u32 socket = 0U; socket < sockets.size(); ++socket)
+    {
+        m_bases[socket] = sockets[socket].local_endpoint();
+    }
+}
+
+IceHost::~IceHost()
+{
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        remove(session);
+    }
+}
+
+isize IceHost::socket_of(const Endpoint& base) const noexcept
+{
+    for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
+    {
+        if (m_bases[socket] == base)
+        {
+            return static_cast<isize>(socket);
+        }
+    }
+    return -1;
+}
+
+isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept
+{
+    IceAgent* const agent = session.agent;
+    if (!ready() || agent == nullptr || !agent->ready() ||
+        (session.gatherer != nullptr && &session.gatherer->pacer() != &agent->pacer()) ||
+        session_of(agent->local_ufrag()) >= 0)
+    {
+        return -1;
+    }
+    for (const IceGathered& host : hosts)
+    {
+        if (host.type != IceCandidateType::Host || host.address != host.base || socket_of(host.base) < 0)
+        {
+            return -1;
+        }
+    }
+    u32 index = 0U;
+    while (index < kIceMaxSessions && m_sessions[index].agent != nullptr)
+    {
+        ++index;
+    }
+    if (index == kIceMaxSessions)
+    {
+        return -1;
+    }
+    m_sessions[index] = Entry{agent, session.gatherer, agent->state(), false};
+    m_session_end = (index + 1U > m_session_end) ? index + 1U : m_session_end;
+    agent->pacer().floor = &m_floor;
+    for (const IceGathered& host : hosts)
+    {
+        IceCandidate candidate;
+        if (agent->add_local(host, candidate) && !host.conceal)
+        {
+            m_events.on_candidate(index, candidate);
+        }
+        if (session.gatherer != nullptr)
+        {
+            static_cast<void>(session.gatherer->add_base(host));
+        }
+    }
+    return static_cast<isize>(index);
+}
+
+void IceHost::remove(u32 session) noexcept
+{
+    if (session >= m_session_end || m_sessions[session].agent == nullptr)
+    {
+        return;
+    }
+    m_sessions[session].agent->pacer().floor = nullptr;
+    m_sessions[session] = Entry{};
+    while (m_session_end != 0U && m_sessions[m_session_end - 1U].agent == nullptr)
+    {
+        --m_session_end;
+    }
+}
+
+void IceHost::observed_address(u32 session, const Endpoint& base, const Endpoint& peer,
+                               const Endpoint& observed) noexcept
+{
+    if (session >= m_session_end || m_sessions[session].gatherer == nullptr)
+    {
+        return;
+    }
+    IceGathered gathered;
+    if (m_sessions[session].gatherer->on_observed_address(base, peer, observed, gathered))
+    {
+        take_candidate(session, gathered);
+    }
+}
+
+isize IceHost::session_of(cont::ConstSpan<u8> username) const noexcept
+{
+    // A check's USERNAME is "RFRAG:LFRAG" (section 7.2.2): the receiving agent's fragment, a colon, the sender's.
+    usize fragment = 0U;
+    while (fragment < username.size() && username[fragment] != static_cast<u8>(':'))
+    {
+        ++fragment;
+    }
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        const IceAgent* const agent = m_sessions[session].agent;
+        if (agent == nullptr)
+        {
+            continue;
+        }
+        const cont::ConstSpan<u8> ufrag = agent->local_ufrag();
+        if (ufrag.size() == fragment && std::memcmp(ufrag.data(), username.data(), fragment) == 0)
+        {
+            return static_cast<isize>(session);
+        }
+    }
+    return -1;
+}
+
+void IceHost::take_candidate(u32 session, const IceGathered& gathered) noexcept
+{
+    IceCandidate candidate;
+    if (m_sessions[session].agent->add_local(gathered, candidate) && !gathered.conceal)
+    {
+        m_events.on_candidate(session, candidate);
+    }
+}
+
+void IceHost::report(u32 session) noexcept
+{
+    Entry& entry = m_sessions[session];
+    if (entry.agent == nullptr)
+    {
+        return;
+    }
+    const bool gathered = entry.gatherer != nullptr && !entry.gathered && entry.gatherer->done();
+    const IceState state = entry.agent->state();
+    const bool changed = state != entry.state;
+    entry.gathered = entry.gathered || gathered;
+    entry.state = state;
+    if (changed && state != IceState::Running && entry.gatherer != nullptr)
+    {
+        entry.gatherer->stop();
+    }
+    // The events come last: the application may remove the session from either.
+    if (gathered)
+    {
+        m_events.on_gathered(session);
+    }
+    if (changed && m_sessions[session].agent != nullptr)
+    {
+        m_events.on_state(session, state);
+    }
+}
+
+void IceHost::send(const IceTransmit& transmit) noexcept
+{
+    const isize socket = socket_of(transmit.from);
+    const cont::Span<u8> room = (socket >= 0) ? m_queue.room(static_cast<u32>(socket)) : cont::Span<u8>();
+    if (room.size() < transmit.bytes.size())
+    {
+        ++m_counters.send_dropped; // the path would have lost it as well: its transaction retransmits
+        return;
+    }
+    std::memcpy(room.data(), transmit.bytes.data(), transmit.bytes.size());
+    static_cast<void>(m_queue.push(transmit.bytes.size(), transmit.to, Ecn::NotEct, static_cast<u32>(socket)));
+}
+
+void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+{
+    ++m_counters.received;
+    const cont::ConstSpan<u8> bytes = datagram.storage.first(datagram.size);
+    StunMessage message;
+    if (datagram.socket >= m_sockets.size() || message.parse(bytes) != StunRefusal::None ||
+        message.method() != iana::kStunMethodBinding)
+    {
+        ++m_counters.unmatched;
+        return;
+    }
+    const Endpoint& base = m_bases[datagram.socket];
+    if (message.klass() == StunClass::Indication)
+    {
+        return; // a keepalive (section 11), which needs nothing
+    }
+    if (message.klass() == StunClass::Request)
+    {
+        StunAttribute username;
+        const isize session =
+            message.find(iana::kStunAttributeUsername, username) ? session_of(username.value) : isize{-1};
+        if (session < 0)
+        {
+            ++m_counters.unmatched; // never answered: an unauthenticated source learns nothing and draws nothing
+            return;
+        }
+        const IceTransmit reply = m_sessions[static_cast<usize>(session)].agent->on_datagram(base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch));
+        if (!reply.bytes.empty())
+        {
+            send(reply);
+        }
+        report(static_cast<u32>(session));
+        return;
+    }
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        Entry& entry = m_sessions[session];
+        if (entry.agent == nullptr)
+        {
+            continue;
+        }
+        if (entry.gatherer != nullptr)
+        {
+            IceGathered gathered;
+            const IceGatherResult result = entry.gatherer->on_datagram(base, datagram.peer, bytes, now_ns, gathered);
+            if (result == IceGatherResult::Candidate)
+            {
+                take_candidate(session, gathered);
+            }
+            if (result != IceGatherResult::Ignored)
+            {
+                report(session);
+                return;
+            }
+        }
+        if (entry.agent->awaits(message))
+        {
+            static_cast<void>(
+                entry.agent->on_datagram(base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch)));
+            report(session);
+            return;
+        }
+    }
+    ++m_counters.unmatched;
+}
+
+void IceHost::poll_session(u32 session, u64 now_ns) noexcept
+{
+    const cont::Span<u8> out(m_scratch);
+    while (m_sessions[session].gatherer != nullptr)
+    {
+        const IceTransmit transmit = m_sessions[session].gatherer->poll(now_ns, out);
+        if (transmit.bytes.empty())
+        {
+            break;
+        }
+        send(transmit);
+    }
+    while (m_sessions[session].agent != nullptr)
+    {
+        const IceTransmit transmit = m_sessions[session].agent->poll(now_ns, out);
+        if (transmit.bytes.empty())
+        {
+            break;
+        }
+        send(transmit);
+    }
+    report(session);
+}
+
+u64 IceHost::on_timers(u64 now_ns) noexcept
+{
+    SendFlush flushed = m_queue.flush(m_sockets);
+    m_counters.sent += flushed.sent;
+    m_counters.send_dropped += flushed.dropped;
+    // In turn from the session after the one that last spent the floor, which then waits for every other's turn.
+    const u32 sessions = m_session_end;
+    const u32 first = (m_turn < sessions) ? m_turn : 0U;
+    for (u32 step = 0U; step < sessions; ++step)
+    {
+        const u32 session = (first + step) % sessions;
+        if (session >= m_session_end || m_sessions[session].agent == nullptr)
+        {
+            continue;
+        }
+        const u64 floor = m_floor.next_ns;
+        poll_session(session, now_ns);
+        if (m_floor.next_ns != floor)
+        {
+            m_turn = session + 1U;
+        }
+    }
+    flushed = m_queue.flush(m_sockets);
+    m_counters.sent += flushed.sent;
+    m_counters.send_dropped += flushed.dropped;
+    u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        const Entry& entry = m_sessions[session];
+        if (entry.agent == nullptr)
+        {
+            continue;
+        }
+        const u64 agent = entry.agent->deadline_ns();
+        next = (agent < next) ? agent : next;
+        const u64 gatherer = (entry.gatherer != nullptr) ? entry.gatherer->deadline_ns() : kNeverNs;
+        next = (gatherer < next) ? gatherer : next;
+    }
+    return next;
+}
+
+} // namespace crd::net

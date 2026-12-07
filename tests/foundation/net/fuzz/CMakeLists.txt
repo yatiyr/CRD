@@ -38,6 +38,15 @@ crd_fuzz_target(crd-fuzz-net-ice
 crd_fuzz_target(crd-fuzz-net-ice-gather
     SOURCES fuzz_ice_gather.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-gather")
 
+# ICE on the host's sockets (NET-REACH).
+#   crd-fuzz-net-ice-host   two hosts' I/O loops whose sockets QUIC and an IceHost share, their sessions over a wire the
+#                           input delivers, duplicates, drops and forges into (any first byte, flipped replays,
+#                           sessions removed): QUIC handed only QUIC's first bytes and the IceHost only STUN, every
+#                           datagram sent a STUN Binding message, new transactions 5 ms apart across sessions before
+#                           any completes, no busy-loop deadline.
+crd_fuzz_target(crd-fuzz-net-ice-host
+    SOURCES fuzz_ice_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-host")
+
 # QUIC headers and admission stages S1 to S3 (4.2a).
 #   crd-fuzz-net-ingress   any datagram: header views inside it, varints in their shortest form, and through a server
 #                          only held connections routed, only full Initials admitted, every answer within three times

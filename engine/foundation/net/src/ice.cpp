@@ -726,6 +726,14 @@ void IceAgent::on_response(const Endpoint& base, const Endpoint& source, const S
     }
 }
 
+bool IceAgent::awaits(const StunMessage& response) const noexcept
+{
+    const auto answers = [&response](const Check& check)
+    { return check.active && check.transaction.matches(response); };
+    const auto pair_answers = [&answers](const Pair& pair) { return std::ranges::any_of(pair.checks, answers); };
+    return std::ranges::any_of(m_pairs, pair_answers) || std::ranges::any_of(m_consent, answers);
+}
+
 void IceAgent::on_check_answer(usize index, usize slot, const Endpoint& base, const Endpoint& source,
                                const StunMessage& response, const StunReply& reply, u64 now_ns) noexcept
 {
@@ -984,7 +992,7 @@ IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) no
     {
         pair.state = IcePairState::InProgress;
     }
-    m_pacer->next_ns = now_ns + m_config.timers.ta_ns;
+    m_pacer->spend(now_ns, m_config.timers.ta_ns);
     transmit.from = m_local[pair.local].candidate.address;
     transmit.to = m_remote[pair.remote].candidate.address;
     transmit.bytes = write_check(check, out);
@@ -1117,11 +1125,17 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
             }
             if (check.resend)
             {
+                // Section 6.3.4's request again is a new transaction: Ta and the host's floor pace it.
+                if (!m_pacer->due(now_ns))
+                {
+                    continue;
+                }
                 if (!start_check(check, pair, check_rto(), now_ns))
                 {
                     check.active = false;
                     continue;
                 }
+                m_pacer->spend(now_ns, m_config.timers.ta_ns);
                 transmit.from = m_local[pair.local].candidate.address;
                 transmit.to = m_remote[pair.remote].candidate.address;
                 transmit.bytes = write_check(check, out);
@@ -1168,11 +1182,12 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
                 check.active = false;
             }
         }
-        if (now_ns < m_next_consent_ns)
+        if (now_ns < m_next_consent_ns || now_ns < m_pacer->floor_at())
         {
             return transmit;
         }
         m_next_consent_ns = now_ns + consent_period();
+        m_pacer->spend_floor(now_ns);
         const Pair& pair = m_pairs[valid.pair];
         Check& check = m_consent[m_consent_next];
         m_consent_next = (m_consent_next + 1U) % kIceConsentChecks;
@@ -1198,7 +1213,7 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
         return transmit;
     }
     nominate(now_ns);
-    if (checkable() && now_ns >= m_pacer->next_ns)
+    if (checkable() && m_pacer->due(now_ns))
     {
         const isize index = next_check();
         if (index >= 0)
@@ -1340,7 +1355,7 @@ u64 IceAgent::deadline_ns() const noexcept
         {
             if (check.active)
             {
-                earliest(check.resend ? 0U : check.transaction.deadline_ns());
+                earliest(check.resend ? m_pacer->at() : check.transaction.deadline_ns());
             }
         }
     }
@@ -1353,7 +1368,7 @@ u64 IceAgent::deadline_ns() const noexcept
                 earliest(check.transaction.deadline_ns());
             }
         }
-        earliest(m_next_consent_ns);
+        earliest((m_pacer->floor_at() > m_next_consent_ns) ? m_pacer->floor_at() : m_next_consent_ns);
         earliest(m_valid[static_cast<usize>(m_selected)].answered_ns + m_config.timers.consent_expiry_ns);
         return deadline;
     }
@@ -1363,7 +1378,7 @@ u64 IceAgent::deadline_ns() const noexcept
     }
     if (checkable() && check_ready())
     {
-        earliest(m_pacer->next_ns);
+        earliest(m_pacer->at());
     }
     return deadline;
 }

@@ -2,6 +2,7 @@
 
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
+#include <crd/net/ice.hpp>
 #include <crd/net/io_loop.hpp>
 #include <crd/time/clocks.hpp>
 
@@ -262,13 +263,20 @@ void SendQueue::send_through(DatagramSocket& socket, u32 index, SendFlush& flush
 // ---- IoLoop ----
 
 IoLoop::IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const TransportClock& clock, Ingress& ingress,
-               IngressHandler& handler, const IoLoopConfig& config) noexcept
+               IngressHandler& handler, const IoLoopConfig& config, MultiplexHandler* multiplex) noexcept
     : m_allocator(allocator), m_sockets(sockets), m_clock(clock), m_ingress(ingress), m_handler(handler),
-      m_config(config), m_answers(allocator, config.queued_answers, kQuicMaxStatelessAnswerBytes, sockets.size())
+      m_multiplex(multiplex), m_config(config),
+      m_answers(allocator, config.queued_answers, kQuicMaxStatelessAnswerBytes, sockets.size())
 {
     if (!sockets.ready() || !ingress.ready() || !m_answers.ready() || config.batch == 0U || config.batch > kMaxBatch ||
         config.slot_bytes < kQuicMinInitialDatagram || config.slot_bytes > kMaxUdpPayloadV6 ||
         config.batches_per_poll == 0U || config.max_wait_ns == 0U)
+    {
+        return;
+    }
+    // RFC 9443 section 3: a socket shared with STUN carries no greased QUIC bit, and its STUN needs a handler.
+    if (config.multiplexed != 0U &&
+        ((config.multiplexed >> sockets.size()) != 0U || multiplex == nullptr || handler.greases_quic_bit()))
     {
         return;
     }
@@ -378,7 +386,13 @@ u64 IoLoop::poll() noexcept
         }
     }
     flush_answers();
-    return m_handler.on_timers(m_clock.monotonic_ns());
+    const u64 next = m_handler.on_timers(m_clock.monotonic_ns());
+    if (m_config.multiplexed == 0U)
+    {
+        return next;
+    }
+    const u64 shared = m_multiplex->on_timers(m_clock.monotonic_ns());
+    return (shared < next) ? shared : next;
 }
 
 void IoLoop::run(const std::atomic<bool>& stop) noexcept
@@ -461,6 +475,10 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
         m_handler.on_too_big(datagram, now_ns);
         return;
     }
+    if ((m_config.multiplexed & (1U << datagram.socket)) != 0U && demultiplex(datagram, now_ns))
+    {
+        return;
+    }
     const IngressDecision decision = m_ingress.classify(datagram.storage.first(datagram.size), datagram.truncated,
                                                         datagram.peer, now_ns, unix_seconds);
     switch (decision.action)
@@ -494,6 +512,24 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
         }
         break;
     }
+}
+
+bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+{
+    // An empty datagram is not STUN: the ingress drops it as it drops any too short to be a packet.
+    const IceDatagram kind = (datagram.size != 0U) ? ice_demultiplex(datagram.storage[0], false) : IceDatagram::Quic;
+    if (kind == IceDatagram::Quic)
+    {
+        return false;
+    }
+    if (kind == IceDatagram::Stun && !datagram.truncated)
+    {
+        ++m_counters.multiplexed;
+        m_multiplex->on_stun(datagram, now_ns);
+        return true;
+    }
+    ++m_counters.foreign; // TURN channel data waits for the TURN slice's allocations; DTLS, RTP, ZRTP never ride here
+    return true;
 }
 
 void IoLoop::queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram,

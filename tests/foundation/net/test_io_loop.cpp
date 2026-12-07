@@ -110,6 +110,8 @@ public:
         return (next_timer == kNeverNs) ? kNeverNs : now_ns + next_timer;
     }
 
+    [[nodiscard]] bool greases_quic_bit() const noexcept override { return greases; }
+
     static constexpr usize kKept = 64U;
     ConstSpan<u8> route_bytes[kKept]; // each routed datagram's bytes where the loop held them, for the first kKept
     Ecn route_ecn[kKept] = {};
@@ -131,19 +133,51 @@ public:
     usize stop_after = 0U;
     std::atomic<bool>* stop = nullptr;
     std::atomic<usize> polled{0U}; // turns, read from another thread
+    bool greases = false;
 
 private:
     ConnectionIdTable& m_table;
+};
+
+// What a multiplexed socket hands on: each STUN datagram's first byte, size and socket.
+class RecordingMultiplex final : public MultiplexHandler
+{
+public:
+    void on_stun(const ReceivedDatagram& datagram, u64) noexcept override
+    {
+        if (stuns < kKept)
+        {
+            first[stuns] = datagram.storage[0];
+            size[stuns] = datagram.size;
+            socket[stuns] = datagram.socket;
+        }
+        ++stuns;
+    }
+
+    [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override
+    {
+        ++timer_calls;
+        return (next_timer == kNeverNs) ? kNeverNs : now_ns + next_timer;
+    }
+
+    static constexpr usize kKept = 16U;
+    u8 first[kKept] = {};
+    usize size[kKept] = {};
+    u32 socket[kKept] = {};
+    usize stuns = 0U;
+    usize timer_calls = 0U;
+    u64 next_timer = kNeverNs;
 };
 
 // A loop over `socket`, or over `socket` and `second` with `sockets` 2.
 struct Rig
 {
     explicit Rig(const IoLoopConfig& config = IoLoopConfig{}, const HandshakeRules& rules = HandshakeRules{},
-                 const crd::crypto::QuicResetKey* reset = nullptr, usize sockets = 1U)
+                 const crd::crypto::QuicResetKey* reset = nullptr, usize sockets = 1U,
+                 MultiplexHandler* multiplex = nullptr)
         : routes(allocator, 64U, ConstSpan<u8>(kKey)), buckets(allocator, rules, ConstSpan<u8>(kKey)),
           ingress(IngressConfig{}, routes, buckets, &tokens, nullptr, reset), handler(routes),
-          loop(allocator, set(sockets), clock, ingress, handler, config)
+          loop(allocator, set(sockets), clock, ingress, handler, config, multiplex)
     {
         REQUIRE(tokens.init(ConstSpan<u8>(kTokenKey), {}) == CryptoError::None);
         REQUIRE(loop.ready());
@@ -1411,6 +1445,145 @@ TEST_CASE("A loop on a real UDP socket answers an unsupported version on the loo
     CHECK(read.type == QuicPacketType::VersionNegotiation);
     CHECK(same(read.dcid, view_of(kScid, 4U)));
     CHECK(same(read.scid, view_of(kDcid, 8U)));
+}
+
+TEST_CASE("A multiplexed socket hands STUN to the reachability layer before any admission stage, takes QUIC on and "
+          "drops every other protocol",
+          "[net][io-loop][ice-host][net-reach]")
+{
+    // RFC 9443 section 3 on socket 0; socket 1 carries QUIC alone. A server holding a reset key answers short headers
+    // for no connection, so a STUN datagram that reached the ingress would draw one.
+    crd::crypto::QuicResetKey reset;
+    REQUIRE(reset.generate() == CryptoError::None);
+    RecordingMultiplex multiplex;
+    IoLoopConfig config;
+    config.multiplexed = 1U;
+    Rig rig(config, HandshakeRules{}, &reset, 2U, &multiplex);
+    usize quic = 0U;
+    usize stun = 0U;
+    const auto reached = [&rig] { return rig.handler.unrouted + rig.handler.routes + rig.handler.admits; };
+    // Every datagram the ingress classifies is counted once: a drop of some reason or an action.
+    const auto classified = [&rig]
+    {
+        const IngressCounters& counted = rig.ingress.counters();
+        u64 total = counted.routed + counted.admitted + counted.retries + counted.negotiations + counted.early;
+        for (const u64 drops : counted.drops)
+        {
+            total += drops;
+        }
+        return total + rig.handler.unrouted;
+    };
+    for (u32 first = 0U; first < 256U; ++first)
+    {
+        Datagram datagram = short_packet(view_of(kDcid, 8U), 64U);
+        datagram.bytes[0] = static_cast<u8>(first);
+        const u64 handed = classified();
+        const u64 dropped = rig.loop.counters().foreign;
+        rig.socket.deliver(datagram, kClient);
+        static_cast<void>(rig.loop.poll());
+        const u64 now_handed = classified();
+        if (first <= 3U)
+        {
+            CHECK(multiplex.stuns == ++stun);
+            CHECK(now_handed == handed);
+            CHECK(rig.loop.counters().foreign == dropped);
+            CHECK(rig.socket.sent_count == 0U); // nothing answered it
+        }
+        else if ((first >= 64U && first <= 127U) || first >= 192U)
+        {
+            ++quic;
+            CHECK(now_handed > handed);
+            CHECK(rig.loop.counters().foreign == dropped);
+        }
+        else
+        {
+            CHECK(now_handed == handed);
+            CHECK(rig.loop.counters().foreign == dropped + 1U);
+        }
+    }
+    CHECK(stun == 4U);
+    CHECK(quic == 128U);
+    CHECK(rig.loop.counters().multiplexed == 4U);
+    CHECK(rig.loop.counters().foreign == 124U); // TURN channel data from no TURN server, DTLS, RTP, ZRTP
+    CHECK(multiplex.first[0] == 0U);
+    CHECK(multiplex.first[3] == 3U);
+    CHECK(multiplex.size[2] == 64U);
+    CHECK(multiplex.socket[1] == 0U);
+
+    // The same STUN byte on the socket that is not shared is QUIC's to judge, as before: a short header for no
+    // connection, answered with a stateless reset, as it would have been on socket 0 without the demultiplexing.
+    Datagram stun_like = short_packet(view_of(kDcid, 8U), 64U);
+    stun_like.bytes[0] = 0x01U;
+    const usize before = reached();
+    rig.second.deliver(stun_like, kClient);
+    static_cast<void>(rig.loop.poll());
+    CHECK(multiplex.stuns == 4U);
+    CHECK(reached() == before + 1U);
+    CHECK(rig.handler.last_socket == 1U);
+    CHECK(rig.second.sent_count == 1U);
+}
+
+TEST_CASE("A multiplexed socket drops STUN cut short, splits a train into whole STUN datagrams, and a turn waits for "
+          "the earlier of both handlers' timers",
+          "[net][io-loop][ice-host][net-reach]")
+{
+    RecordingMultiplex multiplex;
+    IoLoopConfig config;
+    config.multiplexed = 1U;
+    config.slot_bytes = 1200U;
+    Rig rig(config, HandshakeRules{}, nullptr, 1U, &multiplex);
+    Datagram cut;
+    cut.size = 1300U; // past slot_bytes: read cut short, so never handed on as STUN
+    rig.socket.deliver(cut, kClient);
+    static_cast<void>(rig.loop.poll());
+    CHECK(multiplex.stuns == 0U);
+    CHECK(rig.loop.counters().foreign == 1U);
+
+    rig.handler.next_timer = 9U * kMs;
+    multiplex.next_timer = 7U * kMs;
+    CHECK(rig.loop.poll() == rig.clock.now + 7U * kMs);
+    multiplex.next_timer = 11U * kMs;
+    CHECK(rig.loop.poll() == rig.clock.now + 9U * kMs);
+    CHECK(multiplex.timer_calls == 3U);
+
+    // A coalescing host's train of three STUN datagrams reaches the handler one whole datagram at a time.
+    VirtualSocket coalescing;
+    coalescing.offers.coalesced_receive = true;
+    IoLoop trains(rig.allocator, coalescing, rig.clock, rig.ingress, rig.handler, config, &multiplex);
+    REQUIRE(trains.ready());
+    u8 train[300] = {};
+    train[100] = 0x01U;
+    coalescing.deliver_train(ConstSpan<u8>(train), 100U, kClient);
+    static_cast<void>(trains.poll());
+    CHECK(multiplex.stuns == 3U);
+    CHECK(multiplex.first[1] == 0x01U);
+    CHECK(multiplex.size[2] == 100U);
+    CHECK(trains.counters().trains == 1U);
+}
+
+TEST_CASE("A loop refuses a multiplexed socket it lacks, one with no handler, and a handler that greases the QUIC bit",
+          "[net][io-loop][ice-host][net-reach]")
+{
+    CountingAllocator allocator;
+    ConnectionIdTable routes(allocator, 4U);
+    HandshakeBuckets buckets(allocator, HandshakeRules{});
+    Ingress ingress(IngressConfig{}, routes, buckets, nullptr, nullptr);
+    VirtualSocket socket;
+    TestClock clock;
+    RecordingHandler handler(routes);
+    RecordingMultiplex multiplex;
+    IoLoopConfig config;
+    config.multiplexed = 1U;
+    CHECK(IoLoop(allocator, socket, clock, ingress, handler, config, &multiplex).ready());
+    CHECK_FALSE(IoLoop(allocator, socket, clock, ingress, handler, config, nullptr).ready());
+    config.multiplexed = 2U; // a set of one socket
+    CHECK_FALSE(IoLoop(allocator, socket, clock, ingress, handler, config, &multiplex).ready());
+    config.multiplexed = 1U;
+    handler.greases = true; // RFC 9443 section 3: no grease_quic_bit beside STUN
+    CHECK_FALSE(IoLoop(allocator, socket, clock, ingress, handler, config, &multiplex).ready());
+    config.multiplexed = 0U; // a socket that carries QUIC alone may grease
+    CHECK(IoLoop(allocator, socket, clock, ingress, handler, config, &multiplex).ready());
+    CHECK(IoLoop(allocator, socket, clock, ingress, handler, config).ready());
 }
 
 } // namespace
