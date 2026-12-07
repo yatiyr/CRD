@@ -108,11 +108,10 @@ constexpr u16 kStunDefined[] = {
     iana::kStunAttributeUnknownAttributes, iana::kStunAttributeRealm,      iana::kStunAttributeNonce,
     iana::kStunAttributePasswordAlgorithm, iana::kStunAttributeUserhash,   iana::kStunAttributeXorMappedAddress,
 };
-constexpr usize kListedUnknown = 32U; // UNKNOWN-ATTRIBUTES a 420 lists at most
-
+// The reason phrase of a code a server sends (section 14.8 suggests these); empty for a usage's other codes.
 [[nodiscard]] cont::ConstSpan<u8> reason_of(u16 code) noexcept
 {
-    const char* text = "Unknown Attribute";
+    const char* text = "";
     if (code == iana::kStunErrorBadRequest)
     {
         text = "Bad Request";
@@ -120,6 +119,18 @@ constexpr usize kListedUnknown = 32U; // UNKNOWN-ATTRIBUTES a 420 lists at most
     else if (code == iana::kStunErrorUnauthenticated)
     {
         text = "Unauthenticated";
+    }
+    else if (code == iana::kStunErrorUnknownAttribute)
+    {
+        text = "Unknown Attribute";
+    }
+    else if (code == iana::kStunErrorRoleConflict)
+    {
+        text = "Role Conflict";
+    }
+    else if (code == iana::kStunErrorForbidden)
+    {
+        text = "Forbidden";
     }
     return cont::ConstSpan<u8>(reinterpret_cast<const u8*>(text), std::strlen(text));
 }
@@ -772,9 +783,13 @@ bool StunTransaction::on_timer(u64 now_ns) noexcept
     {
         return false;
     }
-    if (m_reliable || m_sent >= m_timers.requests)
+    if (m_cancelled || m_reliable || m_sent >= m_timers.requests)
     {
         m_outcome = m_discarded ? StunOutcome::IntegrityViolated : StunOutcome::TimedOut;
+        if (m_cancelled)
+        {
+            m_outcome = StunOutcome::Cancelled;
+        }
         m_deadline_ns = kNeverNs;
         return false;
     }
@@ -810,6 +825,26 @@ void StunTransaction::on_discarded() noexcept
     }
 }
 
+void StunTransaction::cancel() noexcept
+{
+    if (m_outcome != StunOutcome::Pending || m_cancelled)
+    {
+        return;
+    }
+    m_cancelled = true;
+    if (m_reliable)
+    {
+        return; // Ti already ends it
+    }
+    // The end the schedule would have reached: each remaining request's doubled wait, then Rm first RTOs.
+    u64 rto = m_rto_ns;
+    for (u32 sent = m_sent; sent < m_timers.requests; ++sent)
+    {
+        rto *= 2U;
+        m_deadline_ns += (sent + 1U < m_timers.requests) ? rto : m_base_rto_ns * m_timers.last_wait;
+    }
+}
+
 void StunTransaction::on_transport_failure() noexcept
 {
     if (m_outcome == StunOutcome::Pending)
@@ -821,53 +856,56 @@ void StunTransaction::on_transport_failure() noexcept
 
 // ---- The Binding method ----
 
-cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endpoint& source,
-                                        const StunServerConfig& config, cont::Span<u8> out) noexcept
+bool stun_judge_binding(cont::ConstSpan<u8> datagram, const StunServerConfig& config, StunBindingRequest& out) noexcept
 {
-    StunMessage request;
+    out = StunBindingRequest{};
+    StunMessage& request = out.message;
     if (request.parse(datagram) != StunRefusal::None || request.method() != iana::kStunMethodBinding ||
         request.klass() != StunClass::Request || (config.fingerprint && !request.fingerprinted()))
     {
-        return {};
+        return false;
     }
     // Section 9.1.3, in order: both USERNAME and an integrity attribute, a username valid now, the integrity.
-    cont::ConstSpan<u8> key;
-    StunIntegrity answer = StunIntegrity::None;
-    u16 error = 0U;
     if (config.credentials != nullptr)
     {
         StunAttribute username;
         const StunIntegrity integrity = request.integrity();
         const StunIntegrity used = (integrity == StunIntegrity::Sha1) ? StunIntegrity::Sha1 : StunIntegrity::Sha256;
-        cont::ConstSpan<u8> name;
         if (integrity == StunIntegrity::None || !request.find(iana::kStunAttributeUsername, username) ||
-            !stun_read_text(username, name))
+            !stun_read_text(username, out.username))
         {
-            error = iana::kStunErrorBadRequest;
+            out.error = iana::kStunErrorBadRequest;
         }
-        else if (!config.credentials->password(name, key) ||
-                 request.verify(used, key, config.min_sha256) != StunVerdict::Valid)
+        else if (!config.credentials->password(out.username, out.key) ||
+                 request.verify(used, out.key, config.min_sha256) != StunVerdict::Valid)
         {
-            error = iana::kStunErrorUnauthenticated;
+            out.error = iana::kStunErrorUnauthenticated;
+            out.key = {};
         }
         else
         {
-            answer = used;
+            out.answer = used;
         }
     }
     // Section 6.3.1: after authentication, the comprehension-required attributes neither STUN nor the usage defines.
-    u16 unknown[kListedUnknown] = {};
-    usize unknowns = 0U;
-    if (error == 0U)
+    if (out.error == 0U)
     {
-        unknowns = request.unknown_required(config.understood, unknown);
+        out.unknowns = request.unknown_required(config.understood, out.unknown);
+        if (out.unknowns != 0U)
+        {
+            out.error = iana::kStunErrorUnknownAttribute;
+        }
     }
-    if (unknowns != 0U)
-    {
-        error = iana::kStunErrorUnknownAttribute;
-    }
+    return true;
+}
+
+cont::ConstSpan<u8> stun_write_binding_answer(const StunBindingRequest& request, const Endpoint& source,
+                                              u16 usage_error, const StunServerConfig& config,
+                                              cont::Span<u8> out) noexcept
+{
+    const u16 error = (request.error != 0U) ? request.error : usage_error;
     const StunClass klass = (error == 0U) ? StunClass::Success : StunClass::Error;
-    StunWriter writer(out, iana::kStunMethodBinding, klass, request.id());
+    StunWriter writer(out, iana::kStunMethodBinding, klass, request.message.id());
     if (error == 0U)
     {
         static_cast<void>(writer.add_address(iana::kStunAttributeXorMappedAddress, source, true));
@@ -875,11 +913,11 @@ cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endp
     else
     {
         static_cast<void>(writer.add_error_code(error, reason_of(error)));
-        if (unknowns != 0U)
+        if (request.unknowns != 0U)
         {
-            const usize listed = (unknowns < kListedUnknown) ? unknowns : kListedUnknown;
+            const usize listed = (request.unknowns < kStunListedUnknown) ? request.unknowns : kStunListedUnknown;
             static_cast<void>(
-                writer.add_types(iana::kStunAttributeUnknownAttributes, cont::ConstSpan<u16>(unknown, listed)));
+                writer.add_types(iana::kStunAttributeUnknownAttributes, cont::ConstSpan<u16>(request.unknown, listed)));
         }
     }
     if (!config.software.empty())
@@ -887,19 +925,30 @@ cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endp
         static_cast<void>(writer.add_text(iana::kStunAttributeSoftware, config.software));
     }
     // Only a request that authenticated is answered with integrity, by the algorithm it used (section 9.1.3).
-    if (answer == StunIntegrity::Sha1)
+    if (request.answer == StunIntegrity::Sha1)
     {
-        static_cast<void>(writer.add_integrity_sha1(key));
+        static_cast<void>(writer.add_integrity_sha1(request.key));
     }
-    else if (answer == StunIntegrity::Sha256)
+    else if (request.answer == StunIntegrity::Sha256)
     {
-        static_cast<void>(writer.add_integrity_sha256(key));
+        static_cast<void>(writer.add_integrity_sha256(request.key));
     }
     if (config.fingerprint)
     {
         static_cast<void>(writer.add_fingerprint());
     }
     return writer.bytes();
+}
+
+cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endpoint& source,
+                                        const StunServerConfig& config, cont::Span<u8> out) noexcept
+{
+    StunBindingRequest request;
+    if (!stun_judge_binding(datagram, config, request))
+    {
+        return {};
+    }
+    return stun_write_binding_answer(request, source, 0U, config, out);
 }
 
 bool stun_binding_address(const StunMessage& response, cont::ConstSpan<u16> understood, Endpoint& out) noexcept
@@ -956,16 +1005,32 @@ constexpr u16 kBothAlgorithms[] = {iana::kStunPasswordMd5, iana::kStunPasswordSh
 }
 } // namespace
 
-StunClient::StunClient(const StunClientConfig& config) noexcept : m_config(config)
+StunClient::StunClient(const StunClientConfig& config) noexcept
 {
+    reset(config);
+}
+
+void StunClient::reset(const StunClientConfig& config) noexcept
+{
+    crypto::secure_zero(cont::Span<u8>(m_key.bytes, kStunSha256Bytes));
+    crypto::secure_zero(cont::Span<u8>(m_old_key.bytes, kStunSha256Bytes));
+    m_key.size = 0U;
+    m_old_key.size = 0U;
+    m_config = config;
     if (m_config.algorithms.empty())
     {
         m_config.algorithms = kBothAlgorithms;
     }
-    if (config.mechanism == StunMechanism::ShortTerm && config.integrity != StunIntegrity::None)
-    {
-        m_integrity = config.integrity;
-    }
+    m_integrity = (config.mechanism == StunMechanism::ShortTerm && config.integrity != StunIntegrity::None)
+                      ? config.integrity
+                      : StunIntegrity::Both;
+    m_generation = 0U;
+    m_key_generation = 0U;
+    m_algorithm = 0U;
+    m_userhash = false;
+    m_realm_size = 0U;
+    m_nonce_size = 0U;
+    m_algorithms_size = 0U;
 }
 
 StunClient::~StunClient()

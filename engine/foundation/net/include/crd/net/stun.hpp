@@ -304,6 +304,7 @@ enum class StunOutcome : u8
     TimedOut,
     IntegrityViolated, // every response was discarded for its integrity (section 9.1.4 and 9.2.5)
     Failed,            // the transport failed: a hard ICMP error, a reset connection
+    Cancelled,         // cancelled, and its whole schedule passed unanswered: neither success nor failure
 };
 
 class StunTransaction
@@ -329,6 +330,10 @@ public:
     // The matching response failed its integrity check: discarded, and on a reliable transport the end.
     void on_discarded() noexcept;
     void on_transport_failure() noexcept;
+    // Cancels a pending transaction (RFC 8445 sections 7.3.1.4 and 8.1.2): the request is not sent again and silence is
+    // not a failure, but a response is still taken until the schedule would have ended, then the outcome is Cancelled.
+    void cancel() noexcept;
+    [[nodiscard]] bool cancelled() const noexcept { return m_cancelled; }
 
 private:
     StunId m_id;
@@ -340,6 +345,7 @@ private:
     u32 m_sent = 0U;
     bool m_reliable = false;
     bool m_discarded = false;
+    bool m_cancelled = false;
     StunOutcome m_outcome = StunOutcome::Pending;
 };
 
@@ -362,9 +368,33 @@ struct StunServerConfig
     bool fingerprint = false;                     // FINGERPRINT required on requests and written on responses
 };
 
-// Answers the Binding request in `datagram` from `source` into `out` and returns the response, or an empty span when
-// nothing is sent: not a well-formed STUN message, not a Binding request (an indication refreshes the NAT binding and
-// needs no answer), FINGERPRINT required and absent, or `out` too small.
+inline constexpr usize kStunListedUnknown = 32U; // UNKNOWN-ATTRIBUTES a 420 lists at most
+
+// A Binding request as the server judged it before its usage's own rules (ICE's role conflict and nomination).
+struct StunBindingRequest
+{
+    StunMessage message;
+    cont::ConstSpan<u8> username;               // USERNAME, read when credentials are required
+    cont::ConstSpan<u8> key;                    // the password the request verified under
+    StunIntegrity answer = StunIntegrity::None; // what the response carries: the integrity the request authenticated by
+    u16 error = 0U;                             // 400, 401 or 420 decided here; 0 when the usage judges the rest
+    usize unknowns = 0U;                        // the 420's unknown comprehension-required types (all counted)
+    u16 unknown[kStunListedUnknown] = {};
+};
+
+// Reads the Binding request in `datagram` and judges it by sections 6.3.1 and 9.1.3: false when nothing is sent (not
+// a well-formed STUN message, not a Binding request: an indication refreshes the NAT binding and needs no answer, or
+// FINGERPRINT required and absent), else the request with its verdict.
+[[nodiscard]] bool stun_judge_binding(cont::ConstSpan<u8> datagram, const StunServerConfig& config,
+                                      StunBindingRequest& out) noexcept;
+// Writes the response to a judged request into `out`: the request's own error, else `usage_error` (0 for none), else
+// a success with `source` as XOR-MAPPED-ADDRESS; then SOFTWARE, the integrity the request authenticated by (a usage's
+// error too: its request authenticated) and FINGERPRINT where required. Empty when `out` is too small.
+[[nodiscard]] cont::ConstSpan<u8> stun_write_binding_answer(const StunBindingRequest& request, const Endpoint& source,
+                                                            u16 usage_error, const StunServerConfig& config,
+                                                            cont::Span<u8> out) noexcept;
+// Judges and answers the Binding request in `datagram` from `source` into `out` and returns the response, or an empty
+// span when nothing is sent (stun_judge_binding refused it, or `out` is too small).
 [[nodiscard]] cont::ConstSpan<u8> stun_answer_binding(cont::ConstSpan<u8> datagram, const Endpoint& source,
                                                       const StunServerConfig& config, cont::Span<u8> out) noexcept;
 
@@ -455,6 +485,10 @@ public:
     ~StunClient();
     StunClient(const StunClient&) = delete;
     StunClient& operator=(const StunClient&) = delete;
+
+    // Targets the client at new credentials (an ICE agent's peer once known, or an ICE restart), forgetting everything
+    // learnt; the spans of `config` must outlive the client.
+    void reset(const StunClientConfig& config) noexcept;
 
     // Ends a request in `writer`: USERNAME or USERHASH, REALM, NONCE and the password algorithms where the
     // mechanism has them, the integrity this server is known to answer, and FINGERPRINT; records in `attempt` what the

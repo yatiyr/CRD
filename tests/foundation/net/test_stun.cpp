@@ -770,6 +770,118 @@ TEST_CASE("STUN: the Binding server answers, authenticates and refuses", "[net][
     }
 }
 
+TEST_CASE("STUN: a usage judges an authenticated Binding request before it is answered", "[net][stun][net-reach]")
+{
+    u8 out[512];
+    const Passwords passwords;
+    const u16 ice[] = {0x0024U, 0x0025U};
+    StunServerConfig config;
+    config.credentials = &passwords;
+    config.understood = ice;
+    config.fingerprint = true;
+    Endpoint source;
+    REQUIRE(parse_endpoint("192.0.2.1:32853", source));
+
+    // RFC 5769's request authenticates: its username and key are the usage's to read, and a usage's error (ICE's 487)
+    // is answered with the request's integrity and FINGERPRINT.
+    StunBindingRequest request;
+    REQUIRE(stun_judge_binding(kRequest.span(), config, request));
+    CHECK(request.error == 0U);
+    CHECK(request.answer == StunIntegrity::Sha1);
+    CHECK(same(request.username, text("evtj:h6vY")));
+    CHECK(same(request.key, text(kPassword)));
+    StunAttribute attribute;
+    REQUIRE(request.message.find(0x0024U, attribute)); // PRIORITY, the usage's to read
+    CHECK(attribute.value.size() == 4U);
+    ConstSpan<u8> response = stun_write_binding_answer(request, source, kStunErrorRoleConflict, config, out);
+    StunMessage message = parsed(response);
+    CHECK(error_of(response) == 487U);
+    CHECK(message.verify(StunIntegrity::Sha1, text(kPassword)) == StunVerdict::Valid);
+    CHECK(message.fingerprinted());
+    CHECK(!message.find(kStunAttributeXorMappedAddress, attribute));
+    REQUIRE(message.find(kStunAttributeErrorCode, attribute));
+    StunErrorCode error;
+    REQUIRE(stun_read_error_code(attribute, error));
+    CHECK(same(error.reason, text("Role Conflict")));
+    // No usage error: the success stun_answer_binding writes, byte for byte.
+    u8 whole[512];
+    response = stun_write_binding_answer(request, source, 0U, config, out);
+    CHECK(same(response, stun_answer_binding(kRequest.span(), source, config, whole)));
+
+    // A request that did not authenticate keeps its own error whatever the usage says, and is answered without
+    // integrity; one the server refuses outright is never judged.
+    config.credentials = nullptr;
+    StunServerConfig strict = config;
+    class Nobody final : public StunCredentials
+    {
+    public:
+        [[nodiscard]] bool password(ConstSpan<u8>, ConstSpan<u8>&) const noexcept override { return false; }
+    } nobody{};
+    strict.credentials = &nobody;
+    REQUIRE(stun_judge_binding(kRequest.span(), strict, request));
+    CHECK(request.error == 401U);
+    CHECK(request.key.empty());
+    response = stun_write_binding_answer(request, source, kStunErrorRoleConflict, strict, out);
+    CHECK(error_of(response) == 401U);
+    CHECK(parsed(response).integrity() == StunIntegrity::None);
+    CHECK(!stun_judge_binding(kIpv4Response.span(), strict, request));
+    CHECK(!stun_judge_binding(text("not STUN"), strict, request));
+}
+
+TEST_CASE("STUN: a cancelled transaction sends no more and ends neither answered nor failed", "[net][stun][net-reach]")
+{
+    const StunTimers timers;
+    StunId id;
+    REQUIRE(stun_new_id(id));
+    constexpr u64 ms = 1'000'000U;
+    // Cancelled at once: the schedule's end, 39.5 s, with no request sent in between, then Cancelled.
+    StunTransaction transaction;
+    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.cancel();
+    CHECK(transaction.cancelled());
+    CHECK(transaction.deadline_ns() == 39500U * ms);
+    for (u64 at = 0U; at < 39500U; at += 250U)
+    {
+        CHECK(!transaction.on_timer(at * ms));
+    }
+    CHECK(transaction.outcome() == StunOutcome::Pending);
+    CHECK(!transaction.on_timer(39500U * ms));
+    CHECK(transaction.outcome() == StunOutcome::Cancelled);
+    CHECK(transaction.deadline_ns() == kNeverNs);
+
+    // Cancelled after three sends: the same end; an answer before it is still taken (Karn's rule: no sample).
+    transaction.start(id, false, 500U * ms, timers, 0U);
+    CHECK(transaction.on_timer(500U * ms));
+    CHECK(transaction.on_timer(1500U * ms));
+    transaction.cancel();
+    CHECK(transaction.deadline_ns() == 39500U * ms);
+    CHECK(transaction.sent() == 3U);
+    CHECK(!transaction.on_timer(3500U * ms));
+    StunMessage answer;
+    u8 bytes[64];
+    StunWriter writer(bytes, kStunMethodBinding, StunClass::Success, id);
+    REQUIRE(writer.ok());
+    REQUIRE(answer.parse(writer.bytes()) == StunRefusal::None);
+    CHECK(transaction.matches(answer));
+    CHECK(transaction.on_answer(20000U * ms) == 0U);
+    CHECK(transaction.outcome() == StunOutcome::Answered);
+    transaction.cancel(); // an ended transaction stays ended
+    CHECK(transaction.outcome() == StunOutcome::Answered);
+    CHECK(transaction.deadline_ns() == kNeverNs);
+
+    // A single-request schedule and a reliable transport keep their ends: Rm RTOs, and Ti.
+    StunTimers once = timers;
+    once.requests = 1U;
+    transaction.start(id, false, 500U * ms, once, 0U);
+    transaction.cancel();
+    CHECK(transaction.deadline_ns() == 8000U * ms);
+    transaction.start(id, true, 500U * ms, timers, 0U);
+    transaction.cancel();
+    CHECK(transaction.deadline_ns() == 39500U * ms);
+    CHECK(!transaction.on_timer(39500U * ms));
+    CHECK(transaction.outcome() == StunOutcome::Cancelled);
+}
+
 TEST_CASE("STUN: a Binding transaction over real loopback sockets", "[net][stun][net-reach]")
 {
     UdpOptions options;
@@ -1069,7 +1181,7 @@ TEST_CASE("STUN client: section 6.3.4's error classes after authentication", "[n
                                  REQUIRE(writer.add_types(kStunAttributeUnknownAttributes, listed));
                              });
     CHECK((reply.kind == StunReplyKind::Failed && reply.failure == StunFailure::Rejected && reply.error == 420U));
-    const u16 codes[] = {300U, 400U, 401U, 438U, 600U, 699U};
+    const u16 codes[] = {300U, 400U, 401U, 403U, 438U, 487U, 600U, 699U};
     for (const u16 code : codes)
     {
         reply = judged(code, StunClass::Error, none);
@@ -1116,6 +1228,29 @@ TEST_CASE("STUN client: section 6.3.4's error classes after authentication", "[n
     reply = late.judge(client, late_attempt,
                        Scripted(late.id, StunClass::Success, 0U, StunIntegrity::Sha256, key).span(), 900'000'000U);
     CHECK((reply.kind == StunReplyKind::Accepted && reply.rtt_ns == 0U));
+
+    // An unauthenticated 487 or 403 (ICE's role conflict, consent's revocation) is discarded, never acted on.
+    for (const u16 code : {u16{487U}, u16{403U}})
+    {
+        StunAttempt forged_attempt;
+        Sent forged(client, forged_attempt);
+        reply = forged.judge(client, forged_attempt,
+                             Scripted(forged.id, StunClass::Error, code, StunIntegrity::None, key).span());
+        CHECK(reply.kind == StunReplyKind::Discarded);
+    }
+
+    // reset() forgets what was learnt and takes the new credentials.
+    StunClientConfig other = config;
+    other.integrity = StunIntegrity::Sha1;
+    other.username = text("abcd:efgh");
+    client.reset(other);
+    CHECK(client.integrity() == StunIntegrity::Sha1);
+    StunAttempt renewed;
+    Sent fresh(client, renewed);
+    CHECK(fresh.message.integrity() == StunIntegrity::Sha1);
+    StunAttribute name;
+    REQUIRE(fresh.message.find(kStunAttributeUsername, name));
+    CHECK(same(name.value, text("abcd:efgh")));
 
     // No credentials (a public server): responses are taken as they come, a 401 is a failure.
     StunClient anyone(StunClientConfig{});

@@ -182,6 +182,18 @@ inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x4AC26ULL;
 inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
 // quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn
 inline constexpr u64 kQuicFrameAckReceiveTimestampsEcn = 0x3178308ULL;
+// reach.ice: STUN Attributes, PRIORITY
+inline constexpr u16 kStunAttributePriority = 0x0024U;
+// reach.ice: STUN Attributes, USE-CANDIDATE
+inline constexpr u16 kStunAttributeUseCandidate = 0x0025U;
+// reach.ice: STUN Attributes, ICE-CONTROLLED
+inline constexpr u16 kStunAttributeIceControlled = 0x8029U;
+// reach.ice: STUN Attributes, ICE-CONTROLLING
+inline constexpr u16 kStunAttributeIceControlling = 0x802AU;
+// reach.ice: STUN Error Codes, Role Conflict
+inline constexpr u16 kStunErrorRoleConflict = 0x01E7U;
+// reach.ice-consent: STUN Error Codes, Forbidden
+inline constexpr u16 kStunErrorForbidden = 0x0193U;
 // reach.stun: STUN Methods, Binding
 inline constexpr u16 kStunMethodBinding = 0x0001U;
 // reach.stun: STUN Attributes, MAPPED-ADDRESS

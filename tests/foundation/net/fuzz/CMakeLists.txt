@@ -21,6 +21,14 @@ crd_fuzz_target(crd-fuzz-net-endpoint
 crd_fuzz_target(crd-fuzz-net-stun
     SOURCES fuzz_stun.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-stun")
 
+# ICE (NET-REACH).
+#   crd-fuzz-net-ice   two agents over a wire the input delivers, drops and duplicates, with forged datagrams, signed
+#                      checks and answers of the input's choosing and trickled candidates: tables within their bounds,
+#                      states that only move forward, every request well formed and signed with the peer's password,
+#                      every answer a response from the base it arrived on, and no deadline that asks for a busy loop.
+crd_fuzz_target(crd-fuzz-net-ice
+    SOURCES fuzz_ice.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice")
+
 # QUIC headers and admission stages S1 to S3 (4.2a).
 #   crd-fuzz-net-ingress   any datagram: header views inside it, varints in their shortest form, and through a server
 #                          only held connections routed, only full Initials admitted, every answer within three times
