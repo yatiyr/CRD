@@ -108,14 +108,30 @@ public:
         REQUIRE(signals.try_push_back(Signal{session, IceCandidate{}, true}));
     }
 
+    // The application restarting a session from its failure, inside the host's turn (IceHost::restart).
+    struct Restarter
+    {
+        IceHost* host = nullptr;
+        u32 session = 0U;
+        IceSession next;
+        IceGathered candidate;
+        isize index = -1;
+    };
+
     void on_state(u32 session, IceState state) noexcept override
     {
         completed[session] += (state == IceState::Completed) ? 1U : 0U;
         failed[session] += (state == IceState::Failed) ? 1U : 0U;
+        if (state == IceState::Failed && restarter != nullptr && restarter->session == session && restarter->index < 0)
+        {
+            restarter->index =
+                restarter->host->restart(session, restarter->next, ConstSpan<IceGathered>(&restarter->candidate, 1U));
+        }
     }
 
     FixedArray<Signal, 256> signals; // to the peer, delivered on the wire's next tick
     IceAgent* ends_on_gathered = nullptr; // an agent whose local candidates the handler ends at once
+    Restarter* restarter = nullptr;
     usize candidates[kIceMaxSessions] = {};
     usize gathered[kIceMaxSessions] = {};
     usize completed[kIceMaxSessions] = {};
@@ -231,30 +247,56 @@ struct Wire
     {
         for (usize index = 0U; index < kSessions; ++index)
         {
-            IceGathered hosts[2];
-            for (usize base = 0U; base < 2U; ++base)
-            {
-                hosts[base].address = a_locals[base];
-                hosts[base].base = a_locals[base];
-                hosts[base].local_preference = static_cast<crd::u16>(65535U - 256U * base);
-            }
-            as[index].index = a.ice.add(IceSession{as[index].agent.get(), as[index].gatherer.get()},
-                                        ConstSpan<IceGathered>(hosts, 2U));
-            REQUIRE(as[index].index == static_cast<isize>(index));
-            IceGathered host;
-            host.address = b_locals[0];
-            host.base = b_locals[0];
-            bs[index].index = b.ice.add(IceSession{bs[index].agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U));
-            REQUIRE(bs[index].index == static_cast<isize>(index));
-            REQUIRE(b.events.signals.try_push_back(Events::Signal{static_cast<u32>(index), IceCandidate{}, true}));
+            add(index);
         }
     }
 
-    // One millisecond: signalling, the wire, both loops' turns.
+    // Session `index` on both hosts: A's over both sockets, B's ending its candidates at once (its host's alone).
+    void add(usize index)
+    {
+        IceGathered hosts[2];
+        for (usize base = 0U; base < 2U; ++base)
+        {
+            hosts[base].address = a_locals[base];
+            hosts[base].base = a_locals[base];
+            hosts[base].local_preference = static_cast<crd::u16>(65535U - 256U * base);
+        }
+        as[index].index =
+            a.ice.add(IceSession{as[index].agent.get(), as[index].gatherer.get()}, ConstSpan<IceGathered>(hosts, 2U));
+        REQUIRE(as[index].index == static_cast<isize>(index));
+        const IceGathered host = b_host();
+        bs[index].index = b.ice.add(IceSession{bs[index].agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U));
+        REQUIRE(bs[index].index == static_cast<isize>(index));
+        REQUIRE(b.events.signals.try_push_back(Events::Signal{static_cast<u32>(index), IceCandidate{}, true}));
+    }
+
+    [[nodiscard]] IceGathered a_host(usize socket) const
+    {
+        IceGathered host;
+        host.address = a_locals[socket];
+        host.base = a_locals[socket];
+        return host;
+    }
+
+    [[nodiscard]] IceGathered b_host() const
+    {
+        IceGathered host;
+        host.address = b_locals[0];
+        host.base = b_locals[0];
+        return host;
+    }
+
+    // One millisecond: signalling, the wire (dropping everything while cut), both loops' turns.
     void tick()
     {
         signal(a.events, as, bs);
         signal(b.events, bs, as);
+        if (cut)
+        {
+            a.sockets[0].sent_count = 0U;
+            a.sockets[1].sent_count = 0U;
+            b.sockets[0].sent_count = 0U;
+        }
         for (usize index = 0U; index < 2U; ++index)
         {
             carry_from_a(index);
@@ -432,6 +474,7 @@ struct Wire
     FixedArray<isize, 4096> b_owners;
     usize gather_after[kSessions] = {}; // gathering requests sent after the session ended
     usize stray = 0U;
+    bool cut = false;
 };
 
 // The new transactions of one host, Ta and the floor: each at least 5 ms after the one before; true when some
@@ -885,6 +928,180 @@ TEST_CASE("ICE host: one socket is bound per host candidate, best first, up to t
     CHECK_FALSE(sockets[kMaxSetSockets].is_open());
     // No candidate, no socket.
     CHECK(ice_open_sockets(Span<IceGathered>(candidates, 0U), UdpOptions{}, Span<UdpSocket>(sockets, 1U)) == 0U);
+}
+
+// Session 0 restarted on both hosts into session 1's agents (RFC 8445 section 9: new credentials, roles kept), A's
+// next generation over its second socket alone; B ends its candidates as add() does. Both indices are 1.
+void restart_both(Wire& wire)
+{
+    const IceGathered a_host = wire.a_host(1U);
+    CHECK(wire.a.ice.restart(0U, IceSession{wire.as[1].agent.get(), wire.as[1].gatherer.get()},
+                             ConstSpan<IceGathered>(&a_host, 1U)) == 1);
+    const IceGathered b_host = wire.b_host();
+    CHECK(wire.b.ice.restart(0U, IceSession{wire.bs[1].agent.get(), nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) ==
+          1);
+    REQUIRE(wire.b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+}
+
+bool both_completed(const Wire& wire, usize session)
+{
+    return wire.as[session].agent->state() == IceState::Completed &&
+           wire.bs[session].agent->state() == IceState::Completed;
+}
+
+TEST_CASE("ICE host: a restart runs the next generation beside a completed session, which keeps its pair and consent "
+          "until the application removes it",
+          "[net][ice][ice-host][net-reach]")
+{
+    auto wire = std::make_unique<Wire>();
+    wire->add(0U);
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(base, remote));
+    REQUIRE(base == wire->a_locals[0]);
+    const Endpoint b = wire->b_locals[0];
+    REQUIRE(remote == b);
+
+    // Refusals change nothing: the other role (section 9 keeps roles), the session's own credentials (an agent from
+    // its seed draws them again), no agent, a session not live.
+    Session copy;
+    wire->make(copy, IceRole::Controlling, 0U, false);
+    REQUIRE(std::memcmp(copy.agent->local_password().data(), wire->as[0].agent->local_password().data(), 24U) == 0);
+    const IceGathered host = wire->a_host(1U);
+    const ConstSpan<IceGathered> on_1(&host, 1U);
+    CHECK(wire->a.ice.restart(0U, IceSession{wire->bs[2].agent.get(), nullptr}, on_1) == -1);
+    CHECK(wire->a.ice.restart(0U, IceSession{copy.agent.get(), nullptr}, on_1) == -1);
+    CHECK(wire->a.ice.restart(0U, IceSession{}, on_1) == -1);
+    CHECK(wire->a.ice.restart(2U, IceSession{wire->as[2].agent.get(), nullptr}, on_1) == -1);
+    CHECK(wire->a.ice.restart(kIceMaxSessions + 1U, IceSession{wire->as[2].agent.get(), nullptr}, on_1) == -1);
+    CHECK(wire->a.events.candidates[1] == 0U);
+    CHECK(wire->a.events.candidates[2] == 0U);
+
+    // Until the next generation completes, the data stays on the previous pair (section 12.1), granted at each step.
+    restart_both(*wire);
+    bool kept = true;
+    REQUIRE(wire->run(20U * kSecond,
+                      [&]
+                      {
+                          kept = kept && granted_by_any_hint(wire->a.ice, 0U, b, wire->clock.now) &&
+                                 granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(0U), wire->clock.now);
+                          return both_completed(*wire, 1U);
+                      }));
+    CHECK(kept);
+    Endpoint next_base;
+    REQUIRE(wire->as[1].agent->selected(next_base, remote));
+    CHECK(next_base == wire->a_locals[1]);
+    CHECK(remote == b);
+    REQUIRE(wire->bs[1].agent->selected(next_base, remote));
+    CHECK(remote == wire->nat_of(1U));
+    CHECK(granted_by_any_hint(wire->a.ice, 1U, b, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(1U), wire->clock.now));
+
+    // The host retires nothing itself: both generations keep consent for twenty seconds, routed by fragment.
+    REQUIRE_FALSE(wire->run(20U * kSecond, [] { return false; }));
+    CHECK(both_completed(*wire, 0U));
+    CHECK(both_completed(*wire, 1U));
+    CHECK(granted_by_any_hint(wire->a.ice, 0U, b, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(0U), wire->clock.now));
+    CHECK(wire->a.events.failed[0] + wire->a.events.failed[1] + wire->b.events.failed[0] + wire->b.events.failed[1] ==
+          0U);
+    CHECK(wire->a.ice.counters().unmatched == 0U);
+
+    // A, its data moved, removes the previous generation: its path is refused at once, the next one's stays. B's
+    // previous generation is answered no more and lapses within the expiry; the next keeps on.
+    wire->a.ice.remove(0U);
+    CHECK_FALSE(granted_by_any_hint(wire->a.ice, 0U, b, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->a.ice, 1U, b, wire->clock.now));
+    REQUIRE(wire->run(31U * kSecond, [&] { return wire->bs[0].agent->state() == IceState::Failed; }));
+    CHECK(wire->bs[0].agent->failure() == IceFailure::ConsentExpired);
+    CHECK(wire->b.events.failed[0] == 1U);
+    CHECK(wire->a.ice.counters().unmatched != 0U); // B's consent requests of the previous generation
+    CHECK(both_completed(*wire, 1U));
+    CHECK_FALSE(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(0U), wire->clock.now));
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(1U), wire->clock.now));
+}
+
+TEST_CASE("ICE host: a restart replaces a running or failed session, also from the host's own event, and a next "
+          "generation that fails leaves the completed one carrying the data",
+          "[net][ice][ice-host][net-reach]")
+{
+    SECTION("running: nothing is carried on, so it ends at once; a refused restart ends nothing")
+    {
+        auto wire = std::make_unique<Wire>();
+        wire->add(0U);
+        Session copy;
+        wire->make(copy, IceRole::Controlling, 0U, false);
+        const IceGathered host = wire->a_host(1U);
+        CHECK(wire->a.ice.restart(0U, IceSession{copy.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) == -1);
+        restart_both(*wire);
+        CHECK(wire->a.ice.restart(0U, IceSession{wire->as[2].agent.get(), nullptr},
+                                  ConstSpan<IceGathered>(&host, 1U)) == -1);
+        REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 1U); }));
+        CHECK(wire->as[0].agent->state() == IceState::Running); // never polled again
+        CHECK(wire->a.events.completed[0] + wire->b.events.completed[0] == 0U);
+    }
+    SECTION("failed, restarted from its own on_state: the next generation is served at the next turn")
+    {
+        auto wire = std::make_unique<Wire>();
+        wire->add(0U);
+        REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+        Events::Restarter restarter;
+        restarter.host = &wire->a.ice;
+        restarter.next = IceSession{wire->as[1].agent.get(), wire->as[1].gatherer.get()};
+        restarter.candidate = wire->a_host(1U);
+        wire->a.events.restarter = &restarter;
+        wire->cut = true;
+        REQUIRE(wire->run(31U * kSecond, [&] { return restarter.index >= 0; }));
+        CHECK(restarter.index == 1);
+        CHECK(wire->as[0].agent->failure() == IceFailure::ConsentExpired);
+        // Its first request leaves within a turn of its floor, though the wire drops it.
+        const u64 sent = wire->a.ice.counters().sent;
+        REQUIRE_FALSE(wire->run(6U * kMs, [] { return false; }));
+        CHECK(wire->a.ice.counters().sent > sent);
+        CHECK(wire->a.ice.restart(0U, IceSession{wire->as[2].agent.get(), nullptr},
+                                  ConstSpan<IceGathered>(&restarter.candidate, 1U)) == -1);
+        REQUIRE(wire->run(31U * kSecond, [&] { return wire->bs[0].agent->state() == IceState::Failed; }));
+        const IceGathered b_host = wire->b_host();
+        CHECK(wire->b.ice.restart(0U, IceSession{wire->bs[1].agent.get(), nullptr},
+                                  ConstSpan<IceGathered>(&b_host, 1U)) == 1);
+        REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+        wire->cut = false;
+        REQUIRE(wire->run(60U * kSecond, [&] { return both_completed(*wire, 1U); }));
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(wire->as[1].agent->selected(base, remote));
+        CHECK(base == wire->a_locals[1]);
+    }
+    SECTION("a next generation the peer never runs fails, and the completed one keeps its consent throughout")
+    {
+        auto wire = std::make_unique<Wire>();
+        wire->add(0U);
+        REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+        const IceGathered host = wire->a_host(1U);
+        REQUIRE(wire->a.ice.restart(0U, IceSession{wire->as[1].agent.get(), nullptr},
+                                    ConstSpan<IceGathered>(&host, 1U)) == 1);
+        REQUIRE(wire->as[1].agent->add_remote(wire->bs[0].agent->local(0U)));
+        wire->as[1].agent->end_of_local_candidates();
+        wire->as[1].agent->end_of_remote_candidates();
+        bool kept = true;
+        u32 hint = 0U;
+        REQUIRE(wire->run(60U * kSecond,
+                          [&]
+                          {
+                              kept = kept && wire->a.ice.granted(0U, wire->b_locals[0], wire->clock.now, hint);
+                              return wire->as[1].agent->state() == IceState::Failed;
+                          }));
+        CHECK(kept);
+        CHECK(wire->as[1].agent->failure() == IceFailure::NoPath);
+        CHECK(wire->a.events.failed[1] == 1U);
+        CHECK(both_completed(*wire, 0U));
+        CHECK(wire->b.ice.counters().unmatched != 0U); // the next generation's checks name no session of B's
+        wire->a.ice.remove(1U);
+        REQUIRE_FALSE(wire->run(10U * kSecond, [] { return false; }));
+        CHECK(both_completed(*wire, 0U));
+        CHECK(wire->a.ice.granted(0U, wire->b_locals[0], wire->clock.now, hint));
+    }
 }
 
 } // namespace

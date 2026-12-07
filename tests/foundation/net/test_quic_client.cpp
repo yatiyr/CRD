@@ -1717,6 +1717,164 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
                     .ready());
 }
 
+TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next generation's pair over real UDP "
+          "sockets, the previous pair carrying it until then",
+          "[net][net-reach][quic-client][ice][ice-host][client-migration]")
+{
+    // As above: the client's second socket is its better candidate, so the first generation selects it.
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_hosts[2] = {server_host, server_host};
+    UdpSocket server_socket;
+    UdpSocket client_sockets[2];
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(client_hosts), UdpOptions{}, Span<UdpSocket>(client_sockets)) == 2U);
+    client_hosts[0].local_preference = 65279U;
+    DatagramSocket* const client_set[] = {&client_sockets[0], &client_sockets[1]};
+    const SocketSet server_sockets(server_socket);
+    const SocketSet client_sockets_set{ConstSpan<DatagramSocket*>(client_set)};
+    CountingAllocator ice_allocator;
+    SignalledIce server_events;
+    SignalledIce client_events;
+    IceHost server_ice(ice_allocator, server_sockets, server_events, IceHostConfig{});
+    IceHost client_ice(ice_allocator, client_sockets_set, client_events, IceHostConfig{});
+    REQUIRE(server_ice.ready());
+    REQUIRE(client_ice.ready());
+    RealHosts hosts(server_sockets, client_sockets_set, {}, &server_ice, &client_ice);
+    hosts.client.guard_paths(client_ice);
+    hosts.server.guard_paths(server_ice);
+
+    // A generation: its agents' credentials, then (both added) the candidates signalled and ended both ways.
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    const auto credentials = [](IceAgent& client_agent, IceAgent& server_agent)
+    {
+        REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
+        REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
+    };
+    const auto signal = [&](IceAgent& client_agent, IceAgent& server_agent)
+    {
+        for (const IceCandidate& candidate : client_events.signalled)
+        {
+            REQUIRE(server_agent.add_remote(candidate));
+        }
+        for (const IceCandidate& candidate : server_events.signalled)
+        {
+            REQUIRE(client_agent.add_remote(candidate));
+        }
+        client_events.signalled.clear();
+        server_events.signalled.clear();
+        client_agent.end_of_local_candidates();
+        client_agent.end_of_remote_candidates();
+        server_agent.end_of_local_candidates();
+        server_agent.end_of_remote_candidates();
+    };
+    const auto completed = [](const IceAgent& client_agent, const IceAgent& server_agent)
+    {
+        return client_agent.state() == IceState::Completed && server_agent.state() == IceState::Completed;
+    };
+
+    IceAgent client_first(controlling);
+    IceAgent server_first(controlled);
+    credentials(client_first, server_first);
+    REQUIRE(server_ice.add(IceSession{&server_first, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
+    REQUIRE(client_ice.add(IceSession{&client_first, nullptr}, ConstSpan<IceGathered>(client_hosts)) == 0);
+    signal(client_first, server_first);
+    REQUIRE(hosts.serve_until([&] { return completed(client_first, server_first); }, 10U));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(client_first.selected(base, remote));
+    REQUIRE(client_ice.socket_of(base) == 1);
+    const Endpoint server_at = server_socket.local_endpoint();
+    REQUIRE(remote == server_at);
+    QuicClientConnect request;
+    request.server = remote;
+    request.socket = 1U;
+    const QuicHandle handle = hosts.client.connect(request, hosts.clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    REQUIRE(hosts.serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    QuicConnection* const live = hosts.client.connection(handle);
+    REQUIRE(live != nullptr);
+    // A ping the server acknowledges: QUIC datagrams the client hears beside STUN.
+    const auto answered = [&]
+    {
+        const auto heard = [&]
+        {
+            return hosts.client_loop.counters().received - hosts.client_loop.counters().multiplexed;
+        };
+        const u64 before = heard();
+        live->ping();
+        hosts.client.wake(handle);
+        return hosts.serve_until([&] { return heard() > before; }, 2U);
+    };
+
+    // The next generation (RFC 8445 section 9): new agents and credentials, roles kept, the client offering its first
+    // socket alone. Until it completes the data stays on the previous pair (section 12.1), pings answered there.
+    IceAgent client_next(controlling);
+    IceAgent server_next(controlled);
+    credentials(client_next, server_next);
+    REQUIRE(client_ice.restart(0U, IceSession{&client_next, nullptr}, ConstSpan<IceGathered>(client_hosts, 1U)) == 1);
+    REQUIRE(server_ice.restart(0U, IceSession{&server_next, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 1);
+    signal(client_next, server_next);
+    usize rounds = 0U;
+    while (!completed(client_next, server_next) && rounds < 100U)
+    {
+        CHECK(answered());
+        CHECK(live->path().socket == 1U);
+        ++rounds;
+    }
+    REQUIRE(completed(client_next, server_next));
+    CHECK(completed(client_first, server_first));
+    REQUIRE(client_next.selected(base, remote));
+    REQUIRE(client_ice.socket_of(base) == 0);
+    CHECK(remote == server_at);
+
+    // The client moves its data to the selected pair's socket and retires the previous generation (S83 decision 6).
+    REQUIRE(hosts.client.migrate(handle, 0U, hosts.clock.monotonic_ns()) == QuicMigration::Started);
+    client_ice.remove(0U);
+    CHECK(answered());
+    CHECK(live->path().socket == 0U);
+    QuicConnection* const served = hosts.server.connection(hosts.echo.last);
+    REQUIRE(served != nullptr);
+    CHECK(hosts.serve_until([&] { return served->path().peer == client_sockets[0].local_endpoint(); }, 5U));
+    // Following, the server checks the path it left (RFC 9000 section 9.3.3). It retires its generation once that
+    // check ended, answered or timed out with the client gone: sooner, the check's resends would be refused there.
+    const Endpoint left = client_sockets[1].local_endpoint();
+    const auto checking_left = [&]
+    {
+        const QuicPaths& paths = served->paths();
+        bool checking = false;
+        for (usize index = 0U; index < kQuicMaxPaths; ++index)
+        {
+            checking = checking || (paths.used(index) && paths.path(index).peer == left && paths.validating(index));
+        }
+        return checking;
+    };
+    CHECK(hosts.serve_until([&] { return !checking_left(); }, 5U));
+    CHECK(hosts.server.counters().consent_refused == 0U);
+    server_ice.remove(0U);
+    for (usize ping = 0U; ping < 3U; ++ping)
+    {
+        CHECK(answered());
+    }
+    CHECK(completed(client_next, server_next));
+    CHECK_FALSE(hosts.app.state(handle).closed);
+    CHECK(hosts.client.counters().guarded == 1U);
+    CHECK(hosts.server.counters().guarded == 1U);
+    CHECK(hosts.client.counters().consent_refused == 0U);
+    CHECK(hosts.server.counters().consent_refused == 0U);
+    u32 hint = 0U;
+    CHECK_FALSE(client_ice.granted(1U, server_at, hosts.clock.monotonic_ns(), hint));
+    CHECK(client_ice.granted(0U, server_at, hosts.clock.monotonic_ns(), hint));
+    CHECK(client_ice.counters().send_dropped == 0U);
+    CHECK(hosts.client_loop.counters().foreign == 0U);
+    CHECK(hosts.server_loop.counters().foreign == 0U);
+}
+
 TEST_CASE("QUIC hosts: streams over real UDP sockets leave in segmented trains and arrive as coalesced ones",
           "[net][net-path][quic-client]")
 {

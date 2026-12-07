@@ -17,6 +17,8 @@
 //              starts after the session that last spent it, so the floor is shared in turn.
 //   events     candidates to signal, gathering's end and each change of state, on the loop's thread. Completion
 //              and failure stop the session's gatherer (section 5.1.1.4: consent keeps the selected path alive).
+//   restarts   restart() adds a session's next generation beside it (RFC 8445 section 9), its role kept; a completed
+//              one keeps its pair and consent until the application, having moved its data, removes it.
 //   memory     the queue from the injected allocator at construction; nothing after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
@@ -112,6 +114,14 @@ public:
     [[nodiscard]] isize add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept;
     // Ends `session`: nothing more is routed to or polled from it, and its pacer leaves the floor.
     void remove(u32 session) noexcept;
+    // An ICE restart of `session` (RFC 8445 section 9): `next` is added as add() adds it, a new generation with its
+    // own credentials (add() refuses the old fragment while `session` lives, and an agent draws both together) and
+    // `session`'s current role (sections 6.1.1 and 9: roles are kept). A Completed `session` keeps its selected pair,
+    // its consent and its answers until the application removes it (section 12.1: data stays on the previous pair
+    // until the new one is selected, then moves: S83 decision 6); a Running or Failed one carries nothing on and is
+    // removed now. The new index, or -1 with nothing changed when `session` is not live, `next`'s role differs from
+    // its own, or add() refuses `next`. Callable from the host's own events.
+    [[nodiscard]] isize restart(u32 session, const IceSession& next, cont::ConstSpan<IceGathered> hosts) noexcept;
     // QUIC address discovery (S77): `peer`, the QUIC peer of a connection on `base`, reported `observed` as that
     // base's address: a new server-reflexive candidate of `session`'s gatherer goes to its agent and on_candidate.
     void observed_address(u32 session, const Endpoint& base, const Endpoint& peer, const Endpoint& observed) noexcept;

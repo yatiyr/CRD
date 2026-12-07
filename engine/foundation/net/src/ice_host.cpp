@@ -174,6 +174,22 @@ void IceHost::remove(u32 session) noexcept
     }
 }
 
+isize IceHost::restart(u32 session, const IceSession& next, cont::ConstSpan<IceGathered> hosts) noexcept
+{
+    if (session >= m_session_end || m_sessions[session].agent == nullptr || next.agent == nullptr ||
+        next.agent->role() != m_sessions[session].agent->role())
+    {
+        return -1;
+    }
+    const bool keeps = m_sessions[session].agent->state() == IceState::Completed;
+    const isize index = add(next, hosts);
+    if (index >= 0 && !keeps)
+    {
+        remove(session);
+    }
+    return index;
+}
+
 void IceHost::observed_address(u32 session, const Endpoint& base, const Endpoint& peer,
                                const Endpoint& observed) noexcept
 {
@@ -287,7 +303,8 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
             ++m_counters.unmatched; // never answered: an unauthenticated source learns nothing and draws nothing
             return;
         }
-        const IceTransmit reply = m_sessions[static_cast<usize>(session)].agent->on_datagram(base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch));
+        const IceTransmit reply = m_sessions[static_cast<usize>(session)].agent->on_datagram(
+            base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch));
         if (!reply.bytes.empty())
         {
             send(reply);
