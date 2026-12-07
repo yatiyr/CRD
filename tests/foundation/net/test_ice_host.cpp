@@ -15,9 +15,11 @@
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
 
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 namespace
 {
@@ -140,20 +142,21 @@ public:
 
 struct Host
 {
-    Host(TestClock& clock, usize socket_count, const Endpoint* locals, u32 queued)
+    Host(TestClock& clock, usize socket_count, const Endpoint* locals, u32 queued, IceFloor* floor)
         : routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
           ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), count(socket_count),
-          ice(allocator, set(locals), events, host_config(queued)),
+          ice(allocator, set(locals), events, host_config(queued, floor)),
           loop(allocator, set(locals), clock, ingress, quic, loop_config(socket_count), &ice)
     {
         REQUIRE(ice.ready());
         REQUIRE(loop.ready());
     }
 
-    static IceHostConfig host_config(u32 queued)
+    static IceHostConfig host_config(u32 queued, IceFloor* floor)
     {
         IceHostConfig config;
         config.queued = queued;
+        config.floor = floor;
         return config;
     }
 
@@ -202,8 +205,9 @@ struct Session
 // kSessions sessions each, A's session i controlling with B's session i and gathering from server_of(i).
 struct Wire
 {
-    explicit Wire(u32 queued = 64U)
-        : a(clock, 2U, a_locals, queued), b(clock, 1U, b_locals, queued)
+    // `floor`: one floor both hosts share, as two I/O loops of one process would (decision S83.5); null, each its own.
+    explicit Wire(u32 queued = 64U, IceFloor* floor = nullptr)
+        : a(clock, 2U, a_locals, queued, floor), b(clock, 1U, b_locals, queued, floor)
     {
         for (usize index = 0U; index < kSessions; ++index)
         {
@@ -561,17 +565,151 @@ TEST_CASE("ICE host: many sessions share the host's sockets, routed by fragment 
     // Another session's transaction holds the floor for ten seconds: no consent request leaves meanwhile, each agent
     // waits for the floor, and they resume after it.
     IceFloor& floor = *wire->as[0].pacer.floor;
-    floor.next_ns = wire->clock.now + 10U * kSecond;
+    REQUIRE(floor.claim(wire->clock.now + 10U * kSecond - floor.interval_ns()));
     const usize held = wire->a_times.size();
     REQUIRE_FALSE(wire->run(9U * kSecond, [] { return false; }));
     CHECK(wire->a_times.size() == held);
     for (usize index = 0U; index < kSessions; ++index)
     {
-        CHECK(wire->as[index].agent->deadline_ns() >= floor.next_ns);
+        CHECK(wire->as[index].agent->deadline_ns() >= floor.next_ns());
     }
     REQUIRE_FALSE(wire->run(3U * kSecond, [] { return false; }));
     CHECK(wire->a_times.size() > held);
     CHECK(wire->all_completed()); // 30 s of consent expiry not reached
+}
+
+TEST_CASE("ICE host: two hosts sharing one floor, as two I/O loops of a process, start their new transactions 5 ms "
+          "apart together",
+          "[net][ice][ice-host][net-reach]")
+{
+    IceFloor shared;
+    auto wire = std::make_unique<Wire>(64U, &shared);
+    CHECK(&wire->a.ice.floor() == &shared);
+    CHECK(&wire->b.ice.floor() == &shared);
+    wire->add_all();
+    CHECK(wire->as[0].pacer.floor == &shared);
+    CHECK(wire->bs[0].pacer.floor == &shared);
+    REQUIRE(wire->run(20U * kSecond, [&] { return wire->all_completed(); }));
+    REQUIRE_FALSE(wire->run(10U * kSecond, [] { return false; })); // consent's requests too
+    CHECK(wire->all_completed());
+    // Both hosts' new transactions merged in time: never two within 5 ms, the floor binding at some.
+    FixedArray<u64, 4096> merged;
+    usize a = 0U;
+    usize b = 0U;
+    while (a < wire->a_times.size() || b < wire->b_times.size())
+    {
+        const bool from_a =
+            b == wire->b_times.size() || (a < wire->a_times.size() && wire->a_times[a] <= wire->b_times[b]);
+        const u64 next = from_a ? wire->a_times[a] : wire->b_times[b];
+        a += from_a ? 1U : 0U;
+        b += from_a ? 0U : 1U;
+        REQUIRE(merged.try_push_back(next));
+    }
+    REQUIRE(wire->a_times.size() > kSessions);
+    REQUIRE(wire->b_times.size() > kSessions);
+    CHECK(floor_held(merged, merged.size()));
+    CHECK(wire->a.ice.counters().unmatched == 0U);
+    CHECK(wire->b.ice.counters().unmatched == 0U);
+}
+
+TEST_CASE("ICE floor: one claim per interval from any number of threads, the winners' times at least the interval "
+          "apart",
+          "[net][ice][ice-host][net-reach]")
+{
+    static constexpr usize kThreads = 8U;
+    static constexpr usize kRounds = 500U;
+    static constexpr u64 kInterval = 5U * kMs;
+    // Every thread claims at the same instant, round after round: exactly one wins each.
+    {
+        IceFloor floor(kInterval);
+        std::atomic<usize> wins{0U};
+        std::atomic<usize> arrived{0U};
+        std::thread threads[kThreads];
+        for (std::thread& thread : threads)
+        {
+            thread = std::thread(
+                [&]
+                {
+                    for (usize round = 0U; round < kRounds; ++round)
+                    {
+                        arrived.fetch_add(1U);
+                        while (arrived.load() < (round + 1U) * kThreads)
+                        {
+                            std::this_thread::yield();
+                        }
+                        if (floor.claim(round * kInterval))
+                        {
+                            wins.fetch_add(1U);
+                        }
+                    }
+                });
+        }
+        for (std::thread& thread : threads)
+        {
+            thread.join();
+        }
+        CHECK(wins.load() == kRounds);
+        CHECK(floor.next_ns() == kRounds * kInterval);
+    }
+    // Every thread claims at times it draws from one advancing clock (a step a tenth of the interval): the winners'
+    // times, gathered across threads, are at least an interval apart, and the floor binds.
+    {
+        IceFloor floor(kInterval);
+        std::atomic<u64> clock{0U};
+        static u64 won[kThreads][kRounds];
+        usize counts[kThreads] = {};
+        std::thread threads[kThreads];
+        for (usize index = 0U; index < kThreads; ++index)
+        {
+            threads[index] = std::thread(
+                [&, index]
+                {
+                    for (usize round = 0U; round < kRounds; ++round)
+                    {
+                        const u64 now = clock.fetch_add(kInterval / 10U);
+                        if (floor.claim(now))
+                        {
+                            won[index][counts[index]++] = now;
+                        }
+                    }
+                });
+        }
+        for (std::thread& thread : threads)
+        {
+            thread.join();
+        }
+        // Merge by selection (the lists are each in order): every gap at least the interval.
+        usize heads[kThreads] = {};
+        u64 last = 0U;
+        usize total = 0U;
+        bool binding = false;
+        for (;;)
+        {
+            usize best = kThreads;
+            for (usize index = 0U; index < kThreads; ++index)
+            {
+                if (heads[index] < counts[index] &&
+                    (best == kThreads || won[index][heads[index]] < won[best][heads[best]]))
+                {
+                    best = index;
+                }
+            }
+            if (best == kThreads)
+            {
+                break;
+            }
+            const u64 now = won[best][heads[best]++];
+            if (total != 0U)
+            {
+                CHECK(now - last >= kInterval);
+                binding = binding || now - last < 2U * kInterval;
+            }
+            last = now;
+            ++total;
+        }
+        CHECK(total > 1U);
+        CHECK(binding);
+    }
 }
 
 TEST_CASE("ICE host: a path its pairs carry is granted while a session's peer consents to it, and never once "
@@ -853,7 +991,7 @@ TEST_CASE("ICE host: sessions are refused when they cannot be served, and leave 
 
     REQUIRE(wire->a.ice.add(IceSession{first.agent.get(), first.gatherer.get()}, hosts) == 0);
     CHECK(first.pacer.floor == &wire->a.ice.floor());
-    CHECK(wire->a.ice.floor().interval_ns == 5U * kMs);
+    CHECK(wire->a.ice.floor().interval_ns() == 5U * kMs);
     // One agent, one session: its fragment is taken.
     CHECK(wire->a.ice.add(IceSession{first.agent.get(), nullptr}, hosts) == -1);
     CHECK(wire->a.ice.socket_of(wire->a_locals[1]) == 1);
@@ -890,6 +1028,14 @@ TEST_CASE("ICE host: sessions are refused when they cannot be served, and leave 
     Events events;
     CHECK_FALSE(IceHost(allocator, wire->a.sockets[0], events, fast).ready());
     fast.floor_ns = 5U * kMs;
+    CHECK(IceHost(allocator, wire->a.sockets[0], events, fast).ready());
+    // A shared floor under 5 ms is refused as the host's own would be, whatever floor_ns says.
+    IceFloor shared_fast(5U * kMs - 1U);
+    fast.floor = &shared_fast;
+    CHECK_FALSE(IceHost(allocator, wire->a.sockets[0], events, fast).ready());
+    IceFloor shared(5U * kMs);
+    fast.floor = &shared;
+    fast.floor_ns = 1U;
     CHECK(IceHost(allocator, wire->a.sockets[0], events, fast).ready());
     IceHostConfig empty;
     empty.queued = 0U;

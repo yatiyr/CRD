@@ -368,6 +368,23 @@ class Crossed(unittest.TestCase):
                         self.assertEqual(command[0], 'crd')
         self.assertNotIn('crd-net, guarded', self.arms_of('--workload', 'bytes'))
 
+    def test_baseline_guarded_arm_runs_the_baseline_build_guarded(self):
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '3', '--baseline', 'old', '--baseline-guarded')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net, guarded', 'crd-net baseline, guarded', 'crd-net baseline',
+                                      'crd-net, no offload'])
+        pair = arms['crd-net baseline, guarded']
+        for role in ('server', 'client'):
+            with self.subTest(role=role):
+                command = pair.command(role, 4433, 1, 1, 4096, 65536, False)
+                self.assertEqual(command[0], 'old')
+                self.assertEqual(command[command.index('--guarded') + 1], '3')
+                self.assertNotIn('--guarded', arms['crd-net baseline'].command(role, 4433, 1, 1, 4096, 65536, False))
+        self.assertFalse(pair.trims)
+        for flags in (('--workload', 'bytes', '--guarded', '3', '--baseline-guarded'),
+                      ('--workload', 'bytes', '--baseline', 'old', '--baseline-guarded')):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit),                     contextlib.redirect_stderr(io.StringIO()):
+                self.arms_of(*flags)
+
     def test_guarded_needs_one_connection(self):
         for workload in ('all', 'handshakes', 'memory'):
             with self.subTest(workload=workload), self.assertRaises(SystemExit), \

@@ -46,14 +46,14 @@ usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options, c
 
 IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
                  const IceHostConfig& config) noexcept
-    : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size())
+    : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()),
+      m_own_floor(config.floor_ns), m_floor((config.floor != nullptr) ? config.floor : &m_own_floor)
 {
-    if (!sockets.ready() || config.floor_ns < kMinFloorNs)
+    if (!sockets.ready() || m_floor->interval_ns() < kMinFloorNs)
     {
-        m_floor.interval_ns = 0U; // not ready
         return;
     }
-    m_floor.interval_ns = config.floor_ns;
+    m_valid = true;
     for (u32 socket = 0U; socket < sockets.size(); ++socket)
     {
         m_bases[socket] = sockets[socket].local_endpoint();
@@ -144,7 +144,7 @@ isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts
     }
     m_sessions[index] = Entry{agent, session.gatherer, agent->state(), false};
     m_session_end = (index + 1U > m_session_end) ? index + 1U : m_session_end;
-    agent->pacer().floor = &m_floor;
+    agent->pacer().floor = m_floor;
     for (const IceGathered& host : hosts)
     {
         IceCandidate candidate;
@@ -385,11 +385,12 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     SendFlush flushed = m_queue.flush(m_sockets);
     m_counters.sent += flushed.sent;
     m_counters.send_dropped += flushed.dropped;
-    // In turn from the session after the one that last spent the floor, which then waits for every other's turn. A
+    // In turn from the session after the one that last claimed the floor, which then waits for every other's turn. A
     // session is polled only when due or changed since its last poll (a datagram, the application's candidates): an
     // idle one costs a comparison a turn, not a poll (2026-12-07: polling 64 sessions every turn cost the loopback
-    // board's guarded ends 1% to 2% of their CPU). Another session spending the floor only delays a deadline, so one
-    // kept from before is at worst early, and the poll then finds nothing to send.
+    // board's guarded ends 1% to 2% of their CPU). Another session claiming the floor (another loop's included) only
+    // delays a deadline, so one kept from before is at worst early, and the poll then finds nothing to send. Another
+    // loop's claims never move this host's turn.
     const u32 sessions = m_session_end;
     const u32 first = (m_turn < sessions) ? m_turn : 0U;
     for (u32 step = 0U; step < sessions; ++step)
@@ -400,9 +401,9 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
         {
             continue;
         }
-        const u64 floor = m_floor.next_ns;
+        const u64 claims = m_sessions[session].agent->pacer().claims;
         poll_session(session, now_ns);
-        if (m_floor.next_ns != floor)
+        if (m_sessions[session].agent != nullptr && m_sessions[session].agent->pacer().claims != claims)
         {
             m_turn = session + 1U;
         }

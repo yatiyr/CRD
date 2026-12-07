@@ -1431,7 +1431,10 @@ TEST_CASE("ICE: consent freshness keeps, loses and is revoked", "[net][ice][net-
     // Revoked at that instant, while the pair still carries a QUIC connection over it, which then sends nothing.
     CHECK_FALSE(a.consent(selected_base, selected_remote, at));
     CHECK(a.carries(selected_base, selected_remote));
-    CHECK_FALSE(a.carries(selected_remote, selected_base));
+    // The pair read backwards (the peer's address as the base) is no pair.
+    const Endpoint& backwards_base = selected_remote;
+    const Endpoint& backwards_remote = selected_base;
+    CHECK_FALSE(a.carries(backwards_base, backwards_remote));
 }
 
 TEST_CASE("ICE: a failed nomination fails the checklist", "[net][ice][net-reach]")

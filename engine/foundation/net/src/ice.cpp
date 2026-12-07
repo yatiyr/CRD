@@ -981,6 +981,10 @@ bool IceAgent::start_check(Check& check, const Pair& pair, u64 rto_ns, u64 now_n
 IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) noexcept
 {
     IceTransmit transmit;
+    if (!m_pacer->claim(now_ns, m_config.timers.ta_ns))
+    {
+        return transmit; // another loop claimed the host's floor first
+    }
     Pair& pair = m_pairs[index];
     const u64 rto = check_rto();
     // A check still in flight here was moved to the other slot and cancelled by the request that queued this one.
@@ -996,7 +1000,6 @@ IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) no
     {
         pair.state = IcePairState::InProgress;
     }
-    m_pacer->spend(now_ns, m_config.timers.ta_ns);
     transmit.from = m_local[pair.local].candidate.address;
     transmit.to = m_remote[pair.remote].candidate.address;
     transmit.bytes = write_check(check, out);
@@ -1131,7 +1134,7 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
             if (check.resend)
             {
                 // Section 6.3.4's request again is a new transaction: Ta and the host's floor pace it.
-                if (!m_pacer->due(now_ns))
+                if (!m_pacer->claim(now_ns, m_config.timers.ta_ns))
                 {
                     continue;
                 }
@@ -1140,7 +1143,6 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
                     check.active = false;
                     continue;
                 }
-                m_pacer->spend(now_ns, m_config.timers.ta_ns);
                 transmit.from = m_local[pair.local].candidate.address;
                 transmit.to = m_remote[pair.remote].candidate.address;
                 transmit.bytes = write_check(check, out);
@@ -1187,12 +1189,11 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
                 check.active = false;
             }
         }
-        if (now_ns < m_next_consent_ns || now_ns < m_pacer->floor_at())
+        if (now_ns < m_next_consent_ns || !m_pacer->claim_floor(now_ns))
         {
             return transmit;
         }
         m_next_consent_ns = now_ns + consent_period();
-        m_pacer->spend_floor(now_ns);
         const Pair& pair = m_pairs[valid.pair];
         Check& check = m_consent[m_consent_next];
         m_consent_next = (m_consent_next + 1U) % kIceConsentChecks;

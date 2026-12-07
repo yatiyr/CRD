@@ -19,6 +19,8 @@
 #include <crd/net/endpoint.hpp>
 #include <crd/net/stun.hpp>
 
+#include <atomic>
+
 namespace crd::net
 {
 
@@ -161,22 +163,52 @@ enum class IcePairState : u8
 };
 
 // Section 14.2's floor across sessions: the new transactions of every agent a host drives together go at most once per
-// `interval_ns` (5 ms), "as though there were one global Ta value for pacing all agents". The host's (IceHost) is
-// joined to each session's IcePacer.
-struct IceFloor
+// interval (5 ms), "as though there were one global Ta value for pacing all agents". A host's own (IceHost), or one
+// shared by the hosts of a process's I/O loops (IceHostConfig::floor: decision S83.5), which must read one monotonic
+// clock. Joined to each session's IcePacer. A transaction claims it: two claims, from any threads, never both succeed
+// within an interval.
+class IceFloor
 {
-    u64 interval_ns = 5'000'000U;
-    u64 next_ns = 0U; // when the next new transaction of any session may go
+public:
+    explicit IceFloor(u64 interval_ns = 5'000'000U) noexcept : m_interval_ns(interval_ns) {}
+    IceFloor(const IceFloor&) = delete;
+    IceFloor& operator=(const IceFloor&) = delete;
+    IceFloor(IceFloor&&) = delete;
+    IceFloor& operator=(IceFloor&&) = delete;
+    ~IceFloor() = default;
+
+    [[nodiscard]] u64 interval_ns() const noexcept { return m_interval_ns; }
+    // When the next new transaction of any session may go.
+    [[nodiscard]] u64 next_ns() const noexcept { return m_next_ns.load(std::memory_order_relaxed); }
+    // A new transaction at `now_ns`: true, and every session waits until now_ns + the interval, when `now_ns` reached
+    // the floor's next time and no other claim took it first.
+    [[nodiscard]] bool claim(u64 now_ns) noexcept
+    {
+        u64 next = m_next_ns.load(std::memory_order_relaxed);
+        while (now_ns >= next)
+        {
+            if (m_next_ns.compare_exchange_weak(next, now_ns + m_interval_ns, std::memory_order_relaxed))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    u64 m_interval_ns;
+    std::atomic<u64> m_next_ns{0U};
 };
 
 // Section 14.2's Ta budget: one new STUN transaction (a gathering request or a check) per Ta in one session. The
 // session's IceGatherer and IceAgent share one, so trickled gathering and checks never together exceed it; each
-// spends it at its own Ta. Joined to a host's IceFloor, every new transaction also waits for the floor and spends it:
-// a consent request (paced by its own period, not by Ta) the floor alone.
+// claims it at its own Ta. Joined to a host's IceFloor, every new transaction also claims the floor: a consent request
+// (paced by its own period, not by Ta) the floor alone. A claim comes before anything the transaction starts.
 struct IcePacer
 {
     u64 next_ns = 0U;          // when the session's next new transaction may go
     IceFloor* floor = nullptr; // the host's floor across sessions; null: none (a session driven alone)
+    u64 claims = 0U;           // the transactions that claimed it: what a host's turn order follows
 
     // When the next transaction Ta paces may go: the later of the session's Ta and the host's floor.
     [[nodiscard]] u64 at() const noexcept
@@ -185,20 +217,27 @@ struct IcePacer
     }
     [[nodiscard]] bool due(u64 now_ns) const noexcept { return now_ns >= at(); }
     // When any new transaction may go by the host's floor alone.
-    [[nodiscard]] u64 floor_at() const noexcept { return (floor != nullptr) ? floor->next_ns : 0U; }
-    // A new transaction Ta paces went at `now_ns`: the session waits Ta, every session of the host the floor.
-    void spend(u64 now_ns, u64 ta_ns) noexcept
+    [[nodiscard]] u64 floor_at() const noexcept { return (floor != nullptr) ? floor->next_ns() : 0U; }
+    // A new transaction Ta paces at `now_ns`: true, the session then waiting `ta_ns` and every session of the host the
+    // floor, when both allow it; false, nothing spent, when either holds it (another loop may claim the floor first).
+    [[nodiscard]] bool claim(u64 now_ns, u64 ta_ns) noexcept
     {
-        next_ns = now_ns + ta_ns;
-        spend_floor(now_ns);
-    }
-    // Another new transaction went at `now_ns`: every session of the host waits the floor.
-    void spend_floor(u64 now_ns) noexcept
-    {
-        if (floor != nullptr)
+        if (now_ns < next_ns || !claim_floor(now_ns))
         {
-            floor->next_ns = now_ns + floor->interval_ns;
+            return false;
         }
+        next_ns = now_ns + ta_ns;
+        return true;
+    }
+    // Another new transaction at `now_ns`: true, every session of the host then waiting the floor, when it allows it.
+    [[nodiscard]] bool claim_floor(u64 now_ns) noexcept
+    {
+        if (floor != nullptr && !floor->claim(now_ns))
+        {
+            return false;
+        }
+        ++claims;
+        return true;
     }
 };
 

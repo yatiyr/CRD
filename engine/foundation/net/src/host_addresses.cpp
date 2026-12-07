@@ -6,6 +6,7 @@
 #include "native_socket.hpp"
 
 #include <crd/net/host_addresses.hpp>
+#include <crd/net/netlink.hpp>
 
 #if CRD_OS_WINDOWS
 #include <iphlpapi.h>
@@ -130,24 +131,13 @@ void put(cont::Span<HostAddress> out, usize& count, const HostAddress& address) 
 
 #if CRD_OS_LINUX
 
-struct Ipv6Flags
-{
-    u8 address[16] = {};
-    u32 index = 0U;
-    u32 flags = 0U;
-};
-
 constexpr usize kMaxIpv6Flags = 128U;
+constexpr u32 kDumpAttempts = 3U; // a dump the kernel marks interrupted (addresses changed meanwhile) is read again
 
-// The IFA_F_* flags of the host's IPv6 addresses from one RTM_GETADDR dump: their count, or 0 when it failed (every
-// address then reads as preferred).
-[[nodiscard]] usize read_ipv6_flags(Ipv6Flags (&table)[kMaxIpv6Flags]) noexcept
+// One RTM_GETADDR dump of the host's IPv6 addresses on `handle`, under `sequence`, into `table`.
+[[nodiscard]] NetlinkWalk dump_ipv6(int handle, u32 sequence, NetlinkAddress (&table)[kMaxIpv6Flags],
+                                    usize& count) noexcept
 {
-    const int handle = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (handle < 0)
-    {
-        return 0U;
-    }
     struct
     {
         nlmsghdr header;
@@ -156,75 +146,62 @@ constexpr usize kMaxIpv6Flags = 128U;
     request.header.nlmsg_len = sizeof(request);
     request.header.nlmsg_type = RTM_GETADDR;
     request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    request.header.nlmsg_seq = 1U;
+    request.header.nlmsg_seq = sequence;
     request.message.ifa_family = AF_INET6;
     sockaddr_nl kernel{};
     kernel.nl_family = AF_NETLINK;
-    usize count = 0U;
-    bool done = ::sendto(handle, &request, sizeof(request), 0, reinterpret_cast<const sockaddr*>(&kernel),
-                         sizeof(kernel)) != static_cast<ssize_t>(sizeof(request));
-    alignas(nlmsghdr) u8 buffer[16384];
-    while (!done)
+    if (::sendto(handle, &request, sizeof(request), 0, reinterpret_cast<const sockaddr*>(&kernel), sizeof(kernel)) !=
+        static_cast<ssize_t>(sizeof(request)))
     {
-        const ssize_t received = ::recv(handle, buffer, sizeof(buffer), 0);
-        if (received <= 0)
+        return NetlinkWalk::Failed;
+    }
+    count = 0U;
+    u8 buffer[32768]; // NLMSG_GOODSIZE's largest dump datagram; a longer one is cut (MSG_TRUNC) and fails
+    for (;;)
+    {
+        const ssize_t received = ::recv(handle, buffer, sizeof(buffer), MSG_TRUNC);
+        if (received < 0 && errno == EINTR)
         {
-            if (received < 0 && errno == EINTR)
-            {
-                continue;
-            }
-            break;
+            continue;
         }
-        // NLMSG_OK and NLMSG_NEXT compare the unsigned nlmsg_len with a signed length (Clang's -Wsign-compare).
-        const usize total = static_cast<usize>(received);
-        for (usize offset = 0U; offset + sizeof(nlmsghdr) <= total;)
+        if (received <= 0 || static_cast<usize>(received) > sizeof(buffer))
         {
-            const auto* header = reinterpret_cast<const nlmsghdr*>(buffer + offset);
-            if (header->nlmsg_len < sizeof(nlmsghdr) || header->nlmsg_len > total - offset)
-            {
-                break;
-            }
-            offset += NLMSG_ALIGN(header->nlmsg_len);
-            if (header->nlmsg_seq != request.header.nlmsg_seq)
-            {
-                continue;
-            }
-            if (header->nlmsg_type == NLMSG_DONE || header->nlmsg_type == NLMSG_ERROR)
-            {
-                done = true;
-                break;
-            }
-            if (header->nlmsg_type != RTM_NEWADDR)
-            {
-                continue;
-            }
-            const auto* message = static_cast<const ifaddrmsg*>(NLMSG_DATA(header));
-            Ipv6Flags entry;
-            entry.index = message->ifa_index;
-            entry.flags = message->ifa_flags;
-            bool addressed = false;
-            int length = static_cast<int>(IFA_PAYLOAD(header));
-            for (const rtattr* attribute = IFA_RTA(message); RTA_OK(attribute, length);
-                 attribute = RTA_NEXT(attribute, length))
-            {
-                if (attribute->rta_type == IFA_ADDRESS && RTA_PAYLOAD(attribute) == 16U)
-                {
-                    std::memcpy(entry.address, RTA_DATA(attribute), 16U);
-                    addressed = true;
-                }
-                else if (attribute->rta_type == IFA_FLAGS && RTA_PAYLOAD(attribute) == 4U)
-                {
-                    std::memcpy(&entry.flags, RTA_DATA(attribute), 4U); // the full 32 bits past ifa_flags' 8
-                }
-            }
-            if (addressed && message->ifa_family == AF_INET6 && count < kMaxIpv6Flags)
-            {
-                table[count++] = entry;
-            }
+            return NetlinkWalk::Failed;
+        }
+        const NetlinkWalk walk = netlink_addresses(cont::ConstSpan<u8>(buffer, static_cast<usize>(received)), sequence,
+                                                   cont::Span<NetlinkAddress>(table), count);
+        if (walk != NetlinkWalk::More)
+        {
+            return walk;
         }
     }
-    ::close(handle);
-    return count;
+}
+
+// The IFA_F_* flags of the host's IPv6 addresses from an RTM_GETADDR dump: their count, or 0 when it failed (every
+// address then reads as preferred).
+[[nodiscard]] usize read_ipv6_flags(NetlinkAddress (&table)[kMaxIpv6Flags]) noexcept
+{
+    usize count = 0U;
+    for (u32 attempt = 1U; attempt <= kDumpAttempts; ++attempt)
+    {
+        // A fresh socket per attempt: an interrupted dump's remaining datagrams never reach the next one.
+        const int handle = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (handle < 0)
+        {
+            return 0U;
+        }
+        const NetlinkWalk walk = dump_ipv6(handle, attempt, table, count);
+        ::close(handle);
+        if (walk == NetlinkWalk::Done)
+        {
+            return count;
+        }
+        if (walk == NetlinkWalk::Failed)
+        {
+            return 0U;
+        }
+    }
+    return 0U;
 }
 
 [[nodiscard]] bool sys_exists(const char* name, const char* leaf) noexcept
@@ -458,7 +435,7 @@ isize host_addresses(cont::Span<HostAddress> out) noexcept
         return -1;
     }
 #if CRD_OS_LINUX
-    Ipv6Flags flags[kMaxIpv6Flags];
+    NetlinkAddress flags[kMaxIpv6Flags];
     const usize flag_count = read_ipv6_flags(flags);
 #else
     const int probe = ::socket(AF_INET6, SOCK_DGRAM, 0); // the ioctls' handle
@@ -479,7 +456,7 @@ isize host_addresses(cont::Span<HostAddress> out) noexcept
         address.link = link_of(entry->ifa_name, entry->ifa_flags);
         for (usize index = 0U; v6 && index < flag_count; ++index)
         {
-            if (flags[index].index == address.interface_index &&
+            if (flags[index].address_length == 16U && flags[index].index == address.interface_index &&
                 std::memcmp(flags[index].address, address.address.bytes, 16U) == 0)
             {
                 const u32 bits = flags[index].flags;

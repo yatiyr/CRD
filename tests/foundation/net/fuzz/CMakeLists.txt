@@ -38,6 +38,13 @@ crd_fuzz_target(crd-fuzz-net-ice
 crd_fuzz_target(crd-fuzz-net-ice-gather
     SOURCES fuzz_ice_gather.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-gather")
 
+# Route netlink address messages (NET-REACH).
+#   crd-fuzz-net-netlink   any datagram walked under a sequence of the input's choosing: never past the datagram, the
+#                          same verdict and records one byte off its alignment and into a smaller table, addresses only
+#                          of their family's length, and the records written again walking back to themselves.
+crd_fuzz_target(crd-fuzz-net-netlink
+    SOURCES fuzz_netlink.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-netlink")
+
 # ICE on the host's sockets (NET-REACH).
 #   crd-fuzz-net-ice-host   two hosts' I/O loops whose sockets QUIC and an IceHost share, their sessions over a wire the
 #                           input delivers, duplicates, drops and forges into (any first byte, flipped replays,

@@ -64,7 +64,8 @@ implementation's server with the other's client, which show how a pair's summed 
 `--guarded N` adds an offload arm whose crd-net ends share their sockets with STUN and run ICE first, N sessions an end,
 the last paired, and guard the connection by RFC 7675 consent (QuicHost::guard_paths): every datagram asks for consent,
 the first past the N - 1 sessions that never pair, and each end must report its connection guarded, no datagram
-refused, STUN carried and nothing foreign (bytes and bursts, one connection; NET-REACH, 2026-12-07); `--workload` runs
+refused, STUN carried and nothing foreign (bytes and bursts, one connection; NET-REACH, 2026-12-07), and with
+`--baseline-guarded` the baseline build's guarded arm beside it (a build that has `--guarded`); `--workload` runs
 one workload alone. The arms run interleaved, `rounds` times, every other round in reverse order, and the board
 keeps each arm's best round and its median. Every run must report every connection established, every byte
 delivered, and AES-128-GCM and version 1 on every connection; crd-net also reports its group (msquic's handshake
@@ -682,6 +683,9 @@ def parser():
     parser.add_argument('--guarded', type=int, default=0,
                         help="an arm whose crd-net ends share their sockets with STUN and guard the connection by "
                         "RFC 7675 consent from that many ICE sessions, the last paired (bytes and bursts only)")
+    parser.add_argument('--baseline-guarded', action='store_true',
+                        help="with --guarded and --baseline: the baseline build's own guarded arm, interleaved with "
+                        "the guarded arm (the baseline must have --guarded)")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -700,6 +704,8 @@ def main():
         options.error('--cross pairs crd-net with msquic: give --msquic')
     if arguments.guarded and arguments.workload not in ('bytes', 'bursts'):
         options.error('--guarded runs one connection: give --workload bytes or bursts')
+    if arguments.baseline_guarded and not (arguments.guarded and arguments.baseline):
+        options.error("--baseline-guarded pairs two builds' guarded arms: give --guarded and --baseline")
     if arguments.netem and os.environ.get(NETNS) != '1':
         # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
         environment = dict(os.environ, **{NETNS: '1'})
@@ -729,6 +735,10 @@ def main():
     if arguments.guarded:
         arms.insert(1, Arm('crd-net, guarded', arguments.cerid, offload=True, trims=True, sent_packets=sent,
                            fixed=fixed, version=version, guarded=arguments.guarded))
+    if arguments.baseline_guarded:
+        arms.insert(2, Arm('crd-net baseline, guarded', arguments.baseline, offload=True, trims=False,
+                           sent_packets=sent, fixed=fixed, version=arguments.baseline_version,
+                           guarded=arguments.guarded))
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)

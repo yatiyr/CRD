@@ -13,8 +13,9 @@
 //   sending    each turn the host polls its sessions in turn into a SendQueue of its own over the set, each datagram
 //              by the socket of its base; a datagram for a socket the queue holds back is dropped as the path would
 //              drop it (its transaction retransmits), so a stalled socket holds back no other base.
-//   pacing     one IceFloor across the sessions (section 14.2: 5 ms), joined to each session's IcePacer; the turn
-//              starts after the session that last spent it, so the floor is shared in turn.
+//   pacing     one IceFloor across the sessions (section 14.2: 5 ms), the host's own or one shared by several loops'
+//              hosts, joined to each session's IcePacer; the turn starts after the session that last claimed it, so the
+//              floor is shared in turn.
 //   events     candidates to signal, gathering's end and each change of state, on the loop's thread. Completion
 //              and failure stop the session's gatherer (section 5.1.1.4: consent keeps the selected path alive).
 //   restarts   restart() adds a session's next generation beside it (RFC 8445 section 9), its role kept; a completed
@@ -81,6 +82,9 @@ struct IceHostConfig
 {
     u32 queued = 64U;          // datagrams waiting for the host at most
     u64 floor_ns = 5'000'000U; // section 14.2: every session's new transactions together, once per 5 ms at most
+    // Section 14.2's floor shared with the hosts of the process's other I/O loops (decision S83.5), which outlives the
+    // host and replaces floor_ns; every loop sharing it reads one monotonic clock (HostClock). Null: the host's own.
+    IceFloor* floor = nullptr;
 };
 
 struct IceHostCounters
@@ -95,7 +99,8 @@ class IceHost final : public MultiplexHandler, public PathConsent
 {
 public:
     // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
-    // range (no queue slots, a floor under section 14.2's 5 ms), the socket set is empty or the allocator refused.
+    // range (no queue slots, a floor under section 14.2's 5 ms, its own or shared), the socket set is empty or the
+    // allocator refused.
     IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
             const IceHostConfig& config) noexcept;
     ~IceHost() override;
@@ -104,7 +109,7 @@ public:
     IceHost(IceHost&&) = delete;
     IceHost& operator=(IceHost&&) = delete;
 
-    [[nodiscard]] bool ready() const noexcept { return m_queue.ready() && m_floor.interval_ns != 0U; }
+    [[nodiscard]] bool ready() const noexcept { return m_queue.ready() && m_valid; }
 
     // A session over `hosts`, its host candidates in ice_host_candidates' order, each based on a socket of the set:
     // each goes to the agent (and is signalled through on_candidate unless concealed) and to the gatherer, and the
@@ -130,7 +135,7 @@ public:
     // opens on, QuicClientConnect::socket); -1 for none.
     [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
     [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
-    [[nodiscard]] const IceFloor& floor() const noexcept { return m_floor; }
+    [[nodiscard]] const IceFloor& floor() const noexcept { return *m_floor; }
 
     // RFC 7675 section 5.1 enforced by the QUIC host beside this one (QuicHost::guard_paths), from the socket's base:
     // a path some session's pair carries (IceAgent::carries), granted while some session's agent consents to it
@@ -165,7 +170,9 @@ private:
     SocketSet m_sockets;
     IceHostEvents& m_events;
     SendQueue m_queue;
-    IceFloor m_floor;
+    IceFloor m_own_floor;
+    IceFloor* m_floor = &m_own_floor;
+    bool m_valid = false; // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
     Entry m_sessions[kIceMaxSessions];
     u32 m_session_end = 0U; // one past the highest entry in use

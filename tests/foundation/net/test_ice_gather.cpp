@@ -1,11 +1,12 @@
 // crd-net -- ICE gathering (NET-REACH; contract: docs/design/network-foundation.md#ice-gathering). The host
 // candidates' exclusions and order on written address lists, the host's own addresses on real sockets, and the
 // gatherer against simulated STUN servers (answering, silent, classic, redirecting, failing) behind a NAT whose
-// mappings expire and rebind.
+// mappings expire and rebind; the route netlink address messages host_addresses reads on Linux, crafted.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/net/host_addresses.hpp>
 #include <crd/net/ice_gather.hpp>
+#include <crd/net/netlink.hpp>
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
 #include <crd/net/udp.hpp>
@@ -268,6 +269,301 @@ TEST_CASE("ICE gathering: RFC 8421's dual-stack order and unique local preferenc
         IceGathered small[3];
         CHECK(ice_host_candidates(addresses, false, small) == 3U);
     }
+}
+
+// Route netlink datagrams written as the kernel writes them (host byte order, 4-byte alignment), at any offset.
+struct Netlink
+{
+    u8 bytes[8192] = {};
+    usize size = 0U;
+    usize open = 0U; // where the message being written starts
+
+    void put(const void* data, usize length)
+    {
+        REQUIRE(size + length <= sizeof(bytes));
+        std::memcpy(bytes + size, data, length);
+        size += length;
+    }
+    void put16(u16 value) { put(&value, 2U); }
+    void put32(u32 value) { put(&value, 4U); }
+    void pad()
+    {
+        while (size % 4U != 0U)
+        {
+            bytes[size++] = 0U;
+        }
+    }
+    // A message header; end() writes its length.
+    void begin(u16 type, u32 sequence, u16 flags = 2U) // NLM_F_MULTI
+    {
+        open = size;
+        put32(0U);
+        put16(type);
+        put16(flags);
+        put32(sequence);
+        put32(4242U);
+    }
+    void end(usize length = 0U)
+    {
+        const u32 value = static_cast<u32>((length != 0U) ? length : size - open);
+        std::memcpy(bytes + open, &value, 4U);
+        pad();
+    }
+    void address_head(u8 family, u8 prefix, u8 flags, u8 scope, u32 index)
+    {
+        const u8 head[4] = {family, prefix, flags, scope};
+        put(head, 4U);
+        put32(index);
+    }
+    void attribute(u16 type, const void* data, usize length)
+    {
+        put16(static_cast<u16>(4U + length));
+        put16(type);
+        put(data, length);
+        pad();
+    }
+    void done(u32 sequence, u16 flags = 2U)
+    {
+        begin(3U, sequence, flags);
+        put32(0U);
+        end();
+    }
+    [[nodiscard]] ConstSpan<u8> span() const { return ConstSpan<u8>(bytes, size); }
+};
+
+constexpr u16 kNewAddr = 20U;
+constexpr u16 kDelAddr = 21U;
+constexpr u16 kIfaAddress = 1U;
+constexpr u16 kIfaLocal = 2U;
+constexpr u16 kIfaFlags = 8U;
+constexpr u8 kInet = 2U;
+constexpr u8 kInet6 = 10U;
+constexpr u8 kV6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+constexpr u8 kV4Local[4] = {192, 0, 2, 1};
+constexpr u8 kV4Peer[4] = {192, 0, 2, 2};
+
+NetlinkWalk walk(const Netlink& message, u32 sequence, Span<NetlinkAddress> out, usize& count)
+{
+    // The same bytes one byte off their alignment read the same.
+    static u8 shifted[8192 + 1];
+    std::memcpy(shifted + 1, message.bytes, message.size);
+    usize again = count;
+    NetlinkAddress copies[8];
+    const NetlinkWalk unaligned =
+        netlink_addresses(ConstSpan<u8>(shifted + 1, message.size), sequence,
+                          Span<NetlinkAddress>(copies, (out.size() < 8U) ? out.size() : 8U), again);
+    const NetlinkWalk result = netlink_addresses(message.span(), sequence, out, count);
+    CHECK(unaligned == result);
+    CHECK(again == ((count < 8U) ? count : again));
+    return result;
+}
+
+TEST_CASE("Netlink: an address dump's messages of its sequence, in two datagrams, read to their records",
+          "[net][ice][ice-gather][netlink][net-reach]")
+{
+    Netlink first;
+    // An IPv6 address whose IFA_FLAGS (32 bits) replaces ifaddrmsg's 8: temporary (0x01) and stable privacy (0x800).
+    first.begin(kNewAddr, 7U);
+    first.address_head(kInet6, 64U, 0x01U, 0U, 3U);
+    first.attribute(kIfaAddress, kV6, 16U);
+    const u32 wide = 0x801U;
+    first.attribute(kIfaFlags, &wide, 4U);
+    first.end();
+    // A point-to-point IPv4 address: IFA_LOCAL is the host's end, whichever comes first.
+    first.begin(kNewAddr, 7U);
+    first.address_head(kInet, 30U, 0x80U, 0U, 4U);
+    first.attribute(kIfaLocal, kV4Local, 4U);
+    first.attribute(kIfaAddress, kV4Peer, 4U);
+    first.end();
+    // Another sequence's message, a link message (RTM_NEWLINK) and a no-op: skipped.
+    first.begin(kNewAddr, 8U);
+    first.address_head(kInet6, 64U, 0U, 0U, 9U);
+    first.attribute(kIfaAddress, kV6, 16U);
+    first.end();
+    first.begin(16U, 7U);
+    first.put32(0U);
+    first.end();
+    first.begin(1U, 7U);
+    first.end();
+    // An attribute type carrying NLA_F_NESTED still names IFA_FLAGS; an address removed (RTM_DELADDR).
+    first.begin(kDelAddr, 7U);
+    first.address_head(kInet6, 128U, 0x20U, 253U, 5U);
+    first.attribute(kIfaAddress, kV6, 16U);
+    const u32 nested = 0x40U;
+    first.attribute(static_cast<u16>(kIfaFlags | 0x8000U), &nested, 4U);
+    first.end();
+
+    NetlinkAddress records[8];
+    usize count = 0U;
+    REQUIRE(walk(first, 7U, records, count) == NetlinkWalk::More);
+    REQUIRE(count == 3U);
+    CHECK(records[0].added);
+    CHECK(records[0].family == kInet6);
+    CHECK(records[0].prefix_length == 64U);
+    CHECK(records[0].index == 3U);
+    CHECK(records[0].flags == 0x801U);
+    CHECK(records[0].address_length == 16U);
+    CHECK(std::memcmp(records[0].address, kV6, 16U) == 0);
+    CHECK(records[1].family == kInet);
+    CHECK(records[1].flags == 0x80U);
+    CHECK(records[1].address_length == 4U);
+    CHECK(std::memcmp(records[1].address, kV4Local, 4U) == 0);
+    CHECK_FALSE(records[2].added);
+    CHECK(records[2].scope == 253U);
+    CHECK(records[2].flags == 0x40U);
+
+    Netlink second;
+    second.done(8U); // another sequence's end: not this dump's
+    second.begin(kNewAddr, 7U);
+    second.address_head(kInet6, 64U, 0U, 0U, 6U);
+    second.attribute(kIfaAddress, kV6, 16U);
+    second.end();
+    second.done(7U);
+    REQUIRE(walk(second, 7U, records, count) == NetlinkWalk::Done);
+    CHECK(count == 4U);
+    CHECK(records[3].index == 6U);
+
+    // The kernel's notifications carry sequence 0.
+    Netlink notice;
+    notice.begin(kDelAddr, 0U, 0U);
+    notice.address_head(kInet, 24U, 0U, 0U, 2U);
+    notice.attribute(kIfaAddress, kV4Peer, 4U);
+    notice.end();
+    count = 0U;
+    CHECK(walk(notice, 0U, records, count) == NetlinkWalk::More);
+    CHECK(count == 1U);
+    CHECK_FALSE(records[0].added);
+    count = 0U;
+    CHECK(walk(notice, 7U, records, count) == NetlinkWalk::More);
+    CHECK(count == 0U);
+}
+
+TEST_CASE("Netlink: attributes of the wrong size or family are left out, and records past the table are read and "
+          "dropped",
+          "[net][ice][ice-gather][netlink][net-reach]")
+{
+    Netlink message;
+    message.begin(kNewAddr, 1U);
+    message.address_head(kInet6, 64U, 0x02U, 0U, 3U);
+    message.attribute(kIfaAddress, kV6, 15U);     // not 16 bytes
+    message.attribute(kIfaAddress, kV4Local, 4U); // IPv4's length in an IPv6 message
+    const u16 narrow = 0x0FFFU;
+    message.attribute(kIfaFlags, &narrow, 2U); // not 32 bits: ifaddrmsg's flags stand
+    message.end();
+    message.begin(kNewAddr, 1U);
+    message.address_head(7U, 0U, 0U, 0U, 3U); // a family with no address length
+    message.attribute(kIfaAddress, kV4Local, 4U);
+    message.end();
+    message.begin(kNewAddr, 1U); // no attributes at all, its length not a multiple of 4 past the head
+    message.address_head(kInet, 8U, 0U, 0U, 1U);
+    message.put16(0U);
+    message.end(message.size - message.open);
+    NetlinkAddress records[8];
+    usize count = 0U;
+    REQUIRE(walk(message, 1U, records, count) == NetlinkWalk::More);
+    REQUIRE(count == 3U);
+    CHECK(records[0].address_length == 0U);
+    CHECK(records[0].flags == 0x02U);
+    CHECK(records[1].address_length == 0U);
+    CHECK(records[2].address_length == 0U);
+
+    Netlink many;
+    for (u32 index = 0U; index < 10U; ++index)
+    {
+        many.begin(kNewAddr, 1U);
+        many.address_head(kInet, 24U, 0U, 0U, index);
+        many.attribute(kIfaAddress, kV4Local, 4U);
+        many.end();
+    }
+    many.done(1U);
+    NetlinkAddress four[4];
+    count = 0U;
+    CHECK(walk(many, 1U, four, count) == NetlinkWalk::Done);
+    CHECK(count == 4U);
+    CHECK(four[3].index == 3U);
+}
+
+TEST_CASE("Netlink: malformed messages, errors, overruns and interrupted dumps fail or restart the walk",
+          "[net][ice][ice-gather][netlink][net-reach]")
+{
+    NetlinkAddress records[4];
+    const auto result = [&](const Netlink& message)
+    {
+        usize count = 0U;
+        return walk(message, 1U, records, count);
+    };
+    Netlink good;
+    good.begin(kNewAddr, 1U);
+    good.address_head(kInet6, 64U, 0U, 0U, 3U);
+    good.attribute(kIfaAddress, kV6, 16U);
+    good.end();
+    REQUIRE(result(good) == NetlinkWalk::More);
+
+    Netlink shorter = good; // a length under the header
+    shorter.end(15U);
+    CHECK(result(shorter) == NetlinkWalk::Failed);
+    Netlink longer = good; // a length past the datagram
+    longer.end(good.size + 4U);
+    CHECK(result(longer) == NetlinkWalk::Failed);
+    Netlink trailing = good; // bytes after the last message, fewer than a header
+    trailing.put32(0U);
+    trailing.put32(0U);
+    CHECK(result(trailing) == NetlinkWalk::Failed);
+    Netlink cut; // an address message shorter than its ifaddrmsg, last in the datagram
+    cut.begin(kNewAddr, 1U);
+    cut.put32(0x0AU);
+    cut.end();
+    CHECK(result(cut) == NetlinkWalk::Failed);
+    Netlink tiny = good; // an attribute shorter than its own head
+    tiny.size = good.size - 20U;
+    tiny.put16(3U);
+    tiny.put16(kIfaAddress);
+    tiny.end();
+    CHECK(result(tiny) == NetlinkWalk::Failed);
+    Netlink past = good; // an attribute whose length leaves its message
+    past.size = good.size - 20U;
+    past.put16(24U);
+    past.put16(kIfaAddress);
+    past.put(kV6, 16U);
+    past.end();
+    CHECK(result(past) == NetlinkWalk::Failed);
+
+    Netlink refused; // NLMSG_ERROR with -EPERM fails; with 0 it acknowledges; cut short it fails
+    refused.begin(2U, 1U);
+    refused.put32(static_cast<u32>(-1));
+    refused.end();
+    CHECK(result(refused) == NetlinkWalk::Failed);
+    Netlink acknowledged;
+    acknowledged.begin(2U, 1U);
+    acknowledged.put32(0U);
+    acknowledged.end();
+    CHECK(result(acknowledged) == NetlinkWalk::Done);
+    Netlink bare;
+    bare.begin(2U, 1U);
+    bare.end();
+    CHECK(result(bare) == NetlinkWalk::Failed);
+    Netlink overrun;
+    overrun.begin(4U, 1U);
+    overrun.end();
+    CHECK(result(overrun) == NetlinkWalk::Failed);
+    // Another sequence's malformed message is still malformed: the datagram cannot be walked past it.
+    Netlink foreign = good;
+    foreign.begin(kNewAddr, 9U);
+    foreign.end(9U);
+    CHECK(result(foreign) == NetlinkWalk::Failed);
+
+    // NLM_F_DUMP_INTR on any message of the dump, its end included: the dump restarts.
+    Netlink interrupted;
+    interrupted.begin(kNewAddr, 1U, 2U | 16U);
+    interrupted.address_head(kInet6, 64U, 0U, 0U, 3U);
+    interrupted.attribute(kIfaAddress, kV6, 16U);
+    interrupted.end();
+    CHECK(result(interrupted) == NetlinkWalk::Interrupted);
+    Netlink ended = good;
+    ended.done(1U, 2U | 16U);
+    CHECK(result(ended) == NetlinkWalk::Interrupted);
+    Netlink empty;
+    CHECK(result(empty) == NetlinkWalk::More);
 }
 
 TEST_CASE("ICE gathering: the host's own addresses", "[net][ice][ice-gather][net-reach]")

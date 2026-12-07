@@ -267,9 +267,9 @@ IceTransmit IceGatherer::start(Binding& binding, u64 now_ns, cont::Span<u8> out)
 {
     IceTransmit transmit;
     StunId id;
-    if (!m_entropy.draw(id.bytes))
+    if (!m_pacer->claim(now_ns, m_config.ta_ns) || !m_entropy.draw(id.bytes))
     {
-        return transmit;
+        return transmit; // another loop claimed the host's floor first, or no entropy
     }
     StunWriter writer(out, iana::kStunMethodBinding, StunClass::Request, id);
     if (!m_client.seal(writer, binding.attempt))
@@ -278,7 +278,6 @@ IceTransmit IceGatherer::start(Binding& binding, u64 now_ns, cont::Span<u8> out)
     }
     binding.transaction.start(id, false, rto_ns(binding, now_ns), m_config.stun, now_ns);
     binding.phase = Phase::InFlight;
-    m_pacer->spend(now_ns, m_config.ta_ns);
     transmit.from = binding.base;
     transmit.to = binding.server;
     transmit.bytes = writer.bytes();
