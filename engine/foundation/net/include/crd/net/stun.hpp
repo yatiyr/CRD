@@ -503,6 +503,9 @@ struct StunClientConfig
     // Long-term: the password algorithms this client supports; the first of the server's list among them is used
     // (section 9.2.5). Empty means MD5 and SHA-256.
     cont::ConstSpan<u16> algorithms;
+    // Long-term: SHA-256 whenever the server's list offers it beside MD5, whatever the list's order (a usage's rule:
+    // RFC 8656 section 6 for TURN).
+    bool sha256_first = false;
     // Short-term: what the first request carries (the usage's external indication, section 9.1.2); Both otherwise.
     StunIntegrity integrity = StunIntegrity::Both;
     usize min_sha256 = kStunSha256Bytes; // the shortest MESSAGE-INTEGRITY-SHA256 the usage allows in a response

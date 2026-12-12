@@ -30,6 +30,13 @@ crd_fuzz_target(crd-fuzz-net-stun
 #                       relay closed once.
 crd_fuzz_target(crd-fuzz-net-turn
     SOURCES fuzz_turn.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn")
+#   crd-fuzz-net-turn-client  a TURN client beside an honest server over a wire the input delivers, drops and
+#                       duplicates, the application's calls, and a hostile server's datagrams, forged answers and data:
+#                       nothing delivered but from the 5-tuple's server and a peer the application asked for, an
+#                       Allocate only while allocating (no refusal resent), requests and data only while allocated,
+#                       no deadline that asks for a busy loop, every relay closed once.
+crd_fuzz_target(crd-fuzz-net-turn-client
+    SOURCES fuzz_turn_client.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-client")
 
 # ICE (NET-REACH).
 #   crd-fuzz-net-ice   two agents over a wire the input delivers, drops and duplicates, with forged datagrams, signed

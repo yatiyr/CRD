@@ -14,8 +14,11 @@
 //            reported when it ends (relay-cost accounting).
 //   I/O      the host hands in datagrams, ICMP errors and times; the server answers through TurnServerOutput and opens
 //            relayed addresses through TurnRelays (RFC 6056's random ports are the implementation's).
+//   client   TurnClient: one allocation on one server over one 5-tuple, sans I/O like the server: the Allocate with
+//            section 7.4's waits, refreshes before expiry, permissions and channels kept while the application wants
+//            them, Send and ChannelData out, Data indications and ChannelData in from permitted peers only.
 //   memory   every table from the injected allocator at construction; nothing after.
-//   threads  one I/O loop owns a server.
+//   threads  one I/O loop owns a server or a client.
 
 #include <crd/containers/span.hpp>
 #include <crd/core/types.hpp>
@@ -43,6 +46,11 @@ inline constexpr u32 kTurnPermissionLifetimeS = 300U;
 inline constexpr u32 kTurnChannelLifetimeS = 600U;
 inline constexpr u32 kTurnReservationS = 30U; // section 7.2: a reserved port is held at least this long
 inline constexpr usize kTurnTokenBytes = 8U;
+// The largest request the client writes: USERNAME, REALM, NONCE and PASSWORD-ALGORITHMS at their limits, TURN's
+// attributes, both integrity attributes and FINGERPRINT.
+inline constexpr usize kTurnRequestBytes = kStunHeaderBytes + (4U + kStunMaxUsername) +
+                                           3U * (4U + ((kStunMaxReadText + 3U) & ~usize{3U})) + 8U + 96U + 24U + 36U +
+                                           8U;
 
 // ---- The wire ----
 
@@ -346,6 +354,298 @@ private:
     u64 m_now_ns = 0U;       // the latest time given, for the destructor's ends
     u32 m_live = 0U;
     TurnServerCounters m_counters;
+    bool m_ready = false;
+};
+
+// ---- The client (sections 6, 7.1, 7.3, 7.4, 8, 9, 10.1, 10.3, 11.1, 11.4, 11.6 and 12) ----
+
+// The relayed address families an Allocate asks for (section 7.1).
+enum class TurnFamilies : u8
+{
+    Default, // no family attribute: the server's IPv4 (section 7.2)
+    V4,      // REQUESTED-ADDRESS-FAMILY IPv4
+    V6,      // REQUESTED-ADDRESS-FAMILY IPv6
+    Dual,    // ADDITIONAL-ADDRESS-FAMILY IPv6: an IPv4 and an IPv6 relayed address
+};
+
+struct TurnClientConfig
+{
+    Endpoint server;       // the server's transport address: the 5-tuple's far end
+    StunClientConfig stun; // LongTerm; its spans outlive the client (its understood list and sha256_first are TURN's)
+    StunTimers timers;
+    TurnFamilies families = TurnFamilies::Default;
+    bool ipv4 = true; // the address families the client handles (section 7.3)
+    bool ipv6 = true;
+    u32 lifetime_s = 0U;              // LIFETIME asked for in Allocate and Refresh; 0 for none (the server's default)
+    bool dont_fragment = false;       // DONT-FRAGMENT in the Allocate, so a Send may set DF if the server takes it
+    TurnPorts ports = TurnPorts::Any; // EVEN-PORT
+    cont::ConstSpan<u8> token;        // RESERVATION-TOKEN (kTurnTokenBytes) for a reserved port; empty for none
+    u32 permissions = 32U;            // peer addresses at once
+    u32 channels = 32U;               // channels at once, numbered from kTurnChannelFirst (at most 4096)
+    u32 transactions = 8U;            // requests in flight at once
+};
+
+enum class TurnClientState : u8
+{
+    Idle,       // no allocation: allocate() may make one (error() and end() say why the last one failed or ended)
+    Allocating, // the Allocate is in flight
+    Allocated,
+    Deleting, // the delete is in flight; nothing is sent to peers
+};
+
+// Why an allocation ended.
+enum class TurnEnd : u8
+{
+    None,
+    Deleted,   // release(), or every family released (a delete that met 437 included: section 8.3)
+    Expired,   // its lifetime passed without a refresh answered
+    Lost,      // a request met 437: the server holds no allocation on the 5-tuple (section 8.3)
+    OutOfSync, // a ChannelBind met 400 (section 12.3): deleted, for a fresh allocation
+    Unusable,  // section 7.3: an address of a family the client does not handle or did not ask for, or a success
+               // without its relayed address or lifetime: deleted, and no Allocate until reset()
+};
+
+// Why a request failed: the error response's code, or the STUN client's verdict, or the transaction's end.
+struct TurnError
+{
+    u16 code = 0U; // the error code, 0 for none
+    StunFailure failure = StunFailure::None;
+    StunOutcome outcome = StunOutcome::Pending; // Answered, TimedOut, IntegrityViolated or Failed
+};
+
+enum class TurnStart : u8
+{
+    Started,
+    Busy,      // an allocation is being made, held or deleted
+    Waiting,   // section 7.3's or 7.4's wait on this server, or on a family asked for: until hold_ns()
+    Blocked,   // the server refused what only a new configuration fixes (400, 401, 403, 420, 441, 442, 300, or an
+               // unusable answer): until reset()
+    SameTuple, // 437 met this socket's 5-tuple: another client transport address (section 7.4)
+    Family,    // 440 refused a family asked for: never again on this server (section 7.4)
+    Failed,    // no free transaction, no entropy, or the request does not fit
+};
+
+enum class TurnSend : u8
+{
+    Sent,
+    NoAllocation,   // not Allocated
+    Family,         // no relayed address of the peer's family (section 11.1)
+    NoPermission,   // no live permission for the peer's address (section 11.1's MUST)
+    NoDontFragment, // DF asked for, and the server did not take DONT-FRAGMENT (section 7.4's 420)
+    TooLarge,       // more than a Send indication or a ChannelData message carries
+    Failed,         // no entropy for the indication's transaction ID
+};
+
+struct TurnClientCounters
+{
+    u64 requests = 0U;        // requests sent, retries included
+    u64 retransmissions = 0U; // of them, the same request again
+    u64 to_peer = 0U;         // Send indications and ChannelData sent
+    u64 from_peer = 0U;       // peers' data delivered
+    u64 icmp = 0U;            // ICMP errors delivered
+    u64 not_turn = 0U;        // dropped: not from the 5-tuple, not STUN or ChannelData, or a method or class not TURN's
+    u64 unmatched = 0U;       // dropped: a response no pending request has
+    u64 no_permission = 0U;   // dropped: data or ICMP from a peer without a permission (sections 11.4 and 12.6)
+    u64 no_channel = 0U;      // dropped: ChannelData on a channel neither bound nor being bound
+    u64 malformed = 0U;       // dropped: a Data indication without its attributes, or an unknown required one
+};
+
+class TurnClientOutput
+{
+public:
+    virtual ~TurnClientOutput() = default;
+    // A datagram for the server on the 5-tuple's socket.
+    virtual void to_server(u32 socket, const Endpoint& server, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept = 0;
+    // A peer's datagram, relayed by the server.
+    virtual void on_data(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn) noexcept = 0;
+    // An ICMP error a datagram toward `peer` met (section 11.6); its type and code read by the peer's family.
+    virtual void on_icmp(const Endpoint& peer, const TurnIcmp& icmp) noexcept
+    {
+        static_cast<void>(peer);
+        static_cast<void>(icmp);
+    }
+    // The client's state changed: Allocated (relayed(), mapped(), lifetime), or Idle (error(), end()).
+    virtual void on_state(TurnClientState state) noexcept { static_cast<void>(state); }
+    // A permission was installed (error.code 0 and outcome Answered), or a request for it failed: no longer kept.
+    virtual void on_permission(const IpAddress& peer, const TurnError& error) noexcept
+    {
+        static_cast<void>(peer);
+        static_cast<void>(error);
+    }
+    // A channel was bound, or its ChannelBind failed: no longer kept.
+    virtual void on_channel(const Endpoint& peer, u16 channel, const TurnError& error) noexcept
+    {
+        static_cast<void>(peer);
+        static_cast<void>(channel);
+        static_cast<void>(error);
+    }
+};
+
+// The client of sections 7 to 12 over UDP, sans I/O: one allocation on one server over one 5-tuple at a time.
+// Lifetimes count from each request's first send, so the client never believes in a permission, a channel or an
+// allocation the server has already dropped.
+class TurnClient
+{
+public:
+    static constexpr u64 kRefreshLeadNs = 60'000'000'000U;   // section 8: refresh about a minute before expiry
+    static constexpr u64 kServerWaitNs = 60'000'000'000U;    // section 7.4's 486 and 508, section 7.3's 508
+    static constexpr u64 kMismatchWaitNs = 120'000'000'000U; // section 7.4: after 437 on three 5-tuples
+    static constexpr u32 kMismatchTuples = 3U;
+    static constexpr u64 kChannelQuietNs = 300'000'000'000U; // section 12: an expired binding's number and peer
+
+    // ready() is false for a configuration out of its bounds or storage the allocator refuses.
+    TurnClient(memory::IAllocator& allocator, const TurnClientConfig& config, TurnClientOutput& output) noexcept;
+    ~TurnClient();
+    TurnClient(const TurnClient&) = delete;
+    TurnClient& operator=(const TurnClient&) = delete;
+
+    [[nodiscard]] bool ready() const noexcept { return m_ready; }
+
+    // Sends the Allocate on `socket`'s 5-tuple toward the server.
+    [[nodiscard]] TurnStart allocate(u32 socket, u64 now_ns) noexcept;
+    // Targets new credentials or allocation options at the same server, clearing a Blocked refusal; false while not
+    // Idle or for a configuration that changes the server, the table sizes or leaves its bounds. Waits, 440's
+    // families and 437's 5-tuples are the server's facts, kept.
+    [[nodiscard]] bool reset(const TurnClientConfig& config) noexcept;
+    // Deletes the allocation (a Refresh with LIFETIME 0); every other request is abandoned.
+    void release(u64 now_ns) noexcept;
+    // Deletes one family of a dual allocation (section 8.1), its permissions and channels with it.
+    void release_family(AddressFamily family, u64 now_ns) noexcept;
+
+    // Installs a permission for `peer` and keeps it refreshed until forget(); false when not Allocated, for a family
+    // with no relayed address, or a full table.
+    [[nodiscard]] bool permit(const IpAddress& peer, u64 now_ns) noexcept;
+    void forget(const IpAddress& peer) noexcept;
+    // Binds a channel to `peer` (its permission with it) and keeps both refreshed until unbind(); the channel number,
+    // or 0 when not Allocated, for a family with no relayed address, or with no number free (section 12's quiet
+    // time included).
+    [[nodiscard]] u16 bind(const Endpoint& peer, u64 now_ns) noexcept;
+    void unbind(const Endpoint& peer) noexcept;
+
+    // Sends `data` to `peer`: as ChannelData on a bound channel, else as a Send indication (DF only that way).
+    [[nodiscard]] TurnSend send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, bool dont_fragment,
+                                u64 now_ns) noexcept;
+    // A datagram that arrived on `socket` from `source`: only the 5-tuple's are taken.
+    void on_datagram(u32 socket, const Endpoint& source, cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept;
+    // Retransmissions, refreshes and expiries due by `now_ns`; when to run again (kNeverNs: never).
+    [[nodiscard]] u64 on_timers(u64 now_ns) noexcept;
+
+    [[nodiscard]] TurnClientState state() const noexcept { return m_state; }
+    // The relayed address of `family`; port 0 for none.
+    [[nodiscard]] const Endpoint& relayed(AddressFamily family) const noexcept;
+    // XOR-MAPPED-ADDRESS: the client's server-reflexive address on the 5-tuple.
+    [[nodiscard]] const Endpoint& mapped() const noexcept { return m_mapped; }
+    // RESERVATION-TOKEN of the allocation's success response; empty for none.
+    [[nodiscard]] cont::ConstSpan<u8> token() const noexcept;
+    [[nodiscard]] u64 expiry_ns() const noexcept { return m_expiry_ns; }
+    // The server took DONT-FRAGMENT: a Send may set DF.
+    [[nodiscard]] bool dont_fragment() const noexcept { return m_dont_fragment; }
+    [[nodiscard]] const TurnError& error() const noexcept { return m_error; }
+    [[nodiscard]] TurnEnd end() const noexcept { return m_end; }
+    // No Allocate of the configured families before this time (sections 7.3 and 7.4's waits); 0 for none.
+    [[nodiscard]] u64 hold_ns() const noexcept;
+    // Whether the peer's address has a permission the client believes live.
+    [[nodiscard]] bool permitted(const IpAddress& peer, u64 now_ns) const noexcept;
+    // The channel bound to `peer` (a success answered and not expired); 0 for none.
+    [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns) const noexcept;
+    [[nodiscard]] const TurnClientCounters& counters() const noexcept { return m_counters; }
+
+private:
+    enum class Kind : u8
+    {
+        None,
+        Allocate,
+        Refresh,
+        Permission,
+        Channel,
+    };
+    struct Pending
+    {
+        Kind kind = Kind::None;
+        u32 target = 0U;            // Permission and Channel: the table's index
+        u8 family = 0U;             // Refresh: REQUESTED-ADDRESS-FAMILY's byte, 0 for every family
+        bool deletes = false;       // Refresh: LIFETIME 0
+        bool dont_fragment = false; // Allocate: DONT-FRAGMENT carried
+        u64 first_ns = 0U;          // the request's first send: what it grants counts from here
+        usize size = 0U;            // its bytes, kept for retransmissions
+        StunTransaction transaction;
+        StunAttempt attempt;
+    };
+    struct Permission
+    {
+        IpAddress address;
+        u64 expiry_ns = 0U;  // installed until, 0 for not installed
+        u32 pending = ~0U;   // the slot of its CreatePermission, ~0U for none
+        u32 holds = 0U;      // wanted channels on the address
+        bool wanted = false; // permit()ed
+        bool used = false;
+    };
+    struct Channel
+    {
+        Endpoint peer;
+        u64 expiry_ns = 0U; // bound until, 0 for not bound
+        u64 quiet_ns = 0U;  // section 12: neither number nor peer binds elsewhere before this
+        u32 pending = ~0U;  // the slot of its ChannelBind
+        bool wanted = false;
+        bool used = false; // holds a peer: bound, being bound or quiet
+    };
+
+    [[nodiscard]] TurnStart refusal(u32 socket, u64 now_ns) const noexcept;
+    [[nodiscard]] u32 free_slot() const noexcept;
+    [[nodiscard]] cont::Span<u8> request_bytes(u32 slot) const noexcept;
+    [[nodiscard]] bool write(u32 slot, const StunId& id) noexcept;
+    [[nodiscard]] bool start(u32 slot, u64 now_ns) noexcept;
+    // Takes a free transaction for `request` and sends it: its slot, or ~0U when none is free or it cannot be sent.
+    u32 open(const Pending& request, u64 now_ns) noexcept;
+    void transmit(u32 slot) noexcept;
+    void abandon(u32 slot) noexcept;
+    void remove(TurnEnd end, u64 now_ns) noexcept;
+    void ended(TurnEnd end) noexcept;
+    void drop_family(u32 family, u64 now_ns) noexcept;
+    void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;
+    void on_failed(u32 slot, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
+    void fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
+    void on_allocated(const Pending& done, const StunMessage& message, u64 now_ns) noexcept;
+    void on_refreshed(const Pending& done, const StunMessage& message) noexcept;
+    void on_data_indication(const StunMessage& message, Ecn ecn, u64 now_ns) noexcept;
+    void on_channel_data(cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept;
+    void settle(u64 now_ns) noexcept;
+    [[nodiscard]] bool relays(const IpAddress& address) const noexcept;
+    [[nodiscard]] u32 find_permission(const IpAddress& address) const noexcept;
+    [[nodiscard]] u32 find_channel(const Endpoint& peer) const noexcept;
+    // The address's permission entry, taken when it has none; ~0U for a full table.
+    [[nodiscard]] u32 hold_permission(const IpAddress& address) noexcept;
+    [[nodiscard]] bool hears(const IpAddress& address, u64 now_ns) const noexcept;
+
+    memory::IAllocator& m_allocator;
+    TurnClientConfig m_config;
+    TurnClientOutput& m_output;
+    StunClient m_stun;
+    StunRto m_rto;
+    Pending* m_slots = nullptr;
+    u8* m_requests = nullptr; // m_config.transactions * kTurnRequestBytes
+    Permission* m_permissions = nullptr;
+    Channel* m_channels = nullptr;
+    u8* m_scratch = nullptr; // kStunMaxBytes: every Send indication and ChannelData message
+    TurnClientState m_state = TurnClientState::Idle;
+    u32 m_socket = 0U;
+    Endpoint m_relayed[2]; // IPv4, IPv6
+    bool m_dual = false;   // the allocation was made with both families
+    Endpoint m_mapped;
+    u64 m_expiry_ns = 0U;
+    u64 m_refresh_ns = kNeverNs; // when the next Refresh is due
+    u8 m_token[kTurnTokenBytes] = {};
+    bool m_token_held = false;
+    bool m_dont_fragment = false;
+    bool m_blocked = false;
+    u8 m_never = 0U;              // families 440 refused: bit 0 IPv4, bit 1 IPv6
+    u64 m_family_hold_ns[2] = {}; // section 7.3's 508 per family
+    u64 m_hold_ns = 0U;
+    u32 m_mismatched[kMismatchTuples] = {};
+    u32 m_mismatches = 0U;
+    TurnError m_error;
+    TurnEnd m_end = TurnEnd::None;
+    TurnClientCounters m_counters;
     bool m_ready = false;
 };
 

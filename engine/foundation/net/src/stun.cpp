@@ -1123,7 +1123,8 @@ StunFailure StunClient::learn(const StunMessage& challenge) noexcept
     {
         return StunFailure::Unusable; // a 438 may leave REALM out; a 401 must carry both (section 9.2.4)
     }
-    // The first algorithm of the server's list this client supports (section 9.2.5); without a list, MD5.
+    // The first algorithm of the server's list this client supports (section 9.2.5), or SHA-256 wherever it stands in
+    // the list when the usage asks (sha256_first); without a list, MD5.
     StunAttribute list;
     u16 algorithm = 0U;
     const bool listed = challenge.find(iana::kStunAttributePasswordAlgorithms, list);
@@ -1136,11 +1137,16 @@ StunFailure StunClient::learn(const StunMessage& challenge) noexcept
         usize at = 0U;
         StunPasswordAlgorithm entry;
         bool malformed = false;
-        while (algorithm == 0U && stun_next_password_algorithm(list.value, at, entry, malformed))
+        const auto settled = [this, &algorithm]() noexcept
+        {
+            return algorithm == iana::kStunPasswordSha256 || (algorithm != 0U && !m_config.sha256_first);
+        };
+        while (!settled() && stun_next_password_algorithm(list.value, at, entry, malformed))
         {
             for (const u16 supported : m_config.algorithms)
             {
-                if (entry.algorithm == supported && entry.parameters.empty() && supported != 0U)
+                if (entry.algorithm == supported && entry.parameters.empty() && supported != 0U &&
+                    (algorithm == 0U || supported == iana::kStunPasswordSha256))
                 {
                     algorithm = supported;
                 }

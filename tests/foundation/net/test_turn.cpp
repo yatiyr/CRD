@@ -521,6 +521,7 @@ public:
         out.endpoint.address = (family == AddressFamily::V4) ? IpAddress::v4(192U, 0U, 2U, 1U) : IpAddress::v6(kRelay6);
         out.endpoint.port = next++;
         ++opened;
+        history[history_count++ % kHistory] = out;
         if (ports == TurnPorts::EvenPair)
         {
             pair.id = next_id++;
@@ -538,6 +539,23 @@ public:
     }
 
     static constexpr u8 kRelay6[16] = {0x20U, 0x01U, 0x0DU, 0xB8U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    // The relay opened at `endpoint`, for a test that hands a peer's datagram to it.
+    [[nodiscard]] u32 id_of(const Endpoint& endpoint) const
+    {
+        for (const TurnRelay& relay : history)
+        {
+            if (relay.endpoint == endpoint && relay.id != kTurnNoRelay)
+            {
+                return relay.id;
+            }
+        }
+        FAIL("no relay opened there");
+        return kTurnNoRelay;
+    }
+
+    static constexpr u32 kHistory = 16U;
+    TurnRelay history[kHistory];
+    u32 history_count = 0U;
     u32 next_id = 100U;
     u16 next_v4 = 49152U;
     u16 next_v6 = 50001U;
@@ -1555,4 +1573,1115 @@ TEST_CASE("TURN server: no allocation or channel for a client behind Teredo or 6
     Client native(Endpoint{IpAddress::v6(kV6Peer), 40000U}, "alice", "wonderland");
     CHECK(native.request(*harness.server, harness.output, kStunMethodAllocate, udp, kSecond).reply.kind ==
           StunReplyKind::Accepted);
+}
+
+// ---- The client (RFC 8656 sections 6 to 12) against the server ----
+
+namespace
+{
+const Endpoint kServerAddress{IpAddress::v4(192U, 0U, 2U, 100U), 3478U};
+const Endpoint kRelay4{IpAddress::v4(192U, 0U, 2U, 1U), 49152U};
+constexpr u32 kSockets = 8U;
+
+class Wire;
+
+// What the application above one client sees.
+class Application final : public TurnClientOutput
+{
+public:
+    void to_server(u32 socket, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override;
+
+    void on_data(const Endpoint& peer, ConstSpan<u8> data, Ecn ecn) noexcept override
+    {
+        ++data_count;
+        last_peer = peer;
+        last_ecn = ecn;
+        last_size = (data.size() < sizeof(last_data)) ? data.size() : sizeof(last_data);
+        if (last_size != 0U)
+        {
+            std::memcpy(last_data, data.data(), last_size);
+        }
+    }
+
+    void on_icmp(const Endpoint& peer, const TurnIcmp& icmp) noexcept override
+    {
+        ++icmp_count;
+        last_peer = peer;
+        last_icmp = icmp;
+    }
+
+    void on_state(TurnClientState state) noexcept override
+    {
+        last_state = state;
+        ++state_count;
+    }
+
+    void on_permission(const IpAddress& peer, const TurnError& error) noexcept override
+    {
+        last_permission = peer;
+        last_error = error;
+        ++((error.code == 0U && error.outcome == StunOutcome::Answered) ? permissions : refused_permissions);
+    }
+
+    void on_channel(const Endpoint& peer, u16 channel, const TurnError& error) noexcept override
+    {
+        last_peer = peer;
+        last_channel = channel;
+        last_error = error;
+        ++((error.code == 0U && error.outcome == StunOutcome::Answered) ? channels : refused_channels);
+    }
+
+    Wire* wire = nullptr;
+    u32 data_count = 0U;
+    Endpoint last_peer;
+    Ecn last_ecn = Ecn::NotEct;
+    u8 last_data[256] = {};
+    usize last_size = 0U;
+    u32 icmp_count = 0U;
+    TurnIcmp last_icmp;
+    TurnClientState last_state = TurnClientState::Idle;
+    u32 state_count = 0U;
+    IpAddress last_permission;
+    TurnError last_error;
+    u16 last_channel = 0U;
+    u32 permissions = 0U;
+    u32 refused_permissions = 0U;
+    u32 channels = 0U;
+    u32 refused_channels = 0U;
+};
+
+// The 5-tuples between clients and a server, with peers behind the relays: every datagram queued with a delivery
+// time, lost, duplicated and delayed (so reordered) as drawn from a seed. Client socket s is 198.51.100.7, port
+// 41000 + s, unless a test gives it another address.
+class Wire final : public TurnServerOutput
+{
+public:
+    explicit Wire(TurnServerConfig server_config = TurnServerConfig{}, StunLongTermConfig auth = auth_config())
+        : config(server_config)
+    {
+        config.auth = auth;
+        for (u32 socket = 0U; socket < kSockets; ++socket)
+        {
+            addresses[socket] = Endpoint{IpAddress::v4(198U, 51U, 100U, 7U), static_cast<u16>(41000U + socket)};
+        }
+        restart_server();
+    }
+    ~Wire() override
+    {
+        delete server;
+        delete[] m_packets;
+        delete[] m_log;
+    }
+    Wire(const Wire&) = delete;
+    Wire& operator=(const Wire&) = delete;
+
+    // A new server in place of the old: every allocation, nonce secret and relay forgotten.
+    void restart_server()
+    {
+        delete server;
+        server = new TurnServer(*crd::memory::default_allocator(), config, relays, *this);
+        REQUIRE(server->ready());
+    }
+
+    [[nodiscard]] static TurnClientConfig client_config(const char* user = "alice", const char* password = "wonderland")
+    {
+        TurnClientConfig out;
+        out.server = kServerAddress;
+        out.stun.mechanism = StunMechanism::LongTerm;
+        out.stun.username = text(user);
+        out.stun.password = text(password);
+        return out;
+    }
+
+    void attach(u32 socket, TurnClient& client, Application& application)
+    {
+        REQUIRE(client.ready());
+        clients[socket] = &client;
+        application.wire = this;
+    }
+
+    void queue(bool to_server, u32 socket, ConstSpan<u8> bytes, Ecn ecn)
+    {
+        if (bytes.size() > sizeof(Packet::bytes))
+        {
+            ++faults;
+            return;
+        }
+        if (to_server)
+        {
+            Sent& sent = m_log[m_log_count++ % kLog];
+            std::memcpy(sent.bytes, bytes.data(), bytes.size());
+            sent.size = bytes.size();
+            sent.socket = socket;
+            if (drop_to_server)
+            {
+                return;
+            }
+        }
+        if (draw() % 1000U < loss_permille)
+        {
+            ++lost;
+            return;
+        }
+        const u32 copies = (draw() % 1000U < duplicate_permille) ? 2U : 1U;
+        for (u32 copy = 0U; copy < copies; ++copy)
+        {
+            Packet* free = nullptr;
+            for (Packet& packet : Span<Packet>(m_packets, kPackets))
+            {
+                free = (free == nullptr && !packet.live) ? &packet : free;
+            }
+            if (free == nullptr)
+            {
+                ++faults;
+                return;
+            }
+            std::memcpy(free->bytes, bytes.data(), bytes.size());
+            free->size = bytes.size();
+            free->due_ns = now + latency_ns + ((jitter_ns != 0U) ? draw() % jitter_ns : 0U);
+            free->socket = socket;
+            free->to_server = to_server;
+            free->ecn = ecn;
+            free->live = true;
+        }
+    }
+
+    void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+    {
+        for (u32 socket = 0U; socket < kSockets; ++socket)
+        {
+            if (listener == 0U && addresses[socket] == client)
+            {
+                queue(false, socket, rewrite(bytes), ecn);
+                return;
+            }
+        }
+        ++faults; // an answer to no client
+    }
+
+    void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool dont_fragment) noexcept override
+    {
+        ++peer_count;
+        peer_relay = relay;
+        peer_to = peer;
+        peer_ecn = ecn;
+        peer_dont_fragment = dont_fragment;
+        peer_size = (bytes.size() < sizeof(peer_bytes)) ? bytes.size() : sizeof(peer_bytes);
+        if (peer_size != 0U)
+        {
+            std::memcpy(peer_bytes, bytes.data(), peer_size);
+        }
+    }
+
+    // A peer's datagram to relayed address `relayed`.
+    void from_peer(const Endpoint& relayed, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn = Ecn::NotEct)
+    {
+        server->on_peer(relays.id_of(relayed), peer, bytes, ecn, now);
+    }
+
+    // Runs until `until_ns`: deliveries in time order, the clients' and the server's timers when due.
+    void run(u64 until_ns)
+    {
+        for (u32 step = 0U; step < 1'000'000U; ++step)
+        {
+            REQUIRE(faults == 0U);
+            u64 next = until_ns;
+            for (TurnClient* client : clients)
+            {
+                if (client != nullptr)
+                {
+                    const u64 due = client->on_timers(now);
+                    REQUIRE(due > now);
+                    next = (due < next) ? due : next;
+                }
+            }
+            const u64 server_due = server->on_timers(now);
+            next = (server_due > now && server_due < next) ? server_due : next;
+            Packet* earliest = nullptr;
+            for (Packet& packet : Span<Packet>(m_packets, kPackets))
+            {
+                const bool sooner = earliest == nullptr || packet.due_ns < earliest->due_ns;
+                earliest = (packet.live && sooner) ? &packet : earliest;
+            }
+            if (earliest != nullptr && earliest->due_ns <= next)
+            {
+                now = (earliest->due_ns > now) ? earliest->due_ns : now;
+                deliver(*earliest);
+                continue;
+            }
+            now = next;
+            if (now >= until_ns)
+            {
+                return;
+            }
+        }
+        FAIL("the wire did not settle");
+    }
+
+    // The newest datagram on its way to client `socket`, taken off the wire.
+    [[nodiscard]] ConstSpan<u8> answer_to(u32 socket)
+    {
+        Packet* newest = nullptr;
+        for (Packet& packet : Span<Packet>(m_packets, kPackets))
+        {
+            const bool later = newest == nullptr || packet.due_ns >= newest->due_ns;
+            newest = (packet.live && !packet.to_server && packet.socket == socket && later) ? &packet : newest;
+        }
+        REQUIRE(newest != nullptr);
+        newest->live = false;
+        return ConstSpan<u8>(newest->bytes, newest->size);
+    }
+
+    // The newest request a client sent with `method`.
+    [[nodiscard]] StunMessage sent(u16 method, u32 skip = 0U) const
+    {
+        for (u32 back = 1U; back <= kLog && back <= m_log_count; ++back)
+        {
+            const Sent& entry = m_log[(m_log_count - back) % kLog];
+            StunMessage message;
+            if (message.parse(ConstSpan<u8>(entry.bytes, entry.size)) == StunRefusal::None &&
+                message.method() == method && message.klass() == StunClass::Request && skip-- == 0U)
+            {
+                StunMessage out;
+                REQUIRE(out.parse(ConstSpan<u8>(entry.bytes, entry.size)) == StunRefusal::None);
+                return out;
+            }
+        }
+        FAIL("no such request");
+        return {};
+    }
+
+    TurnServerConfig config;
+    Relays relays;
+    TurnServer* server = nullptr;
+    TurnClient* clients[kSockets] = {};
+    Endpoint addresses[kSockets];
+    u64 now = kSecond;
+    u64 latency_ns = 10'000'000U;
+    u64 jitter_ns = 0U;
+    u32 loss_permille = 0U;
+    u32 duplicate_permille = 0U;
+    u64 seed = 0x9E3779B97F4A7C15U;
+    u32 lost = 0U;
+    u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
+    bool drop_to_server = false;
+    // A ChannelBind's success turned into an authenticated 400 under this key (section 12.3's out-of-sync server).
+    bool bad_channel_bind = false;
+    StunKey channel_key;
+    u32 peer_count = 0U;
+    u32 peer_relay = kTurnNoRelay;
+    Endpoint peer_to;
+    Ecn peer_ecn = Ecn::NotEct;
+    bool peer_dont_fragment = false;
+    u8 peer_bytes[256] = {};
+    usize peer_size = 0U;
+
+private:
+    struct Packet
+    {
+        u8 bytes[2048] = {};
+        usize size = 0U;
+        u64 due_ns = 0U;
+        u32 socket = 0U;
+        bool to_server = false;
+        Ecn ecn = Ecn::NotEct;
+        bool live = false;
+    };
+    struct Sent
+    {
+        u8 bytes[2048] = {};
+        usize size = 0U;
+        u32 socket = 0U;
+    };
+
+    u64 draw()
+    {
+        seed ^= seed << 13U;
+        seed ^= seed >> 7U;
+        seed ^= seed << 17U;
+        return seed;
+    }
+
+    void deliver(Packet& packet)
+    {
+        Packet copy = packet;
+        packet.live = false;
+        const ConstSpan<u8> bytes(copy.bytes, copy.size);
+        if (copy.to_server)
+        {
+            server->on_client(0U, addresses[copy.socket], bytes, copy.ecn, now);
+        }
+        else if (clients[copy.socket] != nullptr)
+        {
+            clients[copy.socket]->on_datagram(copy.socket, kServerAddress, bytes, copy.ecn, now);
+        }
+    }
+
+    ConstSpan<u8> rewrite(ConstSpan<u8> bytes)
+    {
+        StunMessage message;
+        if (!bad_channel_bind || message.parse(bytes) != StunRefusal::None ||
+            message.method() != kStunMethodChannelbind || message.klass() != StunClass::Success)
+        {
+            return bytes;
+        }
+        StunWriter writer(m_rewritten, kStunMethodChannelbind, StunClass::Error, message.id());
+        static_cast<void>(writer.add_error_code(400U, stun_reason_phrase(400U)));
+        static_cast<void>(writer.add_integrity_sha256(channel_key.span()));
+        faults += writer.ok() ? 0U : 1U;
+        return writer.bytes();
+    }
+
+    static constexpr u32 kLog = 32U;
+    static constexpr u32 kPackets = 256U;
+    Packet* m_packets = new Packet[kPackets]; // on the heap: two wires overflow a test's stack
+    Sent* m_log = new Sent[kLog];
+    u32 m_log_count = 0U;
+    u8 m_rewritten[256] = {};
+};
+
+void Application::to_server(u32 socket, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept
+{
+    wire->faults += (server == kServerAddress) ? 0U : 1U;
+    wire->queue(true, socket, bytes, ecn);
+}
+
+// A client on socket 0 of `wire`, allocated.
+struct Allocated
+{
+    explicit Allocated(Wire& wire_in, TurnClientConfig config = Wire::client_config(), u32 socket = 0U)
+        : wire(wire_in), client(*crd::memory::default_allocator(), config, application)
+    {
+        wire.attach(socket, client, application);
+        start_ns = wire.now;
+        REQUIRE(client.allocate(socket, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        REQUIRE(client.state() == TurnClientState::Allocated);
+    }
+
+    Wire& wire;
+    Application application;
+    TurnClient client;
+    u64 start_ns = 0U;
+};
+
+[[nodiscard]] u16 password_algorithm(const StunMessage& message)
+{
+    StunAttribute attribute;
+    REQUIRE(message.find(kStunAttributePasswordAlgorithm, attribute));
+    REQUIRE(attribute.value.size() >= 2U);
+    return static_cast<u16>((u16{attribute.value[0]} << 8U) | attribute.value[1]);
+}
+
+[[nodiscard]] bool has(const StunMessage& message, u16 type)
+{
+    StunAttribute attribute;
+    return message.find(type, attribute);
+}
+} // namespace
+
+TEST_CASE("TURN client: an allocation refreshed a minute before it expires, its nonce renewed, then deleted",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    CHECK(a.application.last_state == TurnClientState::Allocated);
+    CHECK(client.relayed(AddressFamily::V4) == kRelay4);
+    CHECK(client.relayed(AddressFamily::V6).port == 0U);
+    CHECK(client.mapped() == wire.addresses[0]);
+    CHECK(client.token().empty());
+    CHECK(!client.dont_fragment());
+    CHECK(client.allocate(0U, wire.now) == TurnStart::Busy);
+    CHECK(wire.server->allocations() == 1U);
+    // The 401's challenge, then the authenticated Allocate: REQUESTED-TRANSPORT UDP, no family attribute.
+    CHECK(client.counters().requests == 2U);
+    const StunMessage allocate = wire.sent(kStunMethodAllocate);
+    StunAttribute attribute;
+    u8 protocol = 0U;
+    CHECK((allocate.find(kStunAttributeRequestedTransport, attribute) && turn_read_transport(attribute, protocol) &&
+           protocol == kTurnProtocolUdp));
+    CHECK(!has(allocate, kStunAttributeRequestedAddressFamily));
+    CHECK(!has(allocate, kStunAttributeLifetime));
+    // Its lifetime counts from the first send; the refresh goes a minute before the end.
+    CHECK(client.expiry_ns() == a.start_ns + 600U * kSecond);
+    wire.run(a.start_ns + 539U * kSecond);
+    CHECK(client.counters().requests == 2U);
+    wire.run(a.start_ns + 541U * kSecond);
+    CHECK(client.counters().requests == 3U);
+    CHECK(client.expiry_ns() == a.start_ns + 1140U * kSecond);
+    // Three hours: the server's nonce (an hour at most) goes stale and is renewed by 438 on the way.
+    wire.run(a.start_ns + 3U * 3600U * kSecond);
+    CHECK(client.state() == TurnClientState::Allocated);
+    CHECK(wire.server->allocations() == 1U);
+    CHECK(client.counters().requests >= 20U);
+    CHECK(client.counters().retransmissions == 0U);
+    client.release(wire.now);
+    CHECK(client.state() == TurnClientState::Deleting);
+    StunAttribute lifetime;
+    u32 seconds = 1U;
+    CHECK((wire.sent(kStunMethodRefresh).find(kStunAttributeLifetime, lifetime) &&
+           turn_read_lifetime(lifetime, seconds) && seconds == 0U));
+    wire.run(wire.now + kSecond);
+    CHECK(client.state() == TurnClientState::Idle);
+    CHECK(client.end() == TurnEnd::Deleted);
+    CHECK(wire.server->allocations() == 0U);
+    CHECK(client.relayed(AddressFamily::V4).port == 0U);
+    // A new allocation on the same 5-tuple.
+    REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+    wire.run(wire.now + kSecond);
+    CHECK(client.state() == TurnClientState::Allocated);
+}
+
+TEST_CASE("TURN client: SHA-256 whenever the server offers it beside MD5 (section 6)",
+          "[net][turn][turn-client][net-reach]")
+{
+    const u16 md5_first[] = {kStunPasswordMd5, kStunPasswordSha256};
+    Wire wire(TurnServerConfig{}, auth_config(false, md5_first));
+    Allocated a(wire);
+    CHECK(password_algorithm(wire.sent(kStunMethodAllocate)) == kStunPasswordSha256);
+    // The server's list is MD5 first: a STUN client that takes the list's order picks MD5.
+    StunClientConfig plain;
+    plain.mechanism = StunMechanism::LongTerm;
+    plain.username = text("alice");
+    plain.password = text("wonderland");
+    StunClient stun(plain);
+    StunAttempt attempt;
+    StunTransaction transaction;
+    StunId id;
+    REQUIRE(stun_new_id(id));
+    u8 bytes[1024] = {};
+    StunWriter first(bytes, kStunMethodAllocate, StunClass::Request, id);
+    REQUIRE(turn_add_transport(first, kTurnProtocolUdp));
+    REQUIRE(stun.seal(first, attempt));
+    transaction.start(id, false, kSecond, StunTimers{}, wire.now);
+    wire.addresses[5] = Endpoint{IpAddress::v4(198U, 51U, 100U, 9U), 41005U};
+    wire.latency_ns = 0U;
+    wire.server->on_client(0U, wire.addresses[5], first.bytes(), Ecn::NotEct, wire.now);
+    StunMessage challenge;
+    REQUIRE(challenge.parse(wire.answer_to(5U)) == StunRefusal::None);
+    REQUIRE(stun.on_response(attempt, transaction, challenge, wire.now).kind == StunReplyKind::Retry);
+    StunWriter second(bytes, kStunMethodAllocate, StunClass::Request, id);
+    REQUIRE(stun.seal(second, attempt));
+    StunMessage sealed;
+    REQUIRE(sealed.parse(second.bytes()) == StunRefusal::None);
+    CHECK(password_algorithm(sealed) == kStunPasswordMd5);
+}
+
+TEST_CASE("TURN client: permissions kept while wanted, Send out, Data in from permitted peers only",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    Application& app = a.application;
+    const u8 hello[] = {1U, 2U, 3U};
+    // Section 11.1: no Send before the permission is installed, none to a family without a relayed address.
+    CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoPermission);
+    CHECK(client.send(kPeer6, hello, Ecn::NotEct, false, wire.now) == TurnSend::Family);
+    CHECK(!client.permit(kPeer6.address, wire.now));
+    const u64 asked = wire.now;
+    REQUIRE(client.permit(kPeer1.address, wire.now));
+    CHECK(!client.permitted(kPeer1.address, wire.now));
+    wire.run(wire.now + kSecond);
+    CHECK(app.permissions == 1U);
+    CHECK(app.last_permission == kPeer1.address);
+    CHECK(client.permitted(kPeer1.address, wire.now));
+    // Sent as a Send indication with the application's ECN; nothing to an unpermitted peer.
+    REQUIRE(client.send(kPeer1, hello, Ecn::Ect1, false, wire.now) == TurnSend::Sent);
+    wire.run(wire.now + kSecond);
+    CHECK(wire.peer_count == 1U);
+    CHECK(wire.peer_to == kPeer1);
+    CHECK(wire.peer_ecn == Ecn::Ect1);
+    CHECK(!wire.peer_dont_fragment);
+    CHECK(same(ConstSpan<u8>(wire.peer_bytes, wire.peer_size), hello));
+    CHECK(client.send(kPeer2, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoPermission);
+    CHECK(client.send(kPeer1, hello, Ecn::NotEct, true, wire.now) == TurnSend::NoDontFragment);
+    // A peer's datagram comes back as a Data indication, its ECN kept.
+    const u8 reply[] = {9U, 8U};
+    wire.from_peer(kRelay4, Endpoint{kPeer1.address, 9999U}, reply, Ecn::Ect0);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 1U);
+    CHECK(app.last_peer == Endpoint{kPeer1.address, 9999U});
+    CHECK(app.last_ecn == Ecn::Ect0);
+    CHECK(same(ConstSpan<u8>(app.last_data, app.last_size), reply));
+    // Section 11.4: an indication for a peer the client never permitted is dropped, even from the server (a server
+    // tricked into a permission the client did not want), and so is one without XOR-PEER-ADDRESS or DATA.
+    const auto indication = [](const Endpoint* peer, bool data, u16 extra)
+    {
+        static u8 bytes[256];
+        StunId id;
+        REQUIRE(stun_new_id(id));
+        StunWriter writer(bytes, kStunMethodData, StunClass::Indication, id);
+        if (peer != nullptr)
+        {
+            REQUIRE(writer.add_address(kStunAttributeXorPeerAddress, *peer, true));
+        }
+        if (data)
+        {
+            REQUIRE(writer.add(kStunAttributeData, ConstSpan<u8>(bytes, 0U)));
+        }
+        if (extra != 0U)
+        {
+            REQUIRE(writer.add(extra, {}));
+        }
+        return writer.bytes();
+    };
+    const TurnClientCounters before = client.counters();
+    client.on_datagram(0U, kServerAddress, indication(&kPeer2, true, 0U), Ecn::NotEct, wire.now);
+    CHECK(client.counters().no_permission == before.no_permission + 1U);
+    client.on_datagram(0U, kServerAddress, indication(nullptr, true, 0U), Ecn::NotEct, wire.now);
+    client.on_datagram(0U, kServerAddress, indication(&kPeer1, false, 0U), Ecn::NotEct, wire.now);
+    client.on_datagram(0U, kServerAddress, indication(&kPeer1, true, 0x0010U), Ecn::NotEct, wire.now);
+    CHECK(client.counters().malformed == before.malformed + 3U);
+    // A zero-byte DATA is data (section 11.4).
+    client.on_datagram(0U, kServerAddress, indication(&kPeer1, true, 0U), Ecn::NotEct, wire.now);
+    CHECK(app.data_count == 2U);
+    CHECK(app.last_size == 0U);
+    // ICMP comes as a Data indication with ICMP (section 11.6).
+    wire.server->on_icmp(wire.relays.id_of(kRelay4), kPeer1, TurnIcmp{3U, 3U, 0U}, wire.now);
+    wire.run(wire.now + kSecond);
+    CHECK(app.icmp_count == 1U);
+    CHECK((app.last_icmp.type == 3U && app.last_icmp.code == 3U));
+    CHECK(app.last_peer == kPeer1);
+    // Kept: CreatePermission again a minute before the five minutes end, so the peer is never cut off.
+    const u64 requests = client.counters().requests;
+    wire.run(asked + 239U * kSecond);
+    CHECK(client.counters().requests == requests);
+    wire.run(asked + 241U * kSecond);
+    CHECK(client.counters().requests == requests + 1U);
+    wire.run(asked + 3U * 3600U * kSecond);
+    CHECK(client.permitted(kPeer1.address, wire.now));
+    CHECK(app.permissions == 1U);
+    REQUIRE(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::Sent);
+    wire.run(wire.now + kSecond);
+    CHECK(wire.peer_count == 2U);
+    // Forgotten, it runs out unrefreshed: the client stops sending and hearing before the server stops relaying.
+    client.forget(kPeer1.address);
+    const u64 forgotten = wire.now;
+    wire.run(forgotten + 300U * kSecond);
+    CHECK(!client.permitted(kPeer1.address, wire.now));
+    CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoPermission);
+    wire.from_peer(kRelay4, kPeer1, reply);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 2U);
+    CHECK(wire.server->counters().no_permission == 1U);
+}
+
+TEST_CASE("TURN client: channels bound and kept, used both ways, and section 12's quiet time",
+          "[net][turn][turn-client][net-reach]")
+{
+    TurnClientConfig config = Wire::client_config();
+    config.channels = 2U;
+    Wire wire;
+    Allocated a(wire, config);
+    TurnClient& client = a.client;
+    Application& app = a.application;
+    const u8 hello[] = {4U, 5U, 6U, 7U};
+    CHECK(client.bind(kPeer6, wire.now) == 0U);
+    CHECK(client.bind(Endpoint{kPeer1.address, 0U}, wire.now) == 0U);
+    const u64 bound = wire.now;
+    const u16 number = client.bind(kPeer1, wire.now);
+    CHECK(number == kTurnChannelFirst);
+    CHECK(client.bind(kPeer1, wire.now) == number);
+    CHECK(client.channel(kPeer1, wire.now) == 0U);
+    wire.run(wire.now + kSecond);
+    CHECK(app.channels == 1U);
+    CHECK(app.last_channel == number);
+    CHECK(client.channel(kPeer1, wire.now) == number);
+    CHECK(client.permitted(kPeer1.address, wire.now));
+    // Bound: ChannelData out, and the peer's datagrams come back as ChannelData on the number.
+    REQUIRE(client.send(kPeer1, hello, Ecn::Ect0, false, wire.now) == TurnSend::Sent);
+    const u64 to_server = wire.server->counters().to_peer;
+    wire.run(wire.now + kSecond);
+    CHECK(wire.server->counters().to_peer == to_server + 1U);
+    CHECK(wire.peer_to == kPeer1);
+    CHECK(same(ConstSpan<u8>(wire.peer_bytes, wire.peer_size), hello));
+    wire.from_peer(kRelay4, kPeer1, hello);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 1U);
+    CHECK(app.last_peer == kPeer1);
+    // Another port of the same address has no channel: a Data indication.
+    wire.from_peer(kRelay4, Endpoint{kPeer1.address, 1234U}, hello);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 2U);
+    CHECK(app.last_peer == Endpoint{kPeer1.address, 1234U});
+    // ChannelData on a number not bound, or in the reserved range, is dropped.
+    u8 stray[8] = {};
+    REQUIRE(turn_write_channel_data(static_cast<u16>(number + 1U), hello, stray) == 8U);
+    const TurnClientCounters before = client.counters();
+    client.on_datagram(0U, kServerAddress, stray, Ecn::NotEct, wire.now);
+    CHECK(client.counters().no_channel == before.no_channel + 1U);
+    // DF goes as a Send indication even on a bound channel (ChannelData carries none), refused here: no DF taken.
+    CHECK(client.send(kPeer1, hello, Ecn::NotEct, true, wire.now) == TurnSend::NoDontFragment);
+    // Kept: the binding a minute before its ten minutes, the permission a minute before its five.
+    wire.run(bound + 2U * 3600U * kSecond);
+    CHECK(client.channel(kPeer1, wire.now) == number);
+    CHECK(client.permitted(kPeer1.address, wire.now));
+    CHECK(app.channels == 1U);
+    wire.from_peer(kRelay4, kPeer1, hello);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 3U);
+    // Unbound, it expires; for five minutes after, neither its number nor its peer binds elsewhere.
+    const u16 second = client.bind(kPeer2, wire.now);
+    CHECK(second == kTurnChannelFirst + 1U);
+    wire.run(wire.now + kSecond);
+    client.unbind(kPeer1);
+    client.unbind(kPeer2);
+    wire.run(wire.now + 601U * kSecond);
+    CHECK(client.channel(kPeer1, wire.now) == 0U);
+    CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoPermission);
+    const Endpoint other{IpAddress::v4(203U, 0U, 113U, 30U), 7000U};
+    CHECK(client.bind(other, wire.now) == 0U);
+    CHECK(client.bind(kPeer1, wire.now) == number);
+    client.unbind(kPeer1);
+    wire.run(wire.now + 300U * kSecond);
+    CHECK(client.bind(other, wire.now) != 0U);
+}
+
+TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-client][net-reach]")
+{
+    SECTION("486: a minute before another allocation")
+    {
+        TurnServerConfig config;
+        config.user_allocations = 1U;
+        Wire wire(config);
+        Allocated first(wire, Wire::client_config(), 1U);
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 486U);
+        CHECK(client.hold_ns() == wire.now - kSecond + 40'000'000U + TurnClient::kServerWaitNs);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Waiting);
+        wire.run(client.hold_ns());
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+    SECTION("508: never resent, then a minute; with EVEN-PORT, at once")
+    {
+        TurnServerConfig config;
+        config.allocations = 1U;
+        Wire wire(config);
+        Allocated first(wire, Wire::client_config("bob", "builder"), 1U);
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + 10U * kSecond);
+        CHECK(client.error().code == 508U);
+        CHECK(client.counters().requests == 2U); // the challenge, then the request 508 refused: not again
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Waiting);
+        TurnClientConfig even = Wire::client_config();
+        even.ports = TurnPorts::Even;
+        Application other_app;
+        TurnClient other(*crd::memory::default_allocator(), even, other_app);
+        wire.attach(2U, other, other_app);
+        REQUIRE(other.allocate(2U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(other.error().code == 508U);
+        CHECK(other.allocate(2U, wire.now) == TurnStart::Started);
+    }
+    SECTION("437: another client transport address, and two minutes after three")
+    {
+        Wire wire;
+        Application apps[3];
+        TurnClient* holders[3] = {};
+        for (u32 socket = 0U; socket < 3U; ++socket)
+        {
+            holders[socket] = new TurnClient(*crd::memory::default_allocator(), Wire::client_config(), apps[socket]);
+            wire.attach(socket, *holders[socket], apps[socket]);
+            REQUIRE(holders[socket]->allocate(socket, wire.now) == TurnStart::Started);
+        }
+        wire.run(wire.now + kSecond);
+        // A client that lost its state meets the allocations its 5-tuples still hold.
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        for (u32 socket = 0U; socket < 3U; ++socket)
+        {
+            wire.attach(socket, client, app);
+            REQUIRE(client.allocate(socket, wire.now) == TurnStart::Started);
+            wire.run(wire.now + kSecond);
+            CHECK(client.error().code == 437U);
+            if (socket < 2U)
+            {
+                CHECK(client.allocate(socket, wire.now) == TurnStart::SameTuple);
+            }
+        }
+        CHECK(client.allocate(3U, wire.now) == TurnStart::Waiting);
+        CHECK(client.hold_ns() == wire.now - kSecond + 40'000'000U + TurnClient::kMismatchWaitNs);
+        wire.run(client.hold_ns());
+        wire.attach(3U, client, app);
+        REQUIRE(client.allocate(3U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        for (u32 socket = 0U; socket < 3U; ++socket)
+        {
+            wire.clients[socket] = nullptr;
+            delete holders[socket];
+        }
+    }
+    SECTION("440: never that family again; 401 and 403 block until reset")
+    {
+        TurnServerConfig config;
+        config.ipv6 = false;
+        Wire wire(config);
+        TurnClientConfig v6 = Wire::client_config();
+        v6.families = TurnFamilies::V6;
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), v6, app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.error().code == 440U);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Family);
+        REQUIRE(client.reset(v6));
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Family);
+        // A wrong password: 401 to credentials the client cannot change.
+        TurnClientConfig wrong = Wire::client_config("alice", "looking-glass");
+        REQUIRE(client.reset(wrong));
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.error().code == 401U);
+        CHECK(client.error().failure == StunFailure::Refused);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Blocked);
+        REQUIRE(client.reset(Wire::client_config()));
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        // 403 to a client behind Teredo (section 21.4).
+        const u8 teredo[16] = {0x20U, 0x01U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 5U};
+        wire.addresses[4] = Endpoint{IpAddress::v6(teredo), 41004U};
+        Application tunnel_app;
+        TurnClient tunnel(*crd::memory::default_allocator(), Wire::client_config(), tunnel_app);
+        wire.attach(4U, tunnel, tunnel_app);
+        REQUIRE(tunnel.allocate(4U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(tunnel.error().code == 403U);
+        CHECK(tunnel.allocate(4U, wire.now) == TurnStart::Blocked);
+    }
+    SECTION("420 naming DONT-FRAGMENT: again without it; DF only where the server took it")
+    {
+        TurnServerConfig no_df;
+        no_df.dont_fragment = false;
+        Wire wire(no_df);
+        TurnClientConfig df = Wire::client_config();
+        df.dont_fragment = true;
+        Allocated a(wire, df);
+        CHECK(a.client.counters().requests == 3U);
+        CHECK(!a.client.dont_fragment());
+        CHECK(!has(wire.sent(kStunMethodAllocate), kStunAttributeDontFragment));
+        CHECK(has(wire.sent(kStunMethodAllocate, 1U), kStunAttributeDontFragment));
+        REQUIRE(a.client.permit(kPeer1.address, wire.now));
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.send(kPeer1, ConstSpan<u8>(), Ecn::NotEct, true, wire.now) == TurnSend::NoDontFragment);
+
+        Wire taken;
+        Allocated b(taken, df);
+        CHECK(b.client.dont_fragment());
+        REQUIRE(b.client.permit(kPeer1.address, taken.now));
+        CHECK(b.client.bind(kPeer1, taken.now) != 0U);
+        taken.run(taken.now + kSecond);
+        REQUIRE(b.client.send(kPeer1, ConstSpan<u8>(), Ecn::NotEct, true, taken.now) == TurnSend::Sent);
+        taken.run(taken.now + kSecond);
+        CHECK(taken.peer_dont_fragment);
+        CHECK(taken.peer_size == 0U);
+    }
+}
+
+TEST_CASE("TURN client: dual allocations, ADDRESS-ERROR-CODE and one family released (sections 7.3 and 8.1)",
+          "[net][turn][turn-client][net-reach]")
+{
+    TurnClientConfig dual = Wire::client_config();
+    dual.families = TurnFamilies::Dual;
+    {
+        Wire wire;
+        Allocated a(wire, dual);
+        TurnClient& client = a.client;
+        CHECK(has(wire.sent(kStunMethodAllocate), kStunAttributeAdditionalAddressFamily));
+        CHECK(client.relayed(AddressFamily::V4) == kRelay4);
+        CHECK(client.relayed(AddressFamily::V6).address.family == AddressFamily::V6);
+        REQUIRE(client.permit(kPeer1.address, wire.now));
+        REQUIRE(client.permit(kPeer6.address, wire.now));
+        CHECK(client.bind(kPeer6, wire.now) != 0U);
+        wire.run(wire.now + kSecond);
+        CHECK(client.permitted(kPeer6.address, wire.now));
+        const u8 data[] = {6U};
+        REQUIRE(client.send(kPeer6, data, Ecn::NotEct, false, wire.now) == TurnSend::Sent);
+        wire.run(wire.now + kSecond);
+        CHECK(wire.peer_to == kPeer6);
+        // Releasing IPv6 deletes that family with its permissions and channels, never IPv4's.
+        client.release_family(AddressFamily::V6, wire.now);
+        const StunMessage release = wire.sent(kStunMethodRefresh);
+        StunAttribute attribute;
+        u8 family = 0U;
+        CHECK((release.find(kStunAttributeRequestedAddressFamily, attribute) && turn_read_family(attribute, family) &&
+               family == 0x02U));
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.relayed(AddressFamily::V6).port == 0U);
+        CHECK(!client.permitted(kPeer6.address, wire.now));
+        CHECK(client.channel(kPeer6, wire.now) == 0U);
+        CHECK(client.send(kPeer6, data, Ecn::NotEct, false, wire.now) == TurnSend::Family);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        // Later refreshes name the family left, which the server answers.
+        wire.run(a.start_ns + 541U * kSecond);
+        const StunMessage refresh = wire.sent(kStunMethodRefresh);
+        CHECK((refresh.find(kStunAttributeRequestedAddressFamily, attribute) && turn_read_family(attribute, family) &&
+               family == 0x01U));
+        CHECK(client.expiry_ns() > a.start_ns + 1100U * kSecond);
+        wire.run(a.start_ns + 2U * 3600U * kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        // The last family released is the allocation's delete.
+        client.release_family(AddressFamily::V4, wire.now);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(wire.server->allocations() == 0U);
+    }
+    {
+        // A server without IPv6: the allocation stands on IPv4, and IPv6 is never asked of it again.
+        TurnServerConfig v4_only;
+        v4_only.ipv6 = false;
+        Wire wire(v4_only);
+        Allocated a(wire, dual);
+        CHECK(a.client.relayed(AddressFamily::V4) == kRelay4);
+        CHECK(a.client.relayed(AddressFamily::V6).port == 0U);
+        a.client.release(wire.now);
+        wire.run(wire.now + kSecond);
+        REQUIRE(a.client.reset(dual));
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Family);
+        REQUIRE(a.client.reset(Wire::client_config()));
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+    {
+        // No IPv6 relay to be had (508 for that family): a minute before IPv6 is asked for again.
+        Wire wire;
+        wire.relays.fail_v6 = true;
+        Allocated a(wire, dual);
+        const u64 refused = wire.now - kSecond + 40'000'000U;
+        CHECK(a.client.relayed(AddressFamily::V6).port == 0U);
+        a.client.release(wire.now);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.hold_ns() == refused + TurnClient::kServerWaitNs);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Waiting);
+        REQUIRE(a.client.reset(Wire::client_config()));
+        CHECK(a.client.hold_ns() == 0U);
+        REQUIRE(a.client.reset(dual));
+        wire.run(refused + TurnClient::kServerWaitNs);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+}
+
+TEST_CASE("TURN client: an answer the client cannot use is deleted (section 7.3)",
+          "[net][turn][turn-client][net-reach]")
+{
+    // A client handling IPv6 only, on an IPv4 5-tuple: its mapped address is of a family it does not handle.
+    TurnClientConfig config = Wire::client_config();
+    config.families = TurnFamilies::V6;
+    config.ipv4 = false;
+    Wire wire;
+    Application app;
+    TurnClient client(*crd::memory::default_allocator(), config, app);
+    wire.attach(0U, client, app);
+    REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+    wire.run(wire.now + kSecond);
+    CHECK(client.state() == TurnClientState::Idle);
+    CHECK(client.end() == TurnEnd::Unusable);
+    CHECK(wire.server->allocations() == 0U);
+    CHECK(client.allocate(0U, wire.now) == TurnStart::Blocked);
+}
+
+TEST_CASE("TURN client: an allocation expires unrefreshed, is lost to a restarted server, and is dropped out of sync",
+          "[net][turn][turn-client][net-reach]")
+{
+    {
+        Wire wire;
+        Allocated a(wire);
+        wire.drop_to_server = true;
+        wire.run(a.start_ns + 599U * kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(a.client.counters().retransmissions != 0U);
+        wire.run(a.start_ns + 600U * kSecond + 1U);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::Expired);
+        CHECK(a.application.last_state == TurnClientState::Idle);
+    }
+    {
+        // A refresh that went unanswered is sent again while the allocation lives.
+        Wire wire;
+        Allocated a(wire);
+        wire.drop_to_server = true;
+        wire.run(a.start_ns + 585U * kSecond);
+        wire.drop_to_server = false;
+        wire.run(a.start_ns + 700U * kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(a.client.expiry_ns() > a.start_ns + 1100U * kSecond);
+    }
+    {
+        // Section 8.3: a Refresh met by 437 (after the new server's 438) means the allocation is gone.
+        Wire wire;
+        Allocated a(wire);
+        wire.restart_server();
+        wire.run(a.start_ns + 541U * kSecond);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::Lost);
+        CHECK(a.client.error().code == 437U);
+    }
+    {
+        // Section 12.3: a ChannelBind's unexpected 400 deletes the allocation for a fresh one.
+        Wire wire;
+        Allocated a(wire);
+        wire.bad_channel_bind = true;
+        REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
+                                   wire.channel_key) == StunTextError::None);
+        CHECK(a.client.bind(kPeer1, wire.now) != 0U);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::OutOfSync);
+        CHECK(a.application.refused_channels == 0U);
+        CHECK(wire.server->allocations() == 0U);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+}
+
+TEST_CASE("TURN client: allocations, permissions, channels and data over a lossy, duplicating, reordering wire",
+          "[net][turn][turn-client][net-reach]")
+{
+    const u64 seeds[] = {1U, 2U, 3U, 4U};
+    const Endpoint peers[] = {kPeer1, kPeer2};
+    for (const u64 seed : seeds)
+    {
+        CAPTURE(seed);
+        Wire wire;
+        wire.seed = seed * 0x9E3779B97F4A7C15U;
+        wire.loss_permille = 200U;
+        wire.duplicate_permille = 100U;
+        wire.jitter_ns = 60'000'000U;
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + 60U * kSecond);
+        REQUIRE(client.state() == TurnClientState::Allocated);
+        REQUIRE(client.permit(kPeer1.address, wire.now));
+        const u16 number = client.bind(kPeer2, wire.now);
+        REQUIRE(number != 0U);
+        wire.run(wire.now + 60U * kSecond);
+        u32 sent = 0U;
+        u32 received = 0U;
+        const u8 data[] = {0xA5U, 0x5AU};
+        for (u32 tick = 0U; tick < 720U; ++tick)
+        {
+            for (const Endpoint& peer : peers)
+            {
+                sent += (client.send(peer, data, Ecn::NotEct, false, wire.now) == TurnSend::Sent) ? 1U : 0U;
+                wire.from_peer(kRelay4, peer, data);
+            }
+            wire.run(wire.now + 10U * kSecond);
+            received = app.data_count;
+        }
+        // Two hours: the allocation, the permission and the channel were never lost.
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        CHECK(client.channel(kPeer2, wire.now) == number);
+        CHECK(app.refused_permissions == 0U);
+        CHECK(app.refused_channels == 0U);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(sent == 2U * 720U);
+        CHECK(received > 1000U);
+        CHECK(received <= 2U * 720U * 2U);
+        CHECK(client.counters().retransmissions != 0U);
+        CHECK(wire.lost != 0U);
+    }
+}
+
+TEST_CASE("TURN client: only the 5-tuple's datagrams, its configuration's bounds, and reservation tokens",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    REQUIRE(client.permit(kPeer1.address, wire.now));
+    wire.run(wire.now + kSecond);
+    // A Data indication the server would send, from another socket or another source: not taken.
+    u8 bytes[128] = {};
+    const u8 payload[] = {1U, 2U};
+    StunId id;
+    REQUIRE(stun_new_id(id));
+    StunWriter writer(bytes, kStunMethodData, StunClass::Indication, id);
+    REQUIRE(writer.add_address(kStunAttributeXorPeerAddress, kPeer1, true));
+    REQUIRE(writer.add(kStunAttributeData, payload));
+    const TurnClientCounters before = client.counters();
+    client.on_datagram(1U, kServerAddress, writer.bytes(), Ecn::NotEct, wire.now);
+    client.on_datagram(0U, kPeer1, writer.bytes(), Ecn::NotEct, wire.now);
+    client.on_datagram(0U, kServerAddress, ConstSpan<u8>(bytes, 3U), Ecn::NotEct, wire.now);
+    CHECK(client.counters().not_turn == before.not_turn + 3U);
+    CHECK(a.application.data_count == 0U);
+    client.on_datagram(0U, kServerAddress, writer.bytes(), Ecn::NotEct, wire.now);
+    CHECK(a.application.data_count == 1U);
+    // A response no request is waiting for.
+    u8 response[64] = {};
+    StunWriter stray(response, kStunMethodRefresh, StunClass::Success, id);
+    client.on_datagram(0U, kServerAddress, stray.bytes(), Ecn::NotEct, wire.now);
+    CHECK(client.counters().unmatched == before.unmatched + 1U);
+    // reset() only when Idle, toward the same server.
+    CHECK(!client.reset(Wire::client_config()));
+
+    // Section 7.1's combinations and the tables' bounds.
+    Application app;
+    const auto ready = [&app](const TurnClientConfig& config)
+    {
+        return TurnClient(*crd::memory::default_allocator(), config, app).ready();
+    };
+    TurnClientConfig config = Wire::client_config();
+    CHECK(ready(config));
+    const u8 token[kTurnTokenBytes] = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    config.token = token;
+    CHECK(ready(config));
+    config.families = TurnFamilies::V4;
+    CHECK(!ready(config));
+    config.families = TurnFamilies::Default;
+    config.ports = TurnPorts::Even;
+    CHECK(!ready(config));
+    config = Wire::client_config();
+    config.token = ConstSpan<u8>(token, 4U);
+    CHECK(!ready(config));
+    config = Wire::client_config();
+    config.families = TurnFamilies::Dual;
+    config.ports = TurnPorts::EvenPair;
+    CHECK(!ready(config));
+    config.ports = TurnPorts::Even;
+    CHECK(ready(config));
+    config.ipv6 = false;
+    CHECK(!ready(config));
+    config = Wire::client_config();
+    config.stun.mechanism = StunMechanism::ShortTerm;
+    CHECK(!ready(config));
+    config = Wire::client_config();
+    config.server.port = 0U;
+    CHECK(!ready(config));
+    config = Wire::client_config();
+    config.channels = 4097U;
+    CHECK(!ready(config));
+    config.channels = 4096U;
+    config.transactions = 0U;
+    CHECK(!ready(config));
+
+    // EVEN-PORT's R: an even port, and a token another client's Allocate takes for the port after it.
+    Wire pair;
+    TurnClientConfig even = Wire::client_config();
+    even.ports = TurnPorts::EvenPair;
+    Allocated first(pair, even, 0U);
+    CHECK((first.client.relayed(AddressFamily::V4).port & 1U) == 0U);
+    REQUIRE(first.client.token().size() == kTurnTokenBytes);
+    u8 held[kTurnTokenBytes] = {};
+    std::memcpy(held, first.client.token().data(), kTurnTokenBytes);
+    TurnClientConfig reserved = Wire::client_config("bob", "builder");
+    reserved.token = held;
+    Allocated second(pair, reserved, 1U);
+    CHECK(second.client.relayed(AddressFamily::V4).port == first.client.relayed(AddressFamily::V4).port + 1U);
+    CHECK(!has(pair.sent(kStunMethodAllocate), kStunAttributeEvenPort));
 }

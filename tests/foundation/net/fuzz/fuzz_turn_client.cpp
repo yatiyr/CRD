@@ -1,0 +1,575 @@
+// crd-fuzz-net-turn-client: the TURN client of crd-net (NET-REACH; docs/design/network-foundation.md#turn-client)
+// under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
+//
+// Input: one control byte (FINGERPRINT, DONT-FRAGMENT, a dual allocation, the server's IPv6), then a program of
+// operations: the application's calls (allocate on either socket, permit, forget, bind, unbind, send, release, release
+// a family, reset), a wire between the client and an honest TurnServer that the input delivers, drops and duplicates,
+// peers' datagrams and ICMP errors at the relays, time, and a hostile server: datagrams of the input's bytes from the
+// server's address or another, answers forged to the client's newest request (any class, error code and TURN
+// attribute, sealed under the user's key or not), and Data indications and ChannelData for any peer.
+//
+// Oracles:
+//   - nothing reaches the application but from the 5-tuple's server, and only from a peer it asked for (permit or
+//     bind) since its allocation began (section 11.4's note: a server tricked into a permission delivers nothing);
+//   - an Allocate goes out only while the client is allocating (508 and the other refusals are never resent), a
+//     CreatePermission, ChannelBind or Send only while it is allocated, and data only to a peer it asked for;
+//   - every datagram goes to the configured server on the socket of the 5-tuple, each request a well-formed STUN
+//     request of TURN's methods within kTurnRequestBytes;
+//   - an Allocated client holds a relayed address and a live lifetime, a Sent datagram had a live permission;
+//   - on_timers never asks for a busy loop; the server's relays all close.
+#include <crd/fuzz/harness.hpp>
+#include <crd/net/turn.hpp>
+
+#include <cstring>
+
+namespace
+{
+using crd::u16;
+using crd::u32;
+using crd::u64;
+using crd::u8;
+using crd::usize;
+using crd::containers::ConstSpan;
+using crd::containers::Span;
+using namespace crd::net;
+using namespace crd::net::iana;
+
+constexpr u64 kSecond = 1'000'000'000U;
+constexpr usize kPeers = 4U;
+constexpr usize kQueue = 16U;
+constexpr const char* kRealm = "relay.example";
+
+ConstSpan<u8> text(const char* value)
+{
+    return ConstSpan<u8>(reinterpret_cast<const u8*>(value), std::strlen(value));
+}
+
+class Users final : public StunLongTermUsers
+{
+public:
+    bool key(ConstSpan<u8> username, u16 algorithm, StunKey& key, u32& user) const noexcept override
+    {
+        const ConstSpan<u8> alice = text("alice");
+        if (username.size() != alice.size() || std::memcmp(username.data(), alice.data(), alice.size()) != 0)
+        {
+            return false;
+        }
+        user = 1U;
+        return stun_long_term_key(algorithm, username, text(kRealm), text("wonderland"), key) == StunTextError::None;
+    }
+
+    bool key_by_userhash(ConstSpan<u8>, u16, StunKey&, u32&) const noexcept override { return false; }
+};
+
+const Users kUsers;
+const Endpoint kServer{IpAddress::v4(192U, 0U, 2U, 100U), 3478U};
+const Endpoint kSockets[2] = {{IpAddress::v4(198U, 51U, 100U, 7U), 41000U},
+                              {IpAddress::v4(198U, 51U, 100U, 7U), 41001U}};
+constexpr u8 kV6Peer[16] = {0x20U, 0x01U, 0x0DU, 0xB8U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0x99U};
+const Endpoint kPeer[kPeers] = {
+    {IpAddress::v4(203U, 0U, 113U, 10U), 5000U},
+    {IpAddress::v4(203U, 0U, 113U, 20U), 6000U},
+    {IpAddress::v6(kV6Peer), 7000U},
+    {IpAddress::v4(203U, 0U, 113U, 30U), 1U},
+};
+constexpr u16 kCodes[] = {300U, 400U, 401U, 403U, 420U, 437U, 438U, 440U, 441U, 442U, 443U, 486U, 500U, 508U, 0U};
+
+struct Input
+{
+    const u8* data;
+    usize size;
+    usize at = 0U;
+
+    [[nodiscard]] bool more() const { return at < size; }
+    u8 byte() { return (at < size) ? data[at++] : u8{0U}; }
+    ConstSpan<u8> bytes(usize count)
+    {
+        const usize taken = (count < size - at) ? count : size - at;
+        const ConstSpan<u8> out(data + at, taken);
+        at += taken;
+        return out;
+    }
+};
+
+// Relays: ids from 1, each closed once.
+class Relays final : public TurnRelays
+{
+public:
+    bool open(AddressFamily family, TurnPorts ports, TurnRelay& out, TurnRelay& pair) noexcept override
+    {
+        if (count + 2U > kMax)
+        {
+            return false;
+        }
+        take(family, out);
+        if (ports == TurnPorts::EvenPair)
+        {
+            take(family, pair);
+        }
+        return true;
+    }
+
+    void close(u32 relay) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(relay >= 1U && relay <= count && open_now[relay - 1U]);
+        open_now[relay - 1U] = false;
+        ++closed;
+    }
+
+    static constexpr usize kMax = 48U;
+    bool open_now[kMax] = {};
+    usize count = 0U;
+    usize closed = 0U;
+
+private:
+    void take(AddressFamily family, TurnRelay& relay)
+    {
+        relay.id = static_cast<u32>(count + 1U);
+        relay.endpoint.address =
+            (family == AddressFamily::V4) ? IpAddress::v4(192U, 0U, 2U, 1U) : IpAddress::v6(kV6Peer);
+        relay.endpoint.port = static_cast<u16>(49152U + count);
+        open_now[count] = true;
+        ++count;
+    }
+};
+
+struct Datagram
+{
+    u8 bytes[512] = {};
+    usize size = 0U;
+    u32 socket = 0U;
+    bool live = false;
+};
+
+// The wire, the application above the client, and what the oracles hold against them.
+class Run final : public TurnClientOutput, public TurnServerOutput
+{
+public:
+    void to_server(u32 socket, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(to == kServer && socket < 2U && !bytes.empty());
+        const TurnClientState state = client->state();
+        if ((bytes[0] & 0xF0U) == 0x40U)
+        {
+            TurnChannelData data;
+            CRD_FUZZ_REQUIRE(turn_read_channel_data(bytes, data) && state == TurnClientState::Allocated);
+        }
+        else
+        {
+            StunMessage message;
+            CRD_FUZZ_REQUIRE(message.parse(bytes) == StunRefusal::None);
+            const u16 method = message.method();
+            if (message.klass() == StunClass::Indication)
+            {
+                StunAttribute attribute;
+                Endpoint peer;
+                CRD_FUZZ_REQUIRE(method == kStunMethodSend && state == TurnClientState::Allocated &&
+                                 message.find(kStunAttributeXorPeerAddress, attribute) &&
+                                 stun_read_address(message, attribute, true, peer) && asked_for(peer.address));
+            }
+            else
+            {
+                CRD_FUZZ_REQUIRE(message.klass() == StunClass::Request && bytes.size() <= kTurnRequestBytes);
+                const bool allowed = (method == kStunMethodAllocate && state == TurnClientState::Allocating) ||
+                                     (method == kStunMethodRefresh && state != TurnClientState::Idle) ||
+                                     ((method == kStunMethodCreatepermission || method == kStunMethodChannelbind) &&
+                                      state == TurnClientState::Allocated);
+                CRD_FUZZ_REQUIRE(allowed);
+                if (method == kStunMethodAllocate || method == kStunMethodRefresh)
+                {
+                    newest_size = bytes.size(); // the hostile server answers what the client asked last
+                    std::memcpy(newest, bytes.data(), bytes.size());
+                }
+            }
+        }
+        queue(true, socket, bytes);
+    }
+
+    void on_data(const Endpoint& peer, ConstSpan<u8>, Ecn) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(from_server && asked_for(peer.address));
+        ++delivered;
+    }
+
+    void on_icmp(const Endpoint& peer, const TurnIcmp&) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(from_server && asked_for(peer.address));
+    }
+
+    void on_state(TurnClientState state) noexcept override
+    {
+        if (state == TurnClientState::Idle)
+        {
+            asked_count = 0U; // a new allocation hears only the peers asked for again
+        }
+        CRD_FUZZ_REQUIRE(state != TurnClientState::Allocated || client->relayed(AddressFamily::V4).port != 0U ||
+                         client->relayed(AddressFamily::V6).port != 0U);
+    }
+
+    void to_client(u16, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
+    {
+        queue(false, (to == kSockets[1]) ? 1U : 0U, bytes);
+    }
+
+    void to_peer(u32, const Endpoint&, ConstSpan<u8>, Ecn, bool) noexcept override {}
+
+    [[nodiscard]] bool asked_for(const IpAddress& address) const
+    {
+        for (usize index = 0U; index < asked_count; ++index)
+        {
+            if (asked[index] == address)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ask(const IpAddress& address)
+    {
+        if (!asked_for(address) && asked_count < kPeers)
+        {
+            asked[asked_count++] = address;
+        }
+    }
+
+    void queue(bool to_server, u32 socket, ConstSpan<u8> bytes)
+    {
+        Datagram* slots = to_server ? up : down;
+        for (usize index = 0U; index < kQueue; ++index)
+        {
+            if (!slots[index].live && bytes.size() <= sizeof(slots[index].bytes))
+            {
+                std::memcpy(slots[index].bytes, bytes.data(), bytes.size());
+                slots[index].size = bytes.size();
+                slots[index].socket = socket;
+                slots[index].live = true;
+                return;
+            }
+        }
+    }
+
+    // Hands a datagram to the client, as the server's or as another source's.
+    void to_client_now(u32 socket, const Endpoint& source, ConstSpan<u8> bytes)
+    {
+        from_server = source == kServer && socket == current_socket;
+        client->on_datagram(socket, source, bytes, Ecn::Ect0, now);
+        from_server = false;
+    }
+
+    TurnClient* client = nullptr;
+    TurnServer* server = nullptr;
+    Datagram up[kQueue];
+    Datagram down[kQueue];
+    IpAddress asked[kPeers];
+    usize asked_count = 0U;
+    u32 current_socket = 0U;
+    bool from_server = false;
+    u64 delivered = 0U;
+    u64 now = kSecond;
+    u8 newest[kTurnRequestBytes] = {};
+    usize newest_size = 0U;
+    StunKey key;
+};
+
+// An answer forged to the client's newest Allocate or Refresh: its class, error code and TURN attributes chosen by the
+// input, sealed under the user's SHA-256 key or not.
+usize forge(const Run& run, Input& input, Span<u8> out)
+{
+    StunMessage request;
+    if (run.newest_size == 0U || request.parse(ConstSpan<u8>(run.newest, run.newest_size)) != StunRefusal::None)
+    {
+        return 0U;
+    }
+    const u8 choice = input.byte();
+    const u16 code = kCodes[input.byte() % (sizeof(kCodes) / sizeof(kCodes[0]))];
+    const bool error = code != 0U;
+    StunWriter writer(out, request.method(), error ? StunClass::Error : StunClass::Success, request.id());
+    if (error)
+    {
+        static_cast<void>(writer.add_error_code(code, stun_reason_phrase(code)));
+        if (code == 420U)
+        {
+            const u16 unknown[] = {kStunAttributeDontFragment};
+            static_cast<void>(writer.add_types(kStunAttributeUnknownAttributes, unknown));
+        }
+    }
+    const usize relays = choice & 3U;
+    for (usize index = 0U; index < relays; ++index)
+    {
+        Endpoint relayed = kPeer[input.byte() % kPeers];
+        relayed.port = static_cast<u16>(relayed.port + index);
+        static_cast<void>(writer.add_address(kStunAttributeXorRelayedAddress, relayed, true));
+    }
+    if ((choice & 4U) != 0U)
+    {
+        static_cast<void>(turn_add_lifetime(writer, u32{input.byte()} * 16U));
+    }
+    if ((choice & 8U) != 0U)
+    {
+        static_cast<void>(writer.add_address(kStunAttributeXorMappedAddress, kPeer[input.byte() % kPeers], true));
+    }
+    if ((choice & 0x10U) != 0U)
+    {
+        static_cast<void>(turn_add_address_error(writer, static_cast<u8>(1U + (input.byte() & 1U)),
+                                                 ((input.byte() & 1U) != 0U) ? u16{440U} : u16{508U}));
+    }
+    if ((choice & 0x20U) != 0U)
+    {
+        static_cast<void>(writer.add(kStunAttributeReservationToken, input.bytes(8U)));
+    }
+    if ((choice & 0x40U) != 0U)
+    {
+        static_cast<void>(writer.add_integrity_sha256(run.key.span()));
+    }
+    return writer.ok() ? writer.bytes().size() : 0U;
+}
+
+// A Data indication or ChannelData the hostile server sends for any peer.
+usize forge_data(Input& input, Span<u8> out)
+{
+    const u8 choice = input.byte();
+    const Endpoint& peer = kPeer[choice % kPeers];
+    if ((choice & 0x10U) != 0U)
+    {
+        const u16 number = static_cast<u16>(kTurnChannelFirst + ((choice >> 5U) & 3U));
+        return turn_write_channel_data(number, input.bytes(input.byte() % 32U), out);
+    }
+    StunId id;
+    CRD_FUZZ_REQUIRE(stun_new_id(id));
+    StunWriter writer(out, kStunMethodData, StunClass::Indication, id);
+    static_cast<void>(writer.add_address(kStunAttributeXorPeerAddress, peer, true));
+    if ((choice & 0x20U) != 0U)
+    {
+        static_cast<void>(turn_add_icmp(writer, TurnIcmp{3U, 4U, 1200U}));
+    }
+    else
+    {
+        static_cast<void>(writer.add(kStunAttributeData, input.bytes(input.byte() % 32U)));
+    }
+    return writer.ok() ? writer.bytes().size() : 0U;
+}
+
+TurnClientConfig client_config(u8 control, bool wrong)
+{
+    TurnClientConfig config;
+    config.server = kServer;
+    config.stun.mechanism = StunMechanism::LongTerm;
+    config.stun.username = text("alice");
+    config.stun.password = text(wrong ? "looking-glass" : "wonderland");
+    config.stun.fingerprint = (control & 1U) != 0U;
+    config.dont_fragment = (control & 2U) != 0U;
+    config.families = ((control & 4U) != 0U) ? TurnFamilies::Dual : TurnFamilies::Default;
+    config.permissions = 3U;
+    config.channels = 2U;
+    config.transactions = 4U;
+    return config;
+}
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
+{
+    if (size == 0U || size > crd::fuzz::kMaxInputBytes)
+    {
+        return 0;
+    }
+    crd::fuzz::BudgetAllocator allocator;
+    Input input{data, size};
+    const u8 control = input.byte();
+    Run run;
+    Relays relays;
+    TurnServerConfig server_config;
+    server_config.auth.realm = text(kRealm);
+    server_config.auth.users = &kUsers;
+    server_config.allocations = 4U;
+    server_config.permissions = 3U;
+    server_config.channels = 2U;
+    server_config.fingerprint = (control & 1U) != 0U;
+    server_config.ipv6 = (control & 8U) == 0U;
+    CRD_FUZZ_REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
+                                        run.key) == StunTextError::None);
+    {
+        TurnServer server(allocator, server_config, relays, run);
+        TurnClient client(allocator, client_config(control, false), run);
+        CRD_FUZZ_REQUIRE(server.ready() && client.ready());
+        run.server = &server;
+        run.client = &client;
+        u8 bytes[1024] = {};
+        u32 operations = 0U;
+        while (input.more() && operations++ < 256U)
+        {
+            const u8 op = input.byte();
+            const Endpoint& peer = kPeer[(op >> 4U) % kPeers];
+            switch (op & 15U)
+            {
+                case 0U:
+                {
+                    const u32 socket = (op >> 4U) & 1U;
+                    if (client.allocate(socket, run.now) == TurnStart::Started)
+                    {
+                        run.current_socket = socket;
+                    }
+                    break;
+                }
+                case 1U:
+                    if (client.permit(peer.address, run.now))
+                    {
+                        run.ask(peer.address);
+                    }
+                    break;
+                case 2U:
+                    client.forget(peer.address);
+                    break;
+                case 3U:
+                    if (client.bind(peer, run.now) != 0U)
+                    {
+                        run.ask(peer.address);
+                    }
+                    break;
+                case 4U:
+                    client.unbind(peer);
+                    break;
+                case 5U:
+                {
+                    const bool permitted = client.permitted(peer.address, run.now);
+                    const TurnSend sent =
+                        client.send(peer, input.bytes(input.byte() % 48U), Ecn::Ect1, (op & 0x40U) != 0U, run.now);
+                    CRD_FUZZ_REQUIRE(sent != TurnSend::Sent || permitted);
+                    break;
+                }
+                case 6U:
+                case 7U:
+                {
+                    // Deliver (and with the top bit, keep as a duplicate) one queued datagram each way.
+                    Datagram* slots = ((op & 1U) != 0U) ? run.down : run.up;
+                    Datagram& datagram = slots[input.byte() % kQueue];
+                    if (!datagram.live)
+                    {
+                        break;
+                    }
+                    Datagram copy = datagram;
+                    datagram.live = (op & 0x80U) != 0U;
+                    const ConstSpan<u8> payload(copy.bytes, copy.size);
+                    if ((op & 1U) != 0U)
+                    {
+                        run.to_client_now(copy.socket, kServer, payload);
+                    }
+                    else
+                    {
+                        server.on_client(0U, kSockets[copy.socket], payload, Ecn::NotEct, run.now);
+                    }
+                    break;
+                }
+                case 8U:
+                {
+                    Datagram* slots = ((op & 0x10U) != 0U) ? run.down : run.up;
+                    slots[input.byte() % kQueue].live = false;
+                    break;
+                }
+                case 9U:
+                {
+                    // A peer's datagram, or an ICMP error, at any relay.
+                    const u32 relay = static_cast<u32>(1U + input.byte() % (relays.count + 1U));
+                    if ((op & 0x40U) != 0U)
+                    {
+                        server.on_icmp(relay, peer, TurnIcmp{3U, 3U, 0U}, run.now);
+                    }
+                    else
+                    {
+                        server.on_peer(relay, peer, input.bytes(input.byte() % 48U), Ecn::Ce, run.now);
+                    }
+                    break;
+                }
+                case 10U:
+                {
+                    const ConstSpan<u8> raw = input.bytes(input.byte() % 96U);
+                    const u8 where = input.byte();
+                    const Endpoint& source = ((where & 1U) != 0U) ? kServer : peer;
+                    run.to_client_now(((where & 2U) != 0U) ? 1U - run.current_socket : run.current_socket, source, raw);
+                    break;
+                }
+                case 11U:
+                {
+                    const usize length = forge(run, input, bytes);
+                    run.to_client_now(run.current_socket, kServer, ConstSpan<u8>(bytes, length));
+                    break;
+                }
+                case 12U:
+                {
+                    const usize length = forge_data(input, bytes);
+                    run.to_client_now(run.current_socket, kServer, ConstSpan<u8>(bytes, length));
+                    break;
+                }
+                case 13U:
+                {
+                    const u8 step = input.byte();
+                    run.now += ((step & 0x80U) != 0U) ? u64{step & 0x7FU} * 10U * kSecond : u64{step} * 50'000'000U;
+                    const u64 due = client.on_timers(run.now);
+                    CRD_FUZZ_REQUIRE(due > run.now);
+                    static_cast<void>(server.on_timers(run.now));
+                    break;
+                }
+                case 14U:
+                    if ((op & 0x10U) != 0U)
+                    {
+                        client.release_family(((op & 0x20U) != 0U) ? AddressFamily::V6 : AddressFamily::V4, run.now);
+                    }
+                    else
+                    {
+                        client.release(run.now);
+                    }
+                    break;
+                default:
+                    static_cast<void>(client.reset(client_config(input.byte(), (op & 0x10U) != 0U)));
+                    break;
+            }
+            // An Allocated client holds a relayed address and a lifetime not yet over.
+            CRD_FUZZ_REQUIRE(
+                client.state() != TurnClientState::Allocated ||
+                ((client.relayed(AddressFamily::V4).port != 0U || client.relayed(AddressFamily::V6).port != 0U) &&
+                 client.expiry_ns() > run.now));
+        }
+        run.client = nullptr;
+        run.server = nullptr;
+    }
+    CRD_FUZZ_REQUIRE(relays.closed == relays.count);
+    return 0;
+}
+
+void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
+{
+    struct Seed
+    {
+        const char* name;
+        u8 bytes[40];
+        usize size;
+    };
+    // Programs (control byte first; each operation's bytes as LLVMFuzzerTestOneInput reads them). A delivery's byte
+    // names the queue slot: the challenge is slot 0 up, its 401 slot 0 down, and so on as slots free.
+    const Seed seeds[] = {
+        // Allocate; its challenge both ways; the authenticated Allocate both ways; permit peer 0; Send to it.
+        {"allocate-permit-send",
+         {0x00U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x01U, 0x06U, 0x00U,
+          0x07U, 0x00U, 0x05U, 0x02U, 0xAAU, 0xBBU, 0x09U, 0x00U, 0x02U, 0x01U, 0x02U, 0x07U, 0x00U},
+         26U},
+        // A dual allocation, a channel to peer 1, a forged answer and a forged Data indication for peer 3.
+        {"dual-channel-forged",
+         {0x04U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x13U, 0x06U, 0x00U, 0x07U, 0x00U,
+          0x0BU, 0x47U, 0x0DU, 0x01U, 0x10U, 0x00U, 0x0CU, 0x03U, 0x05U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U},
+         29U},
+        // An allocation's time passes unrefreshed, then a release and a reset with the wrong password.
+        {"expire-release-reset",
+         {0x01U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x0DU,
+          0xBCU, 0x0DU, 0xFFU, 0x0EU, 0x1FU, 0x00U, 0x00U, 0x10U, 0x06U, 0x00U},
+         21U},
+        // Raw datagrams from another source and socket, a forged 508 to an Allocate.
+        {"hostile",
+         {0x02U, 0x00U, 0x0AU, 0x04U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x0AU, 0x04U, 0x40U,
+          0x01U, 0x02U, 0x03U, 0x03U, 0x0BU, 0x40U, 0x0DU, 0x06U, 0x00U, 0x07U, 0x00U},
+         23U},
+    };
+    for (const Seed& seed : seeds)
+    {
+        sink.add(seed.name, seed.bytes, seed.size);
+    }
+}
