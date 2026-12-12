@@ -1761,8 +1761,14 @@ TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, 
         loop.wait(start + 20U * kSecond);
         CHECK(clock.monotonic_ns() - start < 10U * kSecond);
         CHECK(multiplex.wakes == 0U);
-        // The source ready: the set's wait says so, and the loop's ends at once and wakes the handler.
+        // The source ready: the set's wait says so, and the loop's ends at once and wakes the handler. The poked
+        // socket's datagram is still unread and ends any wait at once, so the source's datagram is first waited for
+        // on its handle alone: Apple's loopback delivers it after send() returns.
         poke(source);
+        UdpSocket idle = open();
+        bool arrived = false;
+        REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, multiplex.handle, arrived));
+        REQUIRE(arrived);
         CHECK(set.wait_readable(10U * kSecond, multiplex.handle, also));
         CHECK(also);
         start = clock.monotonic_ns();
