@@ -1342,7 +1342,7 @@ constexpr usize kNonceExpiryText = 8U;                 // the characters that ca
 
 [[nodiscard]] u64 whole_seconds(u64 ns) noexcept
 {
-    return ns / 1'000'000'000U;
+    return ns / kNanosPerSecond;
 }
 
 [[nodiscard]] bool offered(cont::ConstSpan<u8> list, u16 algorithm) noexcept
@@ -1378,7 +1378,7 @@ StunLongTermServer::StunLongTermServer(const StunLongTermConfig& config) noexcep
         config.algorithms.empty() ? cont::ConstSpan<u16>(kServerAlgorithms) : config.algorithms;
     bool valid = config.users != nullptr && !config.realm.empty() &&
                  stun_opaque_check(config.realm) == StunTextError::None &&
-                 characters(config.realm) <= kStunMaxCharacters && config.nonce_lifetime_ns >= 1'000'000'000U &&
+                 characters(config.realm) <= kStunMaxCharacters && config.nonce_lifetime_ns >= kNanosPerSecond &&
                  config.nonce_lifetime_ns <= kStunMaxNonceLifetimeNs && algorithms.size() <= 2U;
     for (usize index = 0U; valid && index < algorithms.size(); ++index)
     {
@@ -1434,7 +1434,7 @@ bool StunLongTermServer::nonce_valid(cont::ConstSpan<u8> nonce, const Endpoint& 
     }
     const u64 expiry = bits >> 16U;
     const u64 now = whole_seconds(now_ns);
-    const u64 lifetime = whole_seconds(m_config.nonce_lifetime_ns + 999'999'999U);
+    const u64 lifetime = whole_seconds(m_config.nonce_lifetime_ns + kNanosPerSecond - 1U);
     if (expiry <= now || expiry > now + lifetime)
     {
         return false;
@@ -1527,7 +1527,7 @@ void StunLongTermServer::judge(const StunMessage& request, const Endpoint& sourc
 
 bool StunLongTermServer::challenge(StunWriter& writer, const Endpoint& source, u64 now_ns) const noexcept
 {
-    const u64 expiry = whole_seconds(now_ns) + whole_seconds(m_config.nonce_lifetime_ns + 999'999'999U);
+    const u64 expiry = whole_seconds(now_ns) + whole_seconds(m_config.nonce_lifetime_ns + kNanosPerSecond - 1U);
     u8 fresh[kStunServerNonceBytes] = {};
     make_nonce(static_cast<u32>(expiry), source, fresh);
     return m_ready && writer.add_text(iana::kStunAttributeRealm, m_config.realm) &&

@@ -177,7 +177,7 @@ public:
 struct TurnServerConfig
 {
     StunLongTermConfig auth;      // its spans and users outlive the server
-    cont::ConstSpan<u8> software; // SOFTWARE on every response (valid text); empty for none
+    cont::ConstSpan<u8> software; // SOFTWARE on authenticated responses (valid text); empty for none
     TurnPeerPolicy peers;
     u32 allocations = 1024U;                // the server's at once (508 past it)
     u32 user_allocations = 16U;             // one user's at once (486 past it)
@@ -301,6 +301,8 @@ private:
     void send_to_client(Allocation& allocation, cont::ConstSpan<u8> bytes, usize payload, Ecn ecn) noexcept;
 
     [[nodiscard]] u32 find(u16 listener, const Endpoint& client) const noexcept;
+    // The 5-tuple's allocation with what expired by `now_ns` reaped first; kNoConnection when none is left.
+    [[nodiscard]] u32 find_live(u16 listener, const Endpoint& client, u64 now_ns) noexcept;
     [[nodiscard]] bool relayed_of(u32 relay, u64 now_ns, u32& index, u32& family) const noexcept;
     [[nodiscard]] Permission* permission(u32 index, u32 family, const IpAddress& address, u64 now_ns) noexcept;
     [[nodiscard]] u32 free_permissions(u32 index, u32 family, u64 now_ns) const noexcept;

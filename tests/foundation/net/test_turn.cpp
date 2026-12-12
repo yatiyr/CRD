@@ -303,7 +303,7 @@ TEST_CASE("STUN long-term server: USERHASH, offered algorithms and its configura
     u8 hash[kStunUserhashBytes] = {};
     REQUIRE(stun_userhash(text("bob"), realm, hash) == StunTextError::None);
     const StunKey bob = key_of(kStunPasswordSha256, "bob", "builder");
-    const auto hashed = [&](const StunLongTermServer& server, const Challenge& challenge)
+    const auto hashed = [&](const Challenge& challenge)
     {
         return Crafted(kStunMethodRefresh,
                        [&](StunWriter& writer)
@@ -316,7 +316,6 @@ TEST_CASE("STUN long-term server: USERHASH, offered algorithms and its configura
                            add_chosen(writer, kStunPasswordSha256);
                            REQUIRE(writer.add_integrity_sha256(bob.span()));
                        });
-        static_cast<void>(server);
     };
     StunLongTermVerdict verdict;
     {
@@ -326,14 +325,14 @@ TEST_CASE("STUN long-term server: USERHASH, offered algorithms and its configura
         u32 features = 0U;
         CHECK((stun_nonce_features(challenge.nonce, features) &&
                features == (kStunFeaturePasswordAlgorithms | kStunFeatureUsernameAnonymity)));
-        anonymous.judge(hashed(anonymous, challenge).message, kClientA, now, verdict);
+        anonymous.judge(hashed(challenge).message, kClientA, now, verdict);
         CHECK((verdict.error == 0U && verdict.user == 2U));
     }
     {
         // Without anonymity a USERHASH names no user.
         const StunLongTermServer named(auth_config(false));
         const Challenge challenge(named, kClientA, now);
-        named.judge(hashed(named, challenge).message, kClientA, now, verdict);
+        named.judge(hashed(challenge).message, kClientA, now, verdict);
         CHECK(verdict.error == 401U);
     }
     {
@@ -763,7 +762,9 @@ struct Indication
 
 TEST_CASE("TURN server: an allocation, its retransmission and the 5-tuple's mismatch", "[net][turn][net-reach]")
 {
-    Harness harness;
+    TurnServerConfig config;
+    config.software = text("cerid-turn test");
+    Harness harness(config);
     Client alice(kClientA, "alice", "wonderland");
     u64 now = 10U * kSecond;
     const Client::Answer made = alice.request(*harness.server, harness.output, kStunMethodAllocate, udp, now);
@@ -779,6 +780,20 @@ TEST_CASE("TURN server: an allocation, its retransmission and the 5-tuple's mism
     CHECK(!made.message.find(kStunAttributeReservationToken, attribute));
     CHECK((harness.server->allocations() == 1U && harness.relays.opened == 1U));
     CHECK(harness.server->counters().refused == 1U); // the first request's 401
+    // SOFTWARE on the authenticated answer only: the 401 to the first request carries none (decision S85.8).
+    CHECK((made.message.find(kStunAttributeSoftware, attribute) && same(attribute.value, text("cerid-turn test"))));
+    const usize answers = harness.output.client_count;
+    u8 bare[64] = {};
+    StunId bare_id;
+    REQUIRE(stun_new_id(bare_id));
+    StunWriter forged(bare, kStunMethodAllocate, StunClass::Request, bare_id);
+    REQUIRE(turn_add_transport(forged, kTurnProtocolUdp));
+    harness.server->on_client(0U, kClientB, forged.bytes(), Ecn::NotEct, now);
+    REQUIRE(harness.output.client_count == answers + 1U);
+    StunMessage challenge;
+    REQUIRE(challenge.parse(harness.output.last_client().span()) == StunRefusal::None);
+    CHECK((challenge.klass() == StunClass::Error && !challenge.find(kStunAttributeSoftware, attribute) &&
+           harness.output.last_client().size == 120U));
 
     // The same request again (a retransmission) is answered again without a second relay, its lifetime counting down.
     now += 5U * kSecond;
@@ -1470,4 +1485,74 @@ TEST_CASE("TURN server: its end reports every allocation and closes every relay"
         CHECK(relays.opened == 3U);
     }
     CHECK((output.ends == 2U && relays.closed == 3U));
+}
+
+TEST_CASE("TURN server: an allocation past its lifetime is gone to requests before the timers run",
+          "[net][turn][net-reach]")
+{
+    Harness harness;
+    Client alice(kClientA, "alice", "wonderland");
+    const u64 start = kSecond;
+    REQUIRE(alice.request(*harness.server, harness.output, kStunMethodAllocate, udp, start).reply.kind ==
+            StunReplyKind::Accepted);
+    REQUIRE(alice
+                .request(
+                    *harness.server, harness.output, kStunMethodCreatepermission,
+                    [](StunWriter& writer) { peer_address(writer, kPeer1); }, start)
+                .reply.kind == StunReplyKind::Accepted);
+    // No on_timers: at its lifetime the allocation answers no Refresh, CreatePermission or ChannelBind (437), relays
+    // nothing, and its 5-tuple takes a new Allocate.
+    const u64 end = start + (kTurnDefaultLifetimeS * kSecond);
+    CHECK(alice.request(*harness.server, harness.output, kStunMethodRefresh, [](StunWriter&) {}, end).code == 437U);
+    CHECK(alice
+              .request(
+                  *harness.server, harness.output, kStunMethodCreatepermission,
+                  [](StunWriter& writer) { peer_address(writer, kPeer1); }, end)
+              .code == 437U);
+    CHECK(alice
+              .request(
+                  *harness.server, harness.output, kStunMethodChannelbind,
+                  [](StunWriter& writer)
+                  {
+                      REQUIRE(turn_add_channel_number(writer, 0x4000U));
+                      peer_address(writer, kPeer1);
+                  },
+                  end)
+              .code == 437U);
+    CHECK((harness.output.ends == 1U && harness.relays.closed == 1U));
+    const u8 data[2] = {1U, 2U};
+    harness.server->on_client(0U, kClientA, Indication(kPeer1, data).span(), Ecn::NotEct, end);
+    CHECK(harness.output.peer_count == 0U);
+    const Client::Answer again = alice.request(*harness.server, harness.output, kStunMethodAllocate, udp, end);
+    CHECK((again.reply.kind == StunReplyKind::Accepted && harness.server->allocations() == 1U));
+    // A refresh just before the end keeps it.
+    const Client::Answer kept = alice.request(
+        *harness.server, harness.output, kStunMethodRefresh, [](StunWriter&) {},
+        end + (kTurnDefaultLifetimeS * kSecond) - 1U);
+    CHECK(kept.reply.kind == StunReplyKind::Accepted);
+}
+
+TEST_CASE("TURN server: no allocation or channel for a client behind Teredo or 6to4", "[net][turn][net-reach]")
+{
+    Harness harness;
+    const u8 teredo[16] = {0x20U, 0x01U, 0U, 0U, 0x41U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    const u8 six_to_four[16] = {0x20U, 0x02U, 0xC6U, 0x33U, 0x64U, 0x07U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    Client tunnelled(Endpoint{IpAddress::v6(teredo), 40000U}, "alice", "wonderland");
+    Client relayed(Endpoint{IpAddress::v6(six_to_four), 40000U}, "bob", "builder");
+    CHECK(tunnelled.request(*harness.server, harness.output, kStunMethodAllocate, udp, kSecond).code == 403U);
+    CHECK(relayed
+              .request(
+                  *harness.server, harness.output, kStunMethodChannelbind,
+                  [](StunWriter& writer)
+                  {
+                      REQUIRE(turn_add_channel_number(writer, 0x4000U));
+                      peer_address(writer, kPeer1);
+                  },
+                  kSecond)
+              .code == 403U);
+    CHECK(harness.server->allocations() == 0U);
+    // Any other IPv6 client is served.
+    Client native(Endpoint{IpAddress::v6(kV6Peer), 40000U}, "alice", "wonderland");
+    CHECK(native.request(*harness.server, harness.output, kStunMethodAllocate, udp, kSecond).reply.kind ==
+          StunReplyKind::Accepted);
 }

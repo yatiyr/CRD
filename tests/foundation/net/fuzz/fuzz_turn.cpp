@@ -10,8 +10,8 @@
 //   - nothing reaches a peer but from a relay a client's live allocation holds, to an address that allocation holds
 //     a permission for, the policy allows, on a port not 0; nothing reaches a client from a peer it holds no
 //     permission for, and ChannelData only on a channel it bound;
-//   - a forged datagram draws at most a response to itself: never a TURN success, at most kUnauthenticatedBytes (no
-//     amplification, threat T13);
+//   - a forged datagram draws at most a response to itself: never a TURN success, at most kUnauthenticatedBytes
+//     whatever its size (a bounded reflection, threat T13);
 //   - every response to a client's request authenticates under its key (the STUN client never discards it);
 //   - allocations stay within the server's and each user's quota; every relay opened is closed once, and all are
 //     once the server ends; on_timers never asks for a busy loop.
@@ -36,7 +36,9 @@ constexpr u64 kSecond = 1'000'000'000U;
 constexpr usize kClients = 3U;
 constexpr usize kPeers = 4U;
 constexpr usize kMaxRelays = 64U;
-constexpr usize kUnauthenticatedBytes = 160U;
+// The largest answer to an unauthenticated request: a 401 with ERROR-CODE, REALM ("relay.example"), NONCE, both
+// password algorithms and FINGERPRINT, and no SOFTWARE though one is configured (decision S85.8).
+constexpr usize kUnauthenticatedBytes = 128U;
 constexpr const char* kRealm = "relay.example";
 
 ConstSpan<u8> text(const char* value)
@@ -543,6 +545,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     config.permissions = 2U;
     config.channels = 2U;
     config.reservations = 2U;
+    config.software = text("cerid-turn fuzz");
     config.fingerprint = (control & 1U) != 0U;
     config.dont_fragment = (control & 2U) != 0U;
     config.user_bytes_per_second = ((control & 4U) != 0U) ? 4000U : 0U;

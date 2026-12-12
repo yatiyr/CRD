@@ -16,7 +16,6 @@ namespace
 using cont::wire_load;
 using cont::wire_store;
 
-constexpr u64 kNsPerS = 1'000'000'000U;
 constexpr u32 kFamilies = 2U; // IPv4, IPv6
 constexpr usize kTupleKeyBytes = 20U;
 constexpr u8 kFamilyIpv4 = 0x01U;
@@ -38,7 +37,7 @@ constexpr u16 kUnderstoodDf[] = {
 
 [[nodiscard]] u64 seconds_ns(u64 seconds) noexcept
 {
-    return seconds * kNsPerS;
+    return seconds * kNanosPerSecond;
 }
 
 // The 5-tuple's key: the client's address in its IPv4-mapped form, its port and the listener.
@@ -81,14 +80,18 @@ struct Range
     return IpPrefix{base, range.bits}.contains(address);
 }
 
-// Relayed nowhere (section 21.4's tunnels, and destinations no client may send to).
+// Section 21.4's tunnels: Teredo (RFC 4380) and 6to4 (RFC 3056).
+constexpr Range kTunnels[] = {
+    {6U, 32U, {0x20U, 0x01U, 0x00U, 0x00U}},
+    {6U, 16U, {0x20U, 0x02U, 0U, 0U}},
+};
+
+// Relayed nowhere (the tunnels too, below), destinations no client may send to.
 constexpr Range kNever[] = {
-    {4U, 8U, {0U, 0U, 0U, 0U}},              // "this network" (RFC 791)
-    {4U, 4U, {224U, 0U, 0U, 0U}},            // multicast
-    {4U, 4U, {240U, 0U, 0U, 0U}},            // reserved, and the limited broadcast address
-    {6U, 8U, {0xFFU, 0U, 0U, 0U}},           // multicast
-    {6U, 32U, {0x20U, 0x01U, 0x00U, 0x00U}}, // Teredo (RFC 4380)
-    {6U, 16U, {0x20U, 0x02U, 0U, 0U}},       // 6to4 (RFC 3056)
+    {4U, 8U, {0U, 0U, 0U, 0U}},    // "this network" (RFC 791)
+    {4U, 4U, {224U, 0U, 0U, 0U}},  // multicast
+    {4U, 4U, {240U, 0U, 0U, 0U}},  // reserved, and the limited broadcast address
+    {6U, 8U, {0xFFU, 0U, 0U, 0U}}, // multicast
 };
 
 // Refused unless the policy allows them (RFC 6890's special-purpose ranges a public relay must not reach).
@@ -311,8 +314,8 @@ bool turn_add_address_error(StunWriter& writer, u8 family, u16 code) noexcept
 bool turn_peer_allowed(const TurnPeerPolicy& policy, const IpAddress& peer) noexcept
 {
     const bool v6 = peer.family == AddressFamily::V6;
-    if (peer.is_unspecified() || in_any(peer, kNever) || (v6 && (peer.is_v4_mapped() || compatible(peer))) ||
-        in_any(peer, policy.deny))
+    if (peer.is_unspecified() || in_any(peer, kNever) || in_any(peer, kTunnels) ||
+        (v6 && (peer.is_v4_mapped() || compatible(peer))) || in_any(peer, policy.deny))
     {
         return false;
     }
@@ -416,6 +419,19 @@ u32 TurnServer::find(u16 listener, const Endpoint& client) const noexcept
     return m_tuples.find(key);
 }
 
+u32 TurnServer::find_live(u16 listener, const Endpoint& client, u64 now_ns) noexcept
+{
+    // What expired before on_timers ran is gone for a request too: a Refresh never revives it, and a new Allocate on
+    // its 5-tuple is no mismatch.
+    const u32 index = find(listener, client);
+    if (index == kNoConnection)
+    {
+        return index;
+    }
+    expire(index, now_ns);
+    return m_allocations[index].used ? index : kNoConnection;
+}
+
 TurnServer::Permission* TurnServer::permission(u32 index, u32 family, const IpAddress& address, u64 now_ns) noexcept
 {
     Permission* const first = m_permissions + ((usize{index} * kFamilies) + family) * m_config.permissions;
@@ -435,7 +451,7 @@ bool TurnServer::admit_rate(Allocation& allocation, usize bytes, u64 now_ns) noe
     {
         return true;
     }
-    const GateRule rule{m_config.user_bytes_per_second, kNsPerS};
+    const GateRule rule{m_config.user_bytes_per_second, kNanosPerSecond};
     RateGate& gate = m_user_slots[allocation.user_slot].gate;
     if (gate.open_at(rule) > now_ns)
     {
@@ -454,13 +470,15 @@ StunWriter TurnServer::start(const Request& request, StunClass klass) noexcept
 
 void TurnServer::finish(StunWriter& writer, const Request& request) noexcept
 {
-    if (!m_config.software.empty())
-    {
-        static_cast<void>(writer.add_text(iana::kStunAttributeSoftware, m_config.software));
-    }
-    // A request that authenticated is answered with integrity (RFC 8489 section 9.2.4), its errors included.
+    // A request that authenticated is answered with SOFTWARE and integrity (RFC 8656 section 5, RFC 8489 section
+    // 9.2.4), its errors included; one that did not gets neither, so a forged request draws as little as it can
+    // (decision S85.8).
     if (request.verdict.answer != StunIntegrity::None)
     {
+        if (!m_config.software.empty())
+        {
+            static_cast<void>(writer.add_text(iana::kStunAttributeSoftware, m_config.software));
+        }
         static_cast<void>(m_auth.seal(writer, request.verdict));
     }
     if (m_config.fingerprint)
@@ -540,8 +558,7 @@ void TurnServer::on_client(u16 listener, const Endpoint& client, cont::ConstSpan
     if (method == iana::kStunMethodBinding)
     {
         // A TURN server is a STUN server (section 5): Binding is answered without credentials.
-        StunServerConfig binding;
-        binding.software = m_config.software;
+        StunServerConfig binding; // without SOFTWARE, as every unauthenticated answer (decision S85.8)
         const cont::ConstSpan<u8> answer =
             stun_answer_binding(datagram, client, binding, cont::Span<u8>(m_scratch, kStunMaxBytes));
         if (!answer.empty())
@@ -571,13 +588,20 @@ void TurnServer::on_request(Request& request) noexcept
         return;
     }
     const u16 method = request.message.method();
+    // Section 21.4: no allocation or channel binding for a client behind Teredo or 6to4.
+    if ((method == iana::kStunMethodAllocate || method == iana::kStunMethodChannelbind) &&
+        in_any(request.client.address, cont::ConstSpan<Range>(kTunnels)))
+    {
+        refuse(request, iana::kStunErrorForbidden);
+        return;
+    }
     if (method == iana::kStunMethodAllocate)
     {
         allocate(request);
         return;
     }
     // Section 5: every other request needs the 5-tuple's allocation, made by the same user.
-    const u32 index = find(request.listener, request.client);
+    const u32 index = find_live(request.listener, request.client, request.now_ns);
     if (index == kNoConnection)
     {
         refuse(request, iana::kStunErrorAllocationMismatch);
@@ -633,7 +657,7 @@ void TurnServer::allocate(Request& request) noexcept
 {
     const StunMessage& message = request.message;
     // Section 7.2's checks, in their order.
-    const u32 existing = find(request.listener, request.client);
+    const u32 existing = find_live(request.listener, request.client, request.now_ns);
     if (existing != kNoConnection)
     {
         // A retransmission of the Allocate that made the allocation is answered again; any other is a mismatch.
@@ -872,7 +896,7 @@ void TurnServer::answer_allocate(const Request& request, u32 index) noexcept
         }
     }
     const u64 left = (expiry > request.now_ns) ? expiry - request.now_ns : 0U;
-    static_cast<void>(turn_add_lifetime(writer, static_cast<u32>((left + kNsPerS - 1U) / kNsPerS)));
+    static_cast<void>(turn_add_lifetime(writer, static_cast<u32>((left + kNanosPerSecond - 1U) / kNanosPerSecond)));
     if (allocation.token_sent)
     {
         static_cast<void>(writer.add(iana::kStunAttributeReservationToken, allocation.token));
