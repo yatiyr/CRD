@@ -64,10 +64,12 @@ add_executable(crd-net-tests
     test_state_hash.cpp
     test_stun.cpp
     test_turn.cpp
+    test_turn_host.cpp
     test_stream_poller.cpp
     test_stream_socket.cpp
     test_ticket_cache.cpp
     test_udp.cpp
+    test_udp_poller.cpp
     test_udp_ring.cpp
     test_udp_rio.cpp
     test_udp_zero_copy.cpp
@@ -116,17 +118,20 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
-# Windows keeps a stream host's ready set on a completion port: socket notifications where the host has them, AFD's
-# poll before build 20348. AFD's poll (CRD_NET_STREAM_QUEUE=afd) and the poll set a refused port falls back to
-# (CRD_NET_STREAM_QUEUE=0) run every stream case again; the poll set's arm also keeps one socket's wait in WSAPoll(), so
-# it runs the socket cases too.
+# Windows keeps a host's ready set (stream hosts, datagram pollers) on a completion port: socket notifications where
+# the host has them, AFD's poll before build 20348. AFD's poll (CRD_NET_STREAM_QUEUE=afd) and the poll set a refused
+# port falls back to (CRD_NET_STREAM_QUEUE=0) run every stream and datagram poller case again; the poll set's arm also
+# keeps one socket's wait in WSAPoll(), so it runs the socket cases too.
 if(WIN32)
     add_test(NAME crd-net-stream-afd-poll
-             COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]")
+             COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]"
+                     "[#test_udp_poller],[#test_turn_host]")
     set_tests_properties(crd-net-stream-afd-poll PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=afd")
     add_test(NAME crd-net-stream-poll-set
-             COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host],[#test_stream_socket]")
+             COMMAND crd-net-tests --filenames-as-tags
+                     "[#test_stream_poller],[#test_qmux_host],[#test_stream_socket],[#test_udp_poller]"
+                     "[#test_turn_host]")
     set_tests_properties(crd-net-stream-poll-set PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=0")
 endif()

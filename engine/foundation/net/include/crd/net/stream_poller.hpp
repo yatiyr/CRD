@@ -32,6 +32,8 @@ class IAllocator;
 
 namespace crd::net
 {
+class ReadySet;
+
 // The token wait() reports a listener's waiting connections under, and interest() takes for them.
 inline constexpr u32 kStreamListener = ~u32{0};
 // The most slots a TcpPoller holds.
@@ -89,7 +91,7 @@ public:
 
     // False when the slots are out of range (0 or over kStreamMaxSlots), the listener is closed, or the host or the
     // allocator refused.
-    [[nodiscard]] bool ready() const noexcept { return m_sockets != nullptr; }
+    [[nodiscard]] bool ready() const noexcept { return m_set != nullptr; }
     // Whether the host keeps the ready set (epoll, kqueue; a completion port on Windows unless CRD_NET_STREAM_QUEUE=0
     // keeps the poll set, "afd" choosing AFD's poll where socket notifications are), so a wait costs what is ready.
     [[nodiscard]] bool queued() const noexcept;
@@ -102,29 +104,19 @@ public:
     [[nodiscard]] usize wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept override;
 
 private:
-    struct Native; // the host's set
-
-    [[nodiscard]] bool open_set() noexcept;
-    void close_set() noexcept;
-    void release() noexcept;
-    [[nodiscard]] bool watch(u32 token, u64 handle, u8 interests) noexcept;
-    void forget(u32 token) noexcept;
-    [[nodiscard]] u8& interests_of(u32 token) noexcept;
+    // The ready set's token of a slot or kStreamListener, and on Windows the note of a token's socket (ready_set.hpp).
+    [[nodiscard]] u32 token_of(u32 token) const noexcept;
 #if CRD_OS_WINDOWS
-    // The poll set's bookkeeping of readiness its event will not signal (stream_poller.cpp).
-    [[nodiscard]] u8& unsignalled_of(u32 token) noexcept;
-    void owe(u32 token, u8 readiness) noexcept;
-    [[nodiscard]] bool owed() noexcept;
-    [[nodiscard]] int look(int timeout_ms) noexcept;
+    [[nodiscard]] static u8& note_of(void* owner, u32 token) noexcept;
 #endif
+    void release() noexcept;
 
     memory::IAllocator& m_allocator;
     TcpListener* m_listener = nullptr;
     TcpOptions m_options;
     u32 m_slots = 0U;
     TcpSocket* m_sockets = nullptr;
-    u8* m_interests = nullptr; // per slot, then the listener's
-    Native* m_native = nullptr;
+    ReadySet* m_set = nullptr; // the slots' tokens, then the listener's
 };
 
 } // namespace crd::net

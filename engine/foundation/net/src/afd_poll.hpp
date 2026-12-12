@@ -1,6 +1,6 @@
 #pragma once
 
-// crd-net -- AFD's poll on Windows, shared by the stream host's ready set (stream_poller.cpp) and one stream socket's
+// crd-net -- AFD's poll on Windows, shared by the host's ready set (ready_set.cpp) and one stream socket's
 // wait (stream_socket.cpp) (4.2a; docs/design/network-foundation.md#stream-host). Private to crd-net's sources.
 //
 // The request WSAPoll() itself makes of the socket driver, made one socket at a time as libuv, mio and wepoll make

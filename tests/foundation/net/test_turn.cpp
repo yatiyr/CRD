@@ -4,6 +4,8 @@
 // retransmissions, every Allocate check in order, reservations, lifetimes, refreshes and deletion, permissions, Send
 // and Data, channels both ways, ICMP, the user's rate, quotas, capacity, expiry and accounting.
 
+#include "turn_fixture.hpp"
+
 #include <crd/crypto/provider.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/net/turn.hpp>
@@ -22,68 +24,12 @@ using crd::containers::ConstSpan;
 using crd::containers::Span;
 using namespace crd::net;
 using namespace crd::net::iana;
+using crd::net::testing::auth_config;
+using crd::net::testing::kRealm;
+using crd::net::testing::same;
+using crd::net::testing::text;
 
 constexpr u64 kSecond = 1'000'000'000U;
-
-ConstSpan<u8> text(const char* value)
-{
-    return ConstSpan<u8>(reinterpret_cast<const u8*>(value), std::strlen(value));
-}
-
-bool same(ConstSpan<u8> a, ConstSpan<u8> b)
-{
-    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
-}
-
-constexpr const char* kRealm = "relay.example";
-
-// Two users, their keys made from their passwords at each lookup as a server would read stored keys.
-class Users final : public StunLongTermUsers
-{
-public:
-    bool key(ConstSpan<u8> username, u16 algorithm, StunKey& key, u32& user) const noexcept override
-    {
-        for (u32 index = 0U; index < 2U; ++index)
-        {
-            if (same(username, text(kNames[index])))
-            {
-                user = index + 1U;
-                return stun_long_term_key(algorithm, username, text(kRealm), text(kPasswords[index]), key) ==
-                       StunTextError::None;
-            }
-        }
-        return false;
-    }
-
-    bool key_by_userhash(ConstSpan<u8> userhash, u16 algorithm, StunKey& key, u32& user) const noexcept override
-    {
-        for (u32 index = 0U; index < 2U; ++index)
-        {
-            u8 hash[kStunUserhashBytes] = {};
-            if (stun_userhash(text(kNames[index]), text(kRealm), hash) == StunTextError::None &&
-                same(userhash, ConstSpan<u8>(hash, kStunUserhashBytes)))
-            {
-                return this->key(text(kNames[index]), algorithm, key, user);
-            }
-        }
-        return false;
-    }
-
-    static constexpr const char* kNames[2] = {"alice", "bob"};
-    static constexpr const char* kPasswords[2] = {"wonderland", "builder"};
-};
-
-const Users kUsers;
-
-StunLongTermConfig auth_config(bool anonymity = false, ConstSpan<u16> algorithms = {})
-{
-    StunLongTermConfig config;
-    config.realm = text(kRealm);
-    config.users = &kUsers;
-    config.algorithms = algorithms;
-    config.anonymity = anonymity;
-    return config;
-}
 
 const Endpoint kClientA{IpAddress::v4(198U, 51U, 100U, 7U), 40000U};
 const Endpoint kClientB{IpAddress::v4(198U, 51U, 100U, 8U), 40001U};
@@ -1049,6 +995,15 @@ TEST_CASE("TURN server: dual allocations, refreshes per family and deletion", "[
                     },
                     now)
                 .reply.kind == StunReplyKind::Accepted);
+    // DONT-FRAGMENT sets DF from an IPv4 client to an IPv4 peer alone (section 14); to IPv6 it is ignored (section
+    // 13), as it is from an IPv6 client to either family.
+    const u8 bytes[3] = {7U, 8U, 9U};
+    harness.server->on_client(0U, kClientA, Indication(kPeer1, bytes, true).span(), Ecn::NotEct, now);
+    REQUIRE(harness.output.peer_count == 1U);
+    CHECK(harness.output.last_peer().dont_fragment);
+    harness.server->on_client(0U, kClientA, Indication(kPeer6, bytes, true).span(), Ecn::NotEct, now);
+    REQUIRE(harness.output.peer_count == 2U);
+    CHECK((harness.output.last_peer().to == kPeer6 && !harness.output.last_peer().dont_fragment));
     // Deleting IPv4 alone keeps IPv6, its permission and its relaying.
     const Client::Answer removed = alice.request(
         *harness.server, harness.output, kStunMethodRefresh,
@@ -1098,7 +1053,8 @@ TEST_CASE("TURN server: dual allocations, refreshes per family and deletion", "[
     now = kSecond + (600U * kSecond);
     CHECK(harness.server->on_timers(now) == kNeverNs);
     CHECK((harness.server->allocations() == 0U && harness.output.ends == 1U && harness.output.ended_user == 1U));
-    CHECK((harness.output.ended.to_peer_datagrams == 1U && harness.output.ended.to_peer_bytes == 3U &&
+    // Three Sends of three bytes: the two DONT-FRAGMENT ones and the one after IPv4's deletion.
+    CHECK((harness.output.ended.to_peer_datagrams == 3U && harness.output.ended.to_peer_bytes == 9U &&
            harness.output.ended.started_ns == kSecond && harness.output.ended.ended_ns == now));
     CHECK(harness.relays.closed == 2U);
     // A delete after the end: 437 (section 8.3 has the client take it as done).
@@ -1570,9 +1526,20 @@ TEST_CASE("TURN server: no allocation or channel for a client behind Teredo or 6
               .code == 403U);
     CHECK(harness.server->allocations() == 0U);
     // Any other IPv6 client is served.
-    Client native(Endpoint{IpAddress::v6(kV6Peer), 40000U}, "alice", "wonderland");
+    const Endpoint native_address{IpAddress::v6(kV6Peer), 40000U};
+    Client native(native_address, "alice", "wonderland");
     CHECK(native.request(*harness.server, harness.output, kStunMethodAllocate, udp, kSecond).reply.kind ==
           StunReplyKind::Accepted);
+    // Its IPv4 relaying translates between the families: DONT-FRAGMENT is ignored (section 13.3).
+    REQUIRE(native
+                .request(
+                    *harness.server, harness.output, kStunMethodCreatepermission,
+                    [](StunWriter& writer) { peer_address(writer, kPeer1); }, kSecond)
+                .reply.kind == StunReplyKind::Accepted);
+    const u8 bytes[2] = {1U, 2U};
+    harness.server->on_client(0U, native_address, Indication(kPeer1, bytes, true).span(), Ecn::NotEct, kSecond);
+    REQUIRE(harness.output.peer_count == 1U);
+    CHECK(!harness.output.last_peer().dont_fragment);
 }
 
 // ---- The client (RFC 8656 sections 6 to 12) against the server ----

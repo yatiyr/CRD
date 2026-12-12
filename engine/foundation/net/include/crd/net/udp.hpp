@@ -342,8 +342,15 @@ public:
     [[nodiscard]] u64 wait_handle() const noexcept override;
     void waited(bool error) noexcept override;
     [[nodiscard]] const OffloadCounters& offload_counters() const noexcept { return m_offloads; }
+    // Forbids fragmentation of what is sent from now on (as the socket opened: SocketFeatures::dont_fragment), or
+    // allows it: IPv4's DF clear, and the host fragments what its MTU cannot carry, as a TURN relay sends without
+    // DONT-FRAGMENT (RFC 8656 section 14; turn_host.hpp). False, nothing changed, where the host refuses (macOS until
+    // MAC.1).
+    [[nodiscard]] bool forbid_fragments(bool forbid) noexcept;
 
 private:
+    friend class UdpPoller; // watches m_handle in its ready set
+
     static constexpr u64 kNoHandle = kNoWaitHandle;
 
     // send() and, with `stable`, send_stable().

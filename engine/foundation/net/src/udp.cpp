@@ -239,18 +239,24 @@ void fill_slot(ReceivedDatagram& slot, usize size, bool truncated, const sockadd
 // Forbids fragmentation of every datagram sent, ignoring the host's path MTU estimate (IP_PMTUDISC_PROBE): the
 // transport's PMTU search probes past it, and an ICMP report forged to lower it changes nothing. An IPv6 socket that
 // carries IPv4 sets both families. Windows before IP_MTU_DISCOVER takes the plain DF options, which do the same
-// there. A host that refuses leaves fragmentation on, which features() reports.
-[[nodiscard]] bool forbid_fragmentation(NativeSocket handle, bool v6, bool dual_stack) noexcept
+// there. A host that refuses leaves fragmentation on, which features() reports. With `forbid` false it allows it
+// instead (IP_PMTUDISC_DONT: IPv4's DF clear, and the host fragments what its MTU cannot carry), as a TURN relay sends
+// (RFC 8656 section 14).
+[[nodiscard]] bool forbid_fragmentation(NativeSocket handle, bool v6, bool dual_stack, bool forbid = true) noexcept
 {
     const bool v4_family = !v6 || dual_stack;
 #if CRD_OS_LINUX
-    const bool v4 = !v4_family || set_option(handle, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE);
-    const bool v6_set = !v6 || set_option(handle, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IPV6_PMTUDISC_PROBE);
+    const int v4_mode = forbid ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT;
+    const int v6_mode = forbid ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_DONT;
+    const bool v4 = !v4_family || set_option(handle, IPPROTO_IP, IP_MTU_DISCOVER, v4_mode);
+    const bool v6_set = !v6 || set_option(handle, IPPROTO_IPV6, IPV6_MTU_DISCOVER, v6_mode);
 #else
-    const bool v4 = !v4_family || set_option(handle, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE) ||
-                    set_option(handle, IPPROTO_IP, IP_DONTFRAGMENT, 1);
-    const bool v6_set = !v6 || set_option(handle, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_PROBE) ||
-                        set_option(handle, IPPROTO_IPV6, IPV6_DONTFRAG, 1);
+    const int mode = forbid ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT;
+    const int flag = forbid ? 1 : 0;
+    const bool v4 = !v4_family || set_option(handle, IPPROTO_IP, IP_MTU_DISCOVER, mode) ||
+                    set_option(handle, IPPROTO_IP, IP_DONTFRAGMENT, flag);
+    const bool v6_set = !v6 || set_option(handle, IPPROTO_IPV6, IPV6_MTU_DISCOVER, mode) ||
+                        set_option(handle, IPPROTO_IPV6, IPV6_DONTFRAG, flag);
 #endif
     return v4 && v6_set;
 }
@@ -1576,6 +1582,21 @@ void UdpSocket::sent_train(usize datagrams, BatchResult& result) noexcept
         ++m_offloads.trains_sent;
         m_offloads.train_datagrams_sent += datagrams;
     }
+}
+
+bool UdpSocket::forbid_fragments([[maybe_unused]] bool forbid) noexcept
+{
+#if CRD_OS_LINUX || CRD_OS_WINDOWS
+    if (!is_open() ||
+        !forbid_fragmentation(native(m_handle), m_local.address.family == AddressFamily::V6, m_dual_stack, forbid))
+    {
+        return false;
+    }
+    m_features.dont_fragment = forbid;
+    return true;
+#else
+    return false;
+#endif
 }
 
 void UdpSocket::waited([[maybe_unused]] bool error) noexcept

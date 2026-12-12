@@ -1,0 +1,456 @@
+// crd-net -- TURN's server on the host's sockets (NET-REACH; docs/design/network-foundation.md#turn-host).
+
+#include <crd/crypto/provider.hpp>
+#include <crd/memory/allocator.hpp>
+#include <crd/memory/construct.hpp>
+#include <crd/net/quota.hpp>
+#include <crd/net/turn_host.hpp>
+
+#include <cstring>
+
+namespace crd::net
+{
+namespace
+{
+// The slots one wait() reports at most; the rest are reported by the next.
+constexpr u32 kReadableSlots = 64U;
+// What a Data indication or ChannelData message adds to a peer's datagram at most, beside room for the server's
+// answers: a stage slot holds slot_bytes and this.
+constexpr usize kStageHeadroom = 128U;
+// The IP and UDP headers beside a UDP payload: a Packet Too Big report's payload bytes as the next hop's MTU.
+constexpr u32 kV4Headers = 28U;
+constexpr u32 kV6Headers = 48U;
+// ICMP's Packet Too Big (RFC 4443) and fragmentation needed (RFC 792).
+constexpr u8 kIcmp6TooBig = 2U;
+constexpr u8 kIcmp4Unreachable = 3U;
+constexpr u8 kIcmp4FragmentationNeeded = 4U;
+
+[[nodiscard]] const IpAddress& relay_address(const TurnHostConfig& config, AddressFamily family) noexcept
+{
+    return (family == AddressFamily::V4) ? config.relay_v4 : config.relay_v6;
+}
+
+[[nodiscard]] IpAddress advertised_address(const TurnHostConfig& config, AddressFamily family) noexcept
+{
+    const IpAddress& advertised = (family == AddressFamily::V4) ? config.advertised_v4 : config.advertised_v6;
+    return advertised.is_unspecified() ? relay_address(config, family) : advertised;
+}
+
+[[nodiscard]] bool relayed(const TurnHostConfig& config, AddressFamily family) noexcept
+{
+    const IpAddress& address = relay_address(config, family);
+    return address.family == family && !address.is_unspecified();
+}
+
+[[nodiscard]] bool valid(const TurnHostConfig& config) noexcept
+{
+    return !config.listeners.empty() && config.listeners.size() <= kTurnMaxListeners && config.first_port >= 1024U &&
+           config.first_port <= config.last_port && config.port_draws >= 1U && config.port_draws <= 65536U &&
+           config.batch >= 1U && config.batch <= 1024U && config.batches_per_poll >= 1U && config.slot_bytes >= 1280U &&
+           config.slot_bytes <= kMaxUdpPayloadV6 && config.max_wait_ns != 0U &&
+           (relayed(config, AddressFamily::V4) || relayed(config, AddressFamily::V6));
+}
+
+// Whether a socket of `address`'s family may switch between DF and fragmentation (UdpSocket::forbid_fragments).
+[[nodiscard]] bool can_switch_df(const IpAddress& address) noexcept
+{
+    UdpOptions options;
+    options.bind = Endpoint{address, 0U};
+    options.dual_stack = false;
+    options.ring_buffers = 0U;
+    SocketError error = SocketError::None;
+    UdpSocket probe = UdpSocket::open(options, error);
+    return error == SocketError::None && probe.forbid_fragments(false) && probe.forbid_fragments(true);
+}
+} // namespace
+
+TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock,
+                               const TurnHostConfig& config) noexcept
+    : m_allocator(allocator), m_clock(clock), m_config(config)
+{
+    if (!valid(config))
+    {
+        return;
+    }
+    m_config.listeners = {};
+    m_listeners = static_cast<u32>(config.listeners.size());
+    m_config.server.ipv4 = relayed(config, AddressFamily::V4);
+    m_config.server.ipv6 = relayed(config, AddressFamily::V6);
+    m_switches_df = can_switch_df(m_config.server.ipv4 ? config.relay_v4 : config.relay_v6);
+    m_config.server.dont_fragment = m_switches_df;
+    m_relays = (config.relays != 0U) ? config.relays : 2U * config.server.allocations + config.server.reservations;
+    const u32 slots = m_listeners + m_relays;
+    const usize stage_bytes = config.slot_bytes + kStageHeadroom;
+    m_free = memory::try_construct_array<u32>(allocator, m_relays);
+    m_forbids = memory::try_construct_array<u8>(allocator, m_relays);
+    m_received = memory::try_construct_array<ReceivedDatagram>(allocator, config.batch);
+    m_receive_bytes = memory::try_construct_array<u8>(allocator, usize{config.batch} * config.slot_bytes);
+    m_staged = memory::try_construct_array<OutgoingDatagram>(allocator, config.batch);
+    m_stage_bytes = memory::try_construct_array<u8>(allocator, usize{config.batch} * stage_bytes);
+    m_readable = memory::try_construct_array<u32>(allocator, kReadableSlots);
+    m_poller = memory::construct<UdpPoller>(allocator, allocator, slots);
+    if (m_relays == 0U || m_poller == nullptr || !m_poller->ready() || m_free == nullptr || m_forbids == nullptr ||
+        m_received == nullptr || m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr ||
+        m_readable == nullptr)
+    {
+        release();
+        return;
+    }
+    for (u32 index = 0U; index < m_relays; ++index)
+    {
+        m_free[index] = m_listeners + m_relays - 1U - index; // the lowest slot on top
+    }
+    m_free_count = m_relays;
+    for (u32 index = 0U; index < m_listeners; ++index)
+    {
+        UdpOptions options;
+        options.bind = config.listeners[index];
+        options.dual_stack = config.dual_stack;
+        SocketError error = SocketError::None;
+        UdpSocket* socket = m_poller->open(index, options, error);
+        if (socket == nullptr)
+        {
+            release();
+            return;
+        }
+        // Data indications and ChannelData carry peers' data: section 14 takes their DF as 0.
+        static_cast<void>(socket->forbid_fragments(false));
+        m_bound[index] = socket->local_endpoint();
+    }
+    TurnRelays& relays = *this; // the bases are private: converted here, where they are reachable
+    TurnServerOutput& output = *this;
+    m_server = memory::construct<TurnServer>(allocator, allocator, m_config.server, relays, output);
+    if (m_server == nullptr || !m_server->ready())
+    {
+        release();
+    }
+}
+
+TurnServerHost::~TurnServerHost()
+{
+    release();
+}
+
+void TurnServerHost::release() noexcept
+{
+    // The server ends its allocations through close() and to_client(), so it goes while the poller stands.
+    memory::destroy(m_allocator, m_server);
+    m_server = nullptr;
+    flush();
+    memory::destroy(m_allocator, m_poller);
+    memory::destroy_array(m_allocator, m_free, m_relays);
+    memory::destroy_array(m_allocator, m_forbids, m_relays);
+    memory::destroy_array(m_allocator, m_received, m_config.batch);
+    memory::destroy_array(m_allocator, m_receive_bytes, usize{m_config.batch} * m_config.slot_bytes);
+    memory::destroy_array(m_allocator, m_staged, m_config.batch);
+    memory::destroy_array(m_allocator, m_stage_bytes, usize{m_config.batch} * (m_config.slot_bytes + kStageHeadroom));
+    memory::destroy_array(m_allocator, m_readable, kReadableSlots);
+    m_poller = nullptr;
+    m_free = nullptr;
+    m_forbids = nullptr;
+    m_received = nullptr;
+    m_receive_bytes = nullptr;
+    m_staged = nullptr;
+    m_stage_bytes = nullptr;
+    m_readable = nullptr;
+}
+
+Endpoint TurnServerHost::listener(u32 index) const noexcept
+{
+    return (index < m_listeners) ? m_bound[index] : Endpoint{};
+}
+
+// ---- Relayed addresses ----
+
+bool TurnServerHost::draw_port(TurnPorts ports, u16& port) noexcept
+{
+    u8 drawn[4] = {};
+    if (crypto::random_bytes(cont::Span<u8>(drawn, sizeof(drawn))) != crypto::CryptoError::None)
+    {
+        return false;
+    }
+    u32 random = 0U;
+    std::memcpy(&random, drawn, sizeof(random));
+    const u32 first = m_config.first_port;
+    const u32 last = m_config.last_port;
+    if (ports == TurnPorts::Any)
+    {
+        port = static_cast<u16>(first + random % (last - first + 1U));
+        return true;
+    }
+    // Even ports only, and under EvenPair an even N with N + 1 in range.
+    const u32 even = first + (first & 1U);
+    const u32 top = (ports == TurnPorts::EvenPair) ? last - 1U : last;
+    if (even > top)
+    {
+        return false;
+    }
+    port = static_cast<u16>(even + 2U * (random % ((top - even) / 2U + 1U)));
+    return true;
+}
+
+u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noexcept
+{
+    taken = false;
+    if (m_free_count == 0U)
+    {
+        return kTurnNoRelay;
+    }
+    const u32 slot = m_free[m_free_count - 1U];
+    UdpOptions options;
+    options.bind = Endpoint{relay_address(m_config, family), port};
+    options.dual_stack = false;
+    SocketError error = SocketError::None;
+    UdpSocket* socket = m_poller->open(slot, options, error);
+    if (socket == nullptr)
+    {
+        // A port in use, or one the host keeps from applications (Windows' excluded port ranges), is drawn again.
+        taken = error == SocketError::AddressInUse || error == SocketError::Permission;
+        return kTurnNoRelay;
+    }
+    --m_free_count;
+    ++m_relays_open;
+    ++m_counters.relays_opened;
+    // What a relayed socket sends may fragment unless a Send asks DF (section 14).
+    m_forbids[slot - m_listeners] = 0U;
+    if (m_switches_df)
+    {
+        static_cast<void>(socket->forbid_fragments(false));
+    }
+    return slot;
+}
+
+bool TurnServerHost::open(AddressFamily family, TurnPorts ports, TurnRelay& out, TurnRelay& pair) noexcept
+{
+    if (!relayed(m_config, family))
+    {
+        ++m_counters.relays_refused;
+        return false;
+    }
+    const IpAddress advertised = advertised_address(m_config, family);
+    for (u32 draw = 0U; draw < m_config.port_draws; ++draw)
+    {
+        u16 port = 0U;
+        if (!draw_port(ports, port))
+        {
+            break;
+        }
+        bool taken = false;
+        const u32 slot = bind_relay(family, port, taken);
+        if (slot == kTurnNoRelay)
+        {
+            if (!taken)
+            {
+                break;
+            }
+            ++m_counters.port_taken;
+            continue;
+        }
+        if (ports == TurnPorts::EvenPair)
+        {
+            const u32 next = bind_relay(family, static_cast<u16>(port + 1U), taken);
+            if (next == kTurnNoRelay)
+            {
+                close(slot); // both or neither
+                if (!taken)
+                {
+                    break;
+                }
+                ++m_counters.port_taken;
+                continue;
+            }
+            pair = TurnRelay{next, Endpoint{advertised, static_cast<u16>(port + 1U)}};
+        }
+        out = TurnRelay{slot, Endpoint{advertised, port}};
+        return true;
+    }
+    ++m_counters.relays_refused;
+    return false;
+}
+
+void TurnServerHost::close(u32 relay) noexcept
+{
+    if (m_staged_count != 0U && m_staged_slot == relay)
+    {
+        flush(); // what it was asked to send leaves before it closes
+    }
+    m_poller->close(relay);
+    m_free[m_free_count++] = relay;
+    --m_relays_open;
+}
+
+// ---- Sending ----
+
+void TurnServerHost::to_client(u16 listener, const Endpoint& client, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
+{
+    stage(listener, client, bytes, ecn);
+}
+
+void TurnServerHost::to_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn,
+                             bool dont_fragment) noexcept
+{
+    u8& forbids = m_forbids[relay - m_listeners];
+    if (m_switches_df && (forbids != 0U) != dont_fragment)
+    {
+        if (m_staged_count != 0U && m_staged_slot == relay)
+        {
+            flush(); // what was staged leaves as it was asked to
+        }
+        UdpSocket* socket = m_poller->socket(relay);
+        if (socket != nullptr && socket->forbid_fragments(dont_fragment))
+        {
+            forbids = dont_fragment ? 1U : 0U;
+            ++m_counters.df_switches;
+        }
+    }
+    stage(relay, peer, bytes, ecn);
+}
+
+void TurnServerHost::stage(u32 slot, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
+{
+    const usize stage_bytes = m_config.slot_bytes + kStageHeadroom;
+    if (bytes.size() > stage_bytes)
+    {
+        ++m_counters.send_dropped;
+        return;
+    }
+    if (m_staged_count != 0U && (m_staged_slot != slot || m_staged_count == m_config.batch))
+    {
+        flush();
+    }
+    u8* place = m_stage_bytes + usize{m_staged_count} * stage_bytes;
+    if (!bytes.empty())
+    {
+        std::memcpy(place, bytes.data(), bytes.size());
+    }
+    m_staged[m_staged_count++] = OutgoingDatagram{cont::ConstSpan<u8>(place, bytes.size()), peer, ecn};
+    m_staged_slot = slot;
+}
+
+void TurnServerHost::flush() noexcept
+{
+    if (m_staged_count == 0U)
+    {
+        return;
+    }
+    DatagramSocket* socket = (m_poller != nullptr) ? m_poller->socket(m_staged_slot) : nullptr;
+    usize sent = 0U;
+    if (socket != nullptr)
+    {
+        // Datagrams a send refuses for good are dropped one by one and the rest go on; one the host cannot take now
+        // ends the flush, its rest dropped as a full buffer on the path drops them.
+        while (sent < m_staged_count)
+        {
+            const BatchResult result =
+                socket->send(cont::ConstSpan<OutgoingDatagram>(m_staged + sent, m_staged_count - sent));
+            sent += result.count;
+            m_counters.sent += result.count;
+            if (result.error == SocketError::None || result.error == SocketError::Busy || sent == m_staged_count)
+            {
+                break;
+            }
+            ++sent; // the one the host refused
+            ++m_counters.send_dropped;
+        }
+    }
+    m_counters.send_dropped += m_staged_count - sent;
+    m_staged_count = 0U;
+}
+
+// ---- The turn ----
+
+void TurnServerHost::serve(u32 slot, u64 now_ns) noexcept
+{
+    const bool listener = slot < m_listeners;
+    for (u32 round = 0U; round < m_config.batches_per_poll; ++round)
+    {
+        for (u32 index = 0U; index < m_config.batch; ++index)
+        {
+            m_received[index] = ReceivedDatagram{};
+            m_received[index].storage =
+                cont::Span<u8>(m_receive_bytes + usize{index} * m_config.slot_bytes, m_config.slot_bytes);
+        }
+        const BatchResult result = m_poller->receive(slot, cont::Span<ReceivedDatagram>(m_received, m_config.batch));
+        if (result.error != SocketError::None && result.error != SocketError::Busy)
+        {
+            ++m_counters.receive_errors;
+        }
+        for (usize index = 0U; index < result.count; ++index)
+        {
+            const ReceivedDatagram& datagram = m_received[index];
+            ++m_counters.received;
+            const cont::ConstSpan<u8> bytes(datagram.storage.data(), datagram.size);
+            if (datagram.too_big != 0U)
+            {
+                if (!listener)
+                {
+                    const bool v4 = datagram.peer.address.family == AddressFamily::V4;
+                    const TurnIcmp icmp{v4 ? kIcmp4Unreachable : kIcmp6TooBig, v4 ? kIcmp4FragmentationNeeded : u8{0U},
+                                        datagram.too_big + (v4 ? kV4Headers : kV6Headers)};
+                    m_server->on_icmp(slot, datagram.peer, icmp, now_ns);
+                }
+                continue;
+            }
+            if (datagram.truncated)
+            {
+                ++m_counters.truncated;
+                continue;
+            }
+            if (listener)
+            {
+                m_server->on_client(static_cast<u16>(slot), datagram.peer, bytes, datagram.ecn, now_ns);
+            }
+            else
+            {
+                m_server->on_peer(slot, datagram.peer, bytes, datagram.ecn, now_ns);
+            }
+        }
+        if (result.count < m_config.batch)
+        {
+            return;
+        }
+    }
+}
+
+u64 TurnServerHost::poll() noexcept
+{
+    ++m_counters.polls;
+    const u64 now_ns = m_clock.monotonic_ns();
+    if (m_readable_count == 0U)
+    {
+        m_readable_count = static_cast<u32>(m_poller->wait(cont::Span<u32>(m_readable, kReadableSlots), 0U));
+    }
+    for (u32 index = 0U; index < m_readable_count; ++index)
+    {
+        // A slot closed earlier this turn (an allocation that ended) is read no more.
+        if (m_poller->socket(m_readable[index]) != nullptr)
+        {
+            serve(m_readable[index], now_ns);
+        }
+    }
+    m_readable_count = 0U;
+    m_next_timer_ns = m_server->on_timers(now_ns);
+    flush();
+    return m_next_timer_ns;
+}
+
+void TurnServerHost::wait(u64 until_ns) noexcept
+{
+    const u64 now_ns = m_clock.monotonic_ns();
+    u64 timeout_ns = (until_ns > now_ns) ? until_ns - now_ns : 0U;
+    timeout_ns = (timeout_ns < m_config.max_wait_ns) ? timeout_ns : m_config.max_wait_ns;
+    if (m_readable_count == 0U && timeout_ns != 0U)
+    {
+        m_readable_count = static_cast<u32>(m_poller->wait(cont::Span<u32>(m_readable, kReadableSlots), timeout_ns));
+    }
+}
+
+void TurnServerHost::run(const std::atomic<bool>& stop) noexcept
+{
+    while (!stop.load(std::memory_order_acquire))
+    {
+        wait(poll());
+    }
+}
+
+} // namespace crd::net

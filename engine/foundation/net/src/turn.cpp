@@ -1217,7 +1217,10 @@ void TurnServer::on_send(u16 listener, const Endpoint& client, const StunMessage
     {
         return;
     }
-    const bool df = message.find(iana::kStunAttributeDontFragment, dont_fragment);
+    // DONT-FRAGMENT sets DF in IPv4-to-IPv4 relaying alone (section 14): a translation between the families, or IPv6
+    // to IPv6, ignores it and follows the host's default (section 13).
+    const bool df = client.address.family == AddressFamily::V4 && peer.address.family == AddressFamily::V4 &&
+                    message.find(iana::kStunAttributeDontFragment, dont_fragment);
     m_output.to_peer(allocation.relayed[family].relay.id, peer, data.value, ecn, df);
     allocation.usage.to_peer_bytes += data.value.size();
     ++allocation.usage.to_peer_datagrams;
