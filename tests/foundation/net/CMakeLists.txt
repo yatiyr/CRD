@@ -63,6 +63,7 @@ add_executable(crd-net-tests
     test_register_ids.cpp
     test_state_hash.cpp
     test_stun.cpp
+    test_turn.cpp
     test_stream_poller.cpp
     test_stream_socket.cpp
     test_ticket_cache.cpp

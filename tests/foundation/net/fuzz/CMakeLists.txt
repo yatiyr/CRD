@@ -21,6 +21,16 @@ crd_fuzz_target(crd-fuzz-net-endpoint
 crd_fuzz_target(crd-fuzz-net-stun
     SOURCES fuzz_stun.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-stun")
 
+# TURN (NET-REACH).
+#   crd-fuzz-net-turn   a TURN server and three long-term clients over programs of forged datagrams, sealed requests
+#                       with attributes of the input's choosing, Send, ChannelData, peers' datagrams, ICMP, time and
+#                       relays that refuse: nothing relayed without a live allocation's permission to an allowed
+#                       peer, nothing delivered from an unpermitted peer or on an unbound channel, a forged datagram
+#                       answered small and never with a TURN success, every answer authenticated, quotas held, every
+#                       relay closed once.
+crd_fuzz_target(crd-fuzz-net-turn
+    SOURCES fuzz_turn.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn")
+
 # ICE (NET-REACH).
 #   crd-fuzz-net-ice   two agents over a wire the input delivers, drops and duplicates, with forged datagrams, signed
 #                      checks and answers of the input's choosing and trickled candidates: tables within their bounds,

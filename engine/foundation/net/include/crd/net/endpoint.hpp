@@ -106,6 +106,18 @@ struct IpAddress
     }
 };
 
+// An address prefix: the addresses of `address`'s family whose first `bits` bits are its own (a scope is ignored).
+struct IpPrefix
+{
+    IpAddress address;
+    u8 bits = 0U;
+
+    [[nodiscard]] bool contains(const IpAddress& other) const noexcept
+    {
+        return other.family == address.family && other.prefix(bits) == address.prefix(bits);
+    }
+};
+
 struct Endpoint
 {
     IpAddress address;

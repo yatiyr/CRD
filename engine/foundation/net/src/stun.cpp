@@ -108,34 +108,42 @@ constexpr u16 kStunDefined[] = {
     iana::kStunAttributeUnknownAttributes, iana::kStunAttributeRealm,      iana::kStunAttributeNonce,
     iana::kStunAttributePasswordAlgorithm, iana::kStunAttributeUserhash,   iana::kStunAttributeXorMappedAddress,
 };
-// The reason phrase of a code a server sends (section 14.8 suggests these); empty for a usage's other codes.
-[[nodiscard]] cont::ConstSpan<u8> reason_of(u16 code) noexcept
-{
-    const char* text = "";
-    if (code == iana::kStunErrorBadRequest)
-    {
-        text = "Bad Request";
-    }
-    else if (code == iana::kStunErrorUnauthenticated)
-    {
-        text = "Unauthenticated";
-    }
-    else if (code == iana::kStunErrorUnknownAttribute)
-    {
-        text = "Unknown Attribute";
-    }
-    else if (code == iana::kStunErrorRoleConflict)
-    {
-        text = "Role Conflict";
-    }
-    else if (code == iana::kStunErrorForbidden)
-    {
-        text = "Forbidden";
-    }
-    return cont::ConstSpan<u8>(reinterpret_cast<const u8*>(text), std::strlen(text));
-}
-
 } // namespace
+
+cont::ConstSpan<u8> stun_reason_phrase(u16 code) noexcept
+{
+    struct Phrase
+    {
+        u16 code;
+        const char* text;
+    };
+    // RFC 8489 section 14.8, RFC 8445 section 7.3.1.1, RFC 7675 section 5.1 and RFC 8656 section 19.
+    static constexpr Phrase kPhrases[] = {
+        {iana::kStunErrorTryAlternate, "Try Alternate"},
+        {iana::kStunErrorBadRequest, "Bad Request"},
+        {iana::kStunErrorUnauthenticated, "Unauthenticated"},
+        {iana::kStunErrorForbidden, "Forbidden"},
+        {iana::kStunErrorUnknownAttribute, "Unknown Attribute"},
+        {iana::kStunErrorAllocationMismatch, "Allocation Mismatch"},
+        {iana::kStunErrorStaleNonce, "Stale Nonce"},
+        {iana::kStunErrorAddressFamilyNotSupported, "Address Family not Supported"},
+        {iana::kStunErrorWrongCredentials, "Wrong Credentials"},
+        {iana::kStunErrorUnsupportedTransportProtocol, "Unsupported Transport Protocol"},
+        {iana::kStunErrorPeerAddressFamilyMismatch, "Peer Address Family Mismatch"},
+        {iana::kStunErrorAllocationQuotaReached, "Allocation Quota Reached"},
+        {iana::kStunErrorRoleConflict, "Role Conflict"},
+        {iana::kStunErrorServerError, "Server Error"},
+        {iana::kStunErrorInsufficientCapacity, "Insufficient Capacity"},
+    };
+    for (const Phrase& phrase : kPhrases)
+    {
+        if (phrase.code == code)
+        {
+            return cont::ConstSpan<u8>(reinterpret_cast<const u8*>(phrase.text), std::strlen(phrase.text));
+        }
+    }
+    return {};
+}
 
 bool stun_new_id(StunId& out) noexcept
 {
@@ -912,7 +920,7 @@ cont::ConstSpan<u8> stun_write_binding_answer(const StunBindingRequest& request,
     }
     else
     {
-        static_cast<void>(writer.add_error_code(error, reason_of(error)));
+        static_cast<void>(writer.add_error_code(error, stun_reason_phrase(error)));
         if (request.unknowns != 0U)
         {
             const usize listed = (request.unknowns < kStunListedUnknown) ? request.unknowns : kStunListedUnknown;
@@ -1321,6 +1329,219 @@ StunReply StunClient::on_response(StunAttempt& attempt, StunTransaction& transac
         reply.failure = StunFailure::Rejected;
     }
     return reply;
+}
+
+// ---- The long-term credential mechanism's server ----
+
+namespace
+{
+constexpr u16 kServerAlgorithms[] = {iana::kStunPasswordSha256, iana::kStunPasswordMd5};
+constexpr usize kNonceTagBytes = 14U;
+constexpr usize kNonceBodyBytes = 4U + kNonceTagBytes; // 24 base64 characters, no padding
+constexpr usize kNonceExpiryText = 8U;                 // the characters that carry the expiry (6 bytes)
+
+[[nodiscard]] u64 whole_seconds(u64 ns) noexcept
+{
+    return ns / 1'000'000'000U;
+}
+
+[[nodiscard]] bool offered(cont::ConstSpan<u8> list, u16 algorithm) noexcept
+{
+    for (usize at = 0U; at + 4U <= list.size(); at += 4U)
+    {
+        if (wire_load<u16>(list, at) == algorithm)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// PASSWORD-ALGORITHM's one entry: an algorithm without parameters, the whole value.
+[[nodiscard]] u16 chosen_algorithm(cont::ConstSpan<u8> value) noexcept
+{
+    usize at = 0U;
+    StunPasswordAlgorithm entry;
+    bool malformed = false;
+    if (!stun_next_password_algorithm(value, at, entry, malformed) || malformed || at != value.size() ||
+        !entry.parameters.empty())
+    {
+        return 0U;
+    }
+    return entry.algorithm;
+}
+} // namespace
+
+StunLongTermServer::StunLongTermServer(const StunLongTermConfig& config) noexcept : m_config(config)
+{
+    const cont::ConstSpan<u16> algorithms =
+        config.algorithms.empty() ? cont::ConstSpan<u16>(kServerAlgorithms) : config.algorithms;
+    bool valid = config.users != nullptr && !config.realm.empty() &&
+                 stun_opaque_check(config.realm) == StunTextError::None &&
+                 characters(config.realm) <= kStunMaxCharacters && config.nonce_lifetime_ns >= 1'000'000'000U &&
+                 config.nonce_lifetime_ns <= kStunMaxNonceLifetimeNs && algorithms.size() <= 2U;
+    for (usize index = 0U; valid && index < algorithms.size(); ++index)
+    {
+        const u16 algorithm = algorithms[index];
+        valid = (algorithm == iana::kStunPasswordMd5 || algorithm == iana::kStunPasswordSha256) &&
+                !offered(cont::ConstSpan<u8>(m_algorithms, m_algorithms_size), algorithm);
+        if (valid)
+        {
+            wire_store<u16>(m_algorithms, m_algorithms_size, algorithm); // with an empty parameter length
+            m_algorithms_size += 4U;
+        }
+    }
+    m_features = kStunFeaturePasswordAlgorithms | (config.anonymity ? kStunFeatureUsernameAnonymity : 0U);
+    m_ready = valid && crypto::random_bytes(m_secret) == crypto::CryptoError::None;
+}
+
+StunLongTermServer::~StunLongTermServer()
+{
+    crypto::secure_zero(m_secret);
+}
+
+void StunLongTermServer::make_nonce(u32 expiry, const Endpoint& source,
+                                    cont::Span<u8, kStunServerNonceBytes> out) const noexcept
+{
+    u8 body[kNonceBodyBytes] = {};
+    wire_store<u32>(body, 0U, expiry);
+    u8 port[2] = {};
+    wire_store<u16>(port, 0U, source.port);
+    const IpAddress address = source.address.mapped();
+    const cont::ConstSpan<u8> parts[] = {cont::ConstSpan<u8>(body, 4U), address.view(), port};
+    u8 tag[kStunSha256Bytes] = {};
+    static_cast<void>(crypto::kdf_mac(crypto::AlgorithmId::HkdfSha256, m_secret, parts, tag));
+    std::memcpy(body + 4U, tag, kNonceTagBytes);
+    stun_write_nonce_cookie(m_features, out.first<kStunNonceCookieBytes>());
+    base64_encode(body, kNonceBodyBytes, out.data() + kStunNonceCookieBytes);
+}
+
+bool StunLongTermServer::nonce_valid(cont::ConstSpan<u8> nonce, const Endpoint& source, u64 now_ns) const noexcept
+{
+    if (nonce.size() != kStunServerNonceBytes)
+    {
+        return false;
+    }
+    u64 bits = 0U; // the first six bytes of the body: the expiry and two bytes of the tag
+    for (usize index = 0U; index < kNonceExpiryText; ++index)
+    {
+        const u32 value = base64_value(nonce[kStunNonceCookieBytes + index]);
+        if (value == 64U)
+        {
+            return false;
+        }
+        bits = (bits << 6U) | value;
+    }
+    const u64 expiry = bits >> 16U;
+    const u64 now = whole_seconds(now_ns);
+    const u64 lifetime = whole_seconds(m_config.nonce_lifetime_ns + 999'999'999U);
+    if (expiry <= now || expiry > now + lifetime)
+    {
+        return false;
+    }
+    u8 expected[kStunServerNonceBytes] = {};
+    make_nonce(static_cast<u32>(expiry), source, expected);
+    return crypto::constant_time_equal(expected, nonce);
+}
+
+void StunLongTermServer::judge(const StunMessage& request, const Endpoint& source, u64 now_ns,
+                               StunLongTermVerdict& out) const noexcept
+{
+    out = StunLongTermVerdict{};
+    const StunIntegrity integrity = request.integrity();
+    if (!m_ready || integrity == StunIntegrity::None)
+    {
+        out.error = iana::kStunErrorUnauthenticated;
+        return;
+    }
+    StunAttribute username;
+    StunAttribute userhash;
+    cont::ConstSpan<u8> name;
+    cont::ConstSpan<u8> realm;
+    cont::ConstSpan<u8> nonce;
+    const bool named = request.find(iana::kStunAttributeUsername, username) && stun_read_text(username, name);
+    const bool hashed = request.find(iana::kStunAttributeUserhash, userhash);
+    if ((!named && !hashed) || !read_text(request, iana::kStunAttributeRealm, realm) ||
+        !read_text(request, iana::kStunAttributeNonce, nonce))
+    {
+        out.error = iana::kStunErrorBadRequest;
+        return;
+    }
+    // The password algorithms, under a nonce cookie that promised them: both attributes, the list as this server sent
+    // it, and the chosen one in it; neither is MD5 without a list.
+    u16 algorithm = iana::kStunPasswordMd5;
+    bool listed = false;
+    u32 features = 0U;
+    if (stun_nonce_features(nonce, features) && (features & kStunFeaturePasswordAlgorithms) != 0U)
+    {
+        StunAttribute list;
+        StunAttribute one;
+        const bool has_list = request.find(iana::kStunAttributePasswordAlgorithms, list);
+        const bool has_one = request.find(iana::kStunAttributePasswordAlgorithm, one);
+        if (has_list || has_one)
+        {
+            algorithm = has_one ? chosen_algorithm(one.value) : u16{0U};
+            if (!has_list || !equal(list.value, m_algorithms, m_algorithms_size) ||
+                !offered(cont::ConstSpan<u8>(m_algorithms, m_algorithms_size), algorithm))
+            {
+                out.error = iana::kStunErrorBadRequest;
+                return;
+            }
+            listed = true;
+        }
+    }
+    // The user: an unknown one, another realm, USERHASH where anonymity is not offered, or an algorithm this server
+    // does not offer (a legacy request's MD5 included) is not a valid user here.
+    StunKey key;
+    u32 user = 0U;
+    const bool by_hash = hashed && m_config.anonymity;
+    bool known = equal(realm, m_config.realm.data(), m_config.realm.size()) &&
+                 offered(cont::ConstSpan<u8>(m_algorithms, m_algorithms_size), algorithm);
+    if (known && by_hash)
+    {
+        known = userhash.value.size() == kStunUserhashBytes &&
+                m_config.users->key_by_userhash(userhash.value, algorithm, key, user);
+    }
+    else if (known)
+    {
+        known = named && m_config.users->key(name, algorithm, key, user);
+    }
+    const StunIntegrity used = carries(integrity, StunIntegrity::Sha256) ? StunIntegrity::Sha256 : StunIntegrity::Sha1;
+    if (!known || request.verify(used, key.span()) != StunVerdict::Valid)
+    {
+        crypto::secure_zero(cont::Span<u8>(key.bytes, kStunSha256Bytes));
+        out.error = iana::kStunErrorUnauthenticated;
+        return;
+    }
+    if (!nonce_valid(nonce, source, now_ns))
+    {
+        crypto::secure_zero(cont::Span<u8>(key.bytes, kStunSha256Bytes));
+        out.error = iana::kStunErrorStaleNonce;
+        return;
+    }
+    out.answer = listed ? StunIntegrity::Sha256 : StunIntegrity::Sha1;
+    out.key = key;
+    out.user = user;
+    crypto::secure_zero(cont::Span<u8>(key.bytes, kStunSha256Bytes));
+}
+
+bool StunLongTermServer::challenge(StunWriter& writer, const Endpoint& source, u64 now_ns) const noexcept
+{
+    const u64 expiry = whole_seconds(now_ns) + whole_seconds(m_config.nonce_lifetime_ns + 999'999'999U);
+    u8 fresh[kStunServerNonceBytes] = {};
+    make_nonce(static_cast<u32>(expiry), source, fresh);
+    return m_ready && writer.add_text(iana::kStunAttributeRealm, m_config.realm) &&
+           writer.add(iana::kStunAttributeNonce, fresh) &&
+           writer.add(iana::kStunAttributePasswordAlgorithms, cont::ConstSpan<u8>(m_algorithms, m_algorithms_size));
+}
+
+bool StunLongTermServer::seal(StunWriter& writer, const StunLongTermVerdict& verdict) const noexcept
+{
+    if (verdict.answer == StunIntegrity::Sha256)
+    {
+        return writer.add_integrity_sha256(verdict.key.span());
+    }
+    return verdict.answer == StunIntegrity::Sha1 && writer.add_integrity_sha1(verdict.key.span());
 }
 
 } // namespace crd::net

@@ -2403,6 +2403,138 @@
         "authentication",
         "integrity"
       ],
+      "codepoints": [
+        {
+          "registry": "STUN Methods",
+          "name": "Allocate",
+          "value": "0x003"
+        },
+        {
+          "registry": "STUN Methods",
+          "name": "Refresh",
+          "value": "0x004"
+        },
+        {
+          "registry": "STUN Methods",
+          "name": "Send",
+          "value": "0x006"
+        },
+        {
+          "registry": "STUN Methods",
+          "name": "Data",
+          "value": "0x007"
+        },
+        {
+          "registry": "STUN Methods",
+          "name": "CreatePermission",
+          "value": "0x008"
+        },
+        {
+          "registry": "STUN Methods",
+          "name": "ChannelBind",
+          "value": "0x009"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "CHANNEL-NUMBER",
+          "value": "0x000C"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "LIFETIME",
+          "value": "0x000D"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "XOR-PEER-ADDRESS",
+          "value": "0x0012"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "DATA",
+          "value": "0x0013"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "XOR-RELAYED-ADDRESS",
+          "value": "0x0016"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "REQUESTED-ADDRESS-FAMILY",
+          "value": "0x0017"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "EVEN-PORT",
+          "value": "0x0018"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "REQUESTED-TRANSPORT",
+          "value": "0x0019"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "DONT-FRAGMENT",
+          "value": "0x001A"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "RESERVATION-TOKEN",
+          "value": "0x0022"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ADDITIONAL-ADDRESS-FAMILY",
+          "value": "0x8000"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ADDRESS-ERROR-CODE",
+          "value": "0x8001"
+        },
+        {
+          "registry": "STUN Attributes",
+          "name": "ICMP",
+          "value": "0x8004"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Allocation Mismatch",
+          "value": "437"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Address Family not Supported",
+          "value": "440"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Wrong Credentials",
+          "value": "441"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Unsupported Transport Protocol",
+          "value": "442"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Peer Address Family Mismatch",
+          "value": "443"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Allocation Quota Reached",
+          "value": "486"
+        },
+        {
+          "registry": "STUN Error Codes",
+          "name": "Insufficient Capacity",
+          "value": "508"
+        }
+      ],
       "source": {
         "ref": "docs/research/2026-10-27-networking-and-crash-pipeline-2026-comparison.md#n121",
         "read": "2026-10-27",
@@ -2410,7 +2542,8 @@
       },
       "review": "2027-10-27",
       "evidence": [],
-      "deprecation": null
+      "deprecation": null,
+      "note": "Design S85 (docs/design/network-foundation.md#turn): the server half, sans I/O. RFC 8656 sections 5 to 12, 14, 17 to 19 and 21.1.7 to 21.4 read on 2026-12-12 (rfc-editor.org text, SHA-256 271f4386bcf95cf94a31710dda6816a89cefdc2557581451e6a36d79b93b12b0) with RFC 8489 section 9.2 for the server long-term mechanism; every codepoint here was checked that day against IANA stun-parameters.xml (SHA-256 8f64831a9326cf02b53f78b6fe7a22764a210128f28adf6468c17d8f546a5853) through register-review.py's own reader. TURN's 403 (Forbidden) is the one reach.ice-consent registers. Stays planned until the client, the host on real sockets, relayed candidates and coturn interop land."
     },
     {
       "id": "reach.trickle-ice",

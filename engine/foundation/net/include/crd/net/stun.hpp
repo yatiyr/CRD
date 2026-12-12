@@ -181,6 +181,9 @@ struct StunErrorCode
 };
 
 [[nodiscard]] bool stun_read_error_code(const StunAttribute& attribute, StunErrorCode& out) noexcept;
+// The reason phrase a server writes for `code` (the phrases RFC 8489 section 14.8 and the usages' RFCs suggest); empty
+// for a code none of them defines.
+[[nodiscard]] cont::ConstSpan<u8> stun_reason_phrase(u16 code) noexcept;
 // A text attribute: well-formed UTF-8 of at most kStunMaxReadText bytes.
 [[nodiscard]] bool stun_read_text(const StunAttribute& attribute, cont::ConstSpan<u8>& out) noexcept;
 // UNKNOWN-ATTRIBUTES: the count of 16-bit types (written up to out.size()); false for an odd length.
@@ -402,6 +405,85 @@ struct StunBindingRequest
 // attribute neither RFC 8489 nor `understood` defines fails the transaction).
 [[nodiscard]] bool stun_binding_address(const StunMessage& response, cont::ConstSpan<u16> understood,
                                         Endpoint& out) noexcept;
+
+// ---- The long-term credential mechanism's server (sections 9.2.1, 9.2.2 and 9.2.4) ----
+
+// The long-term credentials a server holds: never a password, only the key made of it (RFC 8656 section 6), and an
+// identity a usage keys its state by (TURN's allocations and quotas). The realm is the server's own.
+class StunLongTermUsers
+{
+public:
+    virtual ~StunLongTermUsers() = default;
+    // The key for `algorithm` (kStunPasswordMd5 or kStunPasswordSha256) of the user `username` names, as USERNAME
+    // carries it, and the user's identity; false for no such user now.
+    [[nodiscard]] virtual bool key(cont::ConstSpan<u8> username, u16 algorithm, StunKey& key,
+                                   u32& user) const noexcept = 0;
+    // The same for a USERHASH (section 14.4), asked only of a server offering username anonymity.
+    [[nodiscard]] virtual bool key_by_userhash(cont::ConstSpan<u8> userhash, u16 algorithm, StunKey& key,
+                                               u32& user) const noexcept = 0;
+};
+
+inline constexpr u64 kStunMaxNonceLifetimeNs = 3'600'000'000'000U; // RFC 8656 section 5: a new nonce every hour
+// A server's nonce: the cookie, then the base64 of its expiry (4 bytes) and a tag binding it to the source (14 bytes).
+inline constexpr usize kStunServerNonceBytes = kStunNonceCookieBytes + 24U;
+
+struct StunLongTermConfig
+{
+    cont::ConstSpan<u8> realm;                // OpaqueString-prepared (stun_opaque_check), under 128 characters
+    const StunLongTermUsers* users = nullptr; // required
+    // PASSWORD-ALGORITHMS offered, the preferred first (MD5 and SHA-256 only); empty offers SHA-256, then MD5.
+    cont::ConstSpan<u16> algorithms;
+    bool anonymity = false;                   // username anonymity offered: USERHASH accepted
+    u64 nonce_lifetime_ns = 600'000'000'000U; // 1 s to kStunMaxNonceLifetimeNs
+};
+
+// What section 9.2.4's checks decided of a request.
+struct StunLongTermVerdict
+{
+    u16 error = 0U; // 0, or 400, 401 or 438: answer with it (stun_long_term's challenge for 401 and 438)
+    // The integrity a response carries: MESSAGE-INTEGRITY-SHA256, or MESSAGE-INTEGRITY for a request processed as
+    // MD5 without PASSWORD-ALGORITHM; None while the request has not authenticated.
+    StunIntegrity answer = StunIntegrity::None;
+    StunKey key;   // the key the request authenticated under
+    u32 user = 0U; // its user
+};
+
+// Section 9.2.4's server: a stateless nonce per source address and port (section 9.2.4: never the same one for two
+// sources), the HMAC-SHA256 of its expiry and the source under a secret drawn at construction, so nothing is kept
+// for a client before it authenticates. Sans I/O and allocation-free; time is the caller's monotonic clock.
+class StunLongTermServer
+{
+public:
+    // The spans of `config` must outlive the server; ready() is false for a configuration out of its bounds or a
+    // provider that fails to draw the secret.
+    explicit StunLongTermServer(const StunLongTermConfig& config) noexcept;
+    ~StunLongTermServer();
+    StunLongTermServer(const StunLongTermServer&) = delete;
+    StunLongTermServer& operator=(const StunLongTermServer&) = delete;
+
+    [[nodiscard]] bool ready() const noexcept { return m_ready; }
+
+    // The checks of section 9.2.4, in order, on a parsed request from `source`: no integrity (401), USERNAME or
+    // USERHASH, REALM or NONCE missing (400), the password algorithms against the nonce cookie (400), an unknown user
+    // (401), the integrity under the user's key (401), then the nonce: this server's, for this source, not expired
+    // (438).
+    void judge(const StunMessage& request, const Endpoint& source, u64 now_ns, StunLongTermVerdict& out) const noexcept;
+    // Adds what a 401 or 438 carries after its ERROR-CODE: REALM, a fresh NONCE for `source` and PASSWORD-ALGORITHMS.
+    bool challenge(StunWriter& writer, const Endpoint& source, u64 now_ns) const noexcept;
+    // Ends a response to a request that authenticated with the integrity `verdict` names.
+    bool seal(StunWriter& writer, const StunLongTermVerdict& verdict) const noexcept;
+
+private:
+    void make_nonce(u32 expiry, const Endpoint& source, cont::Span<u8, kStunServerNonceBytes> out) const noexcept;
+    [[nodiscard]] bool nonce_valid(cont::ConstSpan<u8> nonce, const Endpoint& source, u64 now_ns) const noexcept;
+
+    StunLongTermConfig m_config;
+    u8 m_secret[kStunSha256Bytes] = {};
+    u8 m_algorithms[16] = {}; // PASSWORD-ALGORITHMS as sent: at most two entries of 4 bytes
+    usize m_algorithms_size = 0U;
+    u32 m_features = 0U;
+    bool m_ready = false;
+};
 
 // ---- The client (sections 6.3.3, 6.3.4, 9.1.4, 9.1.5, 9.2.3 and 9.2.5) ----
 

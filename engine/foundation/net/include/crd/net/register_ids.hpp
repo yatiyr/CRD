@@ -244,6 +244,58 @@ inline constexpr u16 kStunErrorServerError = 0x01F4U;
 inline constexpr u16 kStunPasswordMd5 = 0x0001U;
 // reach.stun: STUN Password Algorithms, SHA-256
 inline constexpr u16 kStunPasswordSha256 = 0x0002U;
+// reach.turn: STUN Methods, Allocate
+inline constexpr u16 kStunMethodAllocate = 0x0003U;
+// reach.turn: STUN Methods, Refresh
+inline constexpr u16 kStunMethodRefresh = 0x0004U;
+// reach.turn: STUN Methods, Send
+inline constexpr u16 kStunMethodSend = 0x0006U;
+// reach.turn: STUN Methods, Data
+inline constexpr u16 kStunMethodData = 0x0007U;
+// reach.turn: STUN Methods, CreatePermission
+inline constexpr u16 kStunMethodCreatepermission = 0x0008U;
+// reach.turn: STUN Methods, ChannelBind
+inline constexpr u16 kStunMethodChannelbind = 0x0009U;
+// reach.turn: STUN Attributes, CHANNEL-NUMBER
+inline constexpr u16 kStunAttributeChannelNumber = 0x000CU;
+// reach.turn: STUN Attributes, LIFETIME
+inline constexpr u16 kStunAttributeLifetime = 0x000DU;
+// reach.turn: STUN Attributes, XOR-PEER-ADDRESS
+inline constexpr u16 kStunAttributeXorPeerAddress = 0x0012U;
+// reach.turn: STUN Attributes, DATA
+inline constexpr u16 kStunAttributeData = 0x0013U;
+// reach.turn: STUN Attributes, XOR-RELAYED-ADDRESS
+inline constexpr u16 kStunAttributeXorRelayedAddress = 0x0016U;
+// reach.turn: STUN Attributes, REQUESTED-ADDRESS-FAMILY
+inline constexpr u16 kStunAttributeRequestedAddressFamily = 0x0017U;
+// reach.turn: STUN Attributes, EVEN-PORT
+inline constexpr u16 kStunAttributeEvenPort = 0x0018U;
+// reach.turn: STUN Attributes, REQUESTED-TRANSPORT
+inline constexpr u16 kStunAttributeRequestedTransport = 0x0019U;
+// reach.turn: STUN Attributes, DONT-FRAGMENT
+inline constexpr u16 kStunAttributeDontFragment = 0x001AU;
+// reach.turn: STUN Attributes, RESERVATION-TOKEN
+inline constexpr u16 kStunAttributeReservationToken = 0x0022U;
+// reach.turn: STUN Attributes, ADDITIONAL-ADDRESS-FAMILY
+inline constexpr u16 kStunAttributeAdditionalAddressFamily = 0x8000U;
+// reach.turn: STUN Attributes, ADDRESS-ERROR-CODE
+inline constexpr u16 kStunAttributeAddressErrorCode = 0x8001U;
+// reach.turn: STUN Attributes, ICMP
+inline constexpr u16 kStunAttributeIcmp = 0x8004U;
+// reach.turn: STUN Error Codes, Allocation Mismatch
+inline constexpr u16 kStunErrorAllocationMismatch = 0x01B5U;
+// reach.turn: STUN Error Codes, Address Family not Supported
+inline constexpr u16 kStunErrorAddressFamilyNotSupported = 0x01B8U;
+// reach.turn: STUN Error Codes, Wrong Credentials
+inline constexpr u16 kStunErrorWrongCredentials = 0x01B9U;
+// reach.turn: STUN Error Codes, Unsupported Transport Protocol
+inline constexpr u16 kStunErrorUnsupportedTransportProtocol = 0x01BAU;
+// reach.turn: STUN Error Codes, Peer Address Family Mismatch
+inline constexpr u16 kStunErrorPeerAddressFamilyMismatch = 0x01BBU;
+// reach.turn: STUN Error Codes, Allocation Quota Reached
+inline constexpr u16 kStunErrorAllocationQuotaReached = 0x01E6U;
+// reach.turn: STUN Error Codes, Insufficient Capacity
+inline constexpr u16 kStunErrorInsufficientCapacity = 0x01FCU;
 } // namespace iana
 
 } // namespace crd::net
