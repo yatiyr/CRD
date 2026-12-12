@@ -24,6 +24,11 @@
 //              loop's wait): a base whose address leaves the host is lost in every session (IceAgent::lose_base), its
 //              socket kept bound and idle until the address returns and later sessions take it again. A closed socket
 //              of the set is a free slot (S84 decision 7) and no base: never named, routed, sent from or granted.
+//   slots      an address the host gains (one ice_host_candidates offers that no socket holds) takes a free slot,
+//              opened in place by the IceSlotOpener (IceHostConfig::slots) and a base once the loop takes it up
+//              (MultiplexHandler::on_slot): its host candidate goes to every session still gathering, under a local
+//              preference free in each, and to its gatherer. With no free slot, a socket whose address is gone is
+//              closed and taken once the loop has seen it close.
 //   memory     the queue from the injected allocator at construction; nothing after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
@@ -57,6 +62,42 @@ inline constexpr usize kIceHostDatagram = 1232U;
 [[nodiscard]] usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options,
                                      cont::Span<UdpSocket> sockets) noexcept;
 
+// Opens a free slot of an IceHost's set in place (S84 decision 7), on the loop's thread: the socket object every
+// holder names stays where it is, so every index keeps naming it.
+class IceSlotOpener
+{
+public:
+    virtual ~IceSlotOpener() = default;
+    // Opens the set's closed socket `socket` bound to `address` (a port the host chooses); false when it stays closed.
+    virtual bool open(u32 socket, const IpAddress& address) noexcept = 0;
+    // Closes the set's socket `socket` in place: a free slot again.
+    virtual void close(u32 socket) noexcept = 0;
+
+protected:
+    IceSlotOpener() = default;
+    IceSlotOpener(const IceSlotOpener&) = default;
+    IceSlotOpener(IceSlotOpener&&) noexcept = default;
+    IceSlotOpener& operator=(const IceSlotOpener&) = default;
+    IceSlotOpener& operator=(IceSlotOpener&&) noexcept = default;
+};
+
+// The host's sockets: slot i of the set is `sockets[i]`, opened as ice_open_sockets binds one, from `options`.
+class UdpSlotOpener final : public IceSlotOpener
+{
+public:
+    // `sockets` outlives the opener.
+    UdpSlotOpener(cont::Span<UdpSocket> sockets, const UdpOptions& options) noexcept
+        : m_sockets(sockets), m_options(options)
+    {
+    }
+    bool open(u32 socket, const IpAddress& address) noexcept override;
+    void close(u32 socket) noexcept override;
+
+private:
+    cont::Span<UdpSocket> m_sockets;
+    UdpOptions m_options;
+};
+
 struct IceSession
 {
     IceAgent* agent = nullptr;
@@ -68,11 +109,12 @@ class IceHostEvents
 {
 public:
     virtual ~IceHostEvents() = default;
-    // A local candidate of `session` for its peer (RFC 8838's trickle): a host candidate add() took, or a
-    // server-reflexive one gathered.
+    // A local candidate of `session` for its peer (RFC 8838's trickle): a host candidate add() took or the host
+    // gained (IceHostConfig::slots), or a server-reflexive one gathered.
     virtual void on_candidate(u32 session, const IceCandidate& candidate) noexcept = 0;
     // Every binding of the session's gatherer ended its first transaction: once nothing else is gathered, the
-    // application ends the agent's local candidates and signals end-of-candidates. Once per session.
+    // application ends the agent's local candidates and signals end-of-candidates. Once each time gathering ends: a
+    // base the host gains while the agent's candidates are open is gathered from too, and told again when it ends.
     virtual void on_gathered(u32 session) noexcept = 0;
     // The session's agent changed state: Completed (selected() names the pair) or Failed (failure()).
     virtual void on_state(u32 session, IceState state) noexcept = 0;
@@ -98,6 +140,11 @@ struct IceHostConfig
     // gives a degraded watch (HostWatchConfig::notices false), read every reread_ns at the turns. Null: the
     // application calls on_addresses() itself.
     HostAddressWatch* watch = nullptr;
+    // Opens the set's free slots for the addresses the host gains (S84 decision 7), which outlives the host. Null:
+    // none is opened, and a gained address waits for the application's restart.
+    IceSlotOpener* slots = nullptr;
+    bool ipv6_only = false;      // ice_host_candidates' rule for the gained addresses
+    bool conceal_gained = false; // a gained host candidate is a base alone (IceGathered::conceal), never signalled
 };
 
 struct IceHostCounters
@@ -108,6 +155,12 @@ struct IceHostCounters
     u64 send_dropped = 0U;   // dropped: their socket held back, unknown, lost, or refused by the host for good
     u64 bases_lost = 0U;     // on_addresses: a base's address left the host
     u64 bases_restored = 0U; // and came back
+
+    // Free slots for gained addresses (S84 decision 7).
+    u64 slots_opened = 0U;    // taken up by the loop as bases
+    u64 slots_refused = 0U;   // opened but closed again: weaker than the set's open sockets, or refused by the loop
+    u64 slots_failed = 0U;    // opens that failed (retried after 1 s, doubling to 32 s, while the address is wanted)
+    u64 slots_reclaimed = 0U; // sockets whose address was gone closed for a gained one
 };
 
 class IceHost final : public MultiplexHandler, public PathConsent
@@ -155,6 +208,10 @@ public:
     // next generation): its socket is still bound to it. Callable from the host's own events.
     void on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept;
 
+    // The bases the host serves now (neither lost, free nor opening), best first (the last address read's
+    // ice_host_candidates order, the unranked after in socket order), each a host candidate with a local preference
+    // from 65535 down in steps of kIceHostPreferenceStride: what add() and restart() take. The count written.
+    [[nodiscard]] usize host_candidates(cont::Span<IceGathered> out) const noexcept;
     // The socket of the set whose address is `base` (the base of a selected pair: the socket a QUIC connection over it
     // opens on, QuicClientConnect::socket); -1 for none.
     [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
@@ -183,6 +240,10 @@ public:
     // The watch's handle, which the loop waits on beside the sockets; on_wake() has its next turn read it.
     [[nodiscard]] u64 wait_handle() const noexcept override;
     void on_wake() noexcept override;
+    // A slot the host opened becomes a base once Taken (its candidate offered to the sessions gathering) or is closed
+    // again once Refused; a reclaimed socket is free once Closed; another base closed in place is lost and free (its
+    // address, while the host still has it, is wanted again at the next read).
+    void on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept override;
 
 private:
     struct Entry
@@ -197,6 +258,12 @@ private:
 
     // Whether `socket` is a base of the set that is neither lost nor a free slot.
     [[nodiscard]] bool serves(u32 socket) const noexcept;
+    // Every session's agent and gatherer lose the base of `socket`, and nothing more leaves by it.
+    void lose(u32 socket, u64 now_ns) noexcept;
+    // Opens free slots for the wanted addresses, best first, reclaiming a socket whose address is gone if none is free.
+    void open_slots(u64 now_ns) noexcept;
+    // Offers the base of `socket`, just taken up, to every session whose agent still takes local candidates.
+    void offer(u32 socket) noexcept;
     [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;
     // Hands a gathered candidate to the session's agent and the application.
     void take_candidate(u32 session, const IceGathered& gathered) noexcept;
@@ -213,10 +280,21 @@ private:
     IceFloor m_own_floor;
     IceFloor* m_floor = &m_own_floor;
     HostAddressWatch* m_watch = nullptr;
+    IceSlotOpener* m_slots = nullptr;
+    bool m_ipv6_only = false;
+    bool m_conceal_gained = false;
     bool m_valid = false; // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
-    u32 m_lost = 0U; // bit i: socket i's base is lost
-    u32 m_free = 0U; // bit i: socket i is a free slot, closed, and no base
+    u32 m_lost = 0U;    // bit i: socket i's base is lost
+    u32 m_free = 0U;    // bit i: socket i is a free slot, closed, and no base
+    u32 m_gone = 0U;    // bit i: socket i's base is lost and its address absent from the last complete read
+    u32 m_opening = 0U; // bit i: a free slot the host opened, awaiting the loop's verdict
+    u32 m_closing = 0U; // bit i: a socket the host closed to reclaim, awaiting the loop's Closed
+    u16 m_rank[kMaxSetSockets] = {};      // each base's local preference in the last read's order; 0 unranked
+    IceGathered m_wanted[kMaxSetSockets]; // gained addresses no socket holds, best first
+    u32 m_wanted_count = 0U;
+    u64 m_retry_ns = ~u64{0}; // when open_slots runs again (kNeverNs: nothing to do)
+    u64 m_backoff_ns = 0U;    // the next wait after a failed open
     Entry m_sessions[kIceMaxSessions];
     u32 m_session_end = 0U; // one past the highest entry in use
     u32 m_turn = 0U;        // the session the next turn polls first

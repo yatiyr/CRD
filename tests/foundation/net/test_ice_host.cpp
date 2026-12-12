@@ -27,6 +27,10 @@
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID
 #include "shell_fixture.hpp"
+
+#include <fcntl.h>
+#include <sched.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -148,23 +152,62 @@ public:
     usize failed[kIceMaxSessions] = {};
 };
 
+// Opens a host's virtual sockets in place, as UdpSlotOpener its real ones: socket i at port 5100 + i, with `offers`;
+// `fail` refuses every open.
+class VirtualSlots final : public IceSlotOpener
+{
+public:
+    bool open(u32 socket, const IpAddress& address) noexcept override
+    {
+        ++opens;
+        if (fail || sockets[socket].open)
+        {
+            return false;
+        }
+        sockets[socket].local = Endpoint{address, static_cast<crd::u16>(5100U + socket)};
+        sockets[socket].offers = offers;
+        sockets[socket].open = true;
+        return true;
+    }
+
+    void close(u32 socket) noexcept override
+    {
+        ++closes;
+        sockets[socket].open = false;
+    }
+
+    VirtualSocket* sockets = nullptr;
+    SocketFeatures offers;
+    bool fail = false;
+    usize opens = 0U;
+    usize closes = 0U;
+};
+
 struct Host
 {
-    Host(TestClock& clock, usize socket_count, const Endpoint* locals, u32 queued, IceFloor* floor)
+    // `slots` closed sockets after the `socket_count` open ones, which `opener` (when given) opens for the addresses
+    // the host gains.
+    Host(TestClock& clock, usize socket_count, const Endpoint* locals, u32 queued, IceFloor* floor,
+         VirtualSlots* opener = nullptr, usize slots = 0U)
         : routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
-          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), count(socket_count),
-          ice(allocator, set(locals), events, host_config(queued, floor)),
-          loop(allocator, set(locals), clock, ingress, quic, loop_config(socket_count), &ice)
+          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), count(socket_count + slots),
+          ice(allocator, set(locals, socket_count), events, host_config(queued, floor, opener, sockets)),
+          loop(allocator, set(locals, socket_count), clock, ingress, quic, loop_config(socket_count + slots), &ice)
     {
         REQUIRE(ice.ready());
         REQUIRE(loop.ready());
     }
 
-    static IceHostConfig host_config(u32 queued, IceFloor* floor)
+    static IceHostConfig host_config(u32 queued, IceFloor* floor, VirtualSlots* opener, VirtualSocket* sockets)
     {
         IceHostConfig config;
         config.queued = queued;
         config.floor = floor;
+        if (opener != nullptr)
+        {
+            opener->sockets = sockets;
+            config.slots = opener;
+        }
         return config;
     }
 
@@ -175,12 +218,13 @@ struct Host
         return config;
     }
 
-    SocketSet set(const Endpoint* locals)
+    SocketSet set(const Endpoint* locals, usize open)
     {
-        DatagramSocket* list[2] = {&sockets[0], &sockets[1]};
+        DatagramSocket* list[3] = {&sockets[0], &sockets[1], &sockets[2]};
         for (usize index = 0U; index < count; ++index)
         {
-            sockets[index].local = locals[index];
+            sockets[index].local = (index < open) ? locals[index] : Endpoint{};
+            sockets[index].open = index < open;
         }
         return SocketSet(ConstSpan<DatagramSocket*>(list, count));
     }
@@ -190,7 +234,7 @@ struct Host
     HandshakeBuckets buckets;
     Ingress ingress;
     QuicCount quic;
-    VirtualSocket sockets[2];
+    VirtualSocket sockets[3];
     usize count = 1U;
     Events events;
     IceHost ice;
@@ -214,8 +258,11 @@ struct Session
 struct Wire
 {
     // `floor`: one floor both hosts share, as two I/O loops of one process would (decision S83.5); null, each its own.
-    explicit Wire(u32 queued = 64U, IceFloor* floor = nullptr)
-        : a(clock, 2U, a_locals, queued, floor), b(clock, 1U, b_locals, queued, floor)
+    // `opens`: A's host opens free slots through `a_slots` for the addresses it gains; `slots` of them (0 or 1) are
+    // free beside its two sockets at the start.
+    explicit Wire(u32 queued = 64U, IceFloor* floor = nullptr, bool opens = false, usize slots = 0U)
+        : a(clock, 2U, a_locals, queued, floor, opens ? &a_slots : nullptr, slots),
+          b(clock, 1U, b_locals, queued, floor)
     {
         for (usize index = 0U; index < kSessions; ++index)
         {
@@ -305,11 +352,13 @@ struct Wire
         signal(b.events, bs, as);
         if (cut)
         {
-            a.sockets[0].sent_count = 0U;
-            a.sockets[1].sent_count = 0U;
+            for (VirtualSocket& socket : a.sockets)
+            {
+                socket.sent_count = 0U;
+            }
             b.sockets[0].sent_count = 0U;
         }
-        for (usize index = 0U; index < 2U; ++index)
+        for (usize index = 0U; index < a.count; ++index)
         {
             carry_from_a(index);
         }
@@ -448,7 +497,7 @@ struct Wire
             const VirtualSocket::Outbound& out = from.sent[index];
             record(b_seen, b_times, b_owners, out.datagram.view(), -1);
             bool carried = false;
-            for (usize socket = 0U; socket < 2U; ++socket)
+            for (usize socket = 0U; socket < a.count; ++socket)
             {
                 if (out.peer == nat_of(socket))
                 {
@@ -477,6 +526,7 @@ struct Wire
     Endpoint b_locals[1] = {at(198, 51, 100, 2, 6000U)};
     Session as[kSessions]; // before the hosts: a host outlives none of its sessions
     Session bs[kSessions];
+    VirtualSlots a_slots;
     Host a;
     Host b;
     FixedArray<StunId, 4096> a_seen;
@@ -486,7 +536,7 @@ struct Wire
     FixedArray<u64, 4096> b_times;
     FixedArray<isize, 4096> b_owners;
     usize gather_after[kSessions] = {}; // gathering requests sent after the session ended
-    usize sent_from_a[2] = {};          // datagrams each of A's sockets sent
+    usize sent_from_a[3] = {};          // datagrams each of A's sockets sent
     usize stray = 0U;
     bool cut = false;
 };
@@ -1098,6 +1148,27 @@ TEST_CASE("ICE host: a closed socket of the set is a free slot, no base: never n
     CHECK_FALSE(host.base_lost(1U));
 }
 
+TEST_CASE("ICE host: the UDP slot opener binds a closed socket of the set in place to an address, refuses an open one "
+          "or a slot out of range, and closes it in place",
+          "[net][ice][ice-host][net-reach][free-slot]")
+{
+    UdpSocket sockets[2];
+    UdpSlotOpener opener(Span<UdpSocket>(sockets), UdpOptions{});
+    const UdpSocket* const first = &sockets[0];
+    REQUIRE(opener.open(0U, IpAddress::v4(127, 0, 0, 1)));
+    CHECK(&sockets[0] == first); // in place: every holder still names it
+    REQUIRE(sockets[0].is_open());
+    CHECK(sockets[0].local_endpoint().address == IpAddress::v4(127, 0, 0, 1));
+    CHECK(sockets[0].local_endpoint().port != 0U);
+    CHECK_FALSE(opener.open(0U, IpAddress::v4(127, 0, 0, 1))); // open already
+    CHECK_FALSE(opener.open(2U, IpAddress::v4(127, 0, 0, 1)));
+    CHECK_FALSE(opener.open(1U, IpAddress::v4(192, 0, 2, 1))); // no interface holds it: it stays closed
+    CHECK_FALSE(sockets[1].is_open());
+    opener.close(0U);
+    CHECK_FALSE(sockets[0].is_open());
+    opener.close(2U); // out of range: nothing
+}
+
 TEST_CASE("ICE host: one socket is bound per host candidate, best first, up to the set's sockets",
           "[net][ice][ice-host][net-reach]")
 {
@@ -1436,6 +1507,273 @@ TEST_CASE("ICE host: a base lost while its session still gathers ends its gather
     CHECK(wire->a.events.gathered[0] == 1U);
 }
 
+// A's two addresses as a watch reads them, and `extra` more after them.
+struct Reading
+{
+    explicit Reading(const Wire& wire)
+        : addresses{host_address(wire.a_locals[0], 1U), host_address(wire.a_locals[1], 2U)}
+    {
+    }
+
+    HostAddress& add(const IpAddress& address, u32 interface_index)
+    {
+        HostAddress& added = addresses[count++];
+        added = host_address(Endpoint{address, 0U}, interface_index);
+        return added;
+    }
+
+    [[nodiscard]] ConstSpan<HostAddress> read() const { return ConstSpan<HostAddress>(addresses, count); }
+
+    HostAddress addresses[8];
+    usize count = 2U;
+};
+
+TEST_CASE("ICE host: an address the host gains opens a free slot, a base once the loop takes it up, offered under a "
+          "preference free in each session still gathering, gathered from, and its gathering's end told again",
+          "[net][ice][ice-host][net-reach][host-watch][free-slot]")
+{
+    auto wire = std::make_unique<Wire>(64U, nullptr, true, 1U);
+    IceHost& ice = wire->a.ice;
+    REQUIRE(ice.slot_free(2U));
+    wire->add(0U); // over both bases, at 65535 and 65279
+    const IceGathered on_0 = wire->a_host(0U);
+    REQUIRE(ice.add(IceSession{wire->as[1].agent.get(), wire->as[1].gatherer.get()},
+                    ConstSpan<IceGathered>(&on_0, 1U)) == 1);
+    wire->as[1].agent->end_of_local_candidates(); // its candidates ended: offered nothing, nor gathered from
+    const usize ended_candidates = wire->a.events.candidates[1];
+    // Session 0's gathering ended and was told; the application has not yet ended its candidates.
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->a.events.gathered[0] == 1U; }));
+    FixedArray<Events::Signal, 256> kept;
+    for (const Events::Signal& signal : wire->a.events.signals)
+    {
+        if (!signal.end)
+        {
+            REQUIRE(kept.try_push_back(signal));
+        }
+    }
+    wire->a.events.signals.clear();
+    for (const Events::Signal& signal : kept)
+    {
+        REQUIRE(wire->a.events.signals.try_push_back(signal));
+    }
+
+    // A wired address joins the wireless two: it ranks first (65535), which session 0's first base holds.
+    Reading reading(*wire);
+    reading.addresses[0].link = HostLink::Wireless;
+    reading.addresses[1].link = HostLink::Wireless;
+    reading.add(IpAddress::v4(10, 0, 2, 1), 3U).link = HostLink::Wired;
+    const Endpoint gained = at(10, 0, 2, 1, 5102U);
+    const usize before = wire->a.events.candidates[0];
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(wire->a_slots.opens == 1U);
+    CHECK_FALSE(ice.slot_free(2U));
+    CHECK(ice.socket_of(gained) == -1); // no base until the loop takes it up
+    CHECK(wire->a.events.candidates[0] == before);
+    u32 hint = 0U;
+    CHECK_FALSE(ice.granted(2U, wire->b_locals[0], wire->clock.now, hint));
+    wire->tick();
+    CHECK(ice.counters().slots_opened == 1U);
+    CHECK(ice.socket_of(gained) == 2);
+    REQUIRE(wire->a.events.candidates[0] == before + 1U);
+    const Events::Signal& offered = wire->a.events.signals[wire->a.events.signals.size() - 1U];
+    CHECK(offered.session == 0U);
+    CHECK(offered.candidate.address == gained);
+    CHECK(offered.candidate.priority == ice_priority(IceCandidateType::Host, 65535U - (2U * 256U), 1U));
+    CHECK(wire->a.events.candidates[1] == ended_candidates);
+    CHECK(wire->as[0].gatherer->binding_count() == 3U);
+    CHECK(wire->as[1].gatherer->binding_count() == 1U);
+    IceGathered hosts[4];
+    REQUIRE(ice.host_candidates(Span<IceGathered>(hosts)) == 3U);
+    CHECK(hosts[0].address == gained);
+    CHECK(hosts[0].local_preference == 65535U);
+    CHECK(hosts[1].address == wire->a_locals[0]);
+    CHECK(hosts[2].address == wire->a_locals[1]);
+    CHECK(hosts[2].local_preference == 65535U - 512U);
+    // A second read with nothing new opens nothing more.
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(wire->a_slots.opens == 1U);
+
+    // Gathered from the new base, its server-reflexive candidate signalled, and gathering's end told again.
+    REQUIRE(wire->run(20U * kSecond, [&] { return wire->a.events.gathered[0] == 2U && both_completed(*wire, 0U); }));
+    CHECK(wire->a.events.candidates[0] == before + 2U);
+    CHECK(wire->sent_from_a[2] != 0U);
+}
+
+TEST_CASE("ICE host: a gained address's slot weaker than the set's sockets, refused by the loop or failing to open "
+          "is closed and tried again 1 s on, doubling, and offered to no session until a slot is taken up",
+          "[net][ice][ice-host][net-reach][host-watch][free-slot]")
+{
+    auto wire = std::make_unique<Wire>(64U, nullptr, true, 1U);
+    IceHost& ice = wire->a.ice;
+    VirtualSlots& slots = wire->a_slots;
+    const IceGathered on_0 = wire->a_host(0U);
+    REQUIRE(ice.add(IceSession{wire->as[0].agent.get(), nullptr}, ConstSpan<IceGathered>(&on_0, 1U)) == 0);
+    const usize offered = wire->a.events.candidates[0];
+    Reading reading(*wire);
+    reading.add(IpAddress::v4(10, 0, 2, 1), 3U);
+    const Endpoint gained = at(10, 0, 2, 1, 5102U);
+    const u64 start = wire->clock.now;
+    // Turns up to and including `start` + `ms` milliseconds.
+    const auto through = [&](u64 ms)
+    {
+        while (wire->clock.now <= start + (ms * kMs))
+        {
+            wire->tick();
+        }
+    };
+
+    slots.fail = true;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.opens == 1U);
+    CHECK(ice.counters().slots_failed == 1U);
+    through(999U);
+    CHECK(slots.opens == 1U);
+    through(1000U); // 1 s on
+    CHECK(slots.opens == 2U);
+    CHECK(ice.counters().slots_failed == 2U);
+
+    // Opened without the ECN marking the set's sockets carry: closed again at once, the loop never reading it.
+    slots.fail = false;
+    wire->a.sockets[0].offers.ecn_marking = true;
+    wire->a.sockets[1].offers.ecn_marking = true;
+    through(2999U);
+    CHECK(slots.opens == 2U);
+    through(3000U); // 2 s on
+    CHECK(slots.opens == 3U);
+    CHECK(slots.closes == 1U);
+    CHECK(ice.counters().slots_refused == 1U);
+    CHECK(ice.slot_free(2U));
+    CHECK(wire->a.sockets[2].receives == 0U);
+
+    // Holding less than the loop's slots: the loop refuses it at its next turn, and the host closes it.
+    slots.offers.ecn_marking = true;
+    slots.offers.receive_bytes = 100U;
+    through(7000U); // 4 s on
+    CHECK(slots.opens == 4U);
+    through(7001U);
+    CHECK(wire->a.loop.counters().sockets_refused == 1U);
+    CHECK(ice.counters().slots_refused == 2U);
+    CHECK(slots.closes == 2U);
+    CHECK(ice.slot_free(2U));
+    CHECK(ice.socket_of(gained) == -1);
+    CHECK(wire->a.events.candidates[0] == offered); // nothing offered from any refused slot
+
+    // Taken up at last, 8 s after the loop's refusal: a base, offered to the session at the next free preference.
+    slots.offers.receive_bytes = 0U;
+    through(15000U);
+    CHECK(slots.opens == 4U);
+    through(15001U);
+    CHECK(slots.opens == 5U);
+    through(15002U);
+    CHECK(ice.counters().slots_opened == 1U);
+    CHECK(ice.socket_of(gained) == 2);
+    REQUIRE(wire->a.events.candidates[0] == offered + 1U);
+    CHECK(wire->a.events.signals[wire->a.events.signals.size() - 1U].candidate.priority ==
+          ice_priority(IceCandidateType::Host, 65535U - 512U, 1U));
+}
+
+TEST_CASE("ICE host: with no free slot, a socket whose address is gone is closed for a gained one and opened once the "
+          "loop has seen it close, and a restart over host_candidates() completes over it; a base closed in place is "
+          "lost and free; tentative, deprecated and departed addresses take no slot",
+          "[net][ice][ice-host][net-reach][host-watch][free-slot]")
+{
+    auto wire = std::make_unique<Wire>(64U, nullptr, true, 0U);
+    IceHost& ice = wire->a.ice;
+    VirtualSlots& slots = wire->a_slots;
+    wire->add(0U);
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+    Reading reading(*wire);
+    reading.add(IpAddress::v4(10, 0, 2, 1), 3U);
+    const Endpoint gained = at(10, 0, 2, 1, 5100U);
+
+    // Base 0's address unusable but present: lost, not gone, so nothing is reclaimed and the gained address waits.
+    reading.addresses[0].unusable = true;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(ice.base_lost(0U));
+    CHECK(slots.closes == 0U);
+    CHECK(slots.opens == 0U);
+    // Gone: its socket is closed for the gained address, and opened only once the loop has seen it close.
+    reading.addresses[0] = reading.addresses[1];
+    reading.addresses[1] = reading.addresses[2];
+    reading.count = 2U;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.closes == 1U);
+    CHECK(ice.counters().slots_reclaimed == 1U);
+    CHECK(slots.opens == 0U);
+    CHECK_FALSE(ice.slot_free(0U));
+    ice.on_addresses(reading.read(), true, wire->clock.now); // one reclaim at a time
+    CHECK(slots.closes == 1U);
+    wire->tick();
+    CHECK(slots.opens == 1U);
+    CHECK(ice.socket_of(gained) == -1);
+    wire->tick();
+    CHECK(ice.counters().slots_opened == 1U);
+    CHECK(ice.socket_of(gained) == 0);
+    CHECK_FALSE(ice.base_lost(0U));
+
+    // The failed session's next generation over what the host serves now completes, the gained base carrying it.
+    IceGathered hosts[4];
+    const usize served = ice.host_candidates(Span<IceGathered>(hosts));
+    REQUIRE(served == 2U);
+    CHECK(hosts[0].address == wire->a_locals[1]);
+    CHECK(hosts[1].address == gained);
+    REQUIRE(wire->as[0].agent->state() == IceState::Failed);
+    // Session index 1 on both hosts (the wire signals by index): the failed one is replaced, B's completed one kept.
+    REQUIRE(ice.restart(0U, IceSession{wire->as[1].agent.get(), wire->as[1].gatherer.get()},
+                        ConstSpan<IceGathered>(hosts, served)) == 1);
+    const IceGathered b_host = wire->b_host();
+    REQUIRE(wire->b.ice.restart(0U, IceSession{wire->bs[1].agent.get(), nullptr},
+                                ConstSpan<IceGathered>(&b_host, 1U)) == 1);
+    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+    const usize from_gained = wire->sent_from_a[0];
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 1U); }));
+    CHECK(wire->sent_from_a[0] > from_gained);
+
+    // The application closes the other base's socket in place: lost in every session, and a free slot.
+    const u64 lost = ice.counters().bases_lost;
+    wire->a.sockets[1].open = false;
+    wire->tick();
+    CHECK(ice.counters().bases_lost == lost + 1U);
+    CHECK(ice.slot_free(1U));
+    CHECK(ice.socket_of(wire->a_locals[1]) == -1);
+
+    // An address that leaves before the loop takes its slot up: closed again, never a base, never offered. (The
+    // closed base's address leaves too: while the host holds it, the next read would want it again.)
+    const usize offers = wire->a.events.candidates[1];
+    reading.addresses[0] = reading.addresses[1];
+    reading.count = 1U;
+    reading.add(IpAddress::v4(10, 0, 3, 1), 4U);
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.opens == 2U);
+    reading.count = 1U;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(ice.slot_free(1U));
+    wire->tick();
+    CHECK(ice.counters().slots_opened == 1U);
+    CHECK(wire->a.events.candidates[1] == offers);
+
+    // Tentative (duplicate address detection under way) and deprecated addresses take no slot; once the tentative one
+    // passes, the next read opens it.
+    reading.add(IpAddress::v4(10, 0, 4, 1), 5U).unusable = true;
+    reading.add(IpAddress::v4(10, 0, 5, 1), 6U).deprecated = true;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.opens == 2U);
+    reading.addresses[1].unusable = false;
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.opens == 3U);
+    CHECK(wire->a.sockets[1].local.address == IpAddress::v4(10, 0, 4, 1));
+
+    // Closed by another hand before the loop took it up: free again, and opened anew at the next read.
+    wire->a.sockets[1].open = false;
+    wire->tick();
+    CHECK(ice.counters().slots_opened == 1U);
+    ice.on_addresses(reading.read(), true, wire->clock.now);
+    CHECK(slots.opens == 4U);
+    wire->tick();
+    CHECK(ice.counters().slots_opened == 2U);
+    CHECK(ice.socket_of(at(10, 0, 4, 1, 5101U)) == 1);
+}
+
 TEST_CASE("ICE host: a degraded watch is read at the loop's turns, every reread_ns and at a wake, on every platform",
           "[net][ice][ice-host][net-reach][host-watch]")
 {
@@ -1486,7 +1824,7 @@ struct RealIce
     RealIce(const SocketSet& sockets, const IceHostConfig& config)
         : routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
           ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), ice(allocator, sockets, events, config),
-          loop(allocator, sockets, clock, ingress, quic, Host::loop_config(1U), &ice)
+          loop(allocator, sockets, clock, ingress, quic, Host::loop_config(sockets.size()), &ice)
     {
         REQUIRE(ice.ready());
         REQUIRE(loop.ready());
@@ -1638,6 +1976,152 @@ TEST_CASE("ICE host: the kernel's notice that a base's address left, or its link
     b->ice.remove(0U);
     sh("ip link del ice0");
     sh("ip link del ice1");
+}
+
+// A network namespace of the case's own, entered by the calling thread (whose commands' processes inherit it) for the
+// guard's life, then left for the one it came from.
+class OwnNamespace
+{
+public:
+    OwnNamespace() : m_home(::open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC))
+    {
+        REQUIRE(m_home >= 0);
+        REQUIRE(::unshare(CLONE_NEWNET) == 0);
+    }
+    ~OwnNamespace()
+    {
+        CHECK(::setns(m_home, CLONE_NEWNET) == 0);
+        ::close(m_home);
+    }
+    OwnNamespace(const OwnNamespace&) = delete;
+    OwnNamespace& operator=(const OwnNamespace&) = delete;
+
+private:
+    int m_home;
+};
+
+TEST_CASE("ICE host: the kernel's notice of an address added opens a free slot for it, its host candidate trickled to "
+          "the session still gathering, which completes over it once the first base's address leaves",
+          "[.netns][net][ice][ice-host][net-reach][host-watch][free-slot]")
+{
+    // A namespace of its own: the host gains every address its namespace holds, and the router fixture's (RouterPath,
+    // in the process's namespace) would take the slots.
+    const OwnNamespace own;
+    sh("ip link set lo up");
+    sh("ip link add ice2 type veth peer name ice2p");
+    sh("ip link add ice3 type veth peer name ice3p");
+    // IPv4 alone: link-local IPv6 addresses would be gained too and take the slots first (RFC 8421 ranks IPv6 first).
+    for (const char* step :
+         {"ip link set ice2 addrgenmode none", "ip link set ice2p addrgenmode none",
+          "ip link set ice3 addrgenmode none", "ip link set ice3p addrgenmode none",
+          "ip addr add 10.74.2.2/24 dev ice2", "ip addr add 10.74.3.2/24 dev ice3", "ip link set ice2 up",
+          "ip link set ice2p up", "ip link set ice3 up", "ip link set ice3p up"})
+    {
+        sh(step);
+    }
+
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent a_agent(controlling);
+    IceAgent b_agent(controlled);
+    REQUIRE(a_agent.set_remote_credentials(b_agent.local_ufrag(), b_agent.local_password()));
+    REQUIRE(b_agent.set_remote_credentials(a_agent.local_ufrag(), a_agent.local_password()));
+    // A: one socket and two free slots, which its UdpSlotOpener opens for the addresses it gains.
+    UdpSocket a_sockets[3];
+    UdpSocket b_socket;
+    const IceGathered a_host = bound_host("10.74.2.2", a_sockets[0]);
+    const IceGathered b_host = bound_host("10.74.3.2", b_socket);
+    DatagramSocket* const a_set[] = {&a_sockets[0], &a_sockets[1], &a_sockets[2]};
+    UdpSlotOpener opener(Span<UdpSocket>(a_sockets), UdpOptions{});
+    HostAddressWatch watch;
+    REQUIRE(watch.watching());
+    IceHostConfig watched;
+    watched.watch = &watch;
+    watched.slots = &opener;
+    auto a = std::make_unique<RealIce>(SocketSet(ConstSpan<DatagramSocket*>(a_set)), watched);
+    auto b = std::make_unique<RealIce>(SocketSet(b_socket), IceHostConfig{});
+    // Both loops turn, A's wait ending at the watch's notice too, and once `trickle` is set what each host trickled
+    // reaches the other (held until then, so that no check runs before the gained base joins).
+    bool trickle = false;
+    const auto serve = [&](auto done, u64 seconds)
+    {
+        const u64 end = a->clock.monotonic_ns() + seconds * kSecond;
+        while (!done())
+        {
+            if (a->clock.monotonic_ns() >= end)
+            {
+                return false;
+            }
+            const u64 a_next_ns = a->loop.poll();
+            const u64 b_next_ns = b->loop.poll();
+            for (const Events::Signal& signal : a->events.signals)
+            {
+                CHECK((!trickle || b_agent.add_remote(signal.candidate)));
+            }
+            for (const Events::Signal& signal : b->events.signals)
+            {
+                CHECK((!trickle || a_agent.add_remote(signal.candidate)));
+            }
+            if (trickle)
+            {
+                a->events.signals.clear();
+                b->events.signals.clear();
+            }
+            const u64 soon = a->clock.monotonic_ns() + kMs;
+            a->loop.wait((a_next_ns < soon) ? a_next_ns : soon);
+            b->loop.wait((b_next_ns < soon) ? b_next_ns : soon);
+        }
+        return true;
+    };
+    // A's first read gains B's address (the hosts share the namespace) into slot 1, before any session.
+    const bool first = serve([&] { return a->ice.counters().slots_opened == 1U; }, 5U);
+    INFO("reads " << watch.counters().reads << ", slots failed " << a->ice.counters().slots_failed << ", refused "
+                  << a->ice.counters().slots_refused << ", by the loop " << a->loop.counters().sockets_refused);
+    REQUIRE(first);
+    CHECK(a_sockets[1].local_endpoint().address == b_host.address.address);
+
+    // The session over A's first base alone, its candidates still open, when an address is added to A's interface.
+    REQUIRE(a->ice.add(IceSession{&a_agent, nullptr}, ConstSpan<IceGathered>(&a_host, 1U)) == 0);
+    REQUIRE(b->ice.add(IceSession{&b_agent, nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 0);
+    const u64 notices = watch.counters().notices;
+    // Another prefix: deleting a prefix's primary address deletes its secondaries too (promote_secondaries is off).
+    sh("ip addr add 10.74.4.2/24 dev ice2");
+    REQUIRE(serve([&] { return a->ice.counters().slots_opened == 2U; }, 5U));
+    CHECK(watch.counters().notices > notices);
+    Endpoint gained = a_sockets[2].local_endpoint();
+    CHECK(gained.address == IpAddress::v4(10, 74, 4, 2));
+    CHECK(a->ice.socket_of(gained) == 2);
+    CHECK(a->events.candidates[0] == 2U); // the first base's at add(), then the gained one's
+    IceGathered hosts[4];
+    CHECK(a->ice.host_candidates(Span<IceGathered>(hosts)) == 3U);
+
+    // The first base's address leaves; then the candidates are exchanged and the session completes over the gained
+    // base, the lost one's pairs failing.
+    sh("ip addr del 10.74.2.2/24 dev ice2");
+    REQUIRE(serve([&] { return a->ice.base_lost(0U); }, 5U));
+    trickle = true;
+    REQUIRE(serve([&] { return a->events.signals.empty() && b->events.signals.empty(); }, 5U));
+    a_agent.end_of_local_candidates();
+    a_agent.end_of_remote_candidates();
+    b_agent.end_of_local_candidates();
+    b_agent.end_of_remote_candidates();
+    const bool ended =
+        serve([&] { return a_agent.state() != IceState::Running && b_agent.state() != IceState::Running; }, 10U);
+    INFO("A sent " << a->ice.counters().sent << ", dropped " << a->ice.counters().send_dropped << ", received "
+                   << a->ice.counters().received << ", unmatched " << a->ice.counters().unmatched << "; B sent "
+                   << b->ice.counters().sent << ", received " << b->ice.counters().received << ", unmatched "
+                   << b->ice.counters().unmatched << "; B's pairs " << b_agent.pair_count());
+    REQUIRE(ended);
+    REQUIRE(a_agent.state() == IceState::Completed);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(a_agent.selected(base, remote));
+    CHECK(base == gained);
+    CHECK(remote == b_host.address);
+    b->ice.remove(0U);
+    sh("ip link del ice2");
+    sh("ip link del ice3");
 }
 
 #endif

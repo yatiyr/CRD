@@ -418,7 +418,7 @@ u64 IoLoop::poll() noexcept
     const u64 budget = u64{m_config.batch} * m_config.batches_per_poll;
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
-        if ((m_closed & (1U << socket)) != 0U && !take_up(socket))
+        if ((m_closed & (1U << socket)) != 0U && !take_up(socket, now))
         {
             continue;
         }
@@ -430,6 +430,7 @@ u64 IoLoop::poll() noexcept
             if (result.error == SocketError::Closed && !m_sockets[socket].is_open())
             {
                 m_closed |= 1U << socket; // closed in place: a free slot again
+                tell_slot(socket, SlotTurn::Closed, now);
                 break;
             }
             if (result.error != SocketError::None)
@@ -488,7 +489,15 @@ void IoLoop::run(const std::atomic<bool>& stop) noexcept
     }
 }
 
-bool IoLoop::take_up(u32 socket) noexcept
+void IoLoop::tell_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
+{
+    if (((m_config.multiplexed >> socket) & 1U) != 0U)
+    {
+        m_multiplex->on_slot(socket, turn, now_ns);
+    }
+}
+
+bool IoLoop::take_up(u32 socket, u64 now_ns) noexcept
 {
     const u32 bit = 1U << socket;
     if (!m_sockets[socket].is_open())
@@ -512,12 +521,14 @@ bool IoLoop::take_up(u32 socket) noexcept
     {
         m_refused |= bit;
         ++m_counters.sockets_refused;
+        tell_slot(socket, SlotTurn::Refused, now_ns);
         return false;
     }
     m_coalescing = features.coalesced_receive ? (m_coalescing | bit) : (m_coalescing & ~bit);
     m_lending = features.lent_receive ? (m_lending | bit) : (m_lending & ~bit);
     m_closed &= ~bit;
     ++m_counters.sockets_opened;
+    tell_slot(socket, SlotTurn::Taken, now_ns);
     return true;
 }
 

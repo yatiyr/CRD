@@ -381,6 +381,12 @@ bool IceAgent::add_local(const IceGathered& gathered, IceCandidate& out) noexcep
     return true;
 }
 
+bool IceAgent::preference_used(IceCandidateType type, u16 local_preference) const noexcept
+{
+    const u32 priority = ice_priority(type, local_preference, 1U);
+    return std::ranges::any_of(m_local, [&](const Local& local) { return local.candidate.priority == priority; });
+}
+
 bool IceAgent::add_remote(const IceCandidate& candidate, u32 component) noexcept
 {
     ++m_revision;

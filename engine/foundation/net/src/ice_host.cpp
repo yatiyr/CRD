@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace crd::net
 {
@@ -15,6 +16,77 @@ namespace
 {
 constexpr u64 kMinFloorNs = 5'000'000U;  // section 14.2: never more often than once every 5 ms
 constexpr u64 kSendRetryNs = 1'000'000U; // a datagram the host was too busy to take is offered again within 1 ms
+// A gained address whose slot failed to open, or was refused, is tried again after 1 s, doubling to 32 s while it is
+// wanted: a bind can fail for a moment (an address still settling) or for good, and either costs one bind per wait.
+constexpr u64 kSlotRetryNs = 1'000'000'000U;
+constexpr u64 kSlotRetryMaxNs = 32'000'000'000U;
+
+// Binds `out`, closed, to `bind` from `options`: a socket bound to one IPv6 address carries no IPv4.
+bool bind_host(UdpOptions options, const Endpoint& bind, UdpSocket& out) noexcept
+{
+    options.bind = bind;
+    options.dual_stack = false;
+    SocketError error = SocketError::Failed;
+    UdpSocket socket = UdpSocket::open(options, error);
+    if (error != SocketError::None || !socket.is_open())
+    {
+        return false;
+    }
+    out = static_cast<UdpSocket&&>(socket);
+    return true;
+}
+
+// Whether a slot lacks what every open socket of the set carries: QuicHost judges ECN and DF from the set's open
+// sockets when it builds a connection, so a slot without them would break a connection that moves onto it.
+bool weaker(const SocketFeatures& slot, const SocketFeatures& set) noexcept
+{
+    return (set.ecn_reading && !slot.ecn_reading) || (set.ecn_marking && !slot.ecn_marking) ||
+           (set.dont_fragment && !slot.dont_fragment) || (set.too_big_reports && !slot.too_big_reports);
+}
+
+// The local preference a gained host candidate takes in `agent`: the highest step of ice_host_candidates' grid at or
+// below its rank that no host candidate of the agent holds, else the lowest above it (section 5.1.2: every priority
+// unique; a base's server-reflexive candidates take the values under its own, decision S82.3). Unranked: from the
+// bottom of the grid.
+u16 free_preference(const IceAgent& agent, u16 rank) noexcept
+{
+    const u32 last = static_cast<u32>(kIceMaxLocal) - 1U;
+    const u32 start = (rank != 0U && (65535U - rank) % kIceHostPreferenceStride == 0U)
+                          ? (65535U - rank) / kIceHostPreferenceStride
+                          : last;
+    const auto step = [](u32 index)
+    {
+        return static_cast<u16>(65535U - (index * kIceHostPreferenceStride));
+    };
+    for (u32 index = (start < last) ? start : last; index <= last; ++index)
+    {
+        if (!agent.preference_used(IceCandidateType::Host, step(index)))
+        {
+            return step(index);
+        }
+    }
+    for (u32 index = (start < last) ? start : last; index-- != 0U;)
+    {
+        if (!agent.preference_used(IceCandidateType::Host, step(index)))
+        {
+            return step(index);
+        }
+    }
+    return step(last); // every step held: add_local refuses it, as the agent's table is full
+}
+
+// The lowest socket of `bits` below `count`, or kMaxSetSockets for none.
+u32 lowest(u32 bits, u32 count) noexcept
+{
+    for (u32 socket = 0U; socket < count; ++socket)
+    {
+        if (((bits >> socket) & 1U) != 0U)
+        {
+            return socket;
+        }
+    }
+    return kMaxSetSockets;
+}
 } // namespace
 
 usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options, cont::Span<UdpSocket> sockets) noexcept
@@ -24,32 +96,38 @@ usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options, c
     for (usize index = 0U; index < candidates.size() && bound < room; ++index)
     {
         IceGathered candidate = candidates[index];
-        if (candidate.type != IceCandidateType::Host)
+        if (candidate.type != IceCandidateType::Host || !bind_host(options, candidate.address, sockets[bound]))
         {
             continue;
         }
-        options.bind = candidate.address;
-        options.dual_stack = false; // a socket bound to one IPv6 address carries no IPv4
-        SocketError error = SocketError::Failed;
-        UdpSocket socket = UdpSocket::open(options, error);
-        if (error != SocketError::None || !socket.is_open())
-        {
-            continue;
-        }
-        candidate.address = socket.local_endpoint();
+        candidate.address = sockets[bound].local_endpoint();
         candidate.base = candidate.address;
-        sockets[bound] = static_cast<UdpSocket&&>(socket);
         candidates[bound] = candidate;
         ++bound;
     }
     return bound;
 }
 
+bool UdpSlotOpener::open(u32 socket, const IpAddress& address) noexcept
+{
+    return socket < m_sockets.size() && !m_sockets[socket].is_open() &&
+           bind_host(m_options, Endpoint{address, 0U}, m_sockets[socket]);
+}
+
+void UdpSlotOpener::close(u32 socket) noexcept
+{
+    if (socket < m_sockets.size())
+    {
+        m_sockets[socket].close();
+    }
+}
+
 IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
                  const IceHostConfig& config) noexcept
     : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()),
       m_own_floor(config.floor_ns), m_floor((config.floor != nullptr) ? config.floor : &m_own_floor),
-      m_watch(config.watch)
+      m_watch(config.watch), m_slots(config.slots), m_ipv6_only(config.ipv6_only),
+      m_conceal_gained(config.conceal_gained)
 {
     if (!sockets.ready() || m_floor->interval_ns() < kMinFloorNs)
     {
@@ -69,7 +147,7 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
 
 bool IceHost::serves(u32 socket) const noexcept
 {
-    return socket < m_sockets.size() && (((m_lost | m_free) >> socket) & 1U) == 0U;
+    return socket < m_sockets.size() && (((m_lost | m_free | m_opening | m_closing) >> socket) & 1U) == 0U;
 }
 
 IceHost::~IceHost()
@@ -78,6 +156,37 @@ IceHost::~IceHost()
     {
         remove(session);
     }
+}
+
+usize IceHost::host_candidates(cont::Span<IceGathered> out) const noexcept
+{
+    u32 order[kMaxSetSockets] = {};
+    u32 served = 0U;
+    for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
+    {
+        if (serves(socket))
+        {
+            order[served++] = socket;
+        }
+    }
+    // Best first: ranked by the last read (the higher local preference first), the unranked after in socket order.
+    for (u32 index = 1U; index < served; ++index) // an insertion sort, stable, of at most kMaxSetSockets
+    {
+        for (u32 at = index; at != 0U && m_rank[order[at]] > m_rank[order[at - 1U]]; --at)
+        {
+            std::swap(order[at], order[at - 1U]);
+        }
+    }
+    usize written = 0U;
+    for (; written < served && written < out.size(); ++written)
+    {
+        IceGathered& host = out[written];
+        host = IceGathered{};
+        host.address = m_bases[order[written]];
+        host.base = host.address;
+        host.local_preference = static_cast<u16>(65535U - (written * kIceHostPreferenceStride));
+    }
+    return written;
 }
 
 isize IceHost::socket_of(const Endpoint& base) const noexcept
@@ -94,43 +203,232 @@ isize IceHost::socket_of(const Endpoint& base) const noexcept
 
 void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept
 {
+    // What the host would offer a new session now: the wanted addresses and each base's rank come from it.
+    IceGathered offered[kIceMaxLocal];
+    const usize offers = ice_host_candidates(addresses, m_ipv6_only, cont::Span<IceGathered>(offered));
+    const auto rank_of = [&](const IpAddress& address)
+    {
+        for (usize index = 0U; index < offers; ++index)
+        {
+            if (offered[index].address.address == address)
+            {
+                return offered[index].local_preference;
+            }
+        }
+        return u16{0};
+    };
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
-        if (slot_free(socket))
+        const u32 bit = 1U << socket;
+        if (((m_free | m_closing) & bit) != 0U)
         {
             continue;
         }
         const Endpoint& base = m_bases[socket];
+        m_rank[socket] = rank_of(base.address);
+        if ((m_opening & bit) != 0U)
+        {
+            // No longer offered, or closed by another hand, before the loop took it up: free again, never a base.
+            if (m_rank[socket] == 0U || !m_sockets[socket].is_open())
+            {
+                if (m_sockets[socket].is_open())
+                {
+                    m_slots->close(socket);
+                }
+                m_opening &= ~bit;
+                m_free |= bit;
+                m_bases[socket] = Endpoint{};
+            }
+            continue;
+        }
         const auto found =
             std::ranges::find_if(addresses, [&](const HostAddress& host) { return host.address == base.address; });
         const bool present = found != addresses.end();
-        const bool gone = !base.address.is_unspecified() && (present ? found->unusable : complete);
-        if (gone == base_lost(socket))
+        const bool absent = !base.address.is_unspecified() && !present && complete;
+        const bool gone = absent || (present && found->unusable);
+        if (gone != base_lost(socket))
         {
-            continue;
-        }
-        m_lost ^= 1U << socket;
-        if (!gone)
-        {
-            ++m_counters.bases_restored; // its socket, still bound to the address, serves the sessions added from now
-            continue;
-        }
-        ++m_counters.bases_lost;
-        m_counters.send_dropped += m_queue.discard(socket); // nothing leaves by it, also once it returns
-        for (u32 session = 0U; session < m_session_end; ++session)
-        {
-            const Entry& entry = m_sessions[session];
-            if (entry.agent != nullptr)
+            if (gone)
             {
-                static_cast<void>(entry.agent->lose_base(base, now_ns));
+                lose(socket, now_ns);
             }
-            if (entry.gatherer != nullptr)
+            else
             {
-                static_cast<void>(entry.gatherer->lose_base(base));
+                m_lost &= ~bit;
+                ++m_counters.bases_restored; // its socket, still bound to the address, serves the sessions added now
             }
+        }
+        m_gone = (gone && absent) ? (m_gone | bit) : (m_gone & ~bit);
+    }
+    // The addresses offered that no socket holds, best first, each opened in a free slot.
+    m_wanted_count = 0U;
+    for (usize index = 0U; m_slots != nullptr && index < offers && m_wanted_count < kMaxSetSockets; ++index)
+    {
+        const bool held =
+            std::ranges::any_of(cont::ConstSpan<Endpoint>(m_bases, m_sockets.size()),
+                                [&](const Endpoint& base) { return base.address == offered[index].address.address; });
+        if (!held)
+        {
+            m_wanted[m_wanted_count++] = offered[index];
         }
     }
+    m_backoff_ns = kSlotRetryNs;
+    open_slots(now_ns);
     // The events last: the application may restart or remove sessions from them.
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        report(session);
+    }
+}
+
+void IceHost::lose(u32 socket, u64 now_ns) noexcept
+{
+    const Endpoint& base = m_bases[socket];
+    m_lost |= 1U << socket;
+    ++m_counters.bases_lost;
+    m_counters.send_dropped += m_queue.discard(socket); // nothing leaves by it, also once it returns
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        const Entry& entry = m_sessions[session];
+        if (entry.agent != nullptr)
+        {
+            static_cast<void>(entry.agent->lose_base(base, now_ns));
+        }
+        if (entry.gatherer != nullptr)
+        {
+            static_cast<void>(entry.gatherer->lose_base(base));
+        }
+    }
+}
+
+void IceHost::open_slots(u64 now_ns) noexcept
+{
+    m_retry_ns = kNeverNs;
+    const u32 count = m_sockets.size();
+    for (u32 want = 0U; m_slots != nullptr && want < m_wanted_count; ++want)
+    {
+        const IpAddress& address = m_wanted[want].address.address;
+        if (std::ranges::any_of(cont::ConstSpan<Endpoint>(m_bases, count),
+                                [&](const Endpoint& base) { return base.address == address; }))
+        {
+            continue; // opened at an earlier turn
+        }
+        u32 free = 0U;
+        for (u32 socket = 0U; socket < count; ++socket)
+        {
+            free |= (slot_free(socket) && !m_sockets[socket].is_open()) ? (1U << socket) : 0U;
+        }
+        const u32 slot = lowest(free, count);
+        if (slot == kMaxSetSockets)
+        {
+            // Decision S84.9: a socket whose address is gone carries nothing, so it is closed for the address the
+            // host gained, and opened once the loop has seen it close (SlotTurn::Closed), never under a turn's reads.
+            const u32 reclaim = lowest(m_gone & ~m_closing, count);
+            if (reclaim != kMaxSetSockets && m_closing == 0U)
+            {
+                m_slots->close(reclaim);
+                m_closing |= 1U << reclaim;
+                ++m_counters.slots_reclaimed;
+            }
+            return;
+        }
+        const SocketFeatures before = m_sockets.features();
+        const bool opened = m_slots->open(slot, address);
+        if (!opened || !m_sockets[slot].is_open() || weaker(m_sockets[slot].features(), before))
+        {
+            if (opened)
+            {
+                m_slots->close(slot);
+                ++m_counters.slots_refused;
+            }
+            else
+            {
+                ++m_counters.slots_failed;
+            }
+            m_retry_ns = now_ns + m_backoff_ns;
+            m_backoff_ns = (m_backoff_ns < kSlotRetryMaxNs / 2U) ? m_backoff_ns * 2U : kSlotRetryMaxNs;
+            return;
+        }
+        m_free &= ~(1U << slot);
+        m_opening |= 1U << slot;
+        m_bases[slot] = m_sockets[slot].local_endpoint();
+        m_rank[slot] = m_wanted[want].local_preference;
+    }
+}
+
+void IceHost::offer(u32 socket) noexcept
+{
+    IceGathered host;
+    host.address = m_bases[socket];
+    host.base = host.address;
+    host.conceal = m_conceal_gained;
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        Entry& entry = m_sessions[session];
+        if (entry.agent == nullptr)
+        {
+            continue;
+        }
+        host.local_preference = free_preference(*entry.agent, m_rank[socket]);
+        IceCandidate candidate;
+        if (!entry.agent->add_local(host, candidate))
+        {
+            continue; // its candidates ended, it completed or failed, or its table is full: the agent's verdict
+        }
+        if (entry.gatherer != nullptr && entry.gatherer->add_base(host))
+        {
+            entry.gathered = false; // gathering runs again, and its end is told again
+        }
+        if (!host.conceal)
+        {
+            m_events.on_candidate(session, candidate); // last: the application may remove the session
+        }
+    }
+}
+
+void IceHost::on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
+{
+    const u32 bit = 1U << socket;
+    if (socket >= m_sockets.size())
+    {
+        return;
+    }
+    if (turn == SlotTurn::Taken)
+    {
+        if ((m_opening & bit) != 0U)
+        {
+            m_opening &= ~bit;
+            ++m_counters.slots_opened;
+            offer(socket);
+        }
+        return; // a slot the application opened stays no base
+    }
+    if (turn == SlotTurn::Refused)
+    {
+        if ((m_opening & bit) != 0U)
+        {
+            m_slots->close(socket);
+            m_opening &= ~bit;
+            m_free |= bit;
+            m_bases[socket] = Endpoint{};
+            ++m_counters.slots_refused;
+            m_retry_ns = now_ns + m_backoff_ns;
+            m_backoff_ns = (m_backoff_ns < kSlotRetryMaxNs / 2U) ? m_backoff_ns * 2U : kSlotRetryMaxNs;
+        }
+        return;
+    }
+    // Closed: a socket the host reclaimed, or a base the application closed in place, which is lost first.
+    if (((m_free | m_closing | m_lost) & bit) == 0U)
+    {
+        lose(socket, now_ns);
+    }
+    m_closing &= ~bit;
+    m_lost &= ~bit;
+    m_gone &= ~bit;
+    m_free |= bit;
+    m_bases[socket] = Endpoint{};
+    m_rank[socket] = 0U;
+    m_retry_ns = (m_wanted_count != 0U) ? now_ns : m_retry_ns; // taken for a wanted address at this turn's timers
     for (u32 session = 0U; session < m_session_end; ++session)
     {
         report(session);
@@ -458,6 +756,10 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     {
         on_addresses(m_watch->addresses(), m_watch->complete(), now_ns);
     }
+    if (now_ns >= m_retry_ns)
+    {
+        open_slots(now_ns);
+    }
     SendFlush flushed = m_queue.flush(m_sockets);
     m_counters.sent += flushed.sent;
     m_counters.send_dropped += flushed.dropped;
@@ -489,6 +791,7 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     m_counters.send_dropped += flushed.dropped;
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
     next = (m_watch != nullptr && m_watch->deadline_ns() < next) ? m_watch->deadline_ns() : next;
+    next = (m_retry_ns < next) ? m_retry_ns : next;
     for (u32 session = 0U; session < m_session_end; ++session)
     {
         const Entry& entry = m_sessions[session];

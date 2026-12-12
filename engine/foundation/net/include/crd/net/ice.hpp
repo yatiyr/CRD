@@ -347,6 +347,9 @@ public:
     // application restarts both sides, as the peer may already have selected that pair). False when no candidate has
     // that base.
     bool lose_base(const Endpoint& base, u64 now_ns) noexcept;
+    // Whether a local candidate of `type` holds `local_preference`, so that add_local() would refuse another of that
+    // type with it (section 5.1.2: every priority unique): how a base the host gains picks a free one (S84).
+    [[nodiscard]] bool preference_used(IceCandidateType type, u16 local_preference) const noexcept;
 
     // A datagram ice_demultiplex classed as STUN, received on the local socket `base` from `source`. Returns the
     // response to send (from `base` to `source`, written into `out`), or empty bytes.

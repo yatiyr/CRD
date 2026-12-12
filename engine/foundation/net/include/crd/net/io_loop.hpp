@@ -10,7 +10,8 @@
 //             A closed socket (a free slot, S84 decision 7) is not read: the turn costs it one look until it opens
 //             in place, when the loop reads its features and serves it from storage provisioned for it at
 //             construction (sockets_opened), or refuses it when that storage cannot hold what it reads
-//             (sockets_refused); a socket that closes is a free slot again.
+//             (sockets_refused); a socket that closes is a free slot again. A multiplex handler sharing the socket
+//             is told each verdict (MultiplexHandler::on_slot).
 //   executor  poll() is one bounded turn that never blocks: S0's batched receive (per socket, `batches_per_poll`
 //             batches' worth of datagrams, a coalescing socket's trains counted by datagram, so timers run under a
 //             flood), S1 to S3 through the Ingress, routed, admitted and early datagrams and short headers for no
@@ -109,6 +110,14 @@ protected:
     IngressHandler& operator=(IngressHandler&&) noexcept = default;
 };
 
+// The loop's verdict on a free slot (MultiplexHandler::on_slot).
+enum class SlotTurn : u8
+{
+    Taken,   // opened in place, and read from this turn on
+    Refused, // opened in place with what the loop's storage cannot serve: never read until it closes
+    Closed,  // closed in place: a free slot again
+};
+
 // What a socket shared with STUN hands on besides QUIC: the reachability layer (IceHost, ice_host.hpp).
 class MultiplexHandler
 {
@@ -124,6 +133,15 @@ public:
     // address watch's, S84), kNoWaitHandle for none; when it is ready, on_wake() is called and the next turn runs.
     [[nodiscard]] virtual u64 wait_handle() const noexcept { return kNoWaitHandle; }
     virtual void on_wake() noexcept {}
+    // The loop's verdict on a socket of IoLoopConfig::multiplexed at the start of its turn (S84 decision 7): a free
+    // slot that opened in place is read from now on (Taken) or never until it closes (Refused), or a socket that was
+    // read closed in place and is a free slot again (Closed). Each change is told once.
+    virtual void on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
+    {
+        static_cast<void>(socket);
+        static_cast<void>(turn);
+        static_cast<void>(now_ns);
+    }
 
 protected:
     MultiplexHandler() = default;
@@ -332,7 +350,9 @@ public:
 private:
     // A closed socket of the set (m_closed) that has opened: true once its features fit the loop's storage, which then
     // reads it; false while it is closed or once refused.
-    [[nodiscard]] bool take_up(u32 socket) noexcept;
+    [[nodiscard]] bool take_up(u32 socket, u64 now_ns) noexcept;
+    // Tells the multiplex handler the loop's verdict on `socket` when it shares the socket.
+    void tell_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept;
     // One receive from `socket`; true when it filled every slot, so the host may hold more.
     [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;

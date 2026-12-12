@@ -163,8 +163,20 @@ public:
 
     [[nodiscard]] u64 wait_handle() const noexcept override { return handle; }
     void on_wake() noexcept override { ++wakes; }
+    void on_slot(u32 slot, SlotTurn turn, u64) noexcept override
+    {
+        if (turns < kKept)
+        {
+            turn_socket[turns] = slot;
+            turn_kind[turns] = turn;
+        }
+        ++turns;
+    }
 
     static constexpr usize kKept = 16U;
+    u32 turn_socket[kKept] = {};
+    SlotTurn turn_kind[kKept] = {};
+    usize turns = 0U;
     u8 first[kKept] = {};
     usize size[kKept] = {};
     u32 socket[kKept] = {};
@@ -781,6 +793,66 @@ TEST_CASE("A loop serves each socket of its set: a datagram names the socket it 
     (void)rig.loop.poll();
     CHECK(rig.loop.counters().receive_errors == 1U);
     CHECK(rig.handler.per_socket[1] == 1U);
+}
+
+TEST_CASE("The loop tells the multiplex handler each verdict on a socket it shares, once: a slot taken up or refused "
+          "when it opens, and free again when it closes",
+          "[net][io-loop][net-reach][free-slot]")
+{
+    IoLoopConfig config;
+    config.multiplexed = 3U;
+    RecordingMultiplex multiplex;
+    Rig rig(config, HandshakeRules{}, nullptr, 2U, &multiplex, false);
+    const auto told = [&](usize index, u32 socket, SlotTurn turn)
+    {
+        REQUIRE(index < multiplex.turns);
+        CHECK(multiplex.turn_socket[index] == socket);
+        CHECK(multiplex.turn_kind[index] == turn);
+    };
+    (void)rig.loop.poll();
+    CHECK(multiplex.turns == 0U); // free from construction: nothing to tell
+    rig.second.open = true;
+    (void)rig.loop.poll();
+    (void)rig.loop.poll();
+    REQUIRE(multiplex.turns == 1U);
+    told(0U, 1U, SlotTurn::Taken);
+    rig.second.open = false;
+    (void)rig.loop.poll();
+    (void)rig.loop.poll();
+    REQUIRE(multiplex.turns == 2U);
+    told(1U, 1U, SlotTurn::Closed);
+    // Refused once, however many turns look at it; closed again unread, it was never a socket the loop read.
+    rig.second.open = true;
+    rig.second.offers.receive_bytes = config.slot_bytes - 1U;
+    (void)rig.loop.poll();
+    (void)rig.loop.poll();
+    REQUIRE(multiplex.turns == 3U);
+    told(2U, 1U, SlotTurn::Refused);
+    rig.second.open = false;
+    (void)rig.loop.poll();
+    CHECK(multiplex.turns == 3U);
+    rig.second.open = true;
+    rig.second.offers.receive_bytes = 0U;
+    (void)rig.loop.poll();
+    REQUIRE(multiplex.turns == 4U);
+    told(3U, 1U, SlotTurn::Taken);
+    // An open socket of the set closed in place is told too.
+    rig.socket.open = false;
+    (void)rig.loop.poll();
+    REQUIRE(multiplex.turns == 5U);
+    told(4U, 0U, SlotTurn::Closed);
+
+    // A socket the handler does not share is not told.
+    IoLoopConfig first_only;
+    first_only.multiplexed = 1U;
+    RecordingMultiplex other;
+    Rig plain(first_only, HandshakeRules{}, nullptr, 2U, &other, false);
+    plain.second.open = true;
+    (void)plain.loop.poll();
+    plain.second.open = false;
+    (void)plain.loop.poll();
+    CHECK(plain.loop.counters().sockets_opened == 1U);
+    CHECK(other.turns == 0U);
 }
 
 TEST_CASE("A closed socket of the set is a free slot no turn reads or counts until it opens in place, then served from "

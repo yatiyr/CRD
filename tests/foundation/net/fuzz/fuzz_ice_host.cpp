@@ -5,19 +5,22 @@
 // the clock and turn both I/O loops, the datagrams they sent joining the wire; deliver, duplicate or drop a datagram of
 // the wire; inject one into a socket of either host with a first byte, length and bytes of the input's choosing (STUN,
 // QUIC, TURN channel data, DTLS, anything); replay a wire datagram with one byte flipped; remove a session of A, or
-// restart a session on both hosts (IceHost::restart: new agents, A's on one of its sockets); read A's addresses
-// without one of its sockets' or with both (IceHost::on_addresses, S84).
+// restart a session on both hosts (IceHost::restart: new agents, A's on a base host_candidates() lists); read A's
+// addresses, any of its two and two more it may gain (IceHost::on_addresses, S84), its slot opener failing or its
+// slots refused by the loop as the input says.
 //
-// Host A has two sockets and B one, every socket shared by QUIC and the host's IceHost (RFC 9443), each session of A
-// controlling a session of B over their host candidates. Oracles. QUIC's handler is handed only datagrams whose first
+// Host A has two sockets and a free slot it opens for a gained address (S84 decision 7), B one socket, every socket
+// shared by QUIC and the host's IceHost (RFC 9443), each session of A controlling a session of B over their host
+// candidates. Oracles. QUIC's handler is handed only datagrams whose first
 // byte is QUIC's (64 to 127, 192 to 255); the IceHost only STUN ones, each counted. Every datagram an IceHost sends is
 // a STUN Binding message no longer than kIceHostDatagram. A host's new transactions (checks, 5xx resends, consent
 // requests) leave at least 5 ms apart (section 14.2's floor across sessions). A turn never asks to run again at the
 // time it ran. Each host grants a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent
 // consents to it, and only a path a live session's pair carries. A restart is refused exactly when the session is gone
 // or A's base for it is lost, and leaves its previous generation live exactly when that had completed. A read loses
-// exactly the base its address left and restores the other; while a base is lost no agent consents on it and nothing
-// leaves its socket.
+// a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or closing for
+// a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up, the loop's
+// count of slots taken up the host's; host_candidates() lists served bases only, under unique descending preferences.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -73,6 +76,8 @@ constexpr Endpoint at(u8 a, u8 b, u8 c, u8 d, u16 port)
 // A's two sockets, B's, and an address nobody owns (an attacker).
 constexpr Endpoint kEndpoints[] = {at(10, 0, 0, 1, 5000), at(10, 0, 0, 2, 5001), at(10, 0, 1, 1, 6000),
                                    at(192, 0, 2, 66, 7000)};
+// Addresses A may gain, each opened at port 5000 + its socket.
+constexpr IpAddress kGained[] = {IpAddress::v4(10, 0, 0, 3), IpAddress::v4(10, 0, 0, 4)};
 
 struct Packet
 {
@@ -87,10 +92,17 @@ class Pipe final : public DatagramSocket
 {
 public:
     [[nodiscard]] Endpoint local_endpoint() const noexcept override { return local; }
+    [[nodiscard]] bool is_open() const noexcept override { return open; }
+    [[nodiscard]] SocketFeatures features() const noexcept override { return offers; }
 
     [[nodiscard]] BatchResult receive(Span<ReceivedDatagram> slots) noexcept override
     {
         BatchResult result;
+        if (!open)
+        {
+            result.error = SocketError::Closed;
+            return result;
+        }
         for (const Packet& packet : inbound)
         {
             if (result.count == slots.size())
@@ -111,6 +123,11 @@ public:
     [[nodiscard]] BatchResult send(ConstSpan<OutgoingDatagram> datagrams) noexcept override
     {
         BatchResult result;
+        if (!open)
+        {
+            result.error = SocketError::Closed;
+            return result;
+        }
         for (const OutgoingDatagram& datagram : datagrams)
         {
             if (outbound.full() || datagram.bytes.size() > kIceHostDatagram)
@@ -129,9 +146,11 @@ public:
         return result;
     }
 
-    [[nodiscard]] bool wait_readable(u64) noexcept override { return !inbound.empty(); }
+    [[nodiscard]] bool wait_readable(u64) noexcept override { return open && !inbound.empty(); }
 
     Endpoint local;
+    bool open = true;
+    SocketFeatures offers;
     FixedArray<Packet, 32> inbound;
     FixedArray<Packet, 64> outbound;
 };
@@ -172,13 +191,58 @@ public:
     FixedArray<IceCandidate, 8> candidates;
 };
 
+// Opens A's pipes in place as UdpSlotOpener its sockets: socket i at port 5000 + i, failing while `fail`, holding
+// less than the loop's slots (which the loop refuses) while `small`.
+class PipeSlots final : public IceSlotOpener
+{
+public:
+    bool open(u32 socket, const IpAddress& address) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(socket < 3U && !pipes[socket].open);
+        if (fail)
+        {
+            return false;
+        }
+        pipes[socket].local = Endpoint{address, static_cast<u16>(5000U + socket)};
+        pipes[socket].offers.receive_bytes = small ? 64U : 0U;
+        pipes[socket].inbound.clear();
+        pipes[socket].outbound.clear();
+        pipes[socket].open = true;
+        return true;
+    }
+
+    void close(u32 socket) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(socket < 3U && pipes[socket].open);
+        pipes[socket].open = false;
+    }
+
+    Pipe* pipes = nullptr;
+    bool fail = false;
+    bool small = false;
+};
+
 struct Host
 {
-    Host(crd::memory::IAllocator& heap, const TransportClock& clock, usize sockets, const Endpoint* locals)
-        : routes(heap, 8U), buckets(heap, HandshakeRules{}), ingress(IngressConfig{}, routes, buckets, nullptr, nullptr),
-          count(sockets), ice(heap, set(locals), signals, IceHostConfig{}),
-          loop(heap, set(locals), clock, ingress, quic, loop_config(sockets), &ice)
+    // `slots` free slots after the `sockets` open ones, opened by `opener` (A's).
+    Host(crd::memory::IAllocator& heap, const TransportClock& clock, usize sockets, const Endpoint* locals,
+         PipeSlots* opener = nullptr, usize slots = 0U)
+        : routes(heap, 8U), buckets(heap, HandshakeRules{}),
+          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), count(sockets + slots),
+          ice(heap, set(locals, sockets), signals, config(opener, pipes)),
+          loop(heap, set(locals, sockets), clock, ingress, quic, loop_config(sockets + slots), &ice)
     {
+    }
+
+    static IceHostConfig config(PipeSlots* opener, Pipe* pipes)
+    {
+        IceHostConfig config;
+        if (opener != nullptr)
+        {
+            opener->pipes = pipes;
+            config.slots = opener;
+        }
+        return config;
     }
 
     static IoLoopConfig loop_config(usize sockets)
@@ -190,12 +254,13 @@ struct Host
         return config;
     }
 
-    SocketSet set(const Endpoint* locals)
+    SocketSet set(const Endpoint* locals, usize open)
     {
-        DatagramSocket* list[2] = {&pipes[0], &pipes[1]};
+        DatagramSocket* list[3] = {&pipes[0], &pipes[1], &pipes[2]};
         for (usize index = 0U; index < count; ++index)
         {
-            pipes[index].local = locals[index];
+            pipes[index].local = (index < open) ? locals[index] : Endpoint{};
+            pipes[index].open = index < open;
         }
         return SocketSet(ConstSpan<DatagramSocket*>(list, count));
     }
@@ -204,7 +269,7 @@ struct Host
     HandshakeBuckets buckets;
     Ingress ingress;
     QuicSide quic;
-    Pipe pipes[2];
+    Pipe pipes[3];
     usize count = 1U;
     Signals signals;
     IceHost ice;
@@ -225,11 +290,12 @@ public:
 struct World
 {
     explicit World(crd::memory::IAllocator& heap)
-        : a(heap, clock, 2U, &kEndpoints[0]), b(heap, clock, 1U, &kEndpoints[2])
+        : a(heap, clock, 2U, &kEndpoints[0], &slots, 1U), b(heap, clock, 1U, &kEndpoints[2])
     {
     }
 
     Clock clock;
+    PipeSlots slots;
     std::unique_ptr<IceAgent> agents[2][kMaxAgents]; // before the hosts: a host outlives none of its sessions
     u8 seeds[2][kMaxAgents][crd::crypto::kPrfKeyBytes] = {};
     Host a;
@@ -253,6 +319,7 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
             consented = consented || (agent != nullptr && agent->consent(base, peer, world.clock.now));
         }
         CRD_FUZZ_REQUIRE(!consented || !host.ice.base_lost(socket));
+        const bool serving = host.pipes[socket].open && host.ice.socket_of(base) == static_cast<isize>(socket);
         // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
         u32 hint = ~0U; // out of every range
         const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
@@ -269,6 +336,40 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
             CRD_FUZZ_REQUIRE(granted ? live(other) : other == start);
         }
         CRD_FUZZ_REQUIRE(!granted || host.ice.carries(socket, peer));
+        CRD_FUZZ_REQUIRE(serving || (!granted && !host.ice.carries(socket, peer)));
+    }
+}
+
+// The sockets of `host` that are no base now (lost, a free slot, opening or closing), bit i for socket i.
+u32 idle_of(const Host& host)
+{
+    u32 idle = 0U;
+    for (u32 socket = 0U; socket < host.count; ++socket)
+    {
+        const bool serving =
+            host.pipes[socket].open && host.ice.socket_of(host.pipes[socket].local) == static_cast<isize>(socket);
+        idle |= serving ? 0U : (1U << socket);
+    }
+    return idle;
+}
+
+// host_candidates(): every base served, and only those, best first under unique descending preferences.
+void check_hosts(const Host& host)
+{
+    IceGathered hosts[4];
+    const usize listed = host.ice.host_candidates(Span<IceGathered>(hosts));
+    const u32 idle = idle_of(host);
+    usize served = 0U;
+    for (u32 socket = 0U; socket < host.count; ++socket)
+    {
+        served += ((idle >> socket) & 1U) == 0U ? 1U : 0U;
+    }
+    CRD_FUZZ_REQUIRE(listed == served);
+    for (usize index = 0U; index < listed; ++index)
+    {
+        CRD_FUZZ_REQUIRE(hosts[index].type == IceCandidateType::Host && hosts[index].address == hosts[index].base);
+        CRD_FUZZ_REQUIRE(host.ice.socket_of(hosts[index].base) >= 0);
+        CRD_FUZZ_REQUIRE(index == 0U || hosts[index].local_preference < hosts[index - 1U].local_preference);
     }
 }
 
@@ -419,34 +520,60 @@ void turn(World& world)
         const IoLoopCounters& counters = host->loop.counters();
         CRD_FUZZ_REQUIRE(counters.multiplexed == host->ice.counters().received);
         CRD_FUZZ_REQUIRE(host->ice.counters().unmatched <= host->ice.counters().received);
+        CRD_FUZZ_REQUIRE(counters.sockets_opened == host->ice.counters().slots_opened); // only the host opens slots
     }
-    collect(world, world.a, lost);
+    // A slot taken up this turn may send in it: what is no base after the turn sent nothing.
+    collect(world, world.a, lost | idle_of(world.a));
     collect(world, world.b, 0U);
-    check_consent(world, world.a, 0U, 0U, kEndpoints[0]);
-    check_consent(world, world.a, 0U, 1U, kEndpoints[1]);
+    for (u32 socket = 0U; socket < world.a.count; ++socket)
+    {
+        check_consent(world, world.a, 0U, socket, world.a.pipes[socket].local);
+    }
     check_consent(world, world.b, 1U, 0U, kEndpoints[2]);
+    check_hosts(world.a);
 }
 
-// A's addresses read (IceHost::on_addresses) without socket `socket`'s when `lose`, otherwise with both: exactly that
-// base is lost and the other restored.
-void change_addresses(World& world, bool lose, u32 socket)
+// A's addresses read (IceHost::on_addresses): bit i of `mask` holds A's socket i's (0 and 1), bits 2 and 3 the gained
+// ones; bit 4 fails the slot opener's opens, bit 5 has the loop refuse the slots it opens. A socket open on an address
+// is a lost base exactly when the read lacks it; a base it serves is one the read holds.
+void change_addresses(World& world, u8 mask)
 {
-    HostAddress addresses[2];
+    HostAddress addresses[4];
     usize count = 0U;
-    for (u32 index = 0U; index < 2U; ++index)
+    const IpAddress all[4] = {kEndpoints[0].address, kEndpoints[1].address, kGained[0], kGained[1]};
+    const auto present = [&](const IpAddress& address)
     {
-        if (!lose || index != socket)
+        for (usize index = 0U; index < 4U; ++index)
         {
-            addresses[count++].address = kEndpoints[index].address;
+            if (((mask >> index) & 1U) != 0U && all[index] == address)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (usize index = 0U; index < 4U; ++index)
+    {
+        if (((mask >> index) & 1U) != 0U)
+        {
+            addresses[count++].address = all[index];
         }
     }
+    world.slots.fail = (mask & 0x10U) != 0U;
+    world.slots.small = (mask & 0x20U) != 0U;
     world.a.ice.on_addresses(ConstSpan<HostAddress>(addresses, count), true, world.clock.now);
-    for (u32 index = 0U; index < 2U; ++index)
+    for (u32 socket = 0U; socket < world.a.count; ++socket)
     {
-        const bool lost = lose && index == socket;
-        CRD_FUZZ_REQUIRE(world.a.ice.base_lost(index) == lost);
-        CRD_FUZZ_REQUIRE((world.a.ice.socket_of(kEndpoints[index]) < 0) == lost);
+        const Pipe& pipe = world.a.pipes[socket];
+        if (!pipe.open)
+        {
+            continue;
+        }
+        CRD_FUZZ_REQUIRE(world.a.ice.base_lost(socket) == !present(pipe.local.address));
+        CRD_FUZZ_REQUIRE(world.a.ice.socket_of(pipe.local) != static_cast<isize>(socket) ||
+                         present(pipe.local.address));
     }
+    check_hosts(world.a);
 }
 
 } // namespace
@@ -555,7 +682,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 const usize session = input.byte() % sessions;
                 if ((operation & 0x08U) != 0U)
                 {
-                    restart(world, session, a_hosts[input.byte() & 1U], b_host);
+                    // A on a base host_candidates() lists, or on one of its first two (perhaps lost or reclaimed).
+                    IceGathered choices[6];
+                    const usize served = world.a.ice.host_candidates(Span<IceGathered>(choices, 4U));
+                    choices[served] = a_hosts[0];
+                    choices[served + 1U] = a_hosts[1];
+                    restart(world, session, choices[input.byte() % (served + 2U)], b_host);
                     break;
                 }
                 world.a.ice.remove(world.current[0][session]);
@@ -569,7 +701,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     turn(world);
                     break;
                 }
-                change_addresses(world, (operation & 0x08U) != 0U, input.byte() & 1U);
+                change_addresses(world, input.byte());
                 break;
         }
     }
@@ -634,13 +766,13 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     {
         if (step == 100U)
         {
-            moved[length++] = 0x1FU; // A's addresses without socket 0's
-            moved[length++] = 0x00U;
+            moved[length++] = 0x17U; // A's addresses without socket 0's
+            moved[length++] = 0x02U;
         }
         if (step == 110U)
         {
             moved[length++] = 0x17U; // both again
-            moved[length++] = 0x00U;
+            moved[length++] = 0x03U;
             moved[length++] = 0x0EU; // restart session 0 with A on socket 0
             moved[length++] = 0x00U;
             moved[length++] = 0x00U;
@@ -654,4 +786,33 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         }
     }
     sink.add("moved", moved, length);
+    // The same session completed; A gains an address (its slot opened); then socket 0's address leaves as a second is
+    // gained (socket 0 reclaimed for it); the session restarted onto the slot's base, later onto the reclaimed one.
+    u8 gained[2560] = {0U};
+    length = 1U;
+    for (usize step = 0U; step < 240U; ++step)
+    {
+        const u8 changes[][3] = {{0x17U, 0x07U, 0U}, {0x17U, 0x0EU, 0U}, {0x0EU, 0x00U, 0x01U}, {0x0EU, 0x00U, 0x02U}};
+        const usize at_step[] = {100U, 110U, 120U, 180U};
+        for (usize change = 0U; change < 4U; ++change)
+        {
+            if (step == at_step[change])
+            {
+                gained[length++] = changes[change][0];
+                gained[length++] = changes[change][1];
+                if (changes[change][0] == 0x0EU)
+                {
+                    gained[length++] = changes[change][2];
+                }
+            }
+        }
+        gained[length++] = 0x00U; // advance 10 ms and turn
+        gained[length++] = 9U;
+        for (usize datagram = 0U; datagram < 4U; ++datagram)
+        {
+            gained[length++] = 0x01U; // deliver the first datagram of the wire
+            gained[length++] = 0x00U;
+        }
+    }
+    sink.add("gained", gained, length);
 }
