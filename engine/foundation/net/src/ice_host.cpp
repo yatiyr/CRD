@@ -1,5 +1,6 @@
 // crd-net -- ICE on the host's sockets (NET-REACH; docs/design/network-foundation.md#ice-host).
 
+#include <crd/net/host_watch.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quota.hpp>
 #include <crd/net/register_ids.hpp>
@@ -47,7 +48,8 @@ usize ice_open_sockets(cont::Span<IceGathered> candidates, UdpOptions options, c
 IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
                  const IceHostConfig& config) noexcept
     : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()),
-      m_own_floor(config.floor_ns), m_floor((config.floor != nullptr) ? config.floor : &m_own_floor)
+      m_own_floor(config.floor_ns), m_floor((config.floor != nullptr) ? config.floor : &m_own_floor),
+      m_watch(config.watch)
 {
     if (!sockets.ready() || m_floor->interval_ns() < kMinFloorNs)
     {
@@ -72,12 +74,53 @@ isize IceHost::socket_of(const Endpoint& base) const noexcept
 {
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
-        if (m_bases[socket] == base)
+        if (m_bases[socket] == base && !base_lost(socket))
         {
             return static_cast<isize>(socket);
         }
     }
     return -1;
+}
+
+void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept
+{
+    for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
+    {
+        const Endpoint& base = m_bases[socket];
+        const auto found =
+            std::ranges::find_if(addresses, [&](const HostAddress& host) { return host.address == base.address; });
+        const bool present = found != addresses.end();
+        const bool gone = !base.address.is_unspecified() && (present ? found->unusable : complete);
+        if (gone == base_lost(socket))
+        {
+            continue;
+        }
+        m_lost ^= 1U << socket;
+        if (!gone)
+        {
+            ++m_counters.bases_restored; // its socket, still bound to the address, serves the sessions added from now
+            continue;
+        }
+        ++m_counters.bases_lost;
+        m_counters.send_dropped += m_queue.discard(socket); // nothing leaves by it, also once it returns
+        for (u32 session = 0U; session < m_session_end; ++session)
+        {
+            const Entry& entry = m_sessions[session];
+            if (entry.agent != nullptr)
+            {
+                static_cast<void>(entry.agent->lose_base(base, now_ns));
+            }
+            if (entry.gatherer != nullptr)
+            {
+                static_cast<void>(entry.gatherer->lose_base(base));
+            }
+        }
+    }
+    // The events last: the application may restart or remove sessions from them.
+    for (u32 session = 0U; session < m_session_end; ++session)
+    {
+        report(session);
+    }
 }
 
 bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
@@ -282,8 +325,8 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     ++m_counters.received;
     const cont::ConstSpan<u8> bytes = datagram.storage.first(datagram.size);
     StunMessage message;
-    if (datagram.socket >= m_sockets.size() || message.parse(bytes) != StunRefusal::None ||
-        message.method() != iana::kStunMethodBinding)
+    if (datagram.socket >= m_sockets.size() || base_lost(datagram.socket) ||
+        message.parse(bytes) != StunRefusal::None || message.method() != iana::kStunMethodBinding)
     {
         ++m_counters.unmatched;
         return;
@@ -380,8 +423,27 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
     report(session);
 }
 
+u64 IceHost::wait_handle() const noexcept
+{
+    return (m_watch != nullptr) ? m_watch->wait_handle() : kNoWaitHandle;
+}
+
+void IceHost::on_wake() noexcept
+{
+    if (m_watch != nullptr)
+    {
+        m_watch->notice();
+    }
+}
+
 u64 IceHost::on_timers(u64 now_ns) noexcept
 {
+    // A read only when the watch noticed a change or is due (degraded): a turn otherwise costs one comparison.
+    if (m_watch != nullptr && now_ns >= m_watch->deadline_ns() &&
+        m_watch->poll(now_ns, cont::Span<HostAddressEvent>()) != 0U)
+    {
+        on_addresses(m_watch->addresses(), m_watch->complete(), now_ns);
+    }
     SendFlush flushed = m_queue.flush(m_sockets);
     m_counters.sent += flushed.sent;
     m_counters.send_dropped += flushed.dropped;
@@ -412,6 +474,7 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     m_counters.sent += flushed.sent;
     m_counters.send_dropped += flushed.dropped;
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
+    next = (m_watch != nullptr && m_watch->deadline_ns() < next) ? m_watch->deadline_ns() : next;
     for (u32 session = 0U; session < m_session_end; ++session)
     {
         const Entry& entry = m_sessions[session];

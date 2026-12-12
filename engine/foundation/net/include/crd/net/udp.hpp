@@ -395,6 +395,10 @@ public:
     // any other socket asks each without waiting, then the first for at most a millisecond and the rest again, and
     // returns false after that slice: its caller turns and waits again.
     [[nodiscard]] bool wait_readable(u64 timeout_ns) const noexcept;
+    // The same wait, also ended by `also`, another source's wait handle (DatagramSocket::wait_handle's kinds; on
+    // Windows an event that stays set until its source takes what set it): true with `also_ready` set when it is
+    // ready, which a set the host cannot wait on whole asks at each look of its slice. kNoWaitHandle: the wait above.
+    [[nodiscard]] bool wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const noexcept;
 
 private:
     DatagramSocket* m_sockets[kMaxSetSockets] = {};

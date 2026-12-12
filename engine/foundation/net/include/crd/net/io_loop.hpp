@@ -115,6 +115,10 @@ public:
     // Runs what is due at `now_ns` after the ingress handler's timers, each turn; returns when it next needs to run,
     // kNeverNs for no timer.
     [[nodiscard]] virtual u64 on_timers(u64 now_ns) noexcept = 0;
+    // A source of the handler's own the loop's wait also waits on (DatagramSocket::wait_handle's kinds: the host
+    // address watch's, S84), kNoWaitHandle for none; when it is ready, on_wake() is called and the next turn runs.
+    [[nodiscard]] virtual u64 wait_handle() const noexcept { return kNoWaitHandle; }
+    virtual void on_wake() noexcept {}
 
 protected:
     MultiplexHandler() = default;
@@ -205,6 +209,10 @@ public:
     // Hands each socket of `sockets` its queued datagrams until it is Busy or none of its own is left, and frees the
     // lent slots their sockets released.
     [[nodiscard]] SendFlush flush(const SocketSet& sockets) noexcept;
+    // Drops every datagram queued for `socket`, the others keeping their order: its address left the host (IceHost,
+    // S84), so none may leave by it once it returns. Its lent slots stay lent until its host releases them. The count
+    // dropped.
+    u32 discard(u32 socket) noexcept;
 
     [[nodiscard]] u32 queued() const noexcept { return m_queued; }
     // The datagrams queued for `socket` (below `sockets`), and the slots each socket is guaranteed beside the others
@@ -298,8 +306,11 @@ public:
 
     // One turn (see the file comment); returns the monotonic time it next needs to run.
     [[nodiscard]] u64 poll() noexcept;
-    // Turns until `stop` is set, waiting for a datagram on any socket between turns until the time poll() named, at
-    // most max_wait_ns.
+    // Waits until the monotonic time `until_ns` (at most max_wait_ns; a millisecond while answers wait for the host), a
+    // datagram on any socket, or the MultiplexHandler's wait handle, whose on_wake() it then calls: what run() does
+    // between turns, for an executor of its own.
+    void wait(u64 until_ns) noexcept;
+    // Turns until `stop` is set, waiting (wait()) between turns until the time poll() named.
     void run(const std::atomic<bool>& stop) noexcept;
 
     [[nodiscard]] const IoLoopCounters& counters() const noexcept { return m_counters; }

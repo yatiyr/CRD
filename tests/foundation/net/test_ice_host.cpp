@@ -1,13 +1,17 @@
 // crd-net -- ICE on the host's sockets (NET-REACH; contract: docs/design/network-foundation.md#ice-host). Two hosts,
 // each an I/O loop over virtual sockets shared by QUIC and its IceHost, one behind a full-cone NAT, joined by a wire
 // of one millisecond with per-session STUN servers: many sessions routed by fragment and transaction, the 5 ms floor
-// across them shared in turn, gathering stopped at completion and consent carried on; a stalled socket; refusals; and
-// one socket bound per host candidate on the host's loopback.
+// across them shared in turn, gathering stopped at completion and consent carried on; a stalled socket; refusals;
+// one socket bound per host candidate on the host's loopback; bases lost and restored as the host's addresses change
+// (S84), and on Linux, in a private network namespace ([.netns]), by the kernel's own notices.
 
 #include "ingress_fixture.hpp"
 #include "loop_fixture.hpp"
 
 #include <crd/containers/fixed_array.hpp>
+#include <crd/core/platform.hpp>
+#include <crd/net/host_addresses.hpp>
+#include <crd/net/host_watch.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_gather.hpp>
 #include <crd/net/ice_host.hpp>
@@ -20,6 +24,10 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+
+#if CRD_OS_LINUX && !CRD_OS_ANDROID
+#include "shell_fixture.hpp"
+#endif
 
 namespace
 {
@@ -409,6 +417,7 @@ struct Wire
     void carry_from_a(usize socket)
     {
         VirtualSocket& from = a.sockets[socket];
+        sent_from_a[socket] += from.sent_count;
         for (usize index = 0U; index < from.sent_count; ++index)
         {
             const VirtualSocket::Outbound& out = from.sent[index];
@@ -477,6 +486,7 @@ struct Wire
     FixedArray<u64, 4096> b_times;
     FixedArray<isize, 4096> b_owners;
     usize gather_after[kSessions] = {}; // gathering requests sent after the session ended
+    usize sent_from_a[2] = {};          // datagrams each of A's sockets sent
     usize stray = 0U;
     bool cut = false;
 };
@@ -1249,5 +1259,341 @@ TEST_CASE("ICE host: a restart replaces a running or failed session, also from t
         CHECK(wire->a.ice.granted(0U, wire->b_locals[0], wire->clock.now, hint));
     }
 }
+
+// An address of the host's as a watch reads it.
+HostAddress host_address(const Endpoint& base, u32 interface_index)
+{
+    HostAddress address;
+    address.address = base.address;
+    address.interface_index = interface_index;
+    address.prefix_length = 24U;
+    return address;
+}
+
+TEST_CASE("ICE host: a base whose address leaves the host is lost in every session, the session on it fails and is "
+          "told while the others carry on, and the base serves the next generation once its address returns",
+          "[net][ice][ice-host][net-reach][host-watch]")
+{
+    auto wire = std::make_unique<Wire>();
+    // Session 0 over both of A's bases (it selects base 0, the better), session 1 over base 1 alone.
+    wire->add(0U);
+    const IceGathered on_1 = wire->a_host(1U);
+    REQUIRE(wire->a.ice.add(IceSession{wire->as[1].agent.get(), wire->as[1].gatherer.get()},
+                            ConstSpan<IceGathered>(&on_1, 1U)) == 1);
+    const IceGathered b_host = wire->b_host();
+    REQUIRE(wire->b.ice.add(IceSession{wire->bs[1].agent.get(), nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 1);
+    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U) && both_completed(*wire, 1U); }));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(base, remote));
+    REQUIRE(base == wire->a_locals[0]);
+    const Endpoint b = wire->b_locals[0];
+    IceHost& ice = wire->a.ice;
+
+    // Socket 0 stalls, consent's requests and answers queuing for it: none of them may leave once its base is lost.
+    wire->a.sockets[0].busy_after = 0U;
+    REQUIRE_FALSE(wire->run(7U * kSecond, [] { return false; }));
+    const usize from_0 = wire->sent_from_a[0];
+
+    // What keeps a base: a deprecated address (communication under way goes on), and a read cut short that left it
+    // out.
+    HostAddress addresses[2] = {host_address(wire->a_locals[0], 1U), host_address(wire->a_locals[1], 2U)};
+    addresses[0].deprecated = true;
+    ice.on_addresses(ConstSpan<HostAddress>(addresses, 2U), true, wire->clock.now);
+    ice.on_addresses(ConstSpan<HostAddress>(&addresses[1], 1U), false, wire->clock.now);
+    CHECK_FALSE(ice.base_lost(0U));
+    CHECK(ice.counters().bases_lost == 0U);
+    CHECK(both_completed(*wire, 0U));
+
+    // Its address gone: session 0 fails at that instant and is told; session 1, on the other base, carries on.
+    ice.on_addresses(ConstSpan<HostAddress>(&addresses[1], 1U), true, wire->clock.now);
+    CHECK(ice.base_lost(0U));
+    CHECK_FALSE(ice.base_lost(1U));
+    CHECK(ice.counters().bases_lost == 1U);
+    CHECK(ice.socket_of(wire->a_locals[0]) == -1);
+    CHECK(ice.socket_of(wire->a_locals[1]) == 1);
+    CHECK(wire->as[0].agent->state() == IceState::Failed);
+    CHECK(wire->as[0].agent->failure() == IceFailure::BaseLost);
+    CHECK(wire->a.events.failed[0] == 1U);
+    CHECK_FALSE(granted_by_any_hint(ice, 0U, b, wire->clock.now));
+    CHECK(granted_by_any_hint(ice, 1U, b, wire->clock.now));
+    ice.on_addresses(ConstSpan<HostAddress>(&addresses[1], 1U), true, wire->clock.now); // nothing new
+    CHECK(ice.counters().bases_lost == 1U);
+    CHECK(wire->a.events.failed[0] == 1U);
+    // No session is added over it.
+    const IceGathered on_0 = wire->a_host(0U);
+    CHECK(ice.add(IceSession{wire->as[3].agent.get(), nullptr}, ConstSpan<IceGathered>(&on_0, 1U)) == -1);
+
+    // Twenty seconds, its socket no longer stalled: nothing leaves it, what was queued included, and B's consent
+    // requests there are dropped unanswered, while session 1's consent goes on over the other socket.
+    wire->a.sockets[0].busy_after = ~usize{0};
+    const usize from_1 = wire->sent_from_a[1];
+    const u64 unmatched = ice.counters().unmatched;
+    REQUIRE_FALSE(wire->run(20U * kSecond, [] { return false; }));
+    CHECK(wire->sent_from_a[0] == from_0);
+    CHECK(wire->sent_from_a[1] > from_1);
+    CHECK(ice.counters().unmatched > unmatched);
+    CHECK(both_completed(*wire, 1U));
+
+    // An unusable address (duplicate address detection failed) is lost as well.
+    addresses[1].unusable = true;
+    ice.on_addresses(ConstSpan<HostAddress>(&addresses[1], 1U), true, wire->clock.now);
+    CHECK(ice.base_lost(1U));
+    CHECK(wire->as[1].agent->failure() == IceFailure::BaseLost);
+    CHECK(wire->a.events.failed[1] == 1U);
+
+    // Both addresses return: the bases are restored, and session 0's next generation (both sides restarted) selects
+    // the better base again over its socket, which stayed bound to it.
+    addresses[0].deprecated = false;
+    addresses[1].unusable = false;
+    ice.on_addresses(ConstSpan<HostAddress>(addresses, 2U), true, wire->clock.now);
+    CHECK_FALSE(ice.base_lost(0U));
+    CHECK_FALSE(ice.base_lost(1U));
+    CHECK(ice.counters().bases_restored == 2U);
+    CHECK(ice.socket_of(wire->a_locals[0]) == 0);
+    const IceGathered hosts[2] = {on_0, on_1};
+    REQUIRE(ice.restart(0U, IceSession{wire->as[2].agent.get(), wire->as[2].gatherer.get()},
+                        ConstSpan<IceGathered>(hosts, 2U)) == 2);
+    REQUIRE(wire->b.ice.restart(0U, IceSession{wire->bs[2].agent.get(), nullptr},
+                                ConstSpan<IceGathered>(&b_host, 1U)) == 2);
+    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{2U, IceCandidate{}, true}));
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 2U); }));
+    REQUIRE(wire->as[2].agent->selected(base, remote));
+    CHECK(base == wire->a_locals[0]);
+    CHECK(granted_by_any_hint(ice, 0U, b, wire->clock.now));
+
+    // A socket bound to the unspecified address follows every address of the host: no read loses it.
+    TestClock clock;
+    const Endpoint any = at(0, 0, 0, 0, 5000U);
+    auto wildcard = std::make_unique<Host>(clock, 1U, &any, 8U, nullptr);
+    wildcard->ice.on_addresses(ConstSpan<HostAddress>(), true, 0U);
+    CHECK_FALSE(wildcard->ice.base_lost(0U));
+}
+
+TEST_CASE("ICE host: a base lost while its session still gathers ends its gathering there at once, and the session "
+          "completes over the other base",
+          "[net][ice][ice-host][net-reach][host-watch]")
+{
+    auto wire = std::make_unique<Wire>();
+    wire->add(0U);
+    HostAddress kept = host_address(wire->a_locals[1], 2U);
+    wire->a.ice.on_addresses(ConstSpan<HostAddress>(&kept, 1U), true, wire->clock.now);
+    REQUIRE(wire->a.ice.base_lost(0U));
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(base, remote));
+    CHECK(base == wire->a_locals[1]);
+    CHECK(wire->sent_from_a[0] == 0U);
+    CHECK(wire->a.ice.counters().send_dropped == 0U); // its gathering never tried the lost base
+    CHECK(wire->a.events.gathered[0] == 1U);
+}
+
+TEST_CASE("ICE host: a degraded watch is read at the loop's turns, every reread_ns and at a wake, on every platform",
+          "[net][ice][ice-host][net-reach][host-watch]")
+{
+    // No host has 192.0.2.77 (TEST-NET-1): the first read loses a base bound to it; one on the unspecified address
+    // follows every address and stays.
+    HostWatchConfig degraded;
+    degraded.notices = false;
+    degraded.reread_ns = 10U * kMs;
+    HostAddressWatch watch(degraded);
+    REQUIRE(watch.ready());
+    REQUIRE_FALSE(watch.watching());
+    VirtualSocket sockets[2];
+    sockets[0].local = at(192, 0, 2, 77, 5000U);
+    sockets[1].local = at(0, 0, 0, 0, 5001U);
+    DatagramSocket* const list[2] = {&sockets[0], &sockets[1]};
+    CountingAllocator allocator;
+    Events events;
+    IceHostConfig config;
+    config.watch = &watch;
+    IceHost ice(allocator, SocketSet(ConstSpan<DatagramSocket*>(list, 2U)), events, config);
+    REQUIRE(ice.ready());
+    CHECK(ice.wait_handle() == kNoWaitHandle);
+    u64 next = ice.on_timers(1U * kSecond);
+    if (!watch.complete() || watch.counters().read_failures != 0U)
+    {
+        SKIP("the host's addresses cannot be read whole here");
+    }
+    CHECK(watch.counters().reads == 1U);
+    CHECK(ice.base_lost(0U));
+    CHECK_FALSE(ice.base_lost(1U));
+    CHECK(next == 1U * kSecond + 10U * kMs);
+    next = ice.on_timers(1U * kSecond + 5U * kMs);
+    CHECK(watch.counters().reads == 1U);
+    CHECK(next == 1U * kSecond + 10U * kMs);
+    static_cast<void>(ice.on_timers(1U * kSecond + 10U * kMs));
+    CHECK(watch.counters().reads == 2U);
+    ice.on_wake(); // the embedder's hint: read at the next turn, before the re-read is due
+    static_cast<void>(ice.on_timers(1U * kSecond + 11U * kMs));
+    CHECK(watch.counters().reads == 3U);
+    CHECK(ice.counters().bases_lost == 1U);
+}
+
+#if CRD_OS_LINUX && !CRD_OS_ANDROID
+
+// A host on one real UDP socket: its I/O loop, the ICE host sharing the socket, and the host's clock.
+struct RealIce
+{
+    RealIce(const SocketSet& sockets, const IceHostConfig& config)
+        : routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
+          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), ice(allocator, sockets, events, config),
+          loop(allocator, sockets, clock, ingress, quic, Host::loop_config(1U), &ice)
+    {
+        REQUIRE(ice.ready());
+        REQUIRE(loop.ready());
+    }
+
+    CountingAllocator allocator;
+    ConnectionIdTable routes;
+    HandshakeBuckets buckets;
+    Ingress ingress;
+    QuicCount quic;
+    HostClock clock;
+    Events events;
+    IceHost ice;
+    IoLoop loop;
+};
+
+// One host candidate on `address`, its socket bound to it.
+IceGathered bound_host(const char* address, UdpSocket& socket)
+{
+    IceGathered host;
+    REQUIRE(parse_address(address, host.address.address));
+    host.base = host.address;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&host, 1U), UdpOptions{}, Span<UdpSocket>(&socket, 1U)) == 1U);
+    return host;
+}
+
+// Each host's candidates of `session` to the other's agent, then both sides' ends.
+void exchange(RealIce& a, IceAgent& a_agent, RealIce& b, IceAgent& b_agent)
+{
+    for (const Events::Signal& signal : a.events.signals)
+    {
+        REQUIRE(b_agent.add_remote(signal.candidate));
+    }
+    for (const Events::Signal& signal : b.events.signals)
+    {
+        REQUIRE(a_agent.add_remote(signal.candidate));
+    }
+    a.events.signals.clear();
+    b.events.signals.clear();
+    for (IceAgent* agent : {&a_agent, &b_agent})
+    {
+        agent->end_of_local_candidates();
+        agent->end_of_remote_candidates();
+    }
+}
+
+TEST_CASE("ICE host: the kernel's notice that a base's address left, or its link, fails the session on it, and once "
+          "the address returns a restart completes over the same socket",
+          "[.netns][net][ice][ice-host][net-reach][host-watch]")
+{
+    sh_cleanup("ip link del ice0 2>/dev/null");
+    sh_cleanup("ip link del ice1 2>/dev/null");
+    sh("ip link set lo up"); // the two hosts' addresses are local: their datagrams cross the loopback
+    // veth pairs, as every lane's kernel has them: a peer taken down takes its end's carrier.
+    sh("ip link add ice0 type veth peer name ice0p");
+    sh("ip link add ice1 type veth peer name ice1p");
+    sh("ip addr add 10.74.0.2/24 dev ice0");
+    sh("ip addr add 10.74.1.2/24 dev ice1");
+    for (const char* up :
+         {"ip link set ice0 up", "ip link set ice0p up", "ip link set ice1 up", "ip link set ice1p up"})
+    {
+        sh(up);
+    }
+
+    // The agents, both generations, before the hosts: a host outlives none of its sessions.
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent a_agent(controlling);
+    IceAgent b_agent(controlled);
+    IceAgent a_next(controlling);
+    IceAgent b_next(controlled);
+    REQUIRE(a_agent.set_remote_credentials(b_agent.local_ufrag(), b_agent.local_password()));
+    REQUIRE(b_agent.set_remote_credentials(a_agent.local_ufrag(), a_agent.local_password()));
+    REQUIRE(a_next.set_remote_credentials(b_next.local_ufrag(), b_next.local_password()));
+    REQUIRE(b_next.set_remote_credentials(a_next.local_ufrag(), a_next.local_password()));
+    UdpSocket a_socket;
+    UdpSocket b_socket;
+    const IceGathered a_host = bound_host("10.74.0.2", a_socket);
+    const IceGathered b_host = bound_host("10.74.1.2", b_socket);
+    HostAddressWatch watch;
+    REQUIRE(watch.watching());
+    IceHostConfig watched;
+    watched.watch = &watch;
+    auto a = std::make_unique<RealIce>(SocketSet(a_socket), watched);
+    auto b = std::make_unique<RealIce>(SocketSet(b_socket), IceHostConfig{});
+    // Both loops turn and wait a millisecond at most, A's wait ending at the watch's notice too (IoLoop::wait).
+    const auto serve = [&](auto done, u64 seconds)
+    {
+        const u64 end = a->clock.monotonic_ns() + seconds * kSecond;
+        while (!done())
+        {
+            if (a->clock.monotonic_ns() >= end)
+            {
+                return false;
+            }
+            const u64 a_next_ns = a->loop.poll();
+            const u64 b_next_ns = b->loop.poll();
+            const u64 soon = a->clock.monotonic_ns() + kMs;
+            a->loop.wait((a_next_ns < soon) ? a_next_ns : soon);
+            b->loop.wait((b_next_ns < soon) ? b_next_ns : soon);
+        }
+        return true;
+    };
+
+    REQUIRE(a->ice.add(IceSession{&a_agent, nullptr}, ConstSpan<IceGathered>(&a_host, 1U)) == 0);
+    REQUIRE(b->ice.add(IceSession{&b_agent, nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 0);
+    exchange(*a, a_agent, *b, b_agent);
+    REQUIRE(
+        serve([&] { return a_agent.state() == IceState::Completed && b_agent.state() == IceState::Completed; }, 10U));
+    CHECK(watch.counters().reads >= 1U);
+    CHECK(a->ice.counters().bases_lost == 0U);
+
+    // The address leaves: the kernel's notice wakes A's wait, the read loses the base, and the session fails.
+    const u64 notices = watch.counters().notices;
+    sh("ip addr del 10.74.0.2/24 dev ice0");
+    REQUIRE(serve([&] { return a_agent.state() == IceState::Failed; }, 5U));
+    CHECK(a_agent.failure() == IceFailure::BaseLost);
+    CHECK(a->events.failed[0] == 1U);
+    CHECK(a->ice.base_lost(0U));
+    CHECK(watch.counters().notices > notices);
+    CHECK(watch.deadline_ns() == kNeverNs); // watched: no read on time alone
+
+    // It returns: the base is restored, its socket still bound to it, and the next generation completes over it.
+    sh("ip addr add 10.74.0.2/24 dev ice0");
+    REQUIRE(serve([&] { return !a->ice.base_lost(0U); }, 5U));
+    CHECK(a->ice.counters().bases_restored == 1U);
+    CHECK(a_socket.local_endpoint() == a_host.address);
+    REQUIRE(a->ice.restart(0U, IceSession{&a_next, nullptr}, ConstSpan<IceGathered>(&a_host, 1U)) == 1);
+    REQUIRE(b->ice.restart(0U, IceSession{&b_next, nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 1);
+    exchange(*a, a_next, *b, b_next);
+    REQUIRE(serve([&] { return a_next.state() == IceState::Completed && b_next.state() == IceState::Completed; }, 10U));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(a_next.selected(base, remote));
+    CHECK(base == a_host.address);
+    CHECK(remote == b_host.address);
+
+    // The link's carrier lost (its peer down), the address still configured: the host cannot send from it, so the
+    // base is lost at once and the session fails for a restart over another interface (S84 decision 4); the carrier
+    // back, the base is restored.
+    sh("ip link set ice0p down");
+    REQUIRE(serve([&] { return a_next.state() == IceState::Failed; }, 5U));
+    CHECK(a_next.failure() == IceFailure::BaseLost);
+    CHECK(a->ice.counters().bases_lost == 2U);
+    sh("ip link set ice0p up");
+    REQUIRE(serve([&] { return !a->ice.base_lost(0U); }, 5U));
+    CHECK(a->ice.counters().bases_restored == 2U);
+    b->ice.remove(0U);
+    sh("ip link del ice0");
+    sh("ip link del ice1");
+}
+
+#endif
 
 } // namespace

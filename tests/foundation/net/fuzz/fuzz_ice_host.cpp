@@ -5,7 +5,8 @@
 // the clock and turn both I/O loops, the datagrams they sent joining the wire; deliver, duplicate or drop a datagram of
 // the wire; inject one into a socket of either host with a first byte, length and bytes of the input's choosing (STUN,
 // QUIC, TURN channel data, DTLS, anything); replay a wire datagram with one byte flipped; remove a session of A, or
-// restart a session on both hosts (IceHost::restart: new agents, A's on one of its sockets).
+// restart a session on both hosts (IceHost::restart: new agents, A's on one of its sockets); read A's addresses
+// without one of its sockets' or with both (IceHost::on_addresses, S84).
 //
 // Host A has two sockets and B one, every socket shared by QUIC and the host's IceHost (RFC 9443), each session of A
 // controlling a session of B over their host candidates. Oracles. QUIC's handler is handed only datagrams whose first
@@ -13,12 +14,15 @@
 // a STUN Binding message no longer than kIceHostDatagram. A host's new transactions (checks, 5xx resends, consent
 // requests) leave at least 5 ms apart (section 14.2's floor across sessions). A turn never asks to run again at the
 // time it ran. Each host grants a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent
-// consents to it, and only a path a live session's pair carries. A restart is refused exactly when the session is gone,
-// and leaves its previous generation live exactly when that had completed.
+// consents to it, and only a path a live session's pair carries. A restart is refused exactly when the session is gone
+// or A's base for it is lost, and leaves its previous generation live exactly when that had completed. A read loses
+// exactly the base its address left and restores the other; while a base is lost no agent consents on it and nothing
+// leaves its socket.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/memory/allocators/tlsf_allocator.hpp>
+#include <crd/net/host_addresses.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/ingress.hpp>
@@ -248,6 +252,7 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
         {
             consented = consented || (agent != nullptr && agent->consent(base, peer, world.clock.now));
         }
+        CRD_FUZZ_REQUIRE(!consented || !host.ice.base_lost(socket));
         // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
         u32 hint = ~0U; // out of every range
         const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
@@ -268,10 +273,11 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
 }
 
 // What a host sent: STUN Binding messages, and section 14.2's floor on its new transactions.
-void collect(World& world, Host& host)
+void collect(World& world, Host& host, u32 lost)
 {
     for (usize socket = 0U; socket < host.count; ++socket)
     {
+        CRD_FUZZ_REQUIRE(((lost >> socket) & 1U) == 0U || host.pipes[socket].outbound.empty());
         for (const Packet& packet : host.pipes[socket].outbound)
         {
             StunMessage message;
@@ -376,9 +382,10 @@ void restart(World& world, usize session, const IceGathered& a_host, const IceGa
         const u32 old = world.current[side][session];
         IceAgent* const before = world.live[side][old];
         const bool keeps = before != nullptr && before->state() == IceState::Completed;
+        const isize socket = hosts[side]->ice.socket_of(candidates[side]->base);
         const isize index = hosts[side]->ice.restart(old, IceSession{next[side], nullptr},
                                                      ConstSpan<IceGathered>(candidates[side], 1U));
-        CRD_FUZZ_REQUIRE((index >= 0) == (before != nullptr));
+        CRD_FUZZ_REQUIRE((index >= 0) == (before != nullptr && socket >= 0));
         if (index < 0)
         {
             continue;
@@ -391,8 +398,20 @@ void restart(World& world, usize session, const IceGathered& a_host, const IceGa
     exchange(world, *next[0], *next[1]);
 }
 
+// The sockets of `host` whose bases are lost, bit i for socket i.
+u32 lost_of(const Host& host)
+{
+    u32 lost = 0U;
+    for (u32 socket = 0U; socket < host.count; ++socket)
+    {
+        lost |= host.ice.base_lost(socket) ? (1U << socket) : 0U;
+    }
+    return lost;
+}
+
 void turn(World& world)
 {
+    const u32 lost = lost_of(world.a);
     for (Host* host : {&world.a, &world.b})
     {
         const u64 next = host->loop.poll();
@@ -401,11 +420,33 @@ void turn(World& world)
         CRD_FUZZ_REQUIRE(counters.multiplexed == host->ice.counters().received);
         CRD_FUZZ_REQUIRE(host->ice.counters().unmatched <= host->ice.counters().received);
     }
-    collect(world, world.a);
-    collect(world, world.b);
+    collect(world, world.a, lost);
+    collect(world, world.b, 0U);
     check_consent(world, world.a, 0U, 0U, kEndpoints[0]);
     check_consent(world, world.a, 0U, 1U, kEndpoints[1]);
     check_consent(world, world.b, 1U, 0U, kEndpoints[2]);
+}
+
+// A's addresses read (IceHost::on_addresses) without socket `socket`'s when `lose`, otherwise with both: exactly that
+// base is lost and the other restored.
+void change_addresses(World& world, bool lose, u32 socket)
+{
+    HostAddress addresses[2];
+    usize count = 0U;
+    for (u32 index = 0U; index < 2U; ++index)
+    {
+        if (!lose || index != socket)
+        {
+            addresses[count++].address = kEndpoints[index].address;
+        }
+    }
+    world.a.ice.on_addresses(ConstSpan<HostAddress>(addresses, count), true, world.clock.now);
+    for (u32 index = 0U; index < 2U; ++index)
+    {
+        const bool lost = lose && index == socket;
+        CRD_FUZZ_REQUIRE(world.a.ice.base_lost(index) == lost);
+        CRD_FUZZ_REQUIRE((world.a.ice.socket_of(kEndpoints[index]) < 0) == lost);
+    }
 }
 
 } // namespace
@@ -522,8 +563,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 break;
             }
             default:
-                world.clock.now += 1U;
-                turn(world);
+                if ((operation & 0x10U) == 0U)
+                {
+                    world.clock.now += 1U;
+                    turn(world);
+                    break;
+                }
+                change_addresses(world, (operation & 0x08U) != 0U, input.byte() & 1U);
                 break;
         }
     }
@@ -580,4 +626,32 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         }
     }
     sink.add("restarted", restarted, length);
+    // The same session completed, then A's better base lost (its session fails), restored, and the session restarted
+    // onto it.
+    u8 moved[2304] = {0U};
+    length = 1U;
+    for (usize step = 0U; step < 220U; ++step)
+    {
+        if (step == 100U)
+        {
+            moved[length++] = 0x1FU; // A's addresses without socket 0's
+            moved[length++] = 0x00U;
+        }
+        if (step == 110U)
+        {
+            moved[length++] = 0x17U; // both again
+            moved[length++] = 0x00U;
+            moved[length++] = 0x0EU; // restart session 0 with A on socket 0
+            moved[length++] = 0x00U;
+            moved[length++] = 0x00U;
+        }
+        moved[length++] = 0x00U; // advance 10 ms and turn
+        moved[length++] = 9U;
+        for (usize datagram = 0U; datagram < 4U; ++datagram)
+        {
+            moved[length++] = 0x01U; // deliver the first datagram of the wire
+            moved[length++] = 0x00U;
+        }
+    }
+    sink.add("moved", moved, length);
 }

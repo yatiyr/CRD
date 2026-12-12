@@ -6,6 +6,8 @@
 #include <crd/net/io_loop.hpp>
 #include <crd/time/clocks.hpp>
 
+#include <algorithm>
+
 namespace crd::net
 {
 namespace
@@ -192,6 +194,30 @@ SendFlush SendQueue::flush(const SocketSet& sockets) noexcept
     }
     m_lent = kept - m_queued;
     return flushed;
+}
+
+u32 SendQueue::discard(u32 socket) noexcept
+{
+    if (socket >= m_sockets || socket >= kMaxSetSockets || m_per_socket[socket] == 0U)
+    {
+        return 0U;
+    }
+    // The other sockets' queued slots first, in order; the dropped ones then move past the lent ones to the free.
+    u32 kept = 0U;
+    for (u32 position = 0U; position < m_queued; ++position)
+    {
+        const u32 slot = m_order[position];
+        if (m_entries[slot].socket != socket)
+        {
+            m_order[position] = m_order[kept];
+            m_order[kept++] = slot;
+        }
+    }
+    std::rotate(m_order + kept, m_order + m_queued, m_order + m_queued + m_lent);
+    const u32 dropped = m_queued - kept;
+    m_queued = kept;
+    m_per_socket[socket] = 0U;
+    return dropped;
 }
 
 void SendQueue::send_through(DatagramSocket& socket, u32 index, SendFlush& flushed) noexcept
@@ -395,27 +421,38 @@ u64 IoLoop::poll() noexcept
     return (shared < next) ? shared : next;
 }
 
+void IoLoop::wait(u64 until_ns) noexcept
+{
+    const u64 now = m_clock.monotonic_ns();
+    if (until_ns <= now)
+    {
+        return;
+    }
+    u64 span = until_ns - now;
+    span = (span < m_config.max_wait_ns) ? span : m_config.max_wait_ns;
+    if (m_answers.queued() != 0U && span > kAnswerRetryNs)
+    {
+        span = kAnswerRetryNs;
+    }
+    const u64 also = (m_config.multiplexed != 0U) ? m_multiplex->wait_handle() : kNoWaitHandle;
+    bool woken = false;
+    (void)m_sockets.wait_readable(span, also, woken);
+    if (woken)
+    {
+        m_multiplex->on_wake();
+    }
+}
+
 void IoLoop::run(const std::atomic<bool>& stop) noexcept
 {
     while (!stop.load(std::memory_order_acquire))
     {
         const u64 next = poll();
-        const u64 now = m_clock.monotonic_ns();
         if (stop.load(std::memory_order_acquire))
         {
             return;
         }
-        if (next <= now)
-        {
-            continue;
-        }
-        u64 wait = next - now;
-        wait = (wait < m_config.max_wait_ns) ? wait : m_config.max_wait_ns;
-        if (m_answers.queued() != 0U && wait > kAnswerRetryNs)
-        {
-            wait = kAnswerRetryNs;
-        }
-        (void)m_sockets.wait_readable(wait);
+        wait(next);
     }
 }
 

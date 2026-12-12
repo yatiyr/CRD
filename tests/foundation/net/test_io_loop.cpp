@@ -39,6 +39,7 @@ constexpr u8 kKey[crd::crypto::kPrfKeyBytes] = {7, 6, 5, 4, 3, 2, 1, 0, 8, 9, 10
 constexpr u8 kTokenKey[crd::crypto::kQuicTokenKeyBytes] = {
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
     0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F};
+constexpr u64 kMs = 1000000U;
 constexpr u64 kSecond = 1000000000U;
 constexpr u8 kDcid[8] = {0x83, 0x94, 0xC8, 0xF0, 0x3E, 0x51, 0x57, 0x08};
 constexpr u8 kScid[4] = {0xC1, 0xC2, 0xC3, 0xC4};
@@ -160,6 +161,9 @@ public:
         return (next_timer == kNeverNs) ? kNeverNs : now_ns + next_timer;
     }
 
+    [[nodiscard]] u64 wait_handle() const noexcept override { return handle; }
+    void on_wake() noexcept override { ++wakes; }
+
     static constexpr usize kKept = 16U;
     u8 first[kKept] = {};
     usize size[kKept] = {};
@@ -167,6 +171,8 @@ public:
     usize stuns = 0U;
     usize timer_calls = 0U;
     u64 next_timer = kNeverNs;
+    u64 handle = kNoWaitHandle; // a source of its own the loop's wait waits on (the host address watch's)
+    usize wakes = 0U;
 };
 
 // A loop over `socket`, or over `socket` and `second` with `sockets` 2.
@@ -1226,6 +1232,61 @@ TEST_CASE("A send queue refuses socket counts out of range and gives each socket
     CHECK_FALSE(alone.push(1U, kClient, Ecn::NotEct, 0U));
 }
 
+TEST_CASE("A send queue discards one socket's queued datagrams, the others' keeping their order and its lent slots "
+          "staying lent",
+          "[net][io-loop][net-reach][host-watch]")
+{
+    CountingAllocator allocator;
+    VirtualSocket lender;
+    lender.offers.lent_send = true;
+    VirtualSocket plain;
+    DatagramSocket* const both[] = {&lender, &plain};
+    const SocketSet set{ConstSpan<DatagramSocket*>(both)};
+    SendQueue queue(allocator, 8U, 64U, 2U);
+    const auto push = [&](u8 tag, u32 socket)
+    {
+        const Span<u8> room = queue.room(socket);
+        REQUIRE(room.size() == 64U);
+        room[0] = tag;
+        REQUIRE(queue.push(1U, kClient, Ecn::NotEct, socket));
+    };
+    push(0U, 0U);
+    push(1U, 0U);
+    REQUIRE(queue.flush(set).sent == 2U);
+    REQUIRE(queue.lent(0U) == 2U);
+    // Both sockets busy: four datagrams queued, the two sockets' interleaved.
+    lender.busy_after = lender.sent_count;
+    plain.busy_after = 0U;
+    push(2U, 0U);
+    push(0x80U, 1U);
+    push(3U, 0U);
+    push(0x81U, 1U);
+    REQUIRE(queue.flush(set).sent == 0U);
+    REQUIRE(queue.queued() == 4U);
+
+    CHECK(queue.discard(0U) == 2U);
+    CHECK(queue.discard(0U) == 0U); // nothing more of it
+    CHECK(queue.discard(2U) == 0U); // no such socket
+    CHECK(queue.queued() == 2U);
+    CHECK(queue.queued(0U) == 0U);
+    CHECK(queue.queued(1U) == 2U);
+    CHECK(queue.lent(0U) == 2U);
+    // The freed slots are writable again, and never one the host may still read.
+    const Span<u8> room = queue.room(0U);
+    REQUIRE(room.size() == 64U);
+    CHECK(room.data() != lender.sent[0].from);
+    CHECK(room.data() != lender.sent[1].from);
+    lender.busy_after = ~usize{0};
+    plain.busy_after = ~usize{0};
+    const SendFlush flushed = queue.flush(set);
+    CHECK(flushed.sent == 2U);
+    CHECK(flushed.dropped == 0U);
+    CHECK(lender.sent_count == 2U); // none of its discarded datagrams left
+    REQUIRE(plain.sent_count == 2U);
+    CHECK(plain.sent[0].datagram.bytes[0] == 0x80U);
+    CHECK(plain.sent[1].datagram.bytes[0] == 0x81U);
+}
+
 TEST_CASE("A send queue keeps each slot a lending socket sent until the socket releases it, counted against that "
           "socket's share, and its end waits for the host",
           "[net][io-loop][net-path]")
@@ -1395,6 +1456,96 @@ TEST_CASE("A loop over two real UDP sockets answers on the one a datagram reache
     REQUIRE(client.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U);
     CHECK(slot.peer == second.local_endpoint()); // answered from the socket it reached
     CHECK(loop.counters().answers_sent == 1U);
+}
+
+TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, which it then wakes, beside one real "
+          "socket, two, or simulated ones",
+          "[net][io-loop][ice-host][net-reach][host-watch]")
+{
+    // Fresh sockets for each step that expects no wake: a Windows socket's event may wake a wait once after its
+    // datagram was taken (udp.hpp).
+    const auto open = []
+    {
+        UdpOptions options;
+        options.bind = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
+        SocketError error = SocketError::Failed;
+        UdpSocket socket = UdpSocket::open(options, error);
+        REQUIRE(error == SocketError::None);
+        return socket;
+    };
+    UdpSocket client = open();
+    static const u8 kNoise[1] = {0U};
+    const auto poke = [&](const UdpSocket& to)
+    {
+        const OutgoingDatagram datagram{ConstSpan<u8>(kNoise, 1U), to.local_endpoint()};
+        REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&datagram, 1U)).count == 1U);
+    };
+    const HostClock clock;
+    for (usize count = 1U; count <= 2U; ++count)
+    {
+        INFO("sockets: " << count);
+        UdpSocket first = open();
+        UdpSocket second = open();
+        UdpSocket source = open(); // the handler's own source: any waitable handle
+        RecordingMultiplex multiplex;
+        multiplex.handle = source.wait_handle();
+        REQUIRE(multiplex.handle != kNoWaitHandle);
+        DatagramSocket* const sockets[] = {&first, &second};
+        const SocketSet set{ConstSpan<DatagramSocket*>(sockets, count)};
+        CountingAllocator allocator;
+        ConnectionIdTable routes(allocator, 16U);
+        HandshakeBuckets buckets(allocator, HandshakeRules{});
+        Ingress ingress(IngressConfig{}, routes, buckets, nullptr, nullptr);
+        RecordingHandler handler(routes);
+        IoLoopConfig config;
+        config.max_wait_ns = 30U * kSecond;
+        config.multiplexed = (1U << count) - 1U;
+        IoLoop loop(allocator, set, clock, ingress, handler, config, &multiplex);
+        REQUIRE(loop.ready());
+
+        // Nothing ready: each wait runs to its time and wakes nothing; a time already past waits for nothing.
+        bool also = true;
+        CHECK_FALSE(set.wait_readable(20U * kMs, multiplex.handle, also));
+        CHECK_FALSE(also);
+        u64 start = clock.monotonic_ns();
+        loop.wait(start + 20U * kMs);
+        CHECK(clock.monotonic_ns() - start >= 15U * kMs);
+        loop.wait(0U);
+        CHECK(multiplex.wakes == 0U);
+        // A datagram on the set's last socket ends the wait without a wake.
+        poke(count == 1U ? first : second);
+        start = clock.monotonic_ns();
+        loop.wait(start + 20U * kSecond);
+        CHECK(clock.monotonic_ns() - start < 10U * kSecond);
+        CHECK(multiplex.wakes == 0U);
+        // The source ready: the set's wait says so, and the loop's ends at once and wakes the handler.
+        poke(source);
+        CHECK(set.wait_readable(10U * kSecond, multiplex.handle, also));
+        CHECK(also);
+        start = clock.monotonic_ns();
+        loop.wait(start + 20U * kSecond);
+        CHECK(clock.monotonic_ns() - start < 10U * kSecond);
+        CHECK(multiplex.wakes == 1U);
+    }
+
+    // Simulated sockets, which the host cannot wait on: the source is asked at each look of the slice.
+    UdpSocket source = open();
+    RecordingMultiplex multiplex;
+    multiplex.handle = source.wait_handle();
+    IoLoopConfig config;
+    config.multiplexed = 3U;
+    Rig rig(config, HandshakeRules{}, nullptr, 2U, &multiplex);
+    rig.loop.wait(rig.clock.now + kSecond);
+    CHECK(multiplex.wakes == 0U);
+    rig.socket.waits = 0U;
+    poke(source);
+    UdpSocket idle = open();
+    bool arrived = false; // waited for on its handle alone: the source's own wait could arm a ring receive (udp.hpp)
+    REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, multiplex.handle, arrived));
+    REQUIRE(arrived);
+    rig.loop.wait(rig.clock.now + kSecond);
+    CHECK(multiplex.wakes == 1U);
+    CHECK(rig.socket.waits == 1U); // asked once without waiting, then the source answered
 }
 
 TEST_CASE("The host clock runs forward and reads the Unix time", "[net][io-loop]")

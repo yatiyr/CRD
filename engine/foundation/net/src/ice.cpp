@@ -283,7 +283,7 @@ isize IceAgent::find_base(const Endpoint& address) const noexcept
     for (usize index = 0U; index < m_local.size(); ++index)
     {
         const Local& local = m_local[index];
-        if (local.base == address && local.candidate.address == address)
+        if (local.base == address && local.candidate.address == address && !local.lost)
         {
             return static_cast<isize>(index);
         }
@@ -418,10 +418,11 @@ void IceAgent::pair_up(usize local, usize remote) noexcept
     // A concealed base and the peer-reflexive candidates learnt on either side are never paired by themselves
     // (sections 7.2.5.3.1 and 7.3.1.3); a server-reflexive candidate is replaced by its base (section 6.1.2.4).
     const Local& candidate = m_local[local];
-    if (!candidate.conceal && candidate.candidate.type != IceCandidateType::PeerReflexive && !m_remote[remote].learnt)
+    const isize base = find_base(candidate.base); // none once the base is lost
+    if (base >= 0 && !candidate.conceal && candidate.candidate.type != IceCandidateType::PeerReflexive &&
+        !m_remote[remote].learnt)
     {
-        static_cast<void>(
-            insert_pair(static_cast<usize>(find_base(candidate.base)), remote, candidate.candidate.priority));
+        static_cast<void>(insert_pair(static_cast<usize>(base), remote, candidate.candidate.priority));
     }
 }
 
@@ -881,6 +882,70 @@ void IceAgent::on_consent_answer(const Endpoint& base, const Endpoint& source, c
     {
         fail(IceFailure::ConsentRevoked);
     }
+}
+
+bool IceAgent::lose_base(const Endpoint& base, u64 now_ns) noexcept
+{
+    ++m_revision;
+    bool any = false;
+    for (Local& local : m_local)
+    {
+        if (local.base == base && !local.lost)
+        {
+            local.lost = true;
+            any = true;
+        }
+    }
+    if (!any)
+    {
+        return false;
+    }
+    bool nominated = false;
+    for (Pair& pair : m_pairs)
+    {
+        if (!m_local[pair.local].lost)
+        {
+            continue;
+        }
+        nominated = nominated || pair.nominate || pair.peer_nominated;
+        for (Check& check : pair.checks)
+        {
+            if (check.active)
+            {
+                check.transaction.cancel();
+                check.active = false;
+            }
+        }
+        pair.state = IcePairState::Failed;
+        pair.queued = 0U;
+    }
+    // The valid pairs on it leave the list; the selected one's identity is kept across the removals.
+    const bool completed = m_state == IceState::Completed;
+    const Valid kept = completed ? m_valid[static_cast<usize>(m_selected)] : Valid{};
+    bool selected_lost = false;
+    for (usize index = m_valid.size(); index != 0U; --index)
+    {
+        const Valid& valid = m_valid[index - 1U];
+        if (m_local[valid.local].lost)
+        {
+            selected_lost = selected_lost || (completed && static_cast<isize>(index - 1U) == m_selected);
+            nominated = nominated || valid.nominated;
+            m_valid.swap_remove(index - 1U);
+        }
+    }
+    if (selected_lost || (m_state == IceState::Running && nominated))
+    {
+        fail(IceFailure::BaseLost);
+        return true;
+    }
+    if (completed)
+    {
+        m_selected = find_valid(kept.local, kept.remote);
+        return true;
+    }
+    m_first_valid_ns = m_valid.empty() ? kNeverNs : m_first_valid_ns;
+    update_state(now_ns);
+    return true;
 }
 
 void IceAgent::fail_pair(usize index, const Check& check) noexcept

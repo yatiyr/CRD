@@ -1830,3 +1830,238 @@ TEST_CASE("ICE: a concealed host address is sent from but never signalled", "[ne
     net->check_path();
     CHECK(net->sides[1].agent->remote_count() == 1U);
 }
+
+TEST_CASE("ICE: a base that leaves the host fails its pairs, and the session carries on over its other bases",
+          "[net][ice][net-reach][host-watch]")
+{
+    auto net = std::make_unique<Net>(150U, 151U);
+    net->sides[0].host_count = 2U;
+    net->sides[0].hosts[1] = endpoint("203.0.113.11:5000");
+    net->connect();
+    IceAgent& a = *net->sides[0].agent;
+    const Endpoint lost = net->sides[0].hosts[0]; // the better base
+    const u64 revision = a.revision();
+    REQUIRE(a.lose_base(lost, net->now));
+    CHECK(a.revision() != revision);
+    CHECK_FALSE(a.lose_base(lost, net->now)); // already lost
+    CHECK_FALSE(a.lose_base(endpoint("203.0.113.99:5000"), net->now));
+    for (usize index = 0U; index < a.pair_count(); ++index)
+    {
+        const IcePairInfo info = a.pair_info(index);
+        CHECK((info.local.address == lost) == (info.state == IcePairState::Failed));
+    }
+    // B's checks toward the lost base go unanswered (they time out); A completes over its other base.
+    net->run(10U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(a.selected(base, remote));
+    CHECK(base == net->sides[0].hosts[1]);
+    CHECK(a.state() == IceState::Completed);
+    u8 request[512];
+    const ConstSpan<u8> b_ufrag = net->sides[1].agent->local_ufrag();
+    ConstSpan<u8> check = check_toward(request, a, b_ufrag, 1000U, false, 1U, false);
+    CHECK(a.on_datagram(lost, remote, check, net->now, net->out).bytes.empty());
+    check = check_toward(request, a, b_ufrag, 1000U, false, 1U, false);
+    CHECK(!a.on_datagram(base, remote, check, net->now, net->out).bytes.empty());
+
+    // A lost base takes no candidate on it, and its own does not come back in this generation.
+    auto fresh = std::make_unique<Net>(152U, 153U);
+    fresh->start();
+    IceAgent& agent = *fresh->sides[0].agent;
+    IceGathered hosts[2];
+    for (usize index = 0U; index < 2U; ++index)
+    {
+        hosts[index].address = endpoint(index == 0U ? "10.0.0.1:5000" : "10.0.1.1:5001");
+        hosts[index].base = hosts[index].address;
+        hosts[index].local_preference = static_cast<u16>(65535U - index);
+        IceCandidate out;
+        REQUIRE(agent.add_local(hosts[index], out));
+    }
+    REQUIRE(agent.lose_base(hosts[0].address, 0U));
+    IceGathered reflexive;
+    reflexive.type = IceCandidateType::ServerReflexive;
+    reflexive.address = endpoint("203.0.113.1:7000");
+    reflexive.base = hosts[0].address;
+    reflexive.server = stun_server();
+    IceCandidate out;
+    CHECK_FALSE(agent.add_local(reflexive, out));
+    CHECK_FALSE(agent.add_local(hosts[0], out));
+    reflexive.base = hosts[1].address;
+    CHECK(agent.add_local(reflexive, out));
+    // A remote candidate pairs with the bases left alone.
+    IceCandidate peer;
+    peer.address = endpoint("198.51.100.20:6000");
+    peer.priority = 2130706431U;
+    REQUIRE(peer.foundation.assign(text("9")));
+    REQUIRE(agent.add_remote(peer));
+    REQUIRE(agent.pair_count() == 1U);
+    CHECK(agent.pair_info(0U).local.address == hosts[1].address);
+}
+
+TEST_CASE("ICE: a completed session keeps its selected pair when another base leaves, and fails when its own does",
+          "[net][ice][net-reach][host-watch]")
+{
+    // Two bases on one address, both valid (the second checked first), the peer nominating the second: the selected
+    // pair sits after the first base's in the valid list, which the first base's loss reorders.
+    Scripted one(154U, IceRole::Controlled, 2U);
+    one.remote("198.51.100.20:6000", 2130706431U, "1");
+    const Request first(one.agent->poll(0U, one.out));
+    one.succeed(first, 10U * kMs);
+    const Request second(one.agent->poll(60U * kMs, one.out));
+    REQUIRE(!(second.transmit.from == first.transmit.from));
+    one.succeed(second, 70U * kMs);
+    REQUIRE(one.agent->valid_count() == 2U);
+    CHECK(!one.check_from("198.51.100.20:6000", second.transmit.from, true, 80U * kMs).bytes.empty());
+    REQUIRE(one.agent->state() == IceState::Completed);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(one.agent->selected(base, remote));
+    REQUIRE(base == second.transmit.from);
+
+    REQUIRE(one.agent->lose_base(first.transmit.from, 90U * kMs));
+    CHECK(one.agent->state() == IceState::Completed);
+    CHECK(one.agent->valid_count() == 1U);
+    Endpoint kept_base;
+    Endpoint kept_remote;
+    REQUIRE(one.agent->selected(kept_base, kept_remote));
+    CHECK(kept_base == base);
+    CHECK(kept_remote == remote);
+    CHECK(one.agent->consent(base, remote, 90U * kMs));
+    CHECK_FALSE(one.agent->consent(first.transmit.from, remote, 90U * kMs));
+    // Consent goes on from the selected base alone.
+    const Request consent(one.agent->poll(10U * kSecond, one.out));
+    CHECK(consent.transmit.from == base);
+    one.succeed(consent, 10U * kSecond + kMs);
+    CHECK(one.agent->consent(base, remote, 35U * kSecond));
+
+    // The selected base leaves: the session fails at that instant, sends nothing more and grants nothing, while the
+    // pair still carries the connection a QUIC host guards.
+    REQUIRE(one.agent->lose_base(base, 11U * kSecond));
+    CHECK(one.agent->state() == IceState::Failed);
+    CHECK(one.agent->failure() == IceFailure::BaseLost);
+    CHECK_FALSE(one.agent->consent(base, remote, 11U * kSecond));
+    CHECK(one.agent->carries(base, remote));
+    CHECK(one.agent->poll(20U * kSecond, one.out).bytes.empty());
+    CHECK(one.agent->deadline_ns() == kNeverNs);
+}
+
+TEST_CASE("ICE: a base that leaves while a pair on it is being nominated fails the session on either side",
+          "[net][ice][net-reach][host-watch]")
+{
+    // Controlling: the nomination is in flight on the lost base. Restarting is the way on (section 9): the peer may
+    // already have selected the pair, so nominating another would leave the two sides on different pairs.
+    Scripted controlling(155U, IceRole::Controlling, 2U);
+    controlling.remote("198.51.100.20:6000", 2130706431U, "1");
+    const Request check(controlling.agent->poll(0U, controlling.out));
+    controlling.succeed(check, 10U * kMs);
+    REQUIRE(controlling.agent->valid_count() == 1U);
+    const Request nominating(controlling.agent->poll(60U * kMs, controlling.out));
+    StunAttribute attribute;
+    REQUIRE(nominating.message.find(kStunAttributeUseCandidate, attribute));
+    REQUIRE(controlling.agent->lose_base(nominating.transmit.from, 70U * kMs));
+    CHECK(controlling.agent->state() == IceState::Failed);
+    CHECK(controlling.agent->failure() == IceFailure::BaseLost);
+
+    // Controlled: the peer nominated a pair on the base before its check succeeded.
+    Scripted controlled(156U, IceRole::Controlled, 2U);
+    controlled.remote("198.51.100.20:6000", 2130706431U, "1");
+    CHECK(!controlled.check_from("198.51.100.20:6000", controlled.host, true, 0U).bytes.empty());
+    REQUIRE(controlled.agent->state() == IceState::Running);
+    REQUIRE(controlled.agent->lose_base(controlled.host, 10U * kMs));
+    CHECK(controlled.agent->state() == IceState::Failed);
+    CHECK(controlled.agent->failure() == IceFailure::BaseLost);
+
+    // A base no nomination touches leaves the session running.
+    Scripted running(157U, IceRole::Controlled, 2U);
+    running.remote("198.51.100.20:6000", 2130706431U, "1");
+    CHECK(!running.check_from("198.51.100.20:6000", running.host, true, 0U).bytes.empty());
+    Endpoint other = running.host;
+    other.port = 5001U;
+    REQUIRE(running.agent->lose_base(other, 10U * kMs));
+    CHECK(running.agent->state() == IceState::Running);
+}
+
+TEST_CASE("ICE: a running session's valid pair on a lost base loses its consent at once, and the session goes on over "
+          "the other base; a frozen pair of the lost base's foundation is checked next",
+          "[net][ice][net-reach][host-watch]")
+{
+    // A valid pair the peer has not nominated: consent ends with its base, and the other base's pair, of the same
+    // foundation (one address, two ports), thaws and completes.
+    Scripted one(158U, IceRole::Controlled, 2U);
+    one.remote("198.51.100.20:6000", 2130706431U, "1");
+    const Request first(one.agent->poll(0U, one.out));
+    one.succeed(first, 10U * kMs);
+    REQUIRE(one.agent->valid_count() == 1U);
+    const Endpoint peer = endpoint("198.51.100.20:6000");
+    REQUIRE(one.agent->consent(first.transmit.from, peer, 20U * kMs));
+    REQUIRE(one.agent->lose_base(first.transmit.from, 20U * kMs));
+    CHECK(one.agent->state() == IceState::Running);
+    CHECK(one.agent->valid_count() == 0U);
+    CHECK_FALSE(one.agent->consent(first.transmit.from, peer, 20U * kMs));
+    const Request second(one.agent->poll(70U * kMs, one.out));
+    CHECK(!(second.transmit.from == first.transmit.from));
+    one.succeed(second, 80U * kMs);
+    CHECK(!one.check_from("198.51.100.20:6000", second.transmit.from, true, 90U * kMs).bytes.empty());
+    CHECK(one.agent->state() == IceState::Completed);
+
+    // Before any check: the better pair Waiting, the other Frozen behind it; its base lost, the Frozen one goes next.
+    Scripted frozen(159U, IceRole::Controlling, 2U);
+    frozen.remote("198.51.100.20:6000", 2130706431U, "1");
+    const usize best = (frozen.agent->pair_info(0U).priority > frozen.agent->pair_info(1U).priority) ? 0U : 1U;
+    REQUIRE(frozen.agent->pair_info(1U - best).state == IcePairState::Frozen);
+    REQUIRE(frozen.agent->lose_base(frozen.agent->pair_info(best).local.address, 0U));
+    const Request thawed(frozen.agent->poll(0U, frozen.out));
+    CHECK(thawed.transmit.from == frozen.agent->pair_info(1U - best).local.address);
+}
+
+TEST_CASE("ICE: losing every valid pair starts the nomination wait again from the next one",
+          "[net][ice][net-reach][host-watch]")
+{
+    // The best pair's check stays unanswered (a better pair pending throughout). The second base's pair becomes valid
+    // and its base is lost; the third's becomes valid after the first one's wait would have ended: the controlling
+    // agent still waits the full nomination wait from it for the better pair (decision S81.6), then nominates it.
+    Scripted one(160U, IceRole::Controlling, 3U);
+    one.remote("198.51.100.20:6000", 2130706431U, "1");
+    const Request best(one.agent->poll(0U, one.out));
+    Endpoint second = one.host;
+    second.port = 5001U;
+    Endpoint third = one.host;
+    third.port = 5002U;
+    CHECK(!one.check_from("198.51.100.20:6000", second, false, 10U * kMs).bytes.empty());
+    const Request triggered(one.agent->poll(50U * kMs, one.out));
+    REQUIRE(triggered.transmit.from == second);
+    one.succeed(triggered, 60U * kMs);
+    REQUIRE(one.agent->valid_count() == 1U);
+    REQUIRE(one.agent->lose_base(second, 100U * kMs));
+    CHECK(!one.check_from("198.51.100.20:6000", third, false, 110U * kMs).bytes.empty());
+    const Request late(one.agent->poll(150U * kMs, one.out));
+    REQUIRE(late.transmit.from == third);
+    one.succeed(late, 700U * kMs);
+    REQUIRE(one.agent->valid_count() == 1U);
+    bool nominated_early = false;
+    for (u64 at = 700U * kMs; at < 1200U * kMs; at += 10U * kMs)
+    {
+        const IceTransmit sent = one.agent->poll(at, one.out);
+        if (!sent.bytes.empty())
+        {
+            const Request request(sent);
+            StunAttribute attribute;
+            nominated_early = nominated_early || request.message.find(kStunAttributeUseCandidate, attribute);
+        }
+    }
+    CHECK_FALSE(nominated_early);
+    bool nominated = false;
+    for (u64 at = 1200U * kMs; at < 1400U * kMs && !nominated; at += 10U * kMs)
+    {
+        const IceTransmit sent = one.agent->poll(at, one.out);
+        if (!sent.bytes.empty())
+        {
+            const Request request(sent);
+            StunAttribute attribute;
+            nominated = request.message.find(kStunAttributeUseCandidate, attribute) && request.transmit.from == third;
+        }
+    }
+    CHECK(nominated);
+    CHECK(!(best.transmit.from == third));
+}

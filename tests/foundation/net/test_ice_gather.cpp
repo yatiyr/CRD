@@ -695,6 +695,8 @@ struct Lab
     u8 seed[crd::crypto::kPrfKeyBytes] = {7U};
     FixedArray<Packet, 256> wire;
     FixedArray<IceGathered, 32> found;
+    bool ignores = false; // datagrams the gatherer ignores are expected (a lost base's late answers): counted
+    usize ignored = 0U;
     u64 order = 0U;
     u8 out[512] = {};
 
@@ -845,7 +847,8 @@ struct Lab
             IceGathered candidate;
             const IceGatherResult result =
                 gatherer.on_datagram(base, packet.from, ConstSpan<u8>(packet.bytes, packet.size), now, candidate);
-            CHECK(result != IceGatherResult::Ignored);
+            CHECK((ignores || result != IceGatherResult::Ignored));
+            ignored += (result == IceGatherResult::Ignored) ? 1U : 0U;
             if (result == IceGatherResult::Candidate)
             {
                 REQUIRE(!found.full());
@@ -1139,6 +1142,50 @@ TEST_CASE("ICE gathering: QUIC address discovery's reports", "[net][ice][ice-gat
     last.port = 9U;
     CHECK(!gatherer->on_observed_address(lab.bases[0], last, endpoint("203.0.113.9:6000"), candidate));
     CHECK(!gatherer->done()); // reports gather nothing a STUN binding owes: its request is still due
+}
+
+TEST_CASE("ICE gathering: a lost base ends its bindings at once, gathers nothing more and is never refreshed",
+          "[net][ice][ice-gather][net-reach]")
+{
+    Lab lab(2U);
+    lab.bases.push_back(endpoint("10.0.0.2:5001"));
+    lab.nat.timeout = 30U * kSecond;
+    auto gatherer = lab.make();
+    REQUIRE(gatherer->binding_count() == 4U);
+    lab.ignores = true;
+    // The first base's first request leaves (0 ms); then the base leaves the host before it is answered (20 ms), its
+    // second binding not yet started.
+    lab.run(*gatherer, 5U * kMs);
+    const u64 revision = gatherer->revision();
+    REQUIRE(gatherer->lose_base(lab.bases[0]));
+    CHECK(gatherer->revision() != revision);
+    CHECK(!gatherer->lose_base(lab.bases[0]));           // already lost
+    CHECK(!gatherer->lose_base(endpoint("10.9.9.9:1"))); // unknown
+    lab.run(*gatherer, 2U * kSecond);
+    // Its first transactions ended with it: end-of-candidates waits for none of them.
+    CHECK(gatherer->done());
+    CHECK(lab.ignored == 1U);          // the answer to its request in flight
+    CHECK(lab.stun[1].received == 1U); // its second binding never started: server 1 heard the other base alone
+    REQUIRE(lab.found.size() == 2U);
+    for (const IceGathered& candidate : lab.found)
+    {
+        CHECK(candidate.base == lab.bases[1]); // the lost base's late answers are no candidates
+    }
+    // Two minutes: the second base's bindings are refreshed every 15 s, the lost one's never.
+    const u32 first = lab.stun[0].received + lab.stun[1].received;
+    lab.run(*gatherer, 122U * kSecond);
+    CHECK(lab.stun[0].received + lab.stun[1].received - first == 2U * 8U);
+    CHECK(lab.found.size() == 2U);
+    // A QUIC peer's report for it is no candidate, and it is not added again when its address returns.
+    IceGathered candidate;
+    CHECK(!gatherer->on_observed_address(lab.bases[0], endpoint("198.51.100.77:443"), endpoint("203.0.113.9:6000"),
+                                         candidate));
+    CHECK(gatherer->on_observed_address(lab.bases[1], endpoint("198.51.100.77:443"), endpoint("203.0.113.9:6000"),
+                                        candidate));
+    IceGathered host;
+    host.address = lab.bases[0];
+    host.base = lab.bases[0];
+    CHECK(!gatherer->add_base(host));
 }
 
 TEST_CASE("ICE gathering: add_base refuses what is not a bound host candidate", "[net][ice][ice-gather][net-reach]")

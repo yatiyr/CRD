@@ -278,6 +278,9 @@ inline constexpr short kPollReadable = POLLIN;
 inline constexpr short kPollWritable = POLLOUT;
 #endif
 
+// What one host wait waits on at most: a SocketSet's sockets and one other source (SocketSet::wait_readable's `also`).
+inline constexpr u32 kMaxWaitSources = kMaxSetSockets + 1U;
+
 // `timeout_ns` rounded up to the milliseconds a host wait takes.
 [[nodiscard]] inline int wait_milliseconds(u64 timeout_ns) noexcept
 {
@@ -468,14 +471,14 @@ constexpr DWORD kHighResolutionTimer = 0x00000002U;
     return timer.handle;
 }
 
-// Waits until one of the `count` events (kMaxSetSockets at most) is set or `timeout_ns` passes; false when the time
+// Waits until one of the `count` events (kMaxWaitSources at most) is set or `timeout_ns` passes; false when the time
 // passed. The thread's high-resolution timer joins the wait, so it ends within the timer's precision of its time; a
 // failed wait reports one set, so the next calls report what went wrong; a wait that ends early waits again for what is
 // left, as wait_native() does.
 [[nodiscard]] inline bool wait_events(const HANDLE* events, usize count, u64 timeout_ns) noexcept
 {
-    static_assert(kMaxSetSockets < MAXIMUM_WAIT_OBJECTS, "the timer joins a full set's wait");
-    HANDLE handles[kMaxSetSockets + 1U] = {};
+    static_assert(kMaxWaitSources < MAXIMUM_WAIT_OBJECTS, "the timer joins a full wait");
+    HANDLE handles[kMaxWaitSources + 1U] = {};
     std::memcpy(handles, events, count * sizeof(HANDLE));
     const HANDLE timer = wait_timer();
     const i64 start = time::TickClock::now_ns();

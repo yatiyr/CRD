@@ -489,7 +489,8 @@ bool IceGatherer::on_observed_address(const Endpoint& base, const Endpoint& peer
 {
     ++m_revision;
     const isize base_slot = find_base(base);
-    if (base_slot < 0 || m_stopped || observed == base || observed.port == 0U || observed.address.is_unspecified())
+    if (base_slot < 0 || m_bases[static_cast<usize>(base_slot)].lost || m_stopped || observed == base ||
+        observed.port == 0U || observed.address.is_unspecified())
     {
         return false;
     }
@@ -524,6 +525,26 @@ bool IceGatherer::on_observed_address(const Endpoint& base, const Endpoint& peer
         return false;
     }
     m_observed.push_back(Observed{static_cast<u8>(base_slot), static_cast<u8>(server_slot), observed});
+    return true;
+}
+
+bool IceGatherer::lose_base(const Endpoint& base) noexcept
+{
+    ++m_revision;
+    const isize slot = find_base(base);
+    if (slot < 0 || m_bases[static_cast<usize>(slot)].lost)
+    {
+        return false;
+    }
+    m_bases[static_cast<usize>(slot)].lost = true;
+    for (Binding& binding : m_bindings)
+    {
+        if (binding.base_slot == static_cast<u8>(slot))
+        {
+            binding.phase = Phase::Ended;
+            binding.first_ended = true;
+        }
+    }
     return true;
 }
 

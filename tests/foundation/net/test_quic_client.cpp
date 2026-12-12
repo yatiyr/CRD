@@ -18,6 +18,7 @@
 #include "quic_host_fixture.hpp"
 #include "quic_stream_fixture.hpp"
 
+#include <crd/net/host_addresses.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quic_client.hpp>
@@ -1716,6 +1717,76 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK_FALSE(IoLoop(hosts.allocator, server_sockets, hosts.clock, hosts.client_ingress, greasing, shared,
                        &server_ice)
                     .ready());
+}
+
+TEST_CASE("QUIC hosts: a guarded connection whose ICE base leaves the host sends nothing more from that instant, over "
+          "real UDP sockets",
+          "[net][net-reach][quic-client][ice][ice-host][host-watch]")
+{
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    const SocketSet server_sockets(server_socket);
+    const SocketSet client_sockets(client_socket);
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent client_agent(controlling);
+    IceAgent server_agent(controlled);
+    CountingAllocator ice_allocator;
+    SignalledIce server_events;
+    SignalledIce client_events;
+    IceHost server_ice(ice_allocator, server_sockets, server_events, IceHostConfig{});
+    IceHost client_ice(ice_allocator, client_sockets, client_events, IceHostConfig{});
+    RealHosts hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice);
+    REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
+    REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
+    REQUIRE(server_ice.add(IceSession{&server_agent, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
+    REQUIRE(client_ice.add(IceSession{&client_agent, nullptr}, ConstSpan<IceGathered>(&client_host, 1U)) == 0);
+    REQUIRE(server_agent.add_remote(client_events.signalled[0]));
+    REQUIRE(client_agent.add_remote(server_events.signalled[0]));
+    for (IceAgent* agent : {&client_agent, &server_agent})
+    {
+        agent->end_of_local_candidates();
+        agent->end_of_remote_candidates();
+    }
+    REQUIRE(hosts.serve_until(
+        [&] { return client_events.last != IceState::Running && server_events.last != IceState::Running; }, 10U));
+    REQUIRE(client_agent.state() == IceState::Completed);
+    hosts.client.guard_paths(client_ice);
+    hosts.server.guard_paths(server_ice);
+    QuicClientConnect request;
+    request.server = server_socket.local_endpoint();
+    const QuicHandle handle = hosts.client.connect(request, hosts.clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    REQUIRE(hosts.serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    CHECK(hosts.client.counters().guarded == 1U);
+    CHECK(hosts.client.counters().consent_refused == 0U);
+
+    // The client's address leaves the host (a read of its addresses without 127.0.0.1): ICE fails at that instant and
+    // the connection's next datagram is refused, while the server keeps its consent until it lapses.
+    client_ice.on_addresses(ConstSpan<HostAddress>(), true, hosts.clock.monotonic_ns());
+    CHECK(client_ice.base_lost(0U));
+    CHECK(client_agent.state() == IceState::Failed);
+    CHECK(client_agent.failure() == IceFailure::BaseLost);
+    CHECK(client_events.last == IceState::Failed);
+    QuicConnection* const live = hosts.client.connection(handle);
+    REQUIRE(live != nullptr);
+    const u64 server_received = hosts.server_loop.counters().received;
+    live->ping();
+    hosts.client.wake(handle);
+    CHECK(hosts.serve_until([&] { return hosts.client.counters().consent_refused != 0U; }, 5U));
+    REQUIRE_FALSE(hosts.serve_until([] { return false; }, 1U));
+    CHECK(hosts.server_loop.counters().received == server_received); // nothing more, QUIC or STUN
+    CHECK(server_agent.state() == IceState::Completed);
 }
 
 TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next generation's pair over real UDP "

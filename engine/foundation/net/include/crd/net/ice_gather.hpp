@@ -92,9 +92,15 @@ public:
 
     // QUIC address discovery (S77): `peer`, a QUIC peer of the connection on `base`, reported `observed` as the base's
     // address. True with a new server-reflexive candidate in `out` (its server the peer); false when it is the base
-    // itself, already reported by that peer, the base is unknown, or the peers' table is full.
+    // itself, already reported by that peer, the base is unknown or lost, or the peers' table is full.
     bool on_observed_address(const Endpoint& base, const Endpoint& peer, const Endpoint& observed,
                              IceGathered& out) noexcept;
+
+    // The host's address under `base` is gone (S84, IceAgent::lose_base): its bindings end at once, their first
+    // transactions too (nothing more is gathered there, so done() no longer waits for them), no keepalive leaves it,
+    // and an address a QUIC peer observes for it is no candidate. It stays known, so add_base() refuses it when it
+    // returns. False when the base is unknown or already lost.
+    bool lose_base(const Endpoint& base) noexcept;
 
     // Every binding's first transaction has ended (answered, failed or timed out): the agent's end of local candidates
     // may be signalled once nothing else is gathered.
@@ -135,6 +141,7 @@ private:
     {
         Endpoint address;
         u16 local_preference = 0U;
+        bool lost = false; // lose_base
     };
 
     struct Observed

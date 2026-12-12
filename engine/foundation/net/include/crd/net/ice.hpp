@@ -151,6 +151,7 @@ enum class IceFailure : u8
     Nomination,     // a nominating check failed (section 7.2.5.3.4)
     ConsentExpired, // no authenticated answer on the selected pair for the consent expiry (RFC 7675 section 5.1)
     ConsentRevoked, // an authenticated 403 on the selected pair (RFC 7675 section 5.2)
+    BaseLost,       // the selected pair's base, or the nominated one's, left the host (lose_base): restart (section 9)
 };
 
 enum class IcePairState : u8
@@ -338,6 +339,15 @@ public:
         ++m_revision;
     }
 
+    // The host's address under `base` is gone (S84: removed, or its link lost): every local candidate on it, reflexive
+    // ones included, is lost for this generation. Its pairs fail with their checks in flight, its valid pairs leave
+    // the valid list (so consent() refuses them at once), and nothing is sent from or answered on it again; a candidate
+    // trickled on it later is refused, as is the base's own when it returns (a restart's next generation takes it). A
+    // selected pair on it, or a pair being nominated by either side, fails the agent (BaseLost, section 9: the
+    // application restarts both sides, as the peer may already have selected that pair). False when no candidate has
+    // that base.
+    bool lose_base(const Endpoint& base, u64 now_ns) noexcept;
+
     // A datagram ice_demultiplex classed as STUN, received on the local socket `base` from `source`. Returns the
     // response to send (from `base` to `source`, written into `out`), or empty bytes.
     [[nodiscard]] IceTransmit on_datagram(const Endpoint& base, const Endpoint& source, cont::ConstSpan<u8> datagram,
@@ -402,6 +412,7 @@ private:
         Endpoint server;
         u16 local_preference = 0U;
         bool conceal = false;
+        bool lost = false; // its base left the host (lose_base)
     };
 
     struct Pair

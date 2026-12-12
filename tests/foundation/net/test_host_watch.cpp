@@ -12,6 +12,8 @@
 #include <initializer_list>
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID
+#include "shell_fixture.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,10 @@ using crd::usize;
 using crd::containers::ConstSpan;
 using crd::containers::Span;
 using namespace crd::net;
+#if CRD_OS_LINUX && !CRD_OS_ANDROID
+using crd::net::testing::sh;
+using crd::net::testing::sh_cleanup;
+#endif
 
 constexpr u64 kSecond = 1'000'000'000U;
 
@@ -315,19 +321,6 @@ TEST_CASE("Host watch: the host's notices", "[net][host-watch][net-reach]")
 
 namespace
 {
-
-void sh(const char* command)
-{
-    INFO(command);
-    REQUIRE(std::system(command) == 0);
-}
-
-// Runs `command`, whose failure is no error: it removes what an earlier run may have left.
-void sh_cleanup(const char* command)
-{
-    const int status = std::system(command); // glibc's system() warns when its result is discarded, cast or not
-    static_cast<void>(status);
-}
 
 u64 monotonic_ns()
 {

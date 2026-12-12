@@ -1635,12 +1635,22 @@ SocketFeatures SocketSet::features() const noexcept
 
 bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
 {
-    if (m_count <= 1U)
+    bool also_ready = false;
+    return wait_readable(timeout_ns, kNoWaitHandle, also_ready);
+}
+
+bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const noexcept
+{
+    also_ready = false;
+    const bool other = also != kNoWaitHandle;
+    if (m_count == 0U || (m_count == 1U && !other))
     {
         return m_count == 1U && m_sockets[0]->wait_readable(timeout_ns);
     }
+    // `also` waits last, after the sockets.
+    const u32 count = m_count + (other ? 1U : 0U);
 #if CRD_OS_WINDOWS
-    HANDLE events[kMaxSetSockets] = {};
+    HANDLE events[kMaxWaitSources] = {};
     bool host = true;
     for (u32 index = 0U; index < m_count; ++index)
     {
@@ -1648,12 +1658,19 @@ bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
         host = host && handle != kNoWaitHandle;
         events[index] = event_of(handle);
     }
+    events[m_count] = other ? event_of(also) : nullptr;
+    const auto also_now = [&]() noexcept
+    {
+        return other && ::WaitForSingleObject(events[m_count], 0U) == WAIT_OBJECT_0;
+    };
     if (host)
     {
-        return wait_events(events, m_count, timeout_ns);
+        const bool woken = wait_events(events, count, timeout_ns);
+        also_ready = woken && also_now();
+        return woken;
     }
 #else
-    NativePoll entries[kMaxSetSockets] = {};
+    NativePoll entries[kMaxWaitSources] = {};
     bool host = true;
     for (u32 index = 0U; index < m_count; ++index)
     {
@@ -1662,9 +1679,15 @@ bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
         entries[index].fd = native(handle);
         entries[index].events = kPollReadable;
     }
+    entries[m_count].fd = other ? native(also) : kInvalidSocket;
+    entries[m_count].events = kPollReadable;
+    const auto also_now = [&]() noexcept
+    {
+        return other && wait_native(entries[m_count].fd, kPollReadable, 0U) != 0;
+    };
     if (host)
     {
-        if (wait_native(entries, m_count, timeout_ns) == 0U)
+        if (wait_native(entries, count, timeout_ns) == 0U)
         {
             return false;
         }
@@ -1675,6 +1698,7 @@ bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
                 m_sockets[index]->waited((entries[index].revents & POLLERR) != 0);
             }
         }
+        also_ready = other && entries[m_count].revents != 0;
         return true;
     }
 #endif
@@ -1685,7 +1709,8 @@ bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
             return true;
         }
     }
-    if (m_sockets[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
+    also_ready = also_now();
+    if (also_ready || m_sockets[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
     {
         return true;
     }
@@ -1696,7 +1721,8 @@ bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
             return true;
         }
     }
-    return false;
+    also_ready = also_now();
+    return also_ready;
 }
 
 } // namespace crd::net

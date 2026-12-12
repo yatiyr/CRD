@@ -20,6 +20,9 @@
 //              and failure stop the session's gatherer (section 5.1.1.4: consent keeps the selected path alive).
 //   restarts   restart() adds a session's next generation beside it (RFC 8445 section 9), its role kept; a completed
 //              one keeps its pair and consent until the application, having moved its data, removes it.
+//   addresses  the host's addresses (S84: IceHostConfig::watch, read when it notices a change, its handle in the
+//              loop's wait): a base whose address leaves the host is lost in every session (IceAgent::lose_base), its
+//              socket kept bound and idle until the address returns and later sessions take it again.
 //   memory     the queue from the injected allocator at construction; nothing after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
@@ -38,6 +41,9 @@ class IAllocator;
 
 namespace crd::net
 {
+class HostAddressWatch;
+struct HostAddress;
+
 inline constexpr u32 kIceMaxSessions = 64U;
 // The longest STUN datagram the host sends: IPv6's minimum MTU less its headers, so a check is never fragmented.
 inline constexpr usize kIceHostDatagram = 1232U;
@@ -85,6 +91,12 @@ struct IceHostConfig
     // Section 14.2's floor shared with the hosts of the process's other I/O loops (decision S83.5), which outlives the
     // host and replaces floor_ns; every loop sharing it reads one monotonic clock (HostClock). Null: the host's own.
     IceFloor* floor = nullptr;
+    // The host's addresses (S84), read by the host at the loop's turns, which outlives it: each read that changes them
+    // reaches on_addresses(). A watch's notices reach the host through the loop's wait (IoLoop::wait and run(), on
+    // wait_handle()); an executor that turns the loop without it waits on wait_handle() itself and calls on_wake(), or
+    // gives a degraded watch (HostWatchConfig::notices false), read every reread_ns at the turns. Null: the
+    // application calls on_addresses() itself.
+    HostAddressWatch* watch = nullptr;
 };
 
 struct IceHostCounters
@@ -92,7 +104,9 @@ struct IceHostCounters
     u64 received = 0U;     // STUN datagrams the loop handed on
     u64 unmatched = 0U;    // of those, not STUN Binding, a request naming no session, or a response none awaits
     u64 sent = 0U;         // datagrams the host took
-    u64 send_dropped = 0U; // dropped: their socket held back, unknown, or refused by the host for good
+    u64 send_dropped = 0U;   // dropped: their socket held back, unknown, lost, or refused by the host for good
+    u64 bases_lost = 0U;     // on_addresses: a base's address left the host
+    u64 bases_restored = 0U; // and came back
 };
 
 class IceHost final : public MultiplexHandler, public PathConsent
@@ -130,10 +144,24 @@ public:
     // QUIC address discovery (S77): `peer`, the QUIC peer of a connection on `base`, reported `observed` as that
     // base's address: a new server-reflexive candidate of `session`'s gatherer goes to its agent and on_candidate.
     void observed_address(u32 session, const Endpoint& base, const Endpoint& peer, const Endpoint& observed) noexcept;
+    // The host's addresses now (S84: HostAddressWatch::addresses() after a read that changed them; `complete` when the
+    // read held all of them). A base whose address is gone, or unusable (its duplicate address detection failed), is
+    // lost: every session's agent and gatherer lose it (IceAgent::lose_base: a session whose selected pair it carried
+    // fails with BaseLost, which on_state tells), socket_of() no longer names it and nothing is routed to or sent from
+    // its socket. A deprecated address stays a base (RFC 4862 section 5.5.4: communication under way continues on it;
+    // ice_host_candidates offers it to no new session), as does one an incomplete read left out, and one bound to the
+    // unspecified address. A lost base whose address returns is restored for the sessions added after (a restart's
+    // next generation): its socket is still bound to it. Callable from the host's own events.
+    void on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept;
 
     // The socket of the set whose address is `base` (the base of a selected pair: the socket a QUIC connection over it
     // opens on, QuicClientConnect::socket); -1 for none.
     [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
+    // Whether the base of `socket` is lost (on_addresses).
+    [[nodiscard]] bool base_lost(u32 socket) const noexcept
+    {
+        return socket < kMaxSetSockets && ((m_lost >> socket) & 1U) != 0U;
+    }
     [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
     [[nodiscard]] const IceFloor& floor() const noexcept { return *m_floor; }
 
@@ -144,7 +172,11 @@ public:
     [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept override;
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
+    // The watch's handle, which the loop waits on beside the sockets; on_wake() has its next turn read it.
+    [[nodiscard]] u64 wait_handle() const noexcept override;
+    void on_wake() noexcept override;
 
 private:
     struct Entry
@@ -172,8 +204,10 @@ private:
     SendQueue m_queue;
     IceFloor m_own_floor;
     IceFloor* m_floor = &m_own_floor;
+    HostAddressWatch* m_watch = nullptr;
     bool m_valid = false; // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
+    u32 m_lost = 0U; // bit i: socket i's base is lost
     Entry m_sessions[kIceMaxSessions];
     u32 m_session_end = 0U; // one past the highest entry in use
     u32 m_turn = 0U;        // the session the next turn polls first
