@@ -50,6 +50,7 @@ add_executable(crd-net-tests
     test_ice.cpp
     test_ice_gather.cpp
     test_ice_host.cpp
+    test_host_watch.cpp
     test_quic_packet.cpp
     test_quic_path.cpp
     test_quic_path_control.cpp

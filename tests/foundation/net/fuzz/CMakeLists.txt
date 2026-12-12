@@ -45,6 +45,14 @@ crd_fuzz_target(crd-fuzz-net-ice-gather
 crd_fuzz_target(crd-fuzz-net-netlink
     SOURCES fuzz_netlink.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-netlink")
 
+# The host watch's readers (NET-REACH).
+#   crd-fuzz-net-host-watch   Apple routing socket reads and two reads of addresses of the input's choosing: never past
+#                             the read, the same verdict off its alignment, a message appended or a byte cut changing
+#                             the verdict as the format says, and the changes matching a model that pairs occurrences
+#                             by rank, in order, into a smaller table too.
+crd_fuzz_target(crd-fuzz-net-host-watch
+    SOURCES fuzz_host_watch.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-host-watch")
+
 # ICE on the host's sockets (NET-REACH).
 #   crd-fuzz-net-ice-host   two hosts' I/O loops whose sockets QUIC and an IceHost share, their sessions over a wire the
 #                           input delivers, duplicates, drops and forges into (any first byte, flipped replays,

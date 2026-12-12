@@ -228,16 +228,19 @@ constexpr u32 kDumpAttempts = 3U; // a dump the kernel marks interrupted (addres
     return size > 0;
 }
 
-// The kind of interface `name` from sysfs (its ARPHRD type, a wireless or cellular device, hardware under it); Unknown
-// where sysfs is closed (an Android app).
-[[nodiscard]] HostLink link_of(const char* name, unsigned flags) noexcept
+// The kind of interface `name` (index `index`) from sysfs (its ARPHRD type, a wireless or cellular device, hardware
+// under it); Unknown where sysfs is closed (an Android app) or shows another interface: sysfs shows the network
+// namespace it was mounted in, so in a namespace entered without mounting it again (setns, unshare) the same name can
+// be another namespace's interface, whose index then differs.
+[[nodiscard]] HostLink link_of(const char* name, u32 index, unsigned flags) noexcept
 {
     if ((flags & IFF_LOOPBACK) != 0U)
     {
         return HostLink::Loopback;
     }
     char text[512];
-    if (!sys_read(name, "type", text, sizeof(text)))
+    if (!sys_read(name, "ifindex", text, sizeof(text)) || std::strtoul(text, nullptr, 10) != index ||
+        !sys_read(name, "type", text, sizeof(text)))
     {
         return ((flags & IFF_POINTOPOINT) != 0U) ? HostLink::Tunnel : HostLink::Unknown;
     }
@@ -453,7 +456,7 @@ isize host_addresses(cont::Span<HostAddress> out) noexcept
         address.prefix_length = prefix_of(entry->ifa_netmask, address.address.family);
         [[maybe_unused]] const bool v6 = address.address.family == AddressFamily::V6;
 #if CRD_OS_LINUX
-        address.link = link_of(entry->ifa_name, entry->ifa_flags);
+        address.link = link_of(entry->ifa_name, address.interface_index, entry->ifa_flags);
         for (usize index = 0U; v6 && index < flag_count; ++index)
         {
             if (flags[index].address_length == 16U && flags[index].index == address.interface_index &&

@@ -2,10 +2,9 @@
 
 // crd-net -- the address messages of Linux's route netlink (NET-REACH; contract:
 // docs/design/network-foundation.md#ice-gathering; rtnetlink(7) and netlink(7), the layouts of <linux/netlink.h> and
-// <linux/rtnetlink.h>). The one reader of them: host_addresses reads an RTM_GETADDR dump through it, and the
-// interface monitor reads RTM_NEWADDR and RTM_DELADDR notifications. Bytes in, records out, on every platform (the
-// layouts are fixed, in host byte order), so crafted messages are tested everywhere; the kernel's own are read only on
-// Linux and Android.
+// <linux/rtnetlink.h>). The one reader of them: host_addresses reads an RTM_GETADDR dump through it (the host watch
+// reads no notice's contents, S84). Bytes in, records out, on every platform (the layouts are fixed, in host byte
+// order), so crafted messages are tested everywhere; the kernel's own are read only on Linux and Android.
 
 #include <crd/containers/span.hpp>
 #include <crd/core/types.hpp>
