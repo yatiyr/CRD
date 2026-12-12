@@ -20,6 +20,7 @@
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/turn.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 namespace
@@ -174,7 +175,8 @@ public:
                                      (method == kStunMethodRefresh && state != TurnClientState::Idle) ||
                                      ((method == kStunMethodCreatepermission || method == kStunMethodChannelbind) &&
                                       state == TurnClientState::Allocated);
-                CRD_FUZZ_REQUIRE(allowed);
+                // 508 and section 7.4's other final refusals end the Allocate: none is sent again on their account.
+                CRD_FUZZ_REQUIRE(allowed && !(refusing && method == kStunMethodAllocate));
                 if (method == kStunMethodAllocate || method == kStunMethodRefresh)
                 {
                     newest_size = bytes.size(); // the hostile server answers what the client asked last
@@ -253,8 +255,26 @@ public:
     void to_client_now(u32 socket, const Endpoint& source, ConstSpan<u8> bytes)
     {
         from_server = source == kServer && socket == current_socket;
+        refusing = final_refusal(bytes);
         client->on_datagram(socket, source, bytes, Ecn::Ect0, now);
         from_server = false;
+        refusing = false;
+    }
+
+    // An Allocate error response whose code section 7.4 makes final (no resend, whatever the STUN client's rules).
+    [[nodiscard]] static bool final_refusal(ConstSpan<u8> bytes)
+    {
+        StunMessage message;
+        StunAttribute attribute;
+        StunErrorCode error;
+        if (message.parse(bytes) != StunRefusal::None || message.method() != kStunMethodAllocate ||
+            message.klass() != StunClass::Error || !message.find(kStunAttributeErrorCode, attribute) ||
+            !stun_read_error_code(attribute, error))
+        {
+            return false;
+        }
+        const u16 final_codes[] = {300U, 400U, 403U, 437U, 440U, 441U, 442U, 486U, 508U};
+        return std::ranges::any_of(final_codes, [&error](u16 code) { return error.code == code; });
     }
 
     TurnClient* client = nullptr;
@@ -265,6 +285,7 @@ public:
     usize asked_count = 0U;
     u32 current_socket = 0U;
     bool from_server = false;
+    bool refusing = false; // a final refusal of the Allocate is being handed to the client
     u64 delivered = 0U;
     u64 now = kSecond;
     u8 newest[kTurnRequestBytes] = {};

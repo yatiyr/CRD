@@ -1709,6 +1709,18 @@ public:
         }
         if (to_server)
         {
+            // A retransmission is the same request byte for byte (RFC 8489 section 6.2.1).
+            for (u32 back = 1U; back <= kLog && back <= m_log_count && bytes.size() >= kStunHeaderBytes; ++back)
+            {
+                const Sent& earlier = m_log[(m_log_count - back) % kLog];
+                const bool same_id = earlier.size >= kStunHeaderBytes && bytes[0] < 4U &&
+                                     std::memcmp(earlier.bytes + 8U, bytes.data() + 8U, kStunIdBytes) == 0;
+                if (same_id &&
+                    (earlier.size != bytes.size() || std::memcmp(earlier.bytes, bytes.data(), bytes.size()) != 0))
+                {
+                    ++faults;
+                }
+            }
             Sent& sent = m_log[m_log_count++ % kLog];
             std::memcpy(sent.bytes, bytes.data(), bytes.size());
             sent.size = bytes.size();
@@ -1748,6 +1760,12 @@ public:
 
     void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
+        StunMessage message;
+        if (drop_answer_to != 0U && message.parse(bytes) == StunRefusal::None && message.method() == drop_answer_to)
+        {
+            drop_answer_to = 0U; // this one answer lost
+            return;
+        }
         for (u32 socket = 0U; socket < kSockets; ++socket)
         {
             if (listener == 0U && addresses[socket] == client)
@@ -1865,6 +1883,7 @@ public:
     u32 lost = 0U;
     u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
     bool drop_to_server = false;
+    u16 drop_answer_to = 0U; // the next answer to a request of this method is lost
     // A ChannelBind's success turned into an authenticated 400 under this key (section 12.3's out-of-sync server).
     bool bad_channel_bind = false;
     StunKey channel_key;
@@ -2388,6 +2407,28 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
         CHECK(taken.peer_dont_fragment);
         CHECK(taken.peer_size == 0U);
     }
+}
+
+TEST_CASE("TURN client: a retransmission is the request sent before, byte for byte, beside a retry under a new nonce",
+          "[net][turn][turn-client][net-reach]")
+{
+    // The nonce lives an hour (S85); the refresh at 3240 s used it, so at 3601 s it is stale and nothing has renewed
+    // it.
+    Wire wire;
+    Allocated a(wire);
+    wire.run(a.start_ns + 3601U * kSecond);
+    const u64 retransmissions = a.client.counters().retransmissions;
+    // CreatePermission and ChannelBind leave together under the stale nonce; the ChannelBind's 438 is lost, the
+    // CreatePermission's teaches the new nonce, and the ChannelBind is sent again as it was (the wire counts a fault
+    // for a transaction ID sent with other bytes) before its own 438 has it retried under the new nonce.
+    wire.drop_answer_to = kStunMethodChannelbind;
+    const u16 number = a.client.bind(kPeer1, wire.now);
+    REQUIRE(number != 0U);
+    wire.run(wire.now + 5U * kSecond);
+    CHECK(a.client.counters().retransmissions > retransmissions);
+    CHECK(a.client.channel(kPeer1, wire.now) == number);
+    CHECK(a.client.permitted(kPeer1.address, wire.now));
+    CHECK(wire.faults == 0U);
 }
 
 TEST_CASE("TURN client: dual allocations, ADDRESS-ERROR-CODE and one family released (sections 7.3 and 8.1)",
