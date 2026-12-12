@@ -1507,14 +1507,9 @@ TEST_CASE("ICE host: a base lost while its session still gathers ends its gather
     CHECK(wire->a.events.gathered[0] == 1U);
 }
 
-// A's two addresses as a watch reads them, and `extra` more after them.
+// Addresses as a watch reads them.
 struct Reading
 {
-    explicit Reading(const Wire& wire)
-        : addresses{host_address(wire.a_locals[0], 1U), host_address(wire.a_locals[1], 2U)}
-    {
-    }
-
     HostAddress& add(const IpAddress& address, u32 interface_index)
     {
         HostAddress& added = addresses[count++];
@@ -1525,8 +1520,17 @@ struct Reading
     [[nodiscard]] ConstSpan<HostAddress> read() const { return ConstSpan<HostAddress>(addresses, count); }
 
     HostAddress addresses[8];
-    usize count = 2U;
+    usize count = 0U;
 };
+
+// A's two addresses, to which a case adds more.
+Reading reading_of(const Wire& wire)
+{
+    Reading reading;
+    reading.add(wire.a_locals[0].address, 1U);
+    reading.add(wire.a_locals[1].address, 2U);
+    return reading;
+}
 
 TEST_CASE("ICE host: an address the host gains opens a free slot, a base once the loop takes it up, offered under a "
           "preference free in each session still gathering, gathered from, and its gathering's end told again",
@@ -1558,7 +1562,7 @@ TEST_CASE("ICE host: an address the host gains opens a free slot, a base once th
     }
 
     // A wired address joins the wireless two: it ranks first (65535), which session 0's first base holds.
-    Reading reading(*wire);
+    Reading reading = reading_of(*wire);
     reading.addresses[0].link = HostLink::Wireless;
     reading.addresses[1].link = HostLink::Wireless;
     reading.add(IpAddress::v4(10, 0, 2, 1), 3U).link = HostLink::Wired;
@@ -1609,7 +1613,7 @@ TEST_CASE("ICE host: a gained address's slot weaker than the set's sockets, refu
     const IceGathered on_0 = wire->a_host(0U);
     REQUIRE(ice.add(IceSession{wire->as[0].agent.get(), nullptr}, ConstSpan<IceGathered>(&on_0, 1U)) == 0);
     const usize offered = wire->a.events.candidates[0];
-    Reading reading(*wire);
+    Reading reading = reading_of(*wire);
     reading.add(IpAddress::v4(10, 0, 2, 1), 3U);
     const Endpoint gained = at(10, 0, 2, 1, 5102U);
     const u64 start = wire->clock.now;
@@ -1682,7 +1686,7 @@ TEST_CASE("ICE host: with no free slot, a socket whose address is gone is closed
     VirtualSlots& slots = wire->a_slots;
     wire->add(0U);
     REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
-    Reading reading(*wire);
+    Reading reading = reading_of(*wire);
     reading.add(IpAddress::v4(10, 0, 2, 1), 3U);
     const Endpoint gained = at(10, 0, 2, 1, 5100U);
 

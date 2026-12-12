@@ -120,7 +120,7 @@ HostAddress address_of(const u8* entry)
     return list.size();
 }
 
-void fuzz_changes(const u8 control, ConstSpan<u8> bytes)
+void fuzz_changes(u8 control, ConstSpan<u8> bytes)
 {
     const usize entries = bytes.size() / 2U;
     const usize olds = (usize{control} / 2U < entries) ? usize{control} / 2U : entries;

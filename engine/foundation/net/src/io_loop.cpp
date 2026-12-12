@@ -513,10 +513,12 @@ bool IoLoop::take_up(u32 socket, u64 now_ns) noexcept
     // socket that closed and opened again in place, what the sockets open at construction needed.
     const SocketFeatures features = m_sockets[socket].features();
     const bool coalescing = features.coalesced_receive;
-    const bool held =
-        features.lent_receive
-            ? m_lent != nullptr && (!coalescing || (m_config.train_slots != 0U && m_lent_count >= m_config.train_slots))
-            : (coalescing ? m_trains != nullptr : m_buffers != nullptr);
+    bool held = coalescing ? m_trains != nullptr : m_buffers != nullptr;
+    if (features.lent_receive)
+    {
+        held =
+            m_lent != nullptr && (!coalescing || (m_config.train_slots != 0U && m_lent_count >= m_config.train_slots));
+    }
     if ((features.receive_bytes != 0U && features.receive_bytes < m_config.slot_bytes) || !held)
     {
         m_refused |= bit;
