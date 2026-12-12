@@ -382,8 +382,24 @@ class Crossed(unittest.TestCase):
         self.assertFalse(pair.trims)
         for flags in (('--workload', 'bytes', '--guarded', '3', '--baseline-guarded'),
                       ('--workload', 'bytes', '--baseline', 'old', '--baseline-guarded')):
-            with self.subTest(flags=flags), self.assertRaises(SystemExit),                     contextlib.redirect_stderr(io.StringIO()):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
                 self.arms_of(*flags)
+
+    def test_free_slots_on_this_trees_arms_alone(self):
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--baseline', 'old', '--baseline-guarded',
+                            '--free-slots', '3')
+        for name, arm in arms.items():
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                    own = 'baseline' not in name
+                    self.assertEqual('--free-slots' in command, own)
+                    if own:
+                        self.assertEqual(command[command.index('--free-slots') + 1], '3')
+        self.assertNotIn('--free-slots', self.arms_of()['crd-net'].command('client', 4433, 1, 1, 4096, 65536, False))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.arms_of('--free-slots', '4')
 
     def test_guarded_needs_one_connection(self):
         for workload in ('all', 'handshakes', 'memory'):

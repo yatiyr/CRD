@@ -264,6 +264,9 @@ public:
     // A SocketSet's wait found this socket readable, `error` when the host also flagged an error: what
     // wait_readable() notes for the next receive().
     virtual void waited(bool /*error*/) noexcept {}
+    // False for a socket not open, such as a free slot of a SocketSet: the set, its loop and its hosts then read, wait
+    // on and judge features by its open sockets alone, and take it up once it opens. True by default.
+    [[nodiscard]] virtual bool is_open() const noexcept { return true; }
 
 protected:
     DatagramSocket() = default;
@@ -324,7 +327,7 @@ public:
     // An open, bound socket, or a closed one and the reason.
     [[nodiscard]] static UdpSocket open(const UdpOptions& options, SocketError& error) noexcept;
 
-    [[nodiscard]] bool is_open() const noexcept;
+    [[nodiscard]] bool is_open() const noexcept override;
     void close() noexcept;
 
     [[nodiscard]] Endpoint local_endpoint() const noexcept override;
@@ -376,7 +379,9 @@ private:
 // The sockets one I/O loop and its host serve together, by index (RFC 9000 section 9: a client's own paths each leave
 // from a socket of their own). Socket 0 is the one connections open on; a datagram names the socket it arrived on
 // (ReceivedDatagram::socket) and a connection the one each of its datagrams leaves by (QuicPath::socket). The set is
-// fixed when made, and its sockets outlive everything holding it.
+// fixed when made, and its sockets outlive everything holding it. A socket of it may be closed when made, a free slot
+// provisioned for an address the host gains later (S84 decision 7): a closed socket is waited on, read and counted in
+// features() by nobody until it opens in place (its object, which the set names, opened on the holders' thread).
 class SocketSet
 {
 public:
@@ -388,12 +393,14 @@ public:
     [[nodiscard]] bool ready() const noexcept { return m_count != 0U; }
     [[nodiscard]] u32 size() const noexcept { return m_count; }
     [[nodiscard]] DatagramSocket& operator[](u32 index) const noexcept { return *m_sockets[index]; }
-    // What every socket of the set carries: a feature only where each offers it, as a connection may move among them.
+    // What every open socket of the set carries: a feature only where each offers it, as a connection may move among
+    // them; none while no socket is open.
     [[nodiscard]] SocketFeatures features() const noexcept;
-    // True once a socket of the set has a datagram (or an error receive() reports) waiting, false when `timeout_ns`
-    // passes first. One socket waits alone; sockets that all have a wait_handle() wait in one host wait. A set holding
-    // any other socket asks each without waiting, then the first for at most a millisecond and the rest again, and
-    // returns false after that slice: its caller turns and waits again.
+    // True once an open socket of the set has a datagram (or an error receive() reports) waiting, false when
+    // `timeout_ns` passes first. One socket waits alone; sockets that all have a wait_handle() wait in one host wait.
+    // A set holding any other socket asks each without waiting, then the first for at most a millisecond and the rest
+    // again, and returns false after that slice: its caller turns and waits again. Closed sockets take no part, and a
+    // set with no open socket returns false at once.
     [[nodiscard]] bool wait_readable(u64 timeout_ns) const noexcept;
     // The same wait, also ended by `also`, another source's wait handle (DatagramSocket::wait_handle's kinds; on
     // Windows an event that stays set until its source takes what set it): true with `also_ready` set when it is

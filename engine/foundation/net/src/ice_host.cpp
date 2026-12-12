@@ -58,8 +58,18 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
     m_valid = true;
     for (u32 socket = 0U; socket < sockets.size(); ++socket)
     {
+        if (!sockets[socket].is_open())
+        {
+            m_free |= 1U << socket;
+            continue;
+        }
         m_bases[socket] = sockets[socket].local_endpoint();
     }
+}
+
+bool IceHost::serves(u32 socket) const noexcept
+{
+    return socket < m_sockets.size() && (((m_lost | m_free) >> socket) & 1U) == 0U;
 }
 
 IceHost::~IceHost()
@@ -74,7 +84,7 @@ isize IceHost::socket_of(const Endpoint& base) const noexcept
 {
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
-        if (m_bases[socket] == base && !base_lost(socket))
+        if (m_bases[socket] == base && serves(socket))
         {
             return static_cast<isize>(socket);
         }
@@ -86,6 +96,10 @@ void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete
 {
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
+        if (slot_free(socket))
+        {
+            continue;
+        }
         const Endpoint& base = m_bases[socket];
         const auto found =
             std::ranges::find_if(addresses, [&](const HostAddress& host) { return host.address == base.address; });
@@ -125,7 +139,7 @@ void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete
 
 bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
 {
-    return socket < m_sockets.size() &&
+    return serves(socket) &&
            std::ranges::any_of(
                cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
                { return entry.agent != nullptr && entry.agent->carries(m_bases[socket], peer); });
@@ -133,7 +147,7 @@ bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
 
 bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept
 {
-    if (socket >= m_sockets.size())
+    if (!serves(socket))
     {
         return false;
     }
@@ -325,8 +339,8 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     ++m_counters.received;
     const cont::ConstSpan<u8> bytes = datagram.storage.first(datagram.size);
     StunMessage message;
-    if (datagram.socket >= m_sockets.size() || base_lost(datagram.socket) ||
-        message.parse(bytes) != StunRefusal::None || message.method() != iana::kStunMethodBinding)
+    if (!serves(datagram.socket) || message.parse(bytes) != StunRefusal::None ||
+        message.method() != iana::kStunMethodBinding)
     {
         ++m_counters.unmatched;
         return;

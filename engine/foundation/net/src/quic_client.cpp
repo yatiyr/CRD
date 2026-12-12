@@ -95,7 +95,7 @@ QuicClientCounters QuicClient::counters() const noexcept
 QuicHandle QuicClient::connect(const QuicClientConnect& request, u64 now_ns) noexcept
 {
     const u32 index = (m_started != nullptr) ? free_slot() : kNoConnection;
-    if (index == kNoConnection || request.token.size() > kQuicMaxCarriedTokenBytes || request.socket >= sockets())
+    if (index == kNoConnection || request.token.size() > kQuicMaxCarriedTokenBytes || !socket_open(request.socket))
     {
         ++m_counters.refused;
         return QuicHandle{};
@@ -273,7 +273,7 @@ QuicMigration QuicClient::add_path(QuicHandle handle, u32 socket, u64 now_ns, u6
     {
         return QuicMigration::NoConnection;
     }
-    if (socket >= sockets())
+    if (!socket_open(socket))
     {
         return QuicMigration::NoSocket;
     }
@@ -289,7 +289,7 @@ QuicMigration QuicClient::move_to(QuicHandle handle, u32 socket, bool probe_only
     {
         return QuicMigration::NoConnection;
     }
-    if (socket >= sockets())
+    if (!socket_open(socket))
     {
         return QuicMigration::NoSocket;
     }

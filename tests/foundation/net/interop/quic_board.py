@@ -65,11 +65,13 @@ implementation's server with the other's client, which show how a pair's summed 
 the last paired, and guard the connection by RFC 7675 consent (QuicHost::guard_paths): every datagram asks for consent,
 the first past the N - 1 sessions that never pair, and each end must report its connection guarded, no datagram
 refused, STUN carried and nothing foreign (bytes and bursts, one connection; NET-REACH, 2026-12-07), and with
-`--baseline-guarded` the baseline build's guarded arm beside it (a build that has `--guarded`); `--workload` runs
-one workload alone. The arms run interleaved, `rounds` times, every other round in reverse order, and the board
-keeps each arm's best round and its median. Every run must report every connection established, every byte
-delivered, and AES-128-GCM and version 1 on every connection; crd-net also reports its group (msquic's handshake
-information leaves the group out; its OpenSSL list puts secp256r1 first).
+`--baseline-guarded` the baseline build's guarded arm beside it (a build that has `--guarded`); `--free-slots N` gives
+each end of every arm of this tree's program (no baseline arm) N closed sockets after its own, free slots its loop looks
+at once a turn (S84 decision 7; NET-REACH, 2026-12-12); `--workload` runs one workload alone. The arms run
+interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
+median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on
+every connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL
+list puts secp256r1 first).
 """
 WORKLOADS = ('handshakes', 'bytes', 'memory', 'bursts')
 import argparse
@@ -219,7 +221,7 @@ class Link:
 
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
-                 ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0):
+                 ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -232,6 +234,7 @@ class Arm:
         self.host_buffer = host_buffer  # crd-net's sockets keep the host's default receive buffer, not its most
         self.version = version  # crd-net's congestion interface version, 0 for the program's
         self.guarded = guarded  # crd-net's ICE sessions on each end's socket shared with STUN, 0 for a plain socket
+        self.free_slots = free_slots  # closed sockets after each crd-net end's own in its set
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -264,6 +267,8 @@ class Arm:
             command += ['--congestion-version', str(end.version)]
         if end.guarded:
             command += ['--guarded', str(end.guarded)]
+        if end.free_slots:
+            command += ['--free-slots', str(end.free_slots)]
         return command
 
 
@@ -686,6 +691,9 @@ def parser():
     parser.add_argument('--baseline-guarded', action='store_true',
                         help="with --guarded and --baseline: the baseline build's own guarded arm, interleaved with "
                         "the guarded arm (the baseline must have --guarded)")
+    parser.add_argument('--free-slots', type=int, default=0, choices=range(4),
+                        help="closed sockets after each end's own in its set, on every arm of --cerid's program (no "
+                        "baseline arm): free slots its loop looks at once a turn")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -739,6 +747,8 @@ def main():
         arms.insert(2, Arm('crd-net baseline, guarded', arguments.baseline, offload=True, trims=False,
                            sent_packets=sent, fixed=fixed, version=arguments.baseline_version,
                            guarded=arguments.guarded))
+    for arm in arms:
+        arm.free_slots = 0 if 'baseline' in arm.name else arguments.free_slots
     if arguments.msquic:
         msquic = Arm('msquic', arguments.msquic, group=False)
         arms.append(msquic)

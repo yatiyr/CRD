@@ -180,10 +180,10 @@ struct Rig
 {
     explicit Rig(const IoLoopConfig& config = IoLoopConfig{}, const HandshakeRules& rules = HandshakeRules{},
                  const crd::crypto::QuicResetKey* reset = nullptr, usize sockets = 1U,
-                 MultiplexHandler* multiplex = nullptr)
+                 MultiplexHandler* multiplex = nullptr, bool second_open = true)
         : routes(allocator, 64U, ConstSpan<u8>(kKey)), buckets(allocator, rules, ConstSpan<u8>(kKey)),
           ingress(IngressConfig{}, routes, buckets, &tokens, nullptr, reset), handler(routes),
-          loop(allocator, set(sockets), clock, ingress, handler, config, multiplex)
+          loop(allocator, set(sockets, second_open), clock, ingress, handler, config, multiplex)
     {
         REQUIRE(tokens.init(ConstSpan<u8>(kTokenKey), {}) == CryptoError::None);
         REQUIRE(loop.ready());
@@ -201,8 +201,10 @@ struct Rig
     IoLoop loop;
 
 private:
-    SocketSet set(usize count)
+    // `second_open` false: the second socket is a free slot when the loop is made.
+    SocketSet set(usize count, bool second_open)
     {
+        second.open = second_open;
         DatagramSocket* const sockets[] = {&socket, &second};
         return SocketSet(ConstSpan<DatagramSocket*>(sockets, count));
     }
@@ -781,6 +783,87 @@ TEST_CASE("A loop serves each socket of its set: a datagram names the socket it 
     CHECK(rig.handler.per_socket[1] == 1U);
 }
 
+TEST_CASE("A closed socket of the set is a free slot no turn reads or counts until it opens in place, then served from "
+          "storage provisioned for it, and free again once it closes; one the storage cannot serve is refused",
+          "[net][io-loop][net-reach][free-slot]")
+{
+    IoLoopConfig config;
+    config.batch = 8U;
+    Rig rig(config, HandshakeRules{}, nullptr, 2U, nullptr, false);
+    rig.second.local = Endpoint{IpAddress::v4(10, 0, 0, 2), 443U};
+    const u8 unknown[16] = {1};
+    rig.second.deliver(short_packet(view_of(unknown, 16U)), kClient);
+    const usize allocations = rig.allocator.calls();
+    for (int turn = 0; turn < 3; ++turn)
+    {
+        (void)rig.loop.poll();
+    }
+    CHECK(rig.second.receives == 0U); // one look a turn, no receive
+    CHECK(rig.handler.per_socket[1] == 0U);
+    CHECK(rig.loop.counters().receive_errors == 0U);
+    CHECK(rig.loop.counters().sockets_opened == 0U);
+
+    // It opens in place as a coalescing socket: what waited is read, and a train is split from the train storage.
+    rig.second.open = true;
+    rig.second.offers.coalesced_receive = true;
+    (void)rig.loop.poll();
+    CHECK(rig.loop.counters().sockets_opened == 1U);
+    CHECK(rig.handler.per_socket[1] == 1U);
+    CHECK(rig.handler.last_socket == 1U);
+    u8 train[3U * 100U] = {};
+    for (usize at = 0U; at < sizeof(train); at += 100U)
+    {
+        const Datagram one = short_packet(view_of(unknown, 16U));
+        std::memcpy(train + at, one.bytes, 100U);
+    }
+    rig.second.deliver_train(ConstSpan<u8>(train, sizeof(train)), 100U, kClient);
+    (void)rig.loop.poll();
+    CHECK(rig.loop.counters().trains == 1U);
+    CHECK(rig.handler.per_socket[1] == 4U);
+    CHECK(rig.allocator.calls() == allocations); // taken up from what the loop already held
+
+    // Closed in place, it is a free slot again: its Closed receive is no error, and later turns only look.
+    rig.second.open = false;
+    (void)rig.loop.poll();
+    const usize receives = rig.second.receives;
+    (void)rig.loop.poll();
+    CHECK(rig.second.receives == receives);
+    CHECK(rig.loop.counters().receive_errors == 0U);
+    rig.second.open = true;
+    rig.second.offers.coalesced_receive = false;
+    rig.second.deliver(short_packet(view_of(unknown, 16U)), kClient);
+    (void)rig.loop.poll();
+    CHECK(rig.loop.counters().sockets_opened == 2U);
+    CHECK(rig.handler.per_socket[1] == 5U);
+
+    // A loop without train slots refuses a slot that opens coalescing, and one that holds less than slot_bytes, once
+    // each, reading neither; a refused slot that closes and opens plain is taken up.
+    IoLoopConfig plain;
+    plain.train_slots = 0U;
+    Rig bare(plain, HandshakeRules{}, nullptr, 2U, nullptr, false);
+    bare.second.open = true;
+    bare.second.offers.coalesced_receive = true;
+    bare.second.deliver(short_packet(view_of(unknown, 16U)), kClient);
+    (void)bare.loop.poll();
+    (void)bare.loop.poll();
+    CHECK(bare.loop.counters().sockets_refused == 1U);
+    CHECK(bare.second.receives == 0U);
+    bare.second.open = false;
+    (void)bare.loop.poll();
+    bare.second.open = true;
+    bare.second.offers.coalesced_receive = false;
+    bare.second.offers.receive_bytes = plain.slot_bytes - 1U;
+    (void)bare.loop.poll();
+    CHECK(bare.loop.counters().sockets_refused == 2U);
+    bare.second.open = false;
+    (void)bare.loop.poll();
+    bare.second.open = true;
+    bare.second.offers.receive_bytes = 0U;
+    (void)bare.loop.poll();
+    CHECK(bare.loop.counters().sockets_opened == 1U);
+    CHECK(bare.handler.per_socket[1] == 1U);
+}
+
 TEST_CASE("run() over a set of simulated sockets asks each and waits a slice at most", "[net][io-loop][net-path]")
 {
     Rig rig(IoLoopConfig{}, HandshakeRules{}, nullptr, 2U);
@@ -1230,6 +1313,36 @@ TEST_CASE("A send queue refuses socket counts out of range and gives each socket
     }
     CHECK(alone.held() == 0b1U);
     CHECK_FALSE(alone.push(1U, kClient, Ecn::NotEct, 0U));
+
+    // A socket a flush finds closed, a free slot, is owed no share: the open one takes every slot, until a flush finds
+    // the slot open and its share is kept free again.
+    VirtualSocket working;
+    VirtualSocket slot;
+    slot.open = false;
+    DatagramSocket* const both[] = {&working, &slot};
+    const SocketSet set{ConstSpan<DatagramSocket*>(both)};
+    SendQueue shared(allocator, 8U, 64U, 2U);
+    REQUIRE(shared.ready());
+    CHECK(shared.share() == 2U);
+    for (u32 index = 0U; index < 6U; ++index)
+    {
+        CHECK(shared.push(1U, kClient, Ecn::NotEct, 0U));
+    }
+    CHECK(shared.held() == 0b01U); // two kept for the slot before any flush
+    working.throttle(true, true);     // nothing leaves, so the queue stays as it is
+    static_cast<void>(shared.flush(set));
+    CHECK(shared.held() == 0U);
+    CHECK(shared.push(1U, kClient, Ecn::NotEct, 0U));
+    CHECK(shared.push(1U, kClient, Ecn::NotEct, 0U));
+    CHECK(shared.full());
+    slot.open = true;
+    working.throttle(false, true);
+    CHECK(shared.flush(set).sent == 8U);
+    for (u32 index = 0U; index < 6U; ++index)
+    {
+        CHECK(shared.push(1U, kClient, Ecn::NotEct, 0U));
+    }
+    CHECK(shared.held() == 0b01U); // the slot's share is owed again
 }
 
 TEST_CASE("A send queue discards one socket's queued datagrams, the others' keeping their order and its lent slots "
@@ -1456,6 +1569,71 @@ TEST_CASE("A loop over two real UDP sockets answers on the one a datagram reache
     REQUIRE(client.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U);
     CHECK(slot.peer == second.local_endpoint()); // answered from the socket it reached
     CHECK(loop.counters().answers_sent == 1U);
+}
+
+TEST_CASE("A free slot of real UDP sockets takes no part in the set's features or wait, and opened in place is waited "
+          "on and answered from",
+          "[net][io-loop][net-reach][free-slot]")
+{
+    UdpOptions options;
+    options.bind = Endpoint{IpAddress::v4(127, 0, 0, 1), 0U};
+    SocketError error = SocketError::Failed;
+    UdpSocket first = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    UdpSocket client = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    UdpSocket slot; // closed: a free slot
+    DatagramSocket* const both[] = {&first, &slot};
+    const SocketSet set{ConstSpan<DatagramSocket*>(both)};
+    const SocketFeatures alone = first.features();
+    const SocketFeatures joined = set.features();
+    CHECK(joined.ecn_reading == alone.ecn_reading);
+    CHECK(joined.ecn_marking == alone.ecn_marking);
+    CHECK(joined.dont_fragment == alone.dont_fragment);
+    CHECK(joined.too_big_reports == alone.too_big_reports);
+
+    // One host wait on the open socket: the time passes whole, not a simulated set's slice.
+    const HostClock clock;
+    u64 started = clock.monotonic_ns();
+    CHECK_FALSE(set.wait_readable(20U * kMs));
+    CHECK(clock.monotonic_ns() - started >= 15U * kMs);
+    UdpSocket closed_too;
+    DatagramSocket* const none[] = {&slot, &closed_too};
+    started = clock.monotonic_ns();
+    CHECK_FALSE(SocketSet(ConstSpan<DatagramSocket*>(none)).wait_readable(kSecond)); // nothing to wait on
+    CHECK(clock.monotonic_ns() - started < kSecond / 2U);
+
+    CountingAllocator allocator;
+    ConnectionIdTable routes(allocator, 16U);
+    HandshakeBuckets buckets(allocator, HandshakeRules{});
+    Ingress ingress(IngressConfig{}, routes, buckets, nullptr, nullptr);
+    RecordingHandler handler(routes);
+    IoLoop loop(allocator, set, clock, ingress, handler, IoLoopConfig{});
+    REQUIRE(loop.ready());
+    (void)loop.poll();
+    CHECK(loop.counters().receive_errors == 0U);
+
+    // Opened in place: a datagram there ends the set's wait, and the loop answers it from that socket.
+    slot = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    const Datagram probe = unsupported_version();
+    const OutgoingDatagram outgoing{probe.view(), slot.local_endpoint()};
+    REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&outgoing, 1U)).count == 1U);
+    CHECK(set.wait_readable(10U * kSecond));
+    for (int turn = 0; turn < 100 && loop.counters().answers_sent == 0U; ++turn)
+    {
+        (void)loop.poll();
+        (void)set.wait_readable(10U * kMs);
+    }
+    CHECK(loop.counters().sockets_opened == 1U);
+    REQUIRE(loop.counters().answers_sent == 1U);
+    REQUIRE(client.wait_readable(10U * kSecond));
+    u8 storage[kDatagramBytes] = {};
+    ReceivedDatagram answer;
+    answer.storage = Span<u8>(storage, sizeof(storage));
+    REQUIRE(client.receive(Span<ReceivedDatagram>(&answer, 1U)).count == 1U);
+    CHECK(answer.peer == slot.local_endpoint());
+    CHECK(loop.counters().receive_errors == 0U);
 }
 
 TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, which it then wakes, beside one real "

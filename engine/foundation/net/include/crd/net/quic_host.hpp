@@ -138,8 +138,13 @@ public:
     void guard_paths(const PathConsent& consent) noexcept { m_consent = &consent; }
 
     [[nodiscard]] u32 live() const noexcept { return m_live; }
-    // The sockets of the host's set: a connection's paths name sockets 0 to sockets() - 1.
+    // The sockets of the host's set: a connection's paths name sockets 0 to sockets() - 1, each open (a free slot
+    // carries no path until it opens: S84 decision 7).
     [[nodiscard]] u32 sockets() const noexcept { return m_sockets.size(); }
+    [[nodiscard]] bool socket_open(u32 socket) const noexcept
+    {
+        return socket < m_sockets.size() && m_sockets[socket].is_open();
+    }
     // The datagrams waiting in the host's queue, all of them or socket `socket`'s.
     [[nodiscard]] u32 queued() const noexcept { return m_queue.queued(); }
     [[nodiscard]] u32 queued(u32 socket) const noexcept { return m_queue.queued(socket); }

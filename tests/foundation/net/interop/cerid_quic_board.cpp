@@ -5,6 +5,7 @@
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
+//                       [--free-slots N]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -37,6 +38,9 @@
 //                connection on the selected pair once ICE completed, and each QUIC host is guarded by its IceHost
 //                (QuicHost::guard_paths), so every datagram asks for RFC 7675 consent: the first past N - 1 sessions
 //                that never pair, the rest the session its hint names. 0, the default: a plain socket, no ICE
+//   free-slots   N (0 to kMaxSetSockets - 1): each end's socket set holds N closed sockets after its own, free slots
+//                (S84 decision 7) its loop looks at once a turn and its waits leave out, shared with STUN when guarded;
+//                0, the default: the socket alone
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -128,6 +132,24 @@ struct Options
     u64 receive_buffer = kMostSocketBuffer;
     u64 congestion_version = kCongestionInterfaceVersion; // an earlier one runs as a policy of that version would
     u64 guarded = 0U;                                     // ICE sessions on each end's shared socket; 0: none
+    u64 free_slots = 0U;                                  // closed sockets after the end's own in its set
+};
+
+// An end's socket set: its socket, then the free slots `--free-slots` asks for, closed.
+struct EndSockets
+{
+    UdpSocket socket;
+    UdpSocket free[kMaxSetSockets - 1U];
+
+    [[nodiscard]] SocketSet set(const Options& options) noexcept
+    {
+        DatagramSocket* list[kMaxSetSockets] = {&socket};
+        for (u32 slot = 1U; slot < kMaxSetSockets; ++slot)
+        {
+            list[slot] = &free[slot - 1U];
+        }
+        return SocketSet(ConstSpan<DatagramSocket*>(list, 1U + options.free_slots));
+    }
 };
 
 // One live connection's place in the work, by its slot.
@@ -641,11 +663,11 @@ private:
     bool m_ready = false;
 };
 
-// The loop's configuration: a guarded end's one socket is shared with STUN.
+// The loop's configuration: a guarded end's sockets, its free slots included, are shared with STUN.
 IoLoopConfig loop_config(const Options& options) noexcept
 {
     IoLoopConfig config;
-    config.multiplexed = (options.guarded != 0U) ? 1U : 0U;
+    config.multiplexed = (options.guarded != 0U) ? (1U << (1U + options.free_slots)) - 1U : 0U;
     return config;
 }
 
@@ -693,13 +715,14 @@ bool connect_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop,
 
 int run_server(crd::memory::IAllocator& allocator, const Options& options, const TlsContext& context)
 {
-    UdpSocket socket;
+    EndSockets end;
+    UdpSocket& socket = end.socket;
     if (!open_socket(options, options.port, socket))
     {
         std::fputs("crd-quic-board: the socket could not be bound\n", stderr);
         return 1;
     }
-    const SocketSet sockets(socket);
+    const SocketSet sockets = end.set(options);
     const HostClock clock;
     ConnectionIdTable routes(allocator, kRoutes);
     // One loopback client is one prefix: the gates stay far above the board's rate.
@@ -750,12 +773,13 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
 
 int run_client(crd::memory::IAllocator& allocator, const Options& options, const TlsContext& context)
 {
-    UdpSocket socket;
+    EndSockets end;
+    UdpSocket& socket = end.socket;
     if (!open_socket(options, 0U, socket))
     {
         return 1;
     }
-    const SocketSet sockets(socket);
+    const SocketSet sockets = end.set(options);
     const HostClock clock;
     ConnectionIdTable routes(allocator, kRoutes);
     QuicResetKey reset;
@@ -830,7 +854,8 @@ int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
-               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]\n",
+               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
+               "[--free-slots N]\n",
                stderr);
     return 2;
 }
@@ -916,6 +941,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.guarded = number;
         }
+        else if (std::strcmp(name, "--free-slots") == 0)
+        {
+            options.free_slots = number;
+        }
         else if (std::strcmp(name, "--gap") == 0)
         {
             options.gap_ns = number <= kMaxGapMs ? number * 1000000U : kRunNs;
@@ -933,7 +962,7 @@ bool parse(int argc, char** argv, Options& options)
            (!options.client || options.port != 0U) && options.bursts != 0U &&
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
-           (options.guarded == 0U || options.connections == 1U) &&
+           (options.guarded == 0U || options.connections == 1U) && options.free_slots < kMaxSetSockets &&
            options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
 } // namespace

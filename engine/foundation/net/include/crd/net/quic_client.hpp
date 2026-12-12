@@ -131,8 +131,8 @@ public:
 
     // Validates the path from socket `socket` of the set to the connection's server, its datagrams staying where they
     // are (QuicConnection::probe_path), or moves them there now (QuicConnection::migrate); the connection is served
-    // in the loop's next turn. NoConnection for a stale handle, NoSocket for a socket the set lacks; anything but
-    // Started changes nothing.
+    // in the loop's next turn. NoConnection for a stale handle, NoSocket for a socket the set lacks or a closed
+    // free slot; anything but Started changes nothing.
     [[nodiscard]] QuicMigration probe_path(QuicHandle handle, u32 socket, u64 now_ns) noexcept;
     [[nodiscard]] QuicMigration migrate(QuicHandle handle, u32 socket, u64 now_ns) noexcept;
     // Opens a further multipath path from socket `socket` to the connection's server (QuicConnection::add_path), its

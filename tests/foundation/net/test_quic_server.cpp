@@ -818,6 +818,24 @@ TEST_CASE("QUIC server: configurations out of range and refused allocations leav
     CHECK(refused([](QuicServerConfig& c) { c.send_slots = 0U; }));
     CHECK(refused([](QuicServerConfig& c) { c.send_retry_ns = 0U; }));
     {
+        // A preferred address on the set's second socket, refused while that socket is a closed free slot.
+        VirtualSocket preferred;
+        DatagramSocket* const both[] = {&socket, &preferred};
+        const SocketSet set{ConstSpan<DatagramSocket*>(both)};
+        QuicServerConfig moving = good;
+        moving.connection.parameters.has_preferred_address = true;
+        const u8 address[4] = {192, 0, 2, 1};
+        std::memcpy(moving.connection.parameters.preferred_address.ipv4, address, 4U);
+        moving.connection.parameters.preferred_address.ipv4_port = 4433U;
+        moving.connection.preferred_socket = 1U;
+        CHECK(QuicServer(allocator, set, clock, ingress, routes, reset, nullptr, app, moving).ready());
+        preferred.open = false;
+        CHECK_FALSE(QuicServer(allocator, set, clock, ingress, routes, reset, nullptr, app, moving).ready());
+        moving.connection.preferred_socket = 2U;
+        preferred.open = true;
+        CHECK_FALSE(QuicServer(allocator, set, clock, ingress, routes, reset, nullptr, app, moving).ready());
+    }
+    {
         // A client's ingress admits nothing.
         Ingress client_ingress(IngressConfig{}, routes);
         REQUIRE(client_ingress.ready());

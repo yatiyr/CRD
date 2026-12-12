@@ -1691,7 +1691,8 @@ class PinnedInputs(unittest.TestCase):
             waits.clear()
             for final in (missing, forbidden):
                 log = io.StringIO()
-                with patch.object(pins_registry.urllib.request, 'urlopen', side_effect=[final]),                         contextlib.redirect_stderr(log):
+                with patch.object(pins_registry.urllib.request, 'urlopen', side_effect=[final]), \
+                        contextlib.redirect_stderr(log):
                     with self.assertRaises(urllib.error.HTTPError):
                         pins_registry.download(url, target, digest, 'a', sleep=waits.append)
                 self.assertIn(url, log.getvalue())
@@ -1713,7 +1714,8 @@ class PinnedInputs(unittest.TestCase):
             # urllib raises a redirect loop as the 3xx it stopped on; the host is retried, as for a 5xx.
             looped = urllib.error.HTTPError(url, 303, 'The HTTP server returned a redirect error that would lead to an '
                                             'infinite loop.', {}, None)
-            with patch.object(pins_registry.urllib.request, 'urlopen', side_effect=[looped, io.BytesIO(good)]),                     contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(pins_registry.urllib.request, 'urlopen', side_effect=[looped, io.BytesIO(good)]), \
+                    contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(pins_registry.download(url, target, digest, 'a', sleep=waits.append), target)
             target.unlink()
             self.assertEqual(waits, list(pins_registry.RETRY_WAITS[:1]))

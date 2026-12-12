@@ -28,6 +28,7 @@ public:
 // send for good, `offers` is what features() reports. With offers.coalesced_receive a train delivered whole
 // (deliver_train) fills the next receive's first slot, as a coalescing host's does. With offers.lent_send the host
 // reads every datagram numbered from `released` on (the test moves it), and a waiting sends_released() releases all.
+// With `open` false it is a closed socket, a set's free slot: receive() fails with Closed, counted in `receives`.
 class VirtualSocket final : public DatagramSocket
 {
 public:
@@ -71,6 +72,12 @@ public:
     [[nodiscard]] BatchResult receive(cont::Span<ReceivedDatagram> slots) noexcept override
     {
         BatchResult result;
+        ++receives;
+        if (!open)
+        {
+            result.error = SocketError::Closed;
+            return result;
+        }
         if (m_train_waiting && !slots.empty())
         {
             ReceivedDatagram& slot = slots[result.count++];
@@ -147,6 +154,7 @@ public:
     }
 
     [[nodiscard]] SocketFeatures features() const noexcept override { return offers; }
+    [[nodiscard]] bool is_open() const noexcept override { return open; }
 
     struct Outbound
     {
@@ -172,6 +180,8 @@ public:
     usize busy_after = ~usize{0};
     bool refuse_next = false;
     bool fail_receive = false;
+    bool open = true;
+    usize receives = 0U;
     SocketFeatures offers;
     usize send_calls = 0U;
     usize trains = 0U; // the messages a segmenting host made of what send() took (segment_train)

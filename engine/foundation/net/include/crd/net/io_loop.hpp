@@ -7,12 +7,17 @@
 //             simulation, a test's own in a test. Nothing in the transport reads a host clock.
 //   sockets   a loop serves the sockets of a SocketSet (udp.hpp): each turn reads every socket in order, each datagram
 //             naming the one it arrived on (ReceivedDatagram::socket), and a stateless answer leaves by that socket.
+//             A closed socket (a free slot, S84 decision 7) is not read: the turn costs it one look until it opens
+//             in place, when the loop reads its features and serves it from storage provisioned for it at
+//             construction (sockets_opened), or refuses it when that storage cannot hold what it reads
+//             (sockets_refused); a socket that closes is a free slot again.
 //   executor  poll() is one bounded turn that never blocks: S0's batched receive (per socket, `batches_per_poll`
 //             batches' worth of datagrams, a coalescing socket's trains counted by datagram, so timers run under a
 //             flood), S1 to S3 through the Ingress, routed, admitted and early datagrams and short headers for no
-//             connection to the handler, the stateless answers sent, the handler's timers. It returns when it next needs to run. Who calls it is the executor: run() on a thread of its own
-//             (waiting in SocketSet::wait_readable until that time or a datagram), a game's frame, a job, or NET-SIM
-//             stepping virtual time. The transport takes no job system and starts no thread.
+//             connection to the handler, the stateless answers sent, the handler's timers. It returns when it next
+//             needs to run. Who calls it is the executor: run() on a thread of its own (waiting in
+//             SocketSet::wait_readable until that time or a datagram), a game's frame, a job, or NET-SIM stepping
+//             virtual time. The transport takes no job system and starts no thread.
 //   memory    receive slots and the answer queue (a SendQueue) come from the injected allocator at construction; a
 //             turn allocates nothing. A socket that coalesces (SocketFeatures::coalesced_receive) reads into slots of
 //             a whole train each, which the loop splits in place: each datagram of a train is handed on as its own,
@@ -183,7 +188,8 @@ struct SendFlush
 // one where the slots allow one for each (none for fewer slots than sockets). A socket takes a free slot only while
 // as many stay free as the other sockets' shares still lack, so a stalled socket fills at most the rest and every
 // other socket always finds room for its share: a connection's datagrams for a working socket are never held behind a
-// busy one's. A lent slot counts against its socket as a queued one does. A queue of one socket admits into every
+// busy one's. A lent slot counts against its socket as a queued one does. A socket a flush with work finds closed (a
+// free slot of the set) is owed no share until such a flush finds it open. A queue of one socket admits into every
 // slot.
 class SendQueue
 {
@@ -243,7 +249,11 @@ private:
         u64 number = 0U;
     };
 
-    [[nodiscard]] bool admits(u32 socket) const noexcept;
+    // What `socket`'s share still lacks (none for an idle socket), and what every socket's shares lack together.
+    [[nodiscard]] u32 shortfall(u32 socket) const noexcept;
+    [[nodiscard]] u32 owed() const noexcept;
+    // Whether `socket` may take a free slot while the shares lack `lacking` slots together.
+    [[nodiscard]] bool admits(u32 socket, u32 lacking) const noexcept;
     // Sends socket `index`'s datagrams in the order queued, marking each one that left or was dropped.
     void send_through(DatagramSocket& socket, u32 index, SendFlush& flushed) noexcept;
 
@@ -252,6 +262,7 @@ private:
     usize m_slot_bytes = 0U;
     u32 m_sockets = 0U;
     u32 m_share = 0U;
+    u32 m_idle = 0U;            // bit i: socket i was closed at the last flush, and is owed no share
     Entry* m_entries = nullptr; // per slot
     u32* m_order = nullptr;     // the queued slots in order, the lent ones, then the free ones
     u8* m_bytes = nullptr;
@@ -284,6 +295,8 @@ struct IoLoopCounters
     u64 answers_dropped = 0U; // the queue was full, or the host refused one for good
     u64 multiplexed = 0U;     // STUN datagrams handed to the MultiplexHandler
     u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC, or STUN cut short: dropped
+    u64 sockets_opened = 0U;  // free slots taken up once they opened
+    u64 sockets_refused = 0U; // opened slots the loop cannot read (a coalescing one without train_slots, receive_bytes)
 };
 
 class IoLoop
@@ -299,7 +312,7 @@ public:
     IoLoop& operator=(IoLoop&&) = delete;
 
     // False when the configuration is out of range (a zero count, slots under 1200 or over 65527 bytes; train_slots
-    // counts only where a socket of the set coalesces), a socket holds less than slot_bytes of a datagram
+    // counts only where an open socket of the set coalesces), an open socket holds less than slot_bytes of a datagram
     // (SocketFeatures::receive_bytes), the socket set is empty or the allocator refused; or config.multiplexed names
     // a socket the set lacks, has no MultiplexHandler, or the handler greases the QUIC bit.
     [[nodiscard]] bool ready() const noexcept { return m_slots != nullptr; }
@@ -317,6 +330,9 @@ public:
     [[nodiscard]] u32 queued_answers() const noexcept { return m_answers.queued(); }
 
 private:
+    // A closed socket of the set (m_closed) that has opened: true once its features fit the loop's storage, which then
+    // reads it; false while it is closed or once refused.
+    [[nodiscard]] bool take_up(u32 socket) noexcept;
     // One receive from `socket`; true when it filled every slot, so the host may hold more.
     [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
@@ -342,6 +358,8 @@ private:
     u32 m_lending = 0U; // bit i for socket i, which lends its own buffers to the empty slots of m_lent
     ReceivedDatagram* m_lent = nullptr;
     u32 m_lent_count = 0U;
+    u32 m_closed = 0U;   // bit i: socket i was closed when last looked at, and is not read
+    u32 m_refused = 0U;  // bit i: socket i opened with features the storage cannot serve, and is not read until closed
     SendQueue m_answers; // `queued_answers` slots of kQuicMaxStatelessAnswerBytes
     IoLoopCounters m_counters;
 };

@@ -437,7 +437,7 @@ enum class QuicMigration : u8
     NoMultipath,    // add_path(): multipath is not negotiated, or this side's initial_max_path_id is 0
     NoPathId,       // add_path(): every path ID under both sides' limits is used, or every path slot is taken
     NoConnection,   // the client host has no such connection (QuicClient: a stale handle)
-    NoSocket,       // the client host's socket set has no such socket (QuicClient)
+    NoSocket,       // the client host's socket set has no such socket, or it is a closed free slot (QuicClient)
     Abandoned,      // probe_path() and migrate(): path ID 0, whose 4-tuples they move, is abandoned (RFC 10069 3.4)
 };
 

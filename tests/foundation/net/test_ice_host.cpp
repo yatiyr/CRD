@@ -1052,6 +1052,52 @@ TEST_CASE("ICE host: sessions are refused when they cannot be served, and leave 
     CHECK_FALSE(IceHost(allocator, wire->a.sockets[0], events, empty).ready());
 }
 
+TEST_CASE("ICE host: a closed socket of the set is a free slot, no base: never named, routed, sent from or granted, "
+          "and never lost",
+          "[net][ice][ice-host][net-reach][free-slot]")
+{
+    auto wire = std::make_unique<Wire>();
+    VirtualSocket slot;
+    slot.local = at(10, 0, 2, 1, 5002U);
+    slot.open = false;
+    DatagramSocket* const with_slot[] = {&wire->a.sockets[0], &slot};
+    CountingAllocator allocator;
+    Events events;
+    IceHost host(allocator, SocketSet(ConstSpan<DatagramSocket*>(with_slot)), events, IceHostConfig{});
+    REQUIRE(host.ready());
+    CHECK(host.slot_free(1U));
+    CHECK_FALSE(host.slot_free(0U));
+    CHECK(host.socket_of(slot.local) == -1);
+    CHECK(host.socket_of(Endpoint{}) == -1); // a free slot holds no base, not even the unspecified one
+    CHECK(host.socket_of(wire->a_locals[0]) == 0);
+    Session& session = wire->as[0];
+    for (const Endpoint& base : {slot.local, Endpoint{}})
+    {
+        IceGathered on_slot;
+        on_slot.address = base;
+        on_slot.base = base;
+        CHECK(host.add(IceSession{session.agent.get(), nullptr}, ConstSpan<IceGathered>(&on_slot, 1U)) == -1);
+    }
+    CHECK(events.candidates[0] == 0U);
+    u32 hint = 0U;
+    CHECK_FALSE(host.carries(1U, wire->b_locals[0]));
+    CHECK_FALSE(host.granted(1U, wire->b_locals[0], wire->clock.now, hint));
+    // A datagram can name it (a slot that opened under the loop): it is no base's, so nothing takes it.
+    ReceivedDatagram stray;
+    u8 bytes[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
+    stray.storage = Span<u8>(bytes);
+    stray.size = sizeof(bytes);
+    stray.socket = 1U;
+    stray.peer = wire->b_locals[0];
+    host.on_stun(stray, wire->clock.now);
+    CHECK(host.counters().unmatched == 1U);
+    // A complete read of no address loses the open socket's base alone.
+    host.on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
+    CHECK(host.counters().bases_lost == 1U);
+    CHECK(host.base_lost(0U));
+    CHECK_FALSE(host.base_lost(1U));
+}
+
 TEST_CASE("ICE host: one socket is bound per host candidate, best first, up to the set's sockets",
           "[net][ice][ice-host][net-reach]")
 {

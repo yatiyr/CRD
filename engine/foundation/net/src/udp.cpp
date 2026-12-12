@@ -1618,19 +1618,25 @@ SocketSet::SocketSet(cont::ConstSpan<DatagramSocket*> sockets) noexcept
 SocketFeatures SocketSet::features() const noexcept
 {
     SocketFeatures all;
-    all.ecn_reading = m_count != 0U;
-    all.ecn_marking = all.ecn_reading;
-    all.dont_fragment = all.ecn_reading;
-    all.too_big_reports = all.ecn_reading;
+    bool any = false;
+    all.ecn_reading = true;
+    all.ecn_marking = true;
+    all.dont_fragment = true;
+    all.too_big_reports = true;
     for (u32 index = 0U; index < m_count; ++index)
     {
+        if (!m_sockets[index]->is_open())
+        {
+            continue; // a free slot: what it carries is known once it opens
+        }
+        any = true;
         const SocketFeatures one = m_sockets[index]->features();
         all.ecn_reading = all.ecn_reading && one.ecn_reading;
         all.ecn_marking = all.ecn_marking && one.ecn_marking;
         all.dont_fragment = all.dont_fragment && one.dont_fragment;
         all.too_big_reports = all.too_big_reports && one.too_big_reports;
     }
-    return all;
+    return any ? all : SocketFeatures{};
 }
 
 bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
@@ -1643,25 +1649,38 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
 {
     also_ready = false;
     const bool other = also != kNoWaitHandle;
-    if (m_count == 0U || (m_count == 1U && !other))
+    DatagramSocket* live[kMaxSetSockets] = {};
+    u32 opened = 0U;
+    for (u32 index = 0U; index < m_count; ++index)
     {
-        return m_count == 1U && m_sockets[0]->wait_readable(timeout_ns);
+        if (m_sockets[index]->is_open())
+        {
+            live[opened++] = m_sockets[index];
+        }
+    }
+    if (opened == 0U && !other)
+    {
+        return false;
+    }
+    if (opened == 1U && !other)
+    {
+        return live[0]->wait_readable(timeout_ns);
     }
     // `also` waits last, after the sockets.
-    const u32 count = m_count + (other ? 1U : 0U);
+    const u32 count = opened + (other ? 1U : 0U);
 #if CRD_OS_WINDOWS
     HANDLE events[kMaxWaitSources] = {};
     bool host = true;
-    for (u32 index = 0U; index < m_count; ++index)
+    for (u32 index = 0U; index < opened; ++index)
     {
-        const u64 handle = m_sockets[index]->wait_handle();
+        const u64 handle = live[index]->wait_handle();
         host = host && handle != kNoWaitHandle;
         events[index] = event_of(handle);
     }
-    events[m_count] = other ? event_of(also) : nullptr;
+    events[opened] = other ? event_of(also) : nullptr;
     const auto also_now = [&]() noexcept
     {
-        return other && ::WaitForSingleObject(events[m_count], 0U) == WAIT_OBJECT_0;
+        return other && ::WaitForSingleObject(events[opened], 0U) == WAIT_OBJECT_0;
     };
     if (host)
     {
@@ -1672,18 +1691,18 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
 #else
     NativePoll entries[kMaxWaitSources] = {};
     bool host = true;
-    for (u32 index = 0U; index < m_count; ++index)
+    for (u32 index = 0U; index < opened; ++index)
     {
-        const u64 handle = m_sockets[index]->wait_handle();
+        const u64 handle = live[index]->wait_handle();
         host = host && handle != kNoWaitHandle;
         entries[index].fd = native(handle);
         entries[index].events = kPollReadable;
     }
-    entries[m_count].fd = other ? native(also) : kInvalidSocket;
-    entries[m_count].events = kPollReadable;
+    entries[opened].fd = other ? native(also) : kInvalidSocket;
+    entries[opened].events = kPollReadable;
     const auto also_now = [&]() noexcept
     {
-        return other && wait_native(entries[m_count].fd, kPollReadable, 0U) != 0;
+        return other && wait_native(entries[opened].fd, kPollReadable, 0U) != 0;
     };
     if (host)
     {
@@ -1691,32 +1710,33 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
         {
             return false;
         }
-        for (u32 index = 0U; index < m_count; ++index)
+        for (u32 index = 0U; index < opened; ++index)
         {
             if (entries[index].revents != 0)
             {
-                m_sockets[index]->waited((entries[index].revents & POLLERR) != 0);
+                live[index]->waited((entries[index].revents & POLLERR) != 0);
             }
         }
-        also_ready = other && entries[m_count].revents != 0;
+        also_ready = other && entries[opened].revents != 0;
         return true;
     }
 #endif
-    for (u32 index = 0U; index < m_count; ++index)
+    // Not host: an open socket has no wait handle, so at least one is open.
+    for (u32 index = 0U; index < opened; ++index)
     {
-        if (m_sockets[index]->wait_readable(0U))
+        if (live[index]->wait_readable(0U))
         {
             return true;
         }
     }
     also_ready = also_now();
-    if (also_ready || m_sockets[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
+    if (also_ready || live[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
     {
         return true;
     }
-    for (u32 index = 1U; index < m_count; ++index)
+    for (u32 index = 1U; index < opened; ++index)
     {
-        if (m_sockets[index]->wait_readable(0U))
+        if (live[index]->wait_readable(0U))
         {
             return true;
         }

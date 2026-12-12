@@ -2077,6 +2077,20 @@ TEST_CASE("QUIC client: a move to a socket the host lacks, of a stale handle or 
     CHECK(path_id == 0U);
     CHECK(network->client.add_path(handle, 2U, network->now, path_id) == QuicMigration::NoSocket);
     CHECK(network->client.add_path(handle, 1U, network->now, path_id) == QuicMigration::NoMultipath);
+    // A closed socket of the set is a free slot (S84 decision 7): no path moves to or opens on it, nor a connection.
+    network->moved_socket.open = false;
+    CHECK_FALSE(network->client.socket_open(1U));
+    CHECK(network->client.socket_open(0U));
+    CHECK(network->client.migrate(handle, 1U, network->now) == QuicMigration::NoSocket);
+    CHECK(network->client.probe_path(handle, 1U, network->now) == QuicMigration::NoSocket);
+    CHECK(network->client.add_path(handle, 1U, network->now, path_id) == QuicMigration::NoSocket);
+    QuicClientConnect on_slot;
+    on_slot.server = server_at(0U);
+    on_slot.socket = 1U;
+    const u64 refused = network->client.counters().refused;
+    CHECK_FALSE(network->client.connect(on_slot, network->now).valid());
+    CHECK(network->client.counters().refused == refused + 1U);
+    network->moved_socket.open = true;
     QuicHandle stale = handle;
     ++stale.generation;
     CHECK(network->client.probe_path(stale, 1U, network->now) == QuicMigration::NoConnection);

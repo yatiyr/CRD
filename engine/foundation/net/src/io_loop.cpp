@@ -84,28 +84,32 @@ SendQueue::~SendQueue()
     }
 }
 
-bool SendQueue::admits(u32 socket) const noexcept
+u32 SendQueue::shortfall(u32 socket) const noexcept
 {
-    if (m_entries == nullptr || m_queued + m_lent == m_slots || socket >= m_sockets)
+    const u32 holds = m_per_socket[socket] + m_lent_per_socket[socket];
+    return (((m_idle >> socket) & 1U) == 0U && holds < m_share) ? m_share - holds : 0U;
+}
+
+u32 SendQueue::owed() const noexcept
+{
+    u32 total = 0U;
+    for (u32 socket = 0U; socket < m_sockets; ++socket)
     {
-        return false;
+        total += shortfall(socket);
     }
+    return total;
+}
+
+bool SendQueue::admits(u32 socket, u32 lacking) const noexcept
+{
     // The slots the other sockets' shares still lack stay free (S33, #sockets), lent ones counted as queued.
-    u32 owed = 0U;
-    for (u32 other = 0U; other < m_sockets; ++other)
-    {
-        const u32 holds = m_per_socket[other] + m_lent_per_socket[other];
-        if (other != socket && holds < m_share)
-        {
-            owed += m_share - holds;
-        }
-    }
-    return m_slots - m_queued - m_lent > owed;
+    return m_entries != nullptr && m_queued + m_lent != m_slots && socket < m_sockets &&
+           m_slots - m_queued - m_lent > lacking - shortfall(socket);
 }
 
 cont::Span<u8> SendQueue::room(u32 socket) noexcept
 {
-    if (!admits(socket))
+    if (!admits(socket, owed()))
     {
         return {};
     }
@@ -114,10 +118,11 @@ cont::Span<u8> SendQueue::room(u32 socket) noexcept
 
 u32 SendQueue::held() const noexcept
 {
+    const u32 all = owed();
     u32 held = 0U;
     for (u32 socket = 0U; socket < m_sockets; ++socket)
     {
-        held |= admits(socket) ? 0U : (1U << socket);
+        held |= admits(socket, all) ? 0U : (1U << socket);
     }
     return held;
 }
@@ -145,6 +150,15 @@ SendFlush SendQueue::flush(const SocketSet& sockets) noexcept
     if (m_queued + m_lent == 0U)
     {
         return flushed;
+    }
+    if (m_share != 0U)
+    {
+        // A closed socket (a free slot) is owed no share until a flush with work sees it open.
+        m_idle = 0U;
+        for (u32 socket = 0U; socket < m_sockets && socket < sockets.size(); ++socket)
+        {
+            m_idle |= sockets[socket].is_open() ? 0U : (1U << socket);
+        }
     }
     for (u32 index = 0U; index < sockets.size() && m_queued != 0U; ++index)
     {
@@ -308,8 +322,14 @@ IoLoop::IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const Tr
     }
     u32 coalescing = 0U;
     u32 lending = 0U;
+    u32 closed = 0U;
     for (u32 socket = 0U; socket < sockets.size(); ++socket)
     {
+        if (!sockets[socket].is_open())
+        {
+            closed |= 1U << socket; // a free slot, read once it opens
+            continue;
+        }
         const SocketFeatures features = sockets[socket].features();
         coalescing |= features.coalesced_receive ? (1U << socket) : 0U;
         lending |= features.lent_receive ? (1U << socket) : 0U;
@@ -322,12 +342,14 @@ IoLoop::IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const Tr
     {
         return;
     }
-    // Storage only for the sockets that read into it: a socket that lends fills empty slots with its own buffers.
+    // Storage only for the sockets that read into it: a socket that lends fills empty slots with its own buffers. A
+    // free slot may open as any kind, so it is provisioned for each (trains where train_slots is in range).
     const u32 every = (1U << sockets.size()) - 1U;
     const bool plain = ((coalescing | lending) & every) != every;
-    const u32 trains = ((coalescing & ~lending) != 0U) ? config.train_slots : 0U;
-    u32 lent = (lending != 0U) ? config.batch : 0U;
-    if ((coalescing & lending) != 0U && config.train_slots > lent)
+    const bool any_trains = config.train_slots != 0U && config.train_slots <= kMaxBatch;
+    const u32 trains = ((coalescing & ~lending) != 0U || (closed != 0U && any_trains)) ? config.train_slots : 0U;
+    u32 lent = (lending != 0U || closed != 0U) ? config.batch : 0U;
+    if (((coalescing & lending) != 0U || (closed != 0U && any_trains)) && config.train_slots > lent)
     {
         lent = config.train_slots;
     }
@@ -368,6 +390,7 @@ IoLoop::IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const Tr
     m_lending = lending;
     m_lent = lent_slots;
     m_lent_count = lent;
+    m_closed = closed;
 }
 
 IoLoop::~IoLoop()
@@ -395,11 +418,20 @@ u64 IoLoop::poll() noexcept
     const u64 budget = u64{m_config.batch} * m_config.batches_per_poll;
     for (u32 socket = 0U; socket < m_sockets.size(); ++socket)
     {
+        if ((m_closed & (1U << socket)) != 0U && !take_up(socket))
+        {
+            continue;
+        }
         const u64 start = m_counters.received;
         while (m_counters.received - start < budget)
         {
             BatchResult result;
             const bool full = receive_batch(socket, now, unix_seconds, result);
+            if (result.error == SocketError::Closed && !m_sockets[socket].is_open())
+            {
+                m_closed |= 1U << socket; // closed in place: a free slot again
+                break;
+            }
             if (result.error != SocketError::None)
             {
                 ++m_counters.receive_errors;
@@ -454,6 +486,35 @@ void IoLoop::run(const std::atomic<bool>& stop) noexcept
         }
         wait(next);
     }
+}
+
+bool IoLoop::take_up(u32 socket) noexcept
+{
+    const u32 bit = 1U << socket;
+    if (!m_sockets[socket].is_open())
+    {
+        m_refused &= ~bit;
+        return false;
+    }
+    if ((m_refused & bit) != 0U)
+    {
+        return false;
+    }
+    // What the constructor provisioned for a free slot: plain storage, the lent slots, and trains where in range.
+    const SocketFeatures features = m_sockets[socket].features();
+    const bool trains = m_config.train_slots != 0U && m_config.train_slots <= kMaxBatch;
+    if ((features.receive_bytes != 0U && features.receive_bytes < m_config.slot_bytes) ||
+        (features.coalesced_receive && !trains))
+    {
+        m_refused |= bit;
+        ++m_counters.sockets_refused;
+        return false;
+    }
+    m_coalescing = features.coalesced_receive ? (m_coalescing | bit) : (m_coalescing & ~bit);
+    m_lending = features.lent_receive ? (m_lending | bit) : (m_lending & ~bit);
+    m_closed &= ~bit;
+    ++m_counters.sockets_opened;
+    return true;
 }
 
 bool IoLoop::receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept

@@ -22,7 +22,8 @@
 //              one keeps its pair and consent until the application, having moved its data, removes it.
 //   addresses  the host's addresses (S84: IceHostConfig::watch, read when it notices a change, its handle in the
 //              loop's wait): a base whose address leaves the host is lost in every session (IceAgent::lose_base), its
-//              socket kept bound and idle until the address returns and later sessions take it again.
+//              socket kept bound and idle until the address returns and later sessions take it again. A closed socket
+//              of the set is a free slot (S84 decision 7) and no base: never named, routed, sent from or granted.
 //   memory     the queue from the injected allocator at construction; nothing after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
@@ -162,6 +163,11 @@ public:
     {
         return socket < kMaxSetSockets && ((m_lost >> socket) & 1U) != 0U;
     }
+    // Whether `socket` is a free slot of the set: closed, no base.
+    [[nodiscard]] bool slot_free(u32 socket) const noexcept
+    {
+        return socket < kMaxSetSockets && ((m_free >> socket) & 1U) != 0U;
+    }
     [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
     [[nodiscard]] const IceFloor& floor() const noexcept { return *m_floor; }
 
@@ -189,6 +195,8 @@ private:
         u64 revision = kNeverNs; // their revisions' sum then: a change since has it polled at the next turn
     };
 
+    // Whether `socket` is a base of the set that is neither lost nor a free slot.
+    [[nodiscard]] bool serves(u32 socket) const noexcept;
     [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;
     // Hands a gathered candidate to the session's agent and the application.
     void take_candidate(u32 session, const IceGathered& gathered) noexcept;
@@ -208,6 +216,7 @@ private:
     bool m_valid = false; // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
     u32 m_lost = 0U; // bit i: socket i's base is lost
+    u32 m_free = 0U; // bit i: socket i is a free slot, closed, and no base
     Entry m_sessions[kIceMaxSessions];
     u32 m_session_end = 0U; // one past the highest entry in use
     u32 m_turn = 0U;        // the session the next turn polls first
