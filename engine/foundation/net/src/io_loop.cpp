@@ -500,11 +500,15 @@ bool IoLoop::take_up(u32 socket) noexcept
     {
         return false;
     }
-    // What the constructor provisioned for a free slot: plain storage, the lent slots, and trains where in range.
+    // Served only from the storage the loop holds: a free slot's (plain, lent, and trains where in range) or, for a
+    // socket that closed and opened again in place, what the sockets open at construction needed.
     const SocketFeatures features = m_sockets[socket].features();
-    const bool trains = m_config.train_slots != 0U && m_config.train_slots <= kMaxBatch;
-    if ((features.receive_bytes != 0U && features.receive_bytes < m_config.slot_bytes) ||
-        (features.coalesced_receive && !trains))
+    const bool coalescing = features.coalesced_receive;
+    const bool held =
+        features.lent_receive
+            ? m_lent != nullptr && (!coalescing || (m_config.train_slots != 0U && m_lent_count >= m_config.train_slots))
+            : (coalescing ? m_trains != nullptr : m_buffers != nullptr);
+    if ((features.receive_bytes != 0U && features.receive_bytes < m_config.slot_bytes) || !held)
     {
         m_refused |= bit;
         ++m_counters.sockets_refused;

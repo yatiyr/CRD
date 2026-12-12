@@ -1658,10 +1658,6 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
             live[opened++] = m_sockets[index];
         }
     }
-    if (opened == 0U && !other)
-    {
-        return false;
-    }
     if (opened == 1U && !other)
     {
         return live[0]->wait_readable(timeout_ns);

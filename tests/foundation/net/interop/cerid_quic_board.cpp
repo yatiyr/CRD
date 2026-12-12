@@ -139,14 +139,14 @@ struct Options
 struct EndSockets
 {
     UdpSocket socket;
-    UdpSocket free[kMaxSetSockets - 1U];
+    UdpSocket slots[kMaxSetSockets - 1U];
 
     [[nodiscard]] SocketSet set(const Options& options) noexcept
     {
         DatagramSocket* list[kMaxSetSockets] = {&socket};
         for (u32 slot = 1U; slot < kMaxSetSockets; ++slot)
         {
-            list[slot] = &free[slot - 1U];
+            list[slot] = &slots[slot - 1U];
         }
         return SocketSet(ConstSpan<DatagramSocket*>(list, 1U + options.free_slots));
     }

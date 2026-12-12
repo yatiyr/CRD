@@ -399,8 +399,8 @@ public:
     // True once an open socket of the set has a datagram (or an error receive() reports) waiting, false when
     // `timeout_ns` passes first. One socket waits alone; sockets that all have a wait_handle() wait in one host wait.
     // A set holding any other socket asks each without waiting, then the first for at most a millisecond and the rest
-    // again, and returns false after that slice: its caller turns and waits again. Closed sockets take no part, and a
-    // set with no open socket returns false at once.
+    // again, and returns false after that slice: its caller turns and waits again. Closed sockets take no part: a set
+    // with none open waits on `also` alone, or for the time.
     [[nodiscard]] bool wait_readable(u64 timeout_ns) const noexcept;
     // The same wait, also ended by `also`, another source's wait handle (DatagramSocket::wait_handle's kinds; on
     // Windows an event that stays set until its source takes what set it): true with `also_ready` set when it is

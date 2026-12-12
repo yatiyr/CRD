@@ -489,8 +489,17 @@ constexpr DWORD kHighResolutionTimer = 0x00000002U;
         const bool timed =
             left != 0U && timer != nullptr && ::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != FALSE;
         handles[count] = timer;
-        const DWORD ready = ::WaitForMultipleObjects(static_cast<DWORD>(count + (timed ? 1U : 0U)), handles, FALSE,
-                                                     static_cast<DWORD>(wait_milliseconds(left)));
+        const usize waited = count + (timed ? 1U : 0U);
+        DWORD ready = WAIT_TIMEOUT;
+        if (waited == 0U)
+        {
+            ::Sleep(static_cast<DWORD>(wait_milliseconds(left))); // nothing to wait on: the time alone
+        }
+        else
+        {
+            ready = ::WaitForMultipleObjects(static_cast<DWORD>(waited), handles, FALSE,
+                                             static_cast<DWORD>(wait_milliseconds(left)));
+        }
         if (ready != WAIT_TIMEOUT && ready != static_cast<DWORD>(WAIT_OBJECT_0 + count))
         {
             return true;

@@ -296,7 +296,7 @@ struct IoLoopCounters
     u64 multiplexed = 0U;     // STUN datagrams handed to the MultiplexHandler
     u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC, or STUN cut short: dropped
     u64 sockets_opened = 0U;  // free slots taken up once they opened
-    u64 sockets_refused = 0U; // opened slots the loop cannot read (a coalescing one without train_slots, receive_bytes)
+    u64 sockets_refused = 0U; // opened slots the loop holds no storage for (trains, lent or plain), or receive_bytes
 };
 
 class IoLoop

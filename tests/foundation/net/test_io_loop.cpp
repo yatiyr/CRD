@@ -862,6 +862,34 @@ TEST_CASE("A closed socket of the set is a free slot no turn reads or counts unt
     (void)bare.loop.poll();
     CHECK(bare.loop.counters().sockets_opened == 1U);
     CHECK(bare.handler.per_socket[1] == 1U);
+
+    // A socket open at construction that closes and opens again in place is served only from what the loop holds: a
+    // loop of plain sockets has neither train nor lent storage, so it refuses the socket coalescing or lending and
+    // takes it up plain.
+    Rig plain_only(config, HandshakeRules{}, nullptr, 2U);
+    plain_only.second.open = false;
+    (void)plain_only.loop.poll();
+    CHECK(plain_only.loop.counters().receive_errors == 0U);
+    plain_only.second.open = true;
+    plain_only.second.offers.coalesced_receive = true;
+    plain_only.second.deliver(short_packet(view_of(unknown, 16U)), kClient);
+    (void)plain_only.loop.poll();
+    CHECK(plain_only.loop.counters().sockets_refused == 1U);
+    plain_only.second.open = false;
+    (void)plain_only.loop.poll();
+    plain_only.second.open = true;
+    plain_only.second.offers.coalesced_receive = false;
+    plain_only.second.offers.lent_receive = true;
+    (void)plain_only.loop.poll();
+    CHECK(plain_only.loop.counters().sockets_refused == 2U);
+    CHECK(plain_only.handler.per_socket[1] == 0U);
+    plain_only.second.open = false;
+    (void)plain_only.loop.poll();
+    plain_only.second.open = true;
+    plain_only.second.offers.lent_receive = false;
+    (void)plain_only.loop.poll();
+    CHECK(plain_only.loop.counters().sockets_opened == 1U);
+    CHECK(plain_only.handler.per_socket[1] == 1U);
 }
 
 TEST_CASE("run() over a set of simulated sockets asks each and waits a slice at most", "[net][io-loop][net-path]")
@@ -1597,11 +1625,48 @@ TEST_CASE("A free slot of real UDP sockets takes no part in the set's features o
     u64 started = clock.monotonic_ns();
     CHECK_FALSE(set.wait_readable(20U * kMs));
     CHECK(clock.monotonic_ns() - started >= 15U * kMs);
+    // Nothing open: the time passes whole, and a loop over such a set waits it out rather than turning at once.
     UdpSocket closed_too;
     DatagramSocket* const none[] = {&slot, &closed_too};
+    const SocketSet nothing{ConstSpan<DatagramSocket*>(none)};
     started = clock.monotonic_ns();
-    CHECK_FALSE(SocketSet(ConstSpan<DatagramSocket*>(none)).wait_readable(kSecond)); // nothing to wait on
-    CHECK(clock.monotonic_ns() - started < kSecond / 2U);
+    CHECK_FALSE(nothing.wait_readable(20U * kMs));
+    CHECK(clock.monotonic_ns() - started >= 15U * kMs);
+    {
+        CountingAllocator idle_allocator;
+        ConnectionIdTable idle_routes(idle_allocator, 16U);
+        HandshakeBuckets idle_buckets(idle_allocator, HandshakeRules{});
+        Ingress idle_ingress(IngressConfig{}, idle_routes, idle_buckets, nullptr, nullptr);
+        RecordingHandler idle_handler(idle_routes);
+        IoLoop idle(idle_allocator, nothing, clock, idle_ingress, idle_handler, IoLoopConfig{});
+        REQUIRE(idle.ready());
+        started = clock.monotonic_ns();
+        idle.wait(started + 20U * kMs);
+        CHECK(clock.monotonic_ns() - started >= 15U * kMs);
+    }
+
+    // Two open sockets beside the slot wait in one host wait, with and without another source, and a datagram on the
+    // second or on the other source ends it.
+    UdpSocket second = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    UdpSocket other = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    DatagramSocket* const three[] = {&first, &slot, &second};
+    const SocketSet trio{ConstSpan<DatagramSocket*>(three)};
+    bool also_ready = true;
+    started = clock.monotonic_ns();
+    CHECK_FALSE(trio.wait_readable(20U * kMs));
+    CHECK_FALSE(trio.wait_readable(20U * kMs, other.wait_handle(), also_ready));
+    CHECK_FALSE(also_ready);
+    CHECK(clock.monotonic_ns() - started >= 30U * kMs);
+    const u8 noise[1] = {0U};
+    const OutgoingDatagram to_other{ConstSpan<u8>(noise, 1U), other.local_endpoint()};
+    REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&to_other, 1U)).count == 1U);
+    CHECK(trio.wait_readable(10U * kSecond, other.wait_handle(), also_ready));
+    CHECK(also_ready);
+    const OutgoingDatagram to_second{ConstSpan<u8>(noise, 1U), second.local_endpoint()};
+    REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&to_second, 1U)).count == 1U);
+    CHECK(trio.wait_readable(10U * kSecond));
 
     CountingAllocator allocator;
     ConnectionIdTable routes(allocator, 16U);
