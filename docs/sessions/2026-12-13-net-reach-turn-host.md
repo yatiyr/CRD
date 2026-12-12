@@ -17,7 +17,9 @@ stays red by design. 49032844949 (c167da76f) is pending; asan, tsan, win-asan an
   level-triggered readiness over numbered tokens; `TcpPoller` now holds its slots over it.
 - `DatagramPoller` and `UdpPoller` (udp_poller.hpp): many UDP sockets on one thread at the cost of what is readable.
 - `TurnServerHost` (turn_host.hpp): S85's server behind listener and relayed sockets of one `UdpPoller`, ports drawn
-  as RFC 6056's Algorithm 1 draws them, EVEN-PORT and its pair, DF per Send (section 14), Packet Too Big to `on_icmp`.
+  as RFC 6056's Algorithm 2 draws them, EVEN-PORT and its pair, DF per Send (section 14), Packet Too Big to `on_icmp`.
+  A walk on from one draw (Algorithm 1) failed an Allocate in about one run in three here: Windows keeps 15 blocks of
+  100 ports between 50000 and 61910 from applications, and 64 steps from a draw inside one met nothing else.
 - `UdpSocket::forbid_fragments`: a socket switches between DF and fragmentation after it opens.
 - `TurnServer::on_send`: DONT-FRAGMENT sets DF in IPv4-to-IPv4 relaying alone (section 13, read today).
 - `turn_fixture.hpp`: the long-term users `test_turn.cpp` kept, shared with the host's cases.
@@ -32,7 +34,12 @@ stays red by design. 49032844949 (c167da76f) is pending; asan, tsan, win-asan an
   with it the router's Fragmentation Needed reaches the client as ICMP 3/4, MTU 1280. Guards (`crd-check*`, `crd-no-*`,
   every `crd-fuzz-net-*` corpus, `crd-net-udp-recvmmsg`): all pass but `crd-check-registers` (Sudan, above);
   `crd-check-allocation-results` first caught the host's poller checked eight lines after its construction, fixed.
-- Strict clang-tidy (LLVM 22) on every changed C++ file: clean once two test constants took local names.
+- linux-clang-tsan: the same 67 cases pass. Both Windows ready-set CTest arms pass five times over.
+- Strict clang-tidy (LLVM 22, `tidy-files.py`) on all 16 changed C++ files: clean once two test constants took local
+  names.
+- `crd-fuzz-net-turn` with a new oracle (DF to IPv4 peers alone): 292,282 executions in 400 s, no finding;
+  `crd-fuzz-net-turn-client`: 244,647, no finding. The oracle has no teeth yet: 200,235 executions of the server
+  without section 13's rule never reached a Send to an IPv6 peer (a seed for it is Remaining).
 - Mutations, one per rule (11): a draw not random, odd even ports, the pair not bound, a held port not drawn again,
   no DF switch, a relay not closed, section 13's DF, the netns pair (a relay never fragmenting, the MTU without its
   headers) each fail a case. Two survive by design: the poll set's note cleared by a receive saves a look, never a
@@ -42,5 +49,8 @@ stays red by design. 49032844949 (c167da76f) is pending; asan, tsan, win-asan an
 
 ## Next
 
-TURN's relay board on loopback; every ICMP error from relayed sockets (not only Packet Too Big: `read_report` keeps
-the rest from receive, a hot-path change the board must measure); TURN's client host and relayed candidates into ICE.
+The host over an injected `DatagramPoller` with a host fuzz target (Busy and refused sends, truncation, receive
+errors, no free slot, the refused-port redraw) and the `crd-fuzz-net-turn` seed for an IPv6 Send; TURN's relay board
+on loopback (also the QMux host's `TcpPoller::wait`, which gained one indirection, against c167da76f); every ICMP
+error from relayed sockets (`read_report` keeps all but Packet Too Big from receive, a hot-path change the board
+measures); TURN's client host and relayed candidates into ICE.

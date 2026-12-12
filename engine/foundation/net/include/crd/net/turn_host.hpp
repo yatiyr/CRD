@@ -4,10 +4,10 @@
 // S85's sans-I/O TurnServer behind listener sockets and one relayed socket per relayed address, every one a slot of a
 // DatagramPoller, so a turn costs what is readable however many allocations stand.
 //
-//   ports     a relayed address binds a port drawn from the CSPRNG in first_port to last_port (RFC 8656 section 7.2:
-//             49152 to 65535 by default, never below 1024), drawn again when the host holds it (RFC 6056 section
-//             3.3.1, Algorithm 1) or refuses it, at most port_draws times before the Allocate meets 508; EVEN-PORT
-//             draws even ports only, and its R bit binds N + 1 beside N, both or neither.
+//   ports     a relayed address binds a port in first_port to last_port (RFC 8656 section 7.2: 49152 to 65535 by
+//             default, never below 1024) as RFC 6056's Algorithm 2 chooses it: drawn from the CSPRNG, and drawn
+//             again while the host holds or refuses it, at most port_draws times before the Allocate meets 508;
+//             EVEN-PORT draws even ports only, and its R bit binds N + 1 beside N, both or neither.
 //   relaying  a listener's datagram goes to TurnServer::on_client, a relayed socket's to on_peer, a Packet Too Big
 //             report about a relayed datagram (where the socket reads them) to on_icmp. What the server sends is
 //             staged per socket and sent once a socket changes or the stage fills, so a turn of peer datagrams leaves a
@@ -118,9 +118,9 @@ private:
     // A relayed socket of `family` on `port` into a free slot; the slot, or kTurnNoRelay with `taken` set when the
     // host held the port.
     [[nodiscard]] u32 bind_relay(AddressFamily family, u16 port, bool& taken) noexcept;
-    // The next port drawn for `ports` (even for Even and EvenPair, with room for N + 1 under EvenPair); false when the
-    // CSPRNG refused.
-    [[nodiscard]] bool draw_port(TurnPorts ports, u16& port) noexcept;
+    // The ports `ports` may take: `count` of them from `base`, `step` apart (even ones for Even and EvenPair, with room
+    // for N + 1 under EvenPair); false when the range holds none.
+    [[nodiscard]] bool port_range(TurnPorts ports, u32& base, u32& step, u32& count) const noexcept;
     // Reads what slot `slot` holds this turn and hands it to the server.
     void serve(u32 slot, u64 now_ns) noexcept;
     // Stages a datagram for `slot`, sending what is staged first when the stage is another socket's or full.

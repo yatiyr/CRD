@@ -66,14 +66,15 @@ class ClientEnd final : public TurnClientOutput
 {
 public:
     ClientEnd(CountingAllocator& allocator, const Endpoint& server, TurnPorts ports = TurnPorts::Any,
-              ConstSpan<u8> token = {}, const IpAddress& address = IpAddress::v4_loopback())
-        : socket(open_loopback(0U, address)), client(allocator, config(server, ports, token), *this)
+              ConstSpan<u8> token = {}, const IpAddress& address = IpAddress::v4_loopback(),
+              TurnFamilies families = TurnFamilies::Default)
+        : socket(open_loopback(0U, address)), client(allocator, config(server, ports, token, families), *this)
     {
         REQUIRE(socket.is_open());
         REQUIRE(client.ready());
     }
 
-    static TurnClientConfig config(const Endpoint& server, TurnPorts ports, ConstSpan<u8> token)
+    static TurnClientConfig config(const Endpoint& server, TurnPorts ports, ConstSpan<u8> token, TurnFamilies families)
     {
         TurnClientConfig out;
         out.server = server;
@@ -83,6 +84,7 @@ public:
         out.dont_fragment = true;
         out.ports = ports;
         out.token = token;
+        out.families = families;
         return out;
     }
 
@@ -175,12 +177,14 @@ bool allocate(TurnServerHost& host, TestClock& clock, ClientEnd& end)
            end.client.state() == TurnClientState::Allocated;
 }
 
-// Waits for a datagram on `socket`; its size, 0 when none came.
-usize receive_one(UdpSocket& socket, u8* out, Endpoint& from)
+// Turns the host until a datagram reaches `socket` (a loopback datagram may arrive after its send returns); its size,
+// 0 when none came within two seconds.
+usize receive_one(TurnServerHost& host, UdpSocket& socket, u8* out, Endpoint& from)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < deadline)
     {
+        static_cast<void>(host.poll());
         ReceivedDatagram slot;
         slot.storage = Span<u8>(out, kBytes);
         if (socket.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U)
@@ -188,7 +192,7 @@ usize receive_one(UdpSocket& socket, u8* out, Endpoint& from)
             from = slot.peer;
             return slot.size;
         }
-        static_cast<void>(socket.wait_readable(10'000'000U));
+        static_cast<void>(socket.wait_readable(1'000'000U));
     }
     return 0U;
 }
@@ -234,10 +238,9 @@ TEST_CASE("TURN server host: an allocation on a drawn port relays both ways over
     const u8 back[3] = {'a', 'c', 'k'};
     REQUIRE(end.client.send(peer_address, ConstSpan<u8>(back, sizeof(back)), Ecn::NotEct, false, clock.now) ==
             TurnSend::Sent);
-    static_cast<void>(host.poll());
     u8 got[kBytes] = {};
     Endpoint from;
-    REQUIRE(receive_one(peer, got, from) == sizeof(back));
+    REQUIRE(receive_one(host, peer, got, from) == sizeof(back));
     CHECK((from == relayed && std::memcmp(got, back, sizeof(back)) == 0));
 
     // A channel carries both ways as ChannelData.
@@ -247,8 +250,7 @@ TEST_CASE("TURN server host: an allocation on a drawn port relays both ways over
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.data_count == 2U; }));
     REQUIRE(end.client.send(peer_address, ConstSpan<u8>(back, sizeof(back)), Ecn::NotEct, false, clock.now) ==
             TurnSend::Sent);
-    static_cast<void>(host.poll());
-    REQUIRE(receive_one(peer, got, from) == sizeof(back));
+    REQUIRE(receive_one(host, peer, got, from) == sizeof(back));
     CHECK(from == relayed);
     CHECK(host.server().counters().to_peer == 2U);
     CHECK(host.server().counters().to_client >= 2U);
@@ -270,7 +272,7 @@ TEST_CASE("TURN server host: relayed ports are drawn at random from the range, e
     REQUIRE(host.ready());
 
     // An allocation made and deleted again and again: a lowest-free or sequential choice would repeat one port or
-    // walk the range, a draw (RFC 6056's Algorithm 1) scatters across it. 32 draws from 1024 ports collide about
+    // walk the range, a draw (RFC 6056's Algorithm 2) scatters across it. 32 draws from 1024 ports collide about
     // once, so at least 24 distinct ports and fewer than 8 in sequence hold but for odds below 1e-9.
     u16 ports[32] = {};
     for (u16& port : ports)
@@ -323,28 +325,45 @@ TEST_CASE("TURN server host: a port the host holds is drawn again, and a range w
     CountingAllocator allocator;
     TestClock clock;
     const Endpoint listener{IpAddress::v4_loopback(), 0U};
-    // Two ports, both held by other sockets: every draw meets a taken port.
-    constexpr u16 first_port = 54200U;
-    UdpSocket first = open_loopback(first_port);
-    UdpSocket second = open_loopback(first_port + 1U);
-    if (!first.is_open() || !second.is_open())
+    // A range of one port, which another socket holds: every draw meets it, then 508.
+    UdpSocket holder = open_loopback();
+    REQUIRE(holder.is_open());
+    const u16 held = holder.local_endpoint().port;
     {
-        SKIP("another program holds the test's ports");
+        TurnServerHost host(allocator, clock, host_config(&listener, held, held));
+        REQUIRE(host.ready());
+        ClientEnd refused(allocator, host.listener(0U));
+        CHECK(!allocate(host, clock, refused));
+        CHECK(refused.client.error().code == 508U);
+        CHECK(host.counters().port_taken == 64U); // every draw of the bound
+        CHECK(host.counters().relays_refused == 1U);
+        CHECK(host.relays_open() == 0U);
     }
-    TurnServerHost host(allocator, clock, host_config(&listener, first_port, first_port + 1U));
+    // Two ports, the first held: the draws find the free one every time.
+    const u16 next = static_cast<u16>(held + 1U);
+    if (held == 65535U || !port_free(next))
+    {
+        SKIP("the port after the held one is not free");
+    }
+    TurnServerHost host(allocator, clock, host_config(&listener, held, next));
     REQUIRE(host.ready());
-    ClientEnd refused(allocator, host.listener(0U));
-    CHECK(!allocate(host, clock, refused));
-    CHECK(refused.client.error().code == 508U);
-    CHECK(host.counters().port_taken == 64U); // every draw of the bound
-    CHECK(host.counters().relays_refused == 1U);
-    CHECK(host.relays_open() == 0U);
-
-    // One port freed: the draws find it.
-    second.close();
-    ClientEnd served(allocator, host.listener(0U));
-    REQUIRE(allocate(host, clock, served));
-    CHECK(served.client.relayed(AddressFamily::V4).port == first_port + 1U);
+    for (int round = 0; round < 8; ++round)
+    {
+        ClientEnd served(allocator, host.listener(0U));
+        REQUIRE(allocate(host, clock, served));
+        CHECK(served.client.relayed(AddressFamily::V4).port == next);
+        served.client.release(clock.now);
+        ClientEnd* const clients[] = {&served};
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return served.client.state() == TurnClientState::Idle; }));
+    }
+    CHECK(host.counters().relays_refused == 0U);
+    // Freed, the held port is the host's to take.
+    holder.close();
+    ClientEnd first(allocator, host.listener(0U));
+    ClientEnd second(allocator, host.listener(0U));
+    REQUIRE(allocate(host, clock, first));
+    REQUIRE(allocate(host, clock, second));
+    CHECK(first.client.relayed(AddressFamily::V4).port != second.client.relayed(AddressFamily::V4).port);
 }
 
 TEST_CASE("TURN server host: DF follows each Send's DONT-FRAGMENT on its relayed socket (section 14)",
@@ -376,8 +395,7 @@ TEST_CASE("TURN server host: DF follows each Send's DONT-FRAGMENT on its relayed
     {
         REQUIRE(end.client.send(peer_address, ConstSpan<u8>(data, sizeof(data)), Ecn::NotEct, df, clock.now) ==
                 TurnSend::Sent);
-        static_cast<void>(host.poll());
-        REQUIRE(receive_one(peer, got, from) == sizeof(data));
+        REQUIRE(receive_one(host, peer, got, from) == sizeof(data));
     };
     send(true);
     CHECK(host.counters().df_switches == 1U);
@@ -385,6 +403,83 @@ TEST_CASE("TURN server host: DF follows each Send's DONT-FRAGMENT on its relayed
     CHECK(host.counters().df_switches == 1U);
     send(false);
     CHECK(host.counters().df_switches == 2U);
+}
+
+TEST_CASE("TURN server host: IPv6 relays, a dual allocation, an advertised address and two listeners",
+          "[net][turn-host][net-reach]")
+{
+    if (!open_loopback(0U, IpAddress::v6_loopback()).is_open())
+    {
+        SKIP("the host has no IPv6 loopback");
+    }
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listeners[2] = {{IpAddress::v4_loopback(), 0U}, {IpAddress::v6_loopback(), 0U}};
+    const IpPrefix loopbacks[2] = {kLoopback, {IpAddress::v6_loopback(), 128U}};
+    TurnHostConfig config = host_config(listeners);
+    config.listeners = ConstSpan<Endpoint>(listeners, 2U);
+    config.server.peers.allow = ConstSpan<IpPrefix>(loopbacks, 2U);
+    config.relay_v6 = IpAddress::v6_loopback();
+    config.advertised_v4 = IpAddress::v4(127U, 0U, 0U, 9U); // a server behind a one-to-one NAT tells this one
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    CHECK(host.listener(1U).address == IpAddress::v6_loopback());
+
+    // A dual allocation over the IPv4 listener: an IPv4 relayed address as advertised, an IPv6 one as bound.
+    ClientEnd dual(allocator, host.listener(0U), TurnPorts::Any, {}, IpAddress::v4_loopback(), TurnFamilies::Dual);
+    REQUIRE(allocate(host, clock, dual));
+    const Endpoint told = dual.client.relayed(AddressFamily::V4);
+    const Endpoint relayed6 = dual.client.relayed(AddressFamily::V6);
+    CHECK(told.address == IpAddress::v4(127U, 0U, 0U, 9U));
+    CHECK(relayed6.address == IpAddress::v6_loopback());
+    CHECK(host.relays_open() == 2U);
+    UdpSocket peer4 = open_loopback();
+    UdpSocket peer6 = open_loopback(0U, IpAddress::v6_loopback());
+    REQUIRE(peer6.is_open());
+    const Endpoint peer4_address = peer4.local_endpoint();
+    const Endpoint peer6_address = peer6.local_endpoint();
+    REQUIRE(dual.client.permit(peer4_address.address, clock.now));
+    REQUIRE(dual.client.permit(peer6_address.address, clock.now));
+    ClientEnd* const clients[] = {&dual};
+    REQUIRE(
+        turn_until(host, clock, clients, 1U, [&] { return dual.client.permitted(peer6_address.address, clock.now); }));
+    const u8 hello[2] = {6U, 4U};
+    const OutgoingDatagram to_relay6{ConstSpan<u8>(hello, sizeof(hello)), relayed6, Ecn::NotEct};
+    REQUIRE(peer6.send(ConstSpan<OutgoingDatagram>(&to_relay6, 1U)).count == 1U);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return dual.data_count == 1U; }));
+    CHECK(dual.last_peer == peer6_address);
+    // The advertised IPv4 address is the NAT's: peers reach the bound one.
+    const OutgoingDatagram to_relay4{ConstSpan<u8>(hello, sizeof(hello)), Endpoint{IpAddress::v4_loopback(), told.port},
+                                     Ecn::NotEct};
+    REQUIRE(peer4.send(ConstSpan<OutgoingDatagram>(&to_relay4, 1U)).count == 1U);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return dual.data_count == 2U; }));
+    CHECK(dual.last_peer == peer4_address);
+
+    // DONT-FRAGMENT from an IPv4 client to an IPv6 peer is ignored (section 13.1); to an IPv4 peer it sets DF.
+    u8 got[kBytes] = {};
+    Endpoint from;
+    REQUIRE(dual.client.send(peer6_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, true, clock.now) ==
+            TurnSend::Sent);
+    REQUIRE(receive_one(host, peer6, got, from) == sizeof(hello));
+    CHECK(from == relayed6);
+    CHECK(host.counters().df_switches == 0U);
+    REQUIRE(dual.client.send(peer4_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, true, clock.now) ==
+            TurnSend::Sent);
+    REQUIRE(receive_one(host, peer4, got, from) == sizeof(hello));
+    CHECK(from.port == told.port);
+    CHECK(host.counters().df_switches == (host.switches_df() ? 1U : 0U));
+
+    // An IPv6 client over the IPv6 listener, relayed in IPv4: DONT-FRAGMENT is ignored again (section 13.3).
+    ClientEnd v6(allocator, host.listener(1U), TurnPorts::Any, {}, IpAddress::v6_loopback());
+    REQUIRE(allocate(host, clock, v6));
+    REQUIRE(v6.client.permit(peer4_address.address, clock.now));
+    ClientEnd* const v6_clients[] = {&v6};
+    REQUIRE(turn_until(host, clock, v6_clients, 1U, [&] { return v6.permitted; }));
+    REQUIRE(v6.client.send(peer4_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, v6.client.dont_fragment(),
+                           clock.now) == TurnSend::Sent);
+    REQUIRE(receive_one(host, peer4, got, from) == sizeof(hello));
+    CHECK(from.port == v6.client.relayed(AddressFamily::V4).port);
+    CHECK(host.counters().df_switches == (host.switches_df() ? 1U : 0U));
 }
 
 TEST_CASE("TURN server host: an allocation past its lifetime closes its relayed socket, as the host's end does",
@@ -490,10 +585,9 @@ TEST_CASE("TURN server host: a Send without DONT-FRAGMENT fragments past a narro
     std::memset(data, 0x5A, sizeof(data));
     REQUIRE(end.client.send(far_address, ConstSpan<u8>(data, sizeof(data)), Ecn::NotEct, false, clock.now) ==
             TurnSend::Sent);
-    static_cast<void>(host.poll());
     static u8 got[kBytes];
     Endpoint from;
-    CHECK(receive_one(far, got, from) == sizeof(data));
+    CHECK(receive_one(host, far, got, from) == sizeof(data));
     CHECK(from == end.client.relayed(AddressFamily::V4));
 
     // With DF it stops at the hop: the router's Fragmentation Needed reaches the relayed socket, and the client as an

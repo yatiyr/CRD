@@ -81,8 +81,8 @@ private:
     memory::IAllocator& m_allocator;
     u32 m_tokens = 0U;
     u8* m_interests = nullptr; // per token
-    NoteOf m_note_of = nullptr;
-    void* m_owner = nullptr;
+    [[maybe_unused]] NoteOf m_note_of = nullptr; // read by the Windows poll set alone
+    [[maybe_unused]] void* m_owner = nullptr;
     Native* m_native = nullptr;
 };
 

@@ -287,10 +287,12 @@ public:
         response_to = which;
     }
 
-    void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8>, Ecn, bool) noexcept override
+    void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8>, Ecn, bool dont_fragment) noexcept override
     {
         CRD_FUZZ_REQUIRE(relay >= 1U && relay <= relays->count && relays->open_now[relay - 1U]);
         CRD_FUZZ_REQUIRE(peer.port != 0U && turn_peer_allowed(TurnPeerPolicy{}, peer.address));
+        // DF only in IPv4-to-IPv4 relaying (RFC 8656 sections 13 and 14): every client here is IPv4.
+        CRD_FUZZ_REQUIRE(!dont_fragment || peer.address.family == AddressFamily::V4);
         const u32 family = (peer.address.family == AddressFamily::V4) ? 0U : 1U;
         bool permitted = false;
         for (const Model& model : models)

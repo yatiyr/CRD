@@ -162,31 +162,23 @@ Endpoint TurnServerHost::listener(u32 index) const noexcept
 
 // ---- Relayed addresses ----
 
-bool TurnServerHost::draw_port(TurnPorts ports, u16& port) noexcept
+bool TurnServerHost::port_range(TurnPorts ports, u32& base, u32& step, u32& count) const noexcept
 {
-    u8 drawn[4] = {};
-    if (crypto::random_bytes(cont::Span<u8>(drawn, sizeof(drawn))) != crypto::CryptoError::None)
-    {
-        return false;
-    }
-    u32 random = 0U;
-    std::memcpy(&random, drawn, sizeof(random));
     const u32 first = m_config.first_port;
     const u32 last = m_config.last_port;
     if (ports == TurnPorts::Any)
     {
-        port = static_cast<u16>(first + random % (last - first + 1U));
+        base = first;
+        step = 1U;
+        count = last - first + 1U;
         return true;
     }
     // Even ports only, and under EvenPair an even N with N + 1 in range.
-    const u32 even = first + (first & 1U);
+    base = first + (first & 1U);
+    step = 2U;
     const u32 top = (ports == TurnPorts::EvenPair) ? last - 1U : last;
-    if (even > top)
-    {
-        return false;
-    }
-    port = static_cast<u16>(even + 2U * (random % ((top - even) / 2U + 1U)));
-    return true;
+    count = (base <= top) ? (top - base) / 2U + 1U : 0U;
+    return count != 0U;
 }
 
 u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noexcept
@@ -204,7 +196,7 @@ u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noex
     UdpSocket* socket = m_poller->open(slot, options, error);
     if (socket == nullptr)
     {
-        // A port in use, or one the host keeps from applications (Windows' excluded port ranges), is drawn again.
+        // A port in use, or one the host keeps from applications (Windows' excluded port ranges), is passed over.
         taken = error == SocketError::AddressInUse || error == SocketError::Permission;
         return kTurnNoRelay;
     }
@@ -228,13 +220,27 @@ bool TurnServerHost::open(AddressFamily family, TurnPorts ports, TurnRelay& out,
         return false;
     }
     const IpAddress advertised = advertised_address(m_config, family);
+    // RFC 6056's Algorithm 2: each port drawn from the CSPRNG until one binds, here at most port_draws of them.
+    // Independent draws, not Algorithm 1's walk on from one: Windows keeps ports from applications in blocks of a
+    // hundred (excluded port ranges), which a walk from a draw inside one meets port after port.
+    u32 base = 0U;
+    u32 step = 0U;
+    u32 count = 0U;
+    if (!port_range(ports, base, step, count))
+    {
+        ++m_counters.relays_refused;
+        return false;
+    }
     for (u32 draw = 0U; draw < m_config.port_draws; ++draw)
     {
-        u16 port = 0U;
-        if (!draw_port(ports, port))
+        u8 drawn[4] = {};
+        if (crypto::random_bytes(cont::Span<u8>(drawn, sizeof(drawn))) != crypto::CryptoError::None)
         {
             break;
         }
+        u32 random = 0U;
+        std::memcpy(&random, drawn, sizeof(random));
+        const auto port = static_cast<u16>(base + step * (random % count));
         bool taken = false;
         const u32 slot = bind_relay(family, port, taken);
         if (slot == kTurnNoRelay)
