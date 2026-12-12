@@ -36,19 +36,13 @@ interface notifications (callbacks only set an event), Apple on a routing socket
 refused it re-reads every `reread_ns`; `notice()` is the embedder's hint. `host_addresses` no longer classes an
 interface by another namespace's sysfs (the index must match).
 
-Evidence: `test_host_watch.cpp` on win-debug (4 cases, 193 assertions) and linux-gcc-debug (4 cases, and the 4
-`[.netns]` cases under `unshare -Urn`, 112 assertions, five runs). There are eight mutations, and each one fails a case:
-- the interface is ignored in matching;
-- `deprecated` is ignored;
-- RTM_IFINFO is not treated as a notice;
-- `notice()` is ignored;
-- a removal is reported as added;
-- there is no re-read when degraded;
-- a foreign sender is counted;
-- the link group is not joined.
-
-`crd-fuzz-net-host-watch`: 558 s, 668,360 executions, no finding, run in a scratch corpus. The committed corpus of 3
-replays on win-debug.
+Evidence: `test_host_watch.cpp` on win-debug, linux-gcc-debug, linux-gcc-release and linux-clang-tsan, its `[.netns]`
+cases under `unshare -Urn` (and every `[.netns]` case as CI runs them, three times on the ring and twice on recvmmsg).
+Eight mutations each fail a case: the interface ignored in matching, `deprecated` ignored, RTM_IFINFO no notice,
+`notice()` ignored, a removal reported as added, no re-read when degraded, a foreign sender counted, the link group
+not joined. `crd-fuzz-net-host-watch`: 558 s, 668,360 executions, no finding (scratch corpus); its committed corpus
+replays on win-debug, linux-gcc-debug and linux-gcc-release. The release lane's `-Werror=unused-result` refused the
+cleanup's discarded `system()` result after 30c506fc7 was pushed; fixed in the next commit.
 
 ## Next
 

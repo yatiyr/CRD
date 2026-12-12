@@ -322,6 +322,13 @@ void sh(const char* command)
     REQUIRE(std::system(command) == 0);
 }
 
+// Runs `command`, whose failure is no error: it removes what an earlier run may have left.
+void sh_cleanup(const char* command)
+{
+    const int status = std::system(command); // glibc's system() warns when its result is discarded, cast or not
+    static_cast<void>(status);
+}
+
 u64 monotonic_ns()
 {
     return static_cast<u64>(
@@ -367,7 +374,7 @@ bool await(HostAddressWatch& watch, const char* text, HostAddressChange change, 
 TEST_CASE("Host watch: the kernel's notices of a veth pair's addresses and link",
           "[.netns][net][host-watch][net-reach]")
 {
-    (void)std::system("ip link del w0 2>/dev/null");
+    sh_cleanup("ip link del w0 2>/dev/null");
     sh("ip link add w0 type veth peer name w1");
     // No IPv6 on the pair until its own steps: its link-local addresses' notices would also report the link's changes.
     sh("echo 1 > /proc/sys/net/ipv6/conf/w0/disable_ipv6");
@@ -445,7 +452,7 @@ TEST_CASE("Host watch: a datagram from another sender than the kernel is no noti
 
 TEST_CASE("Host watch: notices lost to a full socket read every address again", "[.netns][net][host-watch][net-reach]")
 {
-    (void)std::system("ip link del w2 2>/dev/null");
+    sh_cleanup("ip link del w2 2>/dev/null");
     sh("ip link add w2 type veth peer name w3");
     sh("ip link set w2 up");
     sh("ip link set w3 up");
