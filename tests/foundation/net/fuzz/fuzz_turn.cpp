@@ -608,7 +608,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 case 4U:
                 {
                     const u8 which = input.byte();
-                    const u32 relay = (which % (run.relays.count + 2U));
+                    const u32 relay = static_cast<u32>(which % (run.relays.count + 2U));
                     Endpoint peer = kPeer[(which >> 4U) % kPeers];
                     peer.port = static_cast<u16>(peer.port + (input.byte() % 2U));
                     server.on_peer(relay, peer, input.bytes(input.byte() % 64U), Ecn::Ce, run.now);
@@ -621,7 +621,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     icmp.type = input.byte() % 12U;
                     icmp.code = input.byte() % 6U;
                     icmp.data = 1280U;
-                    server.on_icmp(which % (run.relays.count + 2U), kPeer[(which >> 4U) % kPeers], icmp, run.now);
+                    const u32 relay = static_cast<u32>(which % (run.relays.count + 2U));
+                    server.on_icmp(relay, kPeer[(which >> 4U) % kPeers], icmp, run.now);
                     break;
                 }
                 case 6U:

@@ -5535,7 +5535,7 @@ class TestInstruments(unittest.TestCase):
                                                        'net-qmux', 'net-qmux-early', 'net-qmux-host', 'net-qpack',
                                                        'net-quic-cids', 'net-quic-codec', 'net-quic-connection', 'net-quic-datagram', 'net-quic-ecn', 'net-quic-packet', 'net-quic-pmtu',
                                                        'net-quic-recovery',
-                                                       'net-quic-stream', 'net-quic-stream-set', 'net-state-hash', 'net-stun', 'net-ticket-cache', 'net-websocket', 'net-websocket-tunnel',
+                                                       'net-quic-stream', 'net-quic-stream-set', 'net-state-hash', 'net-stun', 'net-ticket-cache', 'net-turn', 'net-websocket', 'net-websocket-tunnel',
                                                        'net-webtransport',
                                                        'perf-assets', 'perf-bundle', 'perf-capture', 'perf-flight',
                                                        'resources-reload', 'wire-delta-test', 'wire-session-control', 'wire-test'])
