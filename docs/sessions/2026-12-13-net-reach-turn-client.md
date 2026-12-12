@@ -22,9 +22,9 @@ S/RES/2840 (records 4135476 and 4135477, a PDF from ODS), so the register guard 
 
 ## Evidence
 
-- 10 `[turn-client]` cases against S85's server over a queued wire (listed in S86's proof). The hostile-wire case
+- 11 `[turn-client]` cases against S85's server over a queued wire (listed in S86's proof). The hostile-wire case
   runs two hours on four seeds of 20% loss, 10% duplication and 60 ms of jitter, and loses nothing for good.
-- 26 mutations, one per rule, each fail a case (SHA-256 order, 508 resent, lifetimes from the last send, no refresh
+- 27 mutations, one per rule, each fail a case (SHA-256 order, a retransmission sealed anew, 508 resent, lifetimes from the last send, no refresh
   lead, data from any peer, ChannelData on any number, no quiet time, permissions not kept, 437's 5-tuple, 486, 440,
   420, the mapped family, 437 to a refresh, a ChannelBind's 400, the family a refresh names, Send unpermitted, DF
   over ChannelData, any source, no expiry, 508 per family, an unanswered refresh, the blocking codes, a family's
@@ -32,8 +32,11 @@ S/RES/2840 (records 4135476 and 4135477, a PDF from ODS), so the register guard 
 - win-debug: every `[net]` case passes (1233, 8 skipped), the new corpus replays.
 - linux-gcc-debug: `[turn]`, `[stun]` and every ICE suite pass (126 cases), the `[.netns]` cases under
   `unshare -rn` (17), both TURN corpus CTests; linux-clang-tsan: `[turn]` and `[stun]` (44 cases).
-- `crd-fuzz-net-turn-client` on linux-clang-fuzz for 510 s: 308,394 executions (591/s), corpus 4 to 1,497, no
-  finding. Its oracle has teeth: with the Data indication's permission check removed it fails in 13 executions.
+- linux-gcc-debug guards (`crd-check*`, `crd-no-*`, every `crd-fuzz-net-*` corpus): 56 of 57 pass; the one red is
+  `crd-check-registers`, only its Sudan lines (above).
+- `crd-fuzz-net-turn-client` on linux-clang-fuzz for 488 s: 282,000 executions (562/s), corpus 4 to 1,432, no
+  finding. Its oracles have teeth: with the Data indication's permission check removed it fails in 13 executions,
+  and with 508 resent in 4.
 - Strict clang-tidy (LLVM 22) is clean on every changed C++ file. No per-datagram path of the loop or the QUIC host
   changed, so no board run was owed.
 
