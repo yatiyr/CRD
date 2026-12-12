@@ -633,9 +633,10 @@ private:
         return std::make_unique<IceAgent>(config);
     }
 
-    IceHost m_host;
-    std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
+    // The seeds and agents before the host: a host outlives none of its sessions.
     u8 m_seeds[kIceMaxSessions][kPrfKeyBytes] = {};
+    std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
+    IceHost m_host;
     const IceAgent* m_paired = nullptr;
     bool m_ready = false;
 };

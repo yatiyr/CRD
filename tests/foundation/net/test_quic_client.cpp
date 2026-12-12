@@ -1608,6 +1608,12 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     const SocketSet server_sockets(server_socket);
     const SocketSet client_sockets_set{ConstSpan<DatagramSocket*>(client_set)};
 
+    // The agents before the hosts: a host outlives none of its sessions.
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent client_agent(controlling);
+    IceAgent server_agent(controlled);
     CountingAllocator ice_allocator;
     SignalledIce server_events;
     SignalledIce client_events;
@@ -1617,11 +1623,6 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     REQUIRE(client_ice.ready());
     RealHosts hosts(server_sockets, client_sockets_set, {}, &server_ice, &client_ice);
 
-    IceConfig controlling;
-    IceConfig controlled;
-    controlled.role = IceRole::Controlled;
-    IceAgent client_agent(controlling);
-    IceAgent server_agent(controlled);
     REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
     REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
     REQUIRE(server_ice.add(IceSession{&server_agent, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
@@ -1735,6 +1736,15 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     DatagramSocket* const client_set[] = {&client_sockets[0], &client_sockets[1]};
     const SocketSet server_sockets(server_socket);
     const SocketSet client_sockets_set{ConstSpan<DatagramSocket*>(client_set)};
+    // Both generations' agents before the hosts: a host outlives none of its sessions, and the next generation's are
+    // still sessions when the test ends.
+    IceConfig controlling;
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    IceAgent client_first(controlling);
+    IceAgent server_first(controlled);
+    IceAgent client_next(controlling);
+    IceAgent server_next(controlled);
     CountingAllocator ice_allocator;
     SignalledIce server_events;
     SignalledIce client_events;
@@ -1747,9 +1757,6 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     hosts.server.guard_paths(server_ice);
 
     // A generation: its agents' credentials, then (both added) the candidates signalled and ended both ways.
-    IceConfig controlling;
-    IceConfig controlled;
-    controlled.role = IceRole::Controlled;
     const auto credentials = [](IceAgent& client_agent, IceAgent& server_agent)
     {
         REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
@@ -1777,8 +1784,6 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
         return client_agent.state() == IceState::Completed && server_agent.state() == IceState::Completed;
     };
 
-    IceAgent client_first(controlling);
-    IceAgent server_first(controlled);
     credentials(client_first, server_first);
     REQUIRE(server_ice.add(IceSession{&server_first, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 0);
     REQUIRE(client_ice.add(IceSession{&client_first, nullptr}, ConstSpan<IceGathered>(client_hosts)) == 0);
@@ -1814,8 +1819,6 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
 
     // The next generation (RFC 8445 section 9): new agents and credentials, roles kept, the client offering its first
     // socket alone. Until it completes the data stays on the previous pair (section 12.1), pings answered there.
-    IceAgent client_next(controlling);
-    IceAgent server_next(controlled);
     credentials(client_next, server_next);
     REQUIRE(client_ice.restart(0U, IceSession{&client_next, nullptr}, ConstSpan<IceGathered>(client_hosts, 1U)) == 1);
     REQUIRE(server_ice.restart(0U, IceSession{&server_next, nullptr}, ConstSpan<IceGathered>(&server_host, 1U)) == 1);
