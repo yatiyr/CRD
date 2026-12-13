@@ -35,15 +35,17 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S89 decision 5](../des
   completion, the 3 s delete and the release. A lost CreatePermission success makes the held answer deterministic (it
   was counted by chance across the lossy seeds, which now check Ta under loss).
 - Mutations, each failing: relay pace off (HEAD's behaviour) 5 cases; launch ignoring the pace 6; Retry on the floor
-  5 plus the fuzz Ta oracle; an always-deleting release 1; an unanswered permission as New 1; held slots matching
-  answers, the fuzz named-peer oracle.
+  5 plus the fuzz Ta oracle; `New` not on the floor 1 plus the fuzz floor oracle; an always-deleting release 1; an
+  unanswered permission as New 1; held slots matching answers, the fuzz named-peer oracle; a paid slot carrying two
+  requests, the fuzz floor oracle (its seed, `permission-slot-carries-one`, added for it).
 - win-debug full `[net]`: 1262 pass, 10 skipped. linux-gcc-debug `[turn],[turn-client],[ice],[ice-relay],[stun],
   [ice-gather]` passes but the two namespace cases (root). linux-gcc-release (LTO) builds them with no warning.
 - libFuzzer 600 s, no finding: `crd-fuzz-net-ice-relay` 259,825 executions (oracles: the floor, Allocates a Ta apart,
   each transaction paid by a claim); `crd-fuzz-net-turn-client` 348,847 (each transaction on a grant; a permission or
   channel believed only for a peer a request named). New seeds: paced variants, a held retry on a lost base, a forged
   answer to a held request.
-- LLVM 22 tidy clean on the six changed C++ files; Allman check passes.
+- LLVM 22 tidy clean on the six changed C++ files; Allman check passes. `crd-fuzz-net-turn` and
+  `crd-fuzz-net-turn-client` now have their rows in [test instruments](../design/test-instruments.md).
 
 ## Next
 
