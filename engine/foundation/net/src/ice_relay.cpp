@@ -32,6 +32,16 @@ constexpr AddressFamily kFamilies[2] = {AddressFamily::V4, AddressFamily::V6}; /
     return state != TurnClientState::Idle;
 }
 
+// S89 decision 6: how long a selected pair whose ChannelBind was refused waits before asking again. A refusal of the
+// binding itself (403: the server's policy for that peer; 420: a server without channels) stands for the allocation;
+// any other (508's capacity, a 5xx, a challenge that never passed) asks again after section 7.4's minute.
+[[nodiscard]] u64 channel_wait(const TurnError& error) noexcept
+{
+    return (error.code == iana::kStunErrorForbidden || error.code == iana::kStunErrorUnknownAttribute)
+               ? kNeverNs
+               : TurnClient::kServerWaitNs;
+}
+
 } // namespace
 
 // ---- The clients' output ----
@@ -53,10 +63,21 @@ void IceRelay::Output::on_data(const Endpoint& peer, cont::ConstSpan<u8> data, E
 
 void IceRelay::Output::on_channel(const Endpoint& peer, u16 channel, const TurnError& error) noexcept
 {
-    static_cast<void>(peer);
     static_cast<void>(channel);
-    static_cast<void>(error);
     ++relay->m_routes; // bound, or no longer: a route a sender found before is found again
+    if (error.code == 0U && error.outcome == StunOutcome::Answered)
+    {
+        return;
+    }
+    // Refused (with an answer: on_datagram's call into the client), timed by the rebind() of the timers() it runs next.
+    for (u32 user = 0U; user < relay->m_config.users; ++user)
+    {
+        if (relay->selecting(user, index) && relay->m_users[user].remote == peer)
+        {
+            relay->m_users[user].refused_wait_ns = channel_wait(error);
+            relay->m_relays[index].refused = true;
+        }
+    }
 }
 
 void IceRelay::Output::on_state(TurnClientState state) noexcept
@@ -269,7 +290,11 @@ void IceRelay::timers(Relay& relay, u64 now_ns) noexcept
     if (relay.phase == Phase::Allocating || relay.phase == Phase::Allocated ||
         (relay.released && live(relay.client->state())))
     {
-        relay.due_ns = relay.client->on_timers(now_ns);
+        // First, so what it binds is in the client's next time. A refusal arrives only with an answer, so the
+        // client's timers report none (what goes unanswered it asks again itself).
+        const u64 bind_ns = rebind(relay, now_ns);
+        const u64 client_ns = relay.client->on_timers(now_ns);
+        relay.due_ns = (bind_ns < client_ns) ? bind_ns : client_ns;
     }
     else
     {
@@ -574,9 +599,12 @@ void IceRelay::complete(u32 user, const Endpoint& base, const Endpoint& remote, 
         return;
     }
     Relay& relay = m_relays[static_cast<usize>(each.selected)];
+    each.selected_epoch = relay.epoch;
     // RFC 8445 section 7.2.1 defers channels until completion: the selected pair's data then goes as ChannelData. The
     // channel asks for its peer's permission too, which permission() reports from here on.
-    if (relay.client->bind(remote, now_ns) != 0U && relay.client->permitted(remote.address, now_ns))
+    const bool bound = bind(relay, each, now_ns);
+    relay.bind_ns = (each.bind_ns < relay.bind_ns) ? each.bind_ns : relay.bind_ns;
+    if (bound && relay.client->permitted(remote.address, now_ns))
     {
         note(relay, remote.address, IcePermission::Granted);
     }
@@ -585,6 +613,51 @@ void IceRelay::complete(u32 user, const Endpoint& base, const Endpoint& remote, 
         note(relay, remote.address, IcePermission::Asked);
     }
     timers(relay, now_ns);
+}
+
+bool IceRelay::selecting(u32 user, usize index) const noexcept
+{
+    const Relay& relay = m_relays[index];
+    return joined(user) && m_users[user].completed && m_users[user].selected == static_cast<isize>(index) &&
+           m_users[user].selected_epoch == relay.epoch && relay.phase == Phase::Allocated;
+}
+
+bool IceRelay::bind(Relay& relay, User& user, u64 now_ns) noexcept
+{
+    const bool bound = relay.client->bind(user.remote, now_ns) != 0U;
+    user.bind_ns = bound ? kNeverNs : now_ns + TurnClient::kServerWaitNs; // a number may free meanwhile (section 12)
+    return bound;
+}
+
+u64 IceRelay::rebind(Relay& relay, u64 now_ns) noexcept
+{
+    if (!relay.refused && now_ns < relay.bind_ns)
+    {
+        return relay.bind_ns; // the per-datagram case: nothing refused, nothing due
+    }
+    const usize index = static_cast<usize>(&relay - m_relays.data());
+    relay.refused = false;
+    relay.bind_ns = kNeverNs;
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        if (!selecting(user, index))
+        {
+            continue;
+        }
+        User& each = m_users[user];
+        if (each.refused_wait_ns != 0U)
+        {
+            each.bind_ns = (each.refused_wait_ns == kNeverNs) ? kNeverNs : now_ns + each.refused_wait_ns;
+            each.refused_wait_ns = 0U;
+        }
+        else if (now_ns >= each.bind_ns)
+        {
+            // Another user on the same pair re-wanted it already: bind() then returns its number, asking nothing.
+            static_cast<void>(bind(relay, each, now_ns));
+        }
+        relay.bind_ns = (each.bind_ns < relay.bind_ns) ? each.bind_ns : relay.bind_ns;
+    }
+    return relay.bind_ns;
 }
 
 void IceRelay::prune(u64 now_ns) noexcept

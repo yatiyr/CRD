@@ -1778,13 +1778,37 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     {
         static_cast<void>(server);
         static_cast<void>(ecn);
+        channel_data += (!bytes.empty() && (bytes[0] & 0xC0U) == 0x40U) ? 1U : 0U;
+        const ConstSpan<u8> refusal = forge.refuse(bytes, faults);
+        if (!refusal.empty())
+        {
+            judge(refusal);
+            put(down, base, refusal);
+            return;
+        }
         put(up, base, bytes);
     }
     void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
         static_cast<void>(listener);
         static_cast<void>(ecn);
+        judge(bytes);
         put(down, client, bytes);
+    }
+    // Counts an answer to a ChannelBind that is not a challenge.
+    void judge(ConstSpan<u8> answer)
+    {
+        StunMessage message;
+        StunAttribute attribute;
+        StunErrorCode error;
+        if (message.parse(answer) == StunRefusal::None && message.method() == kStunMethodChannelbind)
+        {
+            const bool challenge = message.klass() == StunClass::Error &&
+                                   message.find(kStunAttributeErrorCode, attribute) &&
+                                   stun_read_error_code(attribute, error) &&
+                                   (error.code == kStunErrorUnauthenticated || error.code == kStunErrorStaleNonce);
+            binds += challenge ? 0U : 1U;
+        }
     }
     void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool df) noexcept override
     {
@@ -1843,6 +1867,10 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     u32 peer_relay = 0U;
     Endpoint peer_to;
     u32 to_peer_count = 0U;
+    crd::net::testing::AnswerForge forge; // requests the server never sees, answered with errors
+    u32 faults = 0U;                      // a forge that did not fit
+    u32 binds = 0U;                       // answers to ChannelBind, a challenge's (401, 438) not counted
+    u32 channel_data = 0U;                // ChannelData messages to the server
 };
 
 TurnClientConfig alice_at_turn()
@@ -1984,13 +2012,23 @@ namespace
 {
 
 // A relay of `users` users over S85's server, with alice's credentials, and the pump between them.
+// What a Shared relay's server and client hold (S85's quotas, S86's table).
+struct SharedLimits
+{
+    u32 user_allocations = TurnServerConfig{}.user_allocations;
+    u32 server_channels = TurnServerConfig{}.channels; // per allocation: 508 past it
+    u32 client_channels = TurnClientConfig{}.channels;
+};
+
 struct Shared
 {
-    explicit Shared(u32 users, u32 user_allocations = TurnServerConfig{}.user_allocations)
+    explicit Shared(u32 users, const SharedLimits& limits = SharedLimits{})
     {
         pump.drain = false;
         server_config.auth = crd::net::testing::auth_config();
-        server_config.user_allocations = user_allocations;
+        server_config.user_allocations = limits.user_allocations;
+        server_config.channels = limits.server_channels;
+        turn.channels = limits.client_channels;
         server = std::make_unique<TurnServer>(*crd::memory::default_allocator(), server_config, relays, pump);
         config.allocator = crd::memory::default_allocator();
         config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
@@ -2001,10 +2039,10 @@ struct Shared
         host.base = host.address;
     }
 
-    // `span` of polls every 10 ms, everything across after each.
-    void run(u64 span)
+    // `span` of polls every `step`, everything across after each.
+    void run(u64 span, u64 step = 10U * kMs)
     {
-        for (const u64 end = now + span; now < end; now += 10U * kMs)
+        for (const u64 end = now + span; now < end; now += step)
         {
             relay->poll(now);
             pump.exchange(*relay, *server, now);
@@ -2224,7 +2262,9 @@ TEST_CASE("ICE relay: a restart's next generation takes the allocation at once a
     // One allocation per user at the server: the second base's Allocate meets 486, whose minute's wait (section 7.4)
     // the client keeps. A session joining within it has that allocation tried for it, refused at once by the wait,
     // and waits for it no more: no second Allocate leaves.
-    Shared quota(2U, 1U);
+    SharedLimits one_each;
+    one_each.user_allocations = 1U;
+    Shared quota(2U, one_each);
     REQUIRE(quota.relay->join(0U, quota.pacers[0], nullptr));
     REQUIRE(quota.relay->add_base(quota.host));
     IceGathered other = quota.host;
@@ -2244,6 +2284,237 @@ TEST_CASE("ICE relay: a restart's next generation takes the allocation at once a
     CHECK(quota.relay->done(1U));
     CHECK(quota.server->counters().refused == refused);
     CHECK(quota.pacers[1].claims == 1U); // the refused try's Ta
+}
+
+namespace
+{
+
+// Users 0 to `users - 1` of `shared` joined and told its host's one allocation, whose permission toward each of
+// `peers` ICE asked for: the relayed address.
+Endpoint allocated(Shared& shared, u32 users, ConstSpan<Endpoint> peers)
+{
+    IceRelay& relay = *shared.relay;
+    for (u32 user = 0U; user < users; ++user)
+    {
+        REQUIRE(relay.join(user, shared.pacers[user], nullptr));
+    }
+    REQUIRE(relay.add_base(shared.host));
+    shared.run(kSecond);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    for (u32 user = 1U; user < users; ++user)
+    {
+        CHECK(shared.next(user).candidate.address == relayed);
+    }
+    for (const Endpoint& peer : peers)
+    {
+        REQUIRE(relay.ask(relayed, peer.address, shared.now));
+        shared.run(100U * kMs);
+        REQUIRE(relay.permission(relayed, peer.address) == IcePermission::Granted);
+    }
+    return relayed;
+}
+
+// Whether three bytes the relay sends from `relayed` reach `peer` through the server.
+bool relays_to(Shared& shared, const Endpoint& relayed, const Endpoint& peer)
+{
+    const u32 before = shared.pump.to_peer_count;
+    const u8 data[] = {1U, 2U, 3U};
+    if (shared.relay->send(relayed, peer, data, Ecn::NotEct, shared.now) != TurnSend::Sent)
+    {
+        return false;
+    }
+    shared.pump.exchange(*shared.relay, *shared.server, shared.now);
+    return shared.pump.to_peer_count == before + 1U && shared.pump.peer_to == peer;
+}
+
+} // namespace
+
+TEST_CASE("ICE relay: a selected pair's ChannelBind refused for the server's capacity (508) is asked for again each "
+          "minute while the pair stays selected, its data on Send indications meanwhile, and bound once there is room",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // S89 decision 6, against S85's server binding one channel per allocation.
+    SharedLimits limits;
+    limits.server_channels = 1U;
+    Shared shared(2U, limits);
+    IceRelay& relay = *shared.relay;
+    const Endpoint peers[2] = {endpoint("198.51.100.1:7000"), endpoint("198.51.100.2:7000")};
+    const Endpoint relayed = allocated(shared, 2U, ConstSpan<Endpoint>(peers, 2U));
+    const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+    u64 until = 0U;
+    relay.complete(0U, relayed, peers[0], shared.now);
+    shared.run(kSecond);
+    REQUIRE(relay.channel(number, peers[0], shared.now, until) != 0U);
+    const u64 routes = relay.routes();
+    const u64 refused = shared.now;
+    relay.complete(1U, relayed, peers[1], shared.now);
+    shared.run(kSecond);
+    CHECK(shared.pump.binds == 2U);
+    CHECK(relay.channel(number, peers[1], shared.now, until) == 0U);
+    CHECK(relay.routes() != routes); // a sender's hint is found again: no channel, so a Send indication
+    u32 channel_data = shared.pump.channel_data;
+    CHECK(relays_to(shared, relayed, peers[1]));
+    CHECK(shared.pump.channel_data == channel_data);
+    // Nothing before the minute; at it, asked again, and refused again while session 0's channel holds the room.
+    shared.run(refused + TurnClient::kServerWaitNs - kSecond - shared.now);
+    CHECK(shared.pump.binds == 2U);
+    shared.run(2U * kSecond);
+    CHECK(shared.pump.binds == 3U);
+    CHECK(relay.channel(number, peers[1], shared.now, until) == 0U);
+    // Session 0 leaves: its binding stays at the server until its ten minutes end (section 12). Meanwhile the data
+    // keeps going as Send indications past the permission's five minutes, which the pair being selected refreshes.
+    relay.leave(0U, shared.now);
+    shared.run(7U * 60U * kSecond, 100U * kMs);
+    CHECK(relays_to(shared, relayed, peers[1]));
+    CHECK(relay.channel(number, peers[1], shared.now, until) == 0U);
+    shared.run(4U * 60U * kSecond, 100U * kMs);
+    CHECK(relay.channel(number, peers[1], shared.now, until) != 0U);
+    CHECK(shared.pump.binds == 3U + 9U); // one each minute until the room came, at 600 s
+    channel_data = shared.pump.channel_data;
+    CHECK(relays_to(shared, relayed, peers[1]));
+    CHECK(shared.pump.channel_data == channel_data + 1U);
+    CHECK(shared.pump.faults == 0U);
+}
+
+TEST_CASE("ICE relay: a refused channel waits as its refusal says and is asked again only while its pair is selected "
+          "on that allocation",
+          "[net][ice][ice-relay][net-reach]")
+{
+    const Endpoint peers[2] = {endpoint("198.51.100.1:7000"), endpoint("198.51.100.2:7000")};
+    u64 until = 0U;
+    SECTION("a 500 after its four resends: a minute, then bound")
+    {
+        Shared shared(1U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 1U, ConstSpan<Endpoint>(peers, 1U));
+        const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 500U, 5U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(5U * kSecond);
+        CHECK(shared.pump.forge.forged == 5U);
+        CHECK(shared.pump.binds == 5U);
+        CHECK(relay.channel(number, peers[0], shared.now, until) == 0U);
+        CHECK(relays_to(shared, relayed, peers[0]));
+        shared.run(TurnClient::kServerWaitNs, 100U * kMs);
+        CHECK(shared.pump.binds == 6U);
+        CHECK(relay.channel(number, peers[0], shared.now, until) != 0U);
+    }
+    SECTION("403, the server's policy for that peer: never again on the allocation; the data on Send indications")
+    {
+        Shared shared(1U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 1U, ConstSpan<Endpoint>(peers, 1U));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 403U, ~0U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(20U * 60U * kSecond, 100U * kMs);
+        CHECK(shared.pump.binds == 1U);
+        CHECK(relays_to(shared, relayed, peers[0]));
+    }
+    SECTION("420, a server without channels: never again")
+    {
+        Shared shared(1U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 1U, ConstSpan<Endpoint>(peers, 1U));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 420U, ~0U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(5U * 60U * kSecond, 100U * kMs);
+        CHECK(shared.pump.binds == 1U);
+    }
+    SECTION("a server that always answers 508: one request a minute for an hour, the data on Send indications")
+    {
+        Shared shared(1U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 1U, ConstSpan<Endpoint>(peers, 1U));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 508U, ~0U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(3600U * kSecond, kSecond);
+        CHECK(shared.pump.binds == 60U); // at completion, then at each of the next 59 minutes
+        CHECK(relays_to(shared, relayed, peers[0]));
+    }
+    SECTION("two sessions on one refused pair ask once, and the one staying asks after the other leaves")
+    {
+        Shared shared(2U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 2U, ConstSpan<Endpoint>(peers, 1U));
+        const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 508U, 1U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        relay.complete(1U, relayed, peers[0], shared.now);
+        shared.run(kSecond);
+        CHECK(shared.pump.binds == 1U);
+        // The session whose bind went leaves: the pair stays selected by the other, which asks at the minute.
+        shared.run(30U * kSecond, 100U * kMs);
+        relay.leave(0U, shared.now);
+        shared.run(TurnClient::kServerWaitNs, 100U * kMs);
+        CHECK(shared.pump.binds == 2U);
+        CHECK(relay.channel(number, peers[0], shared.now, until) != 0U);
+    }
+    SECTION("a session that leaves before the minute, its next generation selecting another pair, asks nothing more")
+    {
+        Shared shared(2U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 2U, ConstSpan<Endpoint>(peers, 2U));
+        const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 508U, 1U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(30U * kSecond, 100U * kMs);
+        CHECK(shared.pump.binds == 1U);
+        relay.complete(1U, relayed, peers[1], shared.now);
+        relay.leave(0U, shared.now);
+        shared.run(3U * TurnClient::kServerWaitNs, 100U * kMs);
+        CHECK(shared.pump.binds == 2U); // the next generation's own alone
+        CHECK(relay.channel(number, peers[1], shared.now, until) != 0U);
+    }
+    SECTION("no number free at completion: asked each minute, bound once one leaves its quiet time")
+    {
+        SharedLimits limits;
+        limits.client_channels = 1U;
+        Shared shared(2U, limits);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 2U, ConstSpan<Endpoint>(peers, 2U));
+        const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        relay.complete(1U, relayed, peers[1], shared.now);
+        shared.run(kSecond);
+        CHECK(shared.pump.binds == 1U);
+        CHECK(relay.channel(number, peers[1], shared.now, until) == 0U);
+        // Session 0 leaves: its number is bound until its ten minutes end, then quiet for five (section 12).
+        const u64 left = shared.now;
+        relay.leave(0U, shared.now);
+        shared.run(14U * 60U * kSecond, 100U * kMs);
+        CHECK(shared.pump.binds == 1U);
+        CHECK(relay.channel(number, peers[1], shared.now, until) == 0U);
+        shared.run(left + 16U * 60U * kSecond - shared.now, 100U * kMs);
+        CHECK(shared.pump.binds == 2U);
+        CHECK(relay.channel(number, peers[1], shared.now, until) != 0U);
+        CHECK(relays_to(shared, relayed, peers[1]));
+    }
+    SECTION("an allocation made again after the pair's was lost is not the pair's")
+    {
+        Shared shared(3U);
+        IceRelay& relay = *shared.relay;
+        const Endpoint relayed = allocated(shared, 1U, ConstSpan<Endpoint>(peers, 1U));
+        REQUIRE(shared.pump.forge.arm(kStunMethodChannelbind, 508U, 1U));
+        relay.complete(0U, relayed, peers[0], shared.now);
+        shared.run(kSecond);
+        CHECK(shared.pump.binds == 1U);
+        // A restarted server holds no allocation: the next request meets 437 and the allocation ends.
+        shared.server.reset();
+        shared.server =
+            std::make_unique<TurnServer>(*crd::memory::default_allocator(), shared.server_config, shared.relays,
+                                         shared.pump);
+        REQUIRE(relay.join(1U, shared.pacers[1], nullptr));
+        CHECK(shared.next(1U).candidate.address == relayed);
+        REQUIRE(relay.ask(relayed, peers[1].address, shared.now));
+        shared.run(kSecond);
+        CHECK(relay.client(relayed) == nullptr);
+        // A session joining has it made again; session 0's refused pair was on the old one, so nothing is bound.
+        REQUIRE(relay.join(2U, shared.pacers[2], nullptr));
+        shared.run(kSecond);
+        CHECK(shared.server->allocations() == 1U);
+        shared.run(3U * TurnClient::kServerWaitNs, 100U * kMs);
+        CHECK(shared.pump.binds == 1U);
+    }
 }
 
 TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach]")

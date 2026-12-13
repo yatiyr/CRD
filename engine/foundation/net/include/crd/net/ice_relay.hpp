@@ -153,9 +153,11 @@ public:
     [[nodiscard]] bool done(u32 user) const noexcept;
 
     // ICE of `user` completed on (base, remote) (section 8.3.1): it waits for no allocation more. A relayed base binds
-    // a channel to the remote (RFC 8445 section 7.2.1 defers channels until completion). release_ns later the user is
-    // settled; once every joined user is, each allocation no settled user selected is deleted, and a selected one
-    // keeps the permissions of its users' remotes alone.
+    // a channel to the remote (RFC 8445 section 7.2.1 defers channels until completion), asked for again while the
+    // pair stays selected on that allocation if the server refused it or no number was free (S89 decision 6; the data
+    // goes as Send indications meanwhile). release_ns later the user is settled; once every joined user is, each
+    // allocation no settled user selected is deleted, and a selected one keeps the permissions of its users' remotes
+    // alone.
     void complete(u32 user, const Endpoint& base, const Endpoint& remote, u64 now_ns) noexcept;
     // Every user leaves and every allocation is deleted.
     void release(u64 now_ns) noexcept;
@@ -229,10 +231,11 @@ private:
         Phase phase = Phase::Ended;
         bool lost = false;     // its base is gone: never made again
         bool released = false; // deleted by this relay, never reported as lost by the server
+        bool refused = false;  // its client reported a selected pair's ChannelBind refused since rebind() last ran
         u32 starter = 0U;      // the user whose Ta paid for its Allocate: its retries are that user's
         u32 epoch = 0U;        // counts the times it was allocated: what each user was told of is of one of them
         Endpoint relayed[2];   // IPv4, IPv6 (port 0 for none), as reported
-        u64 due_ns = kNeverNs; // the client's next timer
+        u64 due_ns = kNeverNs; // the client's next timer, or bind_ns if earlier
         TurnClient* client = nullptr;
         Output output;
         u8* held = nullptr; // kIceMaxHeldBytes: an answer waiting for its peer's permission
@@ -241,6 +244,7 @@ private:
         Ecn held_ecn = Ecn::NotEct;
         Asked* asked = nullptr; // the server's TurnClientConfig::permissions of them
         u32 asked_count = 0U;
+        u64 bind_ns = kNeverNs; // the earliest bind_ns of the users selecting it
     };
 
     struct User
@@ -252,7 +256,10 @@ private:
         bool settled = false;   // and release_ns has passed since
         u64 settle_ns = kNeverNs;
         isize selected = -1;             // the relay complete() selected, -1 for none
+        u32 selected_epoch = 0U;         // and its epoch then: a later allocation of that relay is not the pair's
         Endpoint remote;                 // and its remote
+        u64 bind_ns = kNeverNs;          // when the pair's channel, refused or never given a number, is asked again
+        u64 refused_wait_ns = 0U;        // a refusal rebind() has not timed yet: its wait (kNeverNs: none again)
         u32 epoch[kIceMaxRelays] = {};   // the relay's epoch it was last told of
         Endpoint told[kIceMaxRelays][2]; // the relayed candidates it was told of and not told lost
         bool reflexive_due = false;      // a server-reflexive candidate waits for next()
@@ -261,6 +268,13 @@ private:
 
     [[nodiscard]] isize find_relayed(const Endpoint& relayed) const noexcept;
     [[nodiscard]] bool joined(u32 user) const noexcept;
+    // Whether `user`'s completion selected a pair on relay `index`'s allocation, which stands.
+    [[nodiscard]] bool selecting(u32 user, usize index) const noexcept;
+    // Binds the channel of `user`'s selected pair; with no number given, asks again TurnClient::kServerWaitNs later.
+    [[nodiscard]] bool bind(Relay& relay, User& user, u64 now_ns) noexcept;
+    // Times the refusals reported since its last run and binds each selected pair whose bind_ns is due: the
+    // relay's bind_ns, its earliest next.
+    [[nodiscard]] u64 rebind(Relay& relay, u64 now_ns) noexcept;
     // Whether next() has something for `user`: a relayed candidate, lost or found, or a reflexive one.
     [[nodiscard]] bool owes(const User& user) const noexcept;
     // Makes relay `index` due again for the users joined since it ended, when its client is idle.

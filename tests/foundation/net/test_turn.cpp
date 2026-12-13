@@ -24,6 +24,7 @@ using crd::containers::ConstSpan;
 using crd::containers::Span;
 using namespace crd::net;
 using namespace crd::net::iana;
+using crd::net::testing::AnswerForge;
 using crd::net::testing::auth_config;
 using crd::net::testing::kRealm;
 using crd::net::testing::same;
@@ -1782,7 +1783,7 @@ public:
         {
             if (listener == 0U && addresses[socket] == client)
             {
-                queue(false, socket, rewrite(bytes), ecn);
+                queue(false, socket, forge.rewrite(bytes, faults), ecn);
                 return;
             }
         }
@@ -1896,12 +1897,7 @@ public:
     u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
     bool drop_to_server = false;
     u16 drop_answer_to = 0U; // the next answer to a request of this method is lost
-    // The next `forge_count` successes to requests of `forge_method` turned into authenticated `forge_code` errors
-    // under `forge_key` (section 12.3's out-of-sync server's 400, a 500).
-    u16 forge_method = 0U;
-    u16 forge_code = 0U;
-    u32 forge_count = 0U;
-    StunKey forge_key;
+    AnswerForge forge; // the server's successes turned into errors (section 12.3's out-of-sync server's 400, a 500)
     u32 peer_count = 0U;
     u32 peer_relay = kTurnNoRelay;
     Endpoint peer_to;
@@ -1951,28 +1947,11 @@ private:
         }
     }
 
-    ConstSpan<u8> rewrite(ConstSpan<u8> bytes)
-    {
-        StunMessage message;
-        if (forge_count == 0U || message.parse(bytes) != StunRefusal::None || message.method() != forge_method ||
-            message.klass() != StunClass::Success)
-        {
-            return bytes;
-        }
-        --forge_count;
-        StunWriter writer(m_rewritten, forge_method, StunClass::Error, message.id());
-        static_cast<void>(writer.add_error_code(forge_code, stun_reason_phrase(forge_code)));
-        static_cast<void>(writer.add_integrity_sha256(forge_key.span()));
-        faults += writer.ok() ? 0U : 1U;
-        return writer.bytes();
-    }
-
     static constexpr u32 kLog = 32U;
     static constexpr u32 kPackets = 256U;
     Packet* m_packets = new Packet[kPackets]; // on the heap: two wires overflow a test's stack
     Sent* m_log = new Sent[kLog];
     u32 m_log_count = 0U;
-    u8 m_rewritten[256] = {};
 };
 
 void Application::to_server(u32 socket, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept
@@ -2530,17 +2509,13 @@ TEST_CASE("TURN client: every new transaction waits for its pace, a retry for a 
         CHECK(started(app, kStunMethodCreatepermission).at == asked + kTa);
         CHECK(started(app, kStunMethodCreatepermission).pace == TurnPace::Retry);
         // A 500: sent again (section 6.3.4) in a Ta slot of its own.
-        wire.forge_method = kStunMethodCreatepermission;
-        wire.forge_code = 500U;
-        wire.forge_count = 1U;
-        REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
-                                   wire.forge_key) == StunTextError::None);
+        REQUIRE(wire.forge.arm(kStunMethodCreatepermission, 500U, 1U));
         const u64 again = wire.now;
         app.ta_next = again + kTa;
         REQUIRE(a.client.permit(kPeer2.address, again));
         wire.run(again + kSecond);
         CHECK(a.client.permitted(kPeer2.address, wire.now));
-        CHECK(wire.forge_count == 0U);
+        CHECK(wire.forge.count == 0U);
         CHECK(started(app, kStunMethodCreatepermission, 1U).at == again);
         CHECK(started(app, kStunMethodCreatepermission).at == again + kTa);
         CHECK(started(app, kStunMethodCreatepermission).pace == TurnPace::Retry);
@@ -2886,11 +2861,7 @@ TEST_CASE("TURN client: an allocation expires unrefreshed, is lost to a restarte
         // Section 12.3: a ChannelBind's unexpected 400 deletes the allocation for a fresh one.
         Wire wire;
         Allocated a(wire);
-        wire.forge_method = kStunMethodChannelbind;
-        wire.forge_code = 400U;
-        wire.forge_count = ~0U;
-        REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
-                                   wire.forge_key) == StunTextError::None);
+        REQUIRE(wire.forge.arm(kStunMethodChannelbind, 400U, ~0U));
         CHECK(a.client.bind(kPeer1, wire.now) != 0U);
         wire.run(wire.now + kSecond);
         CHECK(a.client.state() == TurnClientState::Idle);
