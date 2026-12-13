@@ -19,14 +19,14 @@
 // its TURN server, each a TURN message or ChannelData. A host's new transactions (checks, 5xx resends, consent
 // requests, every TURN request) leave at least 5 ms apart (section 14.2's floor across sessions and the relay). The
 // server never answers a new Allocate of A with 437 (one allocation per 5-tuple, S89 decision 3) unless an old Allocate
-// the wire replayed made it one A's relay never asked for; a candidate names a related address exactly when it is not a
-// host one; the relaying sockets are served bases. A turn never asks to run again at the time it ran. Each host grants
-// a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent consents to it, and only a path a
-// live session's pair carries. A restart is refused exactly when the session is gone or A's base for it is lost, and
-// leaves its previous generation live exactly when that had completed. A read loses a base lost exactly while its
-// address is absent; a socket that is no base (lost, a free slot, opening or closing for a gained address) is never
-// granted and sends nothing; a slot is a base exactly when the loop took it up, the loop's count of slots taken up the
-// host's; host_candidates() lists served bases only, under unique descending preferences.
+// the wire replayed made it one A's relay never asked for, still alive; a candidate names a related address exactly
+// when it is not a host one; the relaying sockets are served bases. A turn never asks to run again at the time it ran.
+// Each host grants a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent consents to it,
+// and only a path a live session's pair carries. A restart is refused exactly when the session is gone or A's base for
+// it is lost, and leaves its previous generation live exactly when that had completed. A read loses a base lost exactly
+// while its address is absent; a socket that is no base (lost, a free slot, opening or closing for a gained address) is
+// never granted and sends nothing; a slot is a base exactly when the loop took it up, the loop's count of slots taken
+// up the host's; host_candidates() lists served bases only, under unique descending preferences.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -390,9 +390,16 @@ public:
     void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool) noexcept override;
 
     World* world = nullptr;
-    bool fresh_allocate = false;      // the request being delivered is an Allocate whose ID the server never saw
-    bool replayed_allocate = false;   // or one it saw before
-    FixedArray<Endpoint, 8> replayed; // clients an old Allocate the server answered with success came from
+    // An allocation a replayed Allocate made: its client, until its granted lifetime ends.
+    struct Replayed
+    {
+        Endpoint client;
+        u64 until_ns = 0U;
+    };
+
+    bool fresh_allocate = false;    // the request being delivered is an Allocate whose ID the server never saw
+    bool replayed_allocate = false; // or one it saw before
+    FixedArray<Replayed, 8> replayed;
 };
 
 // The hosts' private range, which a public relay refuses (RFC 6890), allowed as peers here.
@@ -455,14 +462,19 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
 {
     StunMessage message;
     const bool parsed = message.parse(bytes) == StunRefusal::None;
-    bool replay_made = false;
-    for (const Endpoint& made : replayed)
+    const u64 now = world->clock.now;
+    StunAttribute lifetime;
+    if (replayed_allocate && parsed && message.klass() == StunClass::Success &&
+        message.find(kStunAttributeLifetime, lifetime) && lifetime.value.size() == 4U)
     {
-        replay_made = replay_made || made == client;
+        const u64 seconds = (u64{lifetime.value[0]} << 24U) | (u64{lifetime.value[1]} << 16U) |
+                            (u64{lifetime.value[2]} << 8U) | u64{lifetime.value[3]};
+        static_cast<void>(replayed.try_push_back(Replayed{client, now + seconds * 1'000'000'000U}));
     }
-    if (replayed_allocate && parsed && message.klass() == StunClass::Success && !replay_made)
+    bool replay_made = false;
+    for (const Replayed& made : replayed)
     {
-        static_cast<void>(replayed.try_push_back(client));
+        replay_made = replay_made || (made.client == client && now < made.until_ns);
     }
     if (fresh_allocate && parsed && message.klass() == StunClass::Error && !replay_made)
     {

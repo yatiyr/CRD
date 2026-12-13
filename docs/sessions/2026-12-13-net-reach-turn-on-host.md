@@ -16,7 +16,8 @@ ac8a2a67d. linux-gcc-public-checks passed the crate interop there: the server-cl
   agents; channel data offered only on sockets the handler names (`MultiplexHandler::on_channel`,
   `channel_sockets()`); relayed STUN to its session on the relayed base, relayed sends through the relay; gathering's
   end after the Allocates; completion binds the channel; failure and `remove` leave (`remove` at the loop clock's
-  time, flushing at once); `on_candidate` carries the related address.
+  time, flushing at once); an agent added already completed or failed takes no relay; `on_candidate` carries the
+  related address.
 - Fixed from `crd-fuzz-net-ice-host`: `IceAgent::check_ready` counted a Frozen pair ready behind a Waiting pair whose
   permission was in flight (a past deadline, a busy host); a removal's deletes went beside the next turn's
   transaction. A 437 after a replayed Allocate made the server a stale allocation is due: the oracle excludes it.
@@ -28,14 +29,18 @@ ac8a2a67d. linux-gcc-public-checks passed the crate interop there: the server-cl
 - New cases: behind a firewall through S85's server, 40 s of channel-data consent (at least 12 each way, RFC 7675's
   6 s bound), the candidate signalled at the Allocate's turn with its related address, the gatherer keeping Binding;
   the per-socket gate (loop and host); a shared allocation, a freed index rejoining, deletes on the floor; a gained
-  base's allocation; a lost base failing its session at the next turn; refusals; the agent's readiness.
-- Mutations: 26, one per rule, each fails a case. Fuzz: two 600 s libFuzzer jobs, 16,209 executions, no finding
-  after the fixes; five findings adopted, a `relayed` seed; the target dates sends made between turns at their time.
+  base's allocation; a joiner waiting for an unanswered delete (no 437); a lost base failing its session at the next
+  turn; refusals (permits elsewhere, lite, failed, too many servers); the agent's readiness.
+- Mutations: 28, one per rule, each fails a case (the delete wait with both of its guards removed). LLVM 22 tidy
+  clean on every changed source and header. Fuzz: 600 s twice at seeds 9191 and 7373, 2 jobs each, 34,729
+  executions, no finding after the fixes; five findings adopted, a `relayed` seed. No input completes through the
+  relay yet (direct A-B paths win), so ChannelBind and honest ChannelData are not fuzzed: a Remaining item.
 
 ## Board
 
 `quic_board.py --guarded 64 --baseline-guarded`, linux-gcc-release, HEAD against b182f97e3, both ends' MiB per
 CPU-second, best of five interleaved rounds, run 2 with the programs swapped: every row within the two-run 2% rule.
+A relaying socket's direct QUIC has no row yet: no board arm holds an allocation (it comes with the relayed rows).
 
 | row | run 1 head / base | run 2 head / base |
 |---|---|---|
@@ -46,4 +51,5 @@ CPU-second, best of five interleaved rounds, run 2 with the programs swapped: ev
 
 ## Next
 
-QUIC on a selected relayed pair (S91 decision 1) with the relayed rows on the loopback board.
+QUIC on a selected relayed pair (S91 decision 1) with the relayed rows and a relaying socket's direct QUIC on the
+loopback board; the fuzz target's relayed completion.

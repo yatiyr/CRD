@@ -4,6 +4,7 @@
 #include <crd/net/ice_relay.hpp>
 #include <crd/net/register_ids.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 namespace crd::net
@@ -743,14 +744,8 @@ const TurnClient* IceRelay::client(const Endpoint& relayed) const noexcept
 
 bool IceRelay::allocated_on(const Endpoint& base) const noexcept
 {
-    for (const Relay& relay : m_relays)
-    {
-        if (relay.base == base && relay.phase == Phase::Allocated)
-        {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(m_relays, [&](const Relay& relay)
+                               { return relay.base == base && relay.phase == Phase::Allocated; });
 }
 
 isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept

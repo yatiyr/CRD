@@ -555,9 +555,11 @@ isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts
     m_sessions[index] = Entry{agent, session.gatherer, agent->state()};
     m_session_end = (index + 1U > m_session_end) ? index + 1U : m_session_end;
     agent->pacer().floor = m_floor;
-    // A lite agent takes host candidates alone (section 5.2): it holds no allocation.
-    m_sessions[index].relayed =
-        m_relay != nullptr && !agent->lite() && m_relay->join(index, agent->pacer(), session.gatherer);
+    // A lite agent takes host candidates alone (section 5.2): it holds no allocation. One that already completed or
+    // failed takes none either: no change of its state would ever complete or end its use, and section 8.3.1's
+    // release would wait for it.
+    m_sessions[index].relayed = m_relay != nullptr && !agent->lite() && agent->state() == IceState::Running &&
+                                m_relay->join(index, agent->pacer(), session.gatherer);
     for (const IceGathered& host : hosts)
     {
         IceCandidate candidate;

@@ -1947,11 +1947,19 @@ struct RelayWire
         void to_client(crd::u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept override
         {
             StunMessage message;
-            if (wire->allocated_ns == 0U && message.parse(bytes) == StunRefusal::None &&
-                message.method() == iana::kStunMethodAllocate && message.klass() == StunClass::Success)
+            const bool parsed = message.parse(bytes) == StunRefusal::None;
+            if (wire->allocated_ns == 0U && parsed && message.method() == iana::kStunMethodAllocate &&
+                message.klass() == StunClass::Success)
             {
                 wire->allocated_ns = wire->clock.now;
             }
+            StunAttribute code;
+            StunErrorCode error;
+            wire->mismatches += (parsed && message.klass() == StunClass::Error &&
+                                 message.find(iana::kStunAttributeErrorCode, code) &&
+                                 stun_read_error_code(code, error) && error.code == 437U)
+                                    ? 1U
+                                    : 0U;
             for (VirtualSocket& socket : wire->a_sockets)
             {
                 if (socket.open && socket.local == client)
@@ -2254,6 +2262,7 @@ struct RelayWire
     FixedArray<StunId, 8> delete_ids;
     FixedArray<u64, 8> delete_ns;
     u64 allocated_ns = 0U;  // when the server first answered an Allocate with success
+    usize mismatches = 0U;  // 437 answers to A (RFC 8656 section 7.2's one allocation per 5-tuple)
     u64 relayed_ns[2] = {}; // when A first signalled a relayed candidate
     u64 ended_at[2] = {};
     u64 added_ns[2] = {};
@@ -2422,6 +2431,37 @@ TEST_CASE("ICE host: an address the host gains while a session gathers is a base
     CHECK(wire->delete_ns[1] - wire->delete_ns[0] >= 5U * kMs);
 }
 
+TEST_CASE("ICE host: a session joining while its allocation's delete is unanswered waits for the answer, then makes "
+          "it again, never meeting 437",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U);
+    wire->complete(0U);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(base, remote));
+    const TurnClient* selected = wire->a_ice->relay()->client(base);
+    REQUIRE(selected != nullptr);
+    REQUIRE(wire->run(1U * kSecond, [&] { return selected->channel(remote, wire->clock.now) != 0U; }));
+    REQUIRE(wire->run(1U * kSecond, [&] { return wire->a_ice->floor().next_ns() <= wire->clock.now; }));
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    // The delete went at once, and the wire loses it; a session joins before its retransmission is answered.
+    REQUIRE(wire->a_sockets[0].sent_count == 1U);
+    wire->a_sockets[0].sent_count = 0U;
+    Session late;
+    RelayWire::make(late, IceRole::Controlling, 11U, wire->a_ice->permits());
+    const IceGathered host = wire->a_host();
+    REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) == 0);
+    wire->late = 0U;
+    REQUIRE(wire->run(10U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+    CHECK(wire->server.counters().allocated == 2U);
+    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->mismatches == 0U);
+    wire->a_ice->remove(0U);
+}
+
 TEST_CASE("ICE host: a base lost under its allocation fails at the next turn the session selected on its relayed "
           "candidate, which leaves the relay, and the socket carries no channel data",
           "[net][ice-host][net-reach][ice-relay]")
@@ -2442,8 +2482,8 @@ TEST_CASE("ICE host: a base lost under its allocation fails at the next turn the
     CHECK_FALSE(wire->a_ice->relay()->done(0U)); // no longer a user from the next turn
 }
 
-TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite one is served "
-          "without the relay, and a relay that cannot be made leaves the host not ready",
+TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite or failed one is "
+          "served without the relay, and a relay that cannot be made leaves the host not ready",
           "[net][ice-host][net-reach][ice-relay]")
 {
     auto wire = std::make_unique<RelayWire>();
@@ -2461,6 +2501,20 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
     CHECK_FALSE(wire->a_ice->relay()->done(0U)); // never a user: no Allocate made for it
     CHECK(wire->server.counters().allocated == 0U);
     CHECK(wire->a_events.gathered[0] == 0U);
+    wire->a_ice->remove(0U);
+    // An agent that already failed (no pair: section 6.1.3's end of both candidate lists) is served without the relay.
+    Session failed;
+    RelayWire::make(failed, IceRole::Controlling, 10U, wire->a_ice->permits());
+    REQUIRE(failed.agent->set_remote_credentials(text("abcd"), text("0123456789012345678901")));
+    failed.agent->end_of_local_candidates();
+    failed.agent->end_of_remote_candidates();
+    u8 out[512] = {};
+    static_cast<void>(failed.agent->poll(wire->clock.now, Span<u8>(out)));
+    REQUIRE(failed.agent->state() == IceState::Failed);
+    REQUIRE(wire->a_ice->add(IceSession{failed.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
+    REQUIRE(wire->run(2U * kSecond, [] { return false; }) == false);
+    CHECK_FALSE(wire->a_ice->relay()->done(0U));
+    CHECK(wire->server.counters().allocated == 0U);
     wire->a_ice->remove(0U);
     // More servers than a relay takes.
     auto refused = std::make_unique<RelayWire>(kIceMaxServers + 1U);

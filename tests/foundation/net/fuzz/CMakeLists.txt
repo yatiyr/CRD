@@ -87,10 +87,13 @@ crd_fuzz_target(crd-fuzz-net-host-watch
 # ICE on the host's sockets (NET-REACH).
 #   crd-fuzz-net-ice-host   two hosts' I/O loops whose sockets QUIC and an IceHost share, their sessions over a wire the
 #                           input delivers, duplicates, drops and forges into (any first byte, flipped replays,
-#                           sessions removed): QUIC handed only QUIC's first bytes and the IceHost only STUN, every
-#                           datagram sent a STUN Binding message, new transactions 5 ms apart across sessions before
-#                           any completes, no busy-loop deadline, and a QUIC path granted exactly when a live
-#                           session's agent consents there and only where a live session's pair carries it.
+#                           sessions removed), with or without A's TURN relay on an honest server (S91): QUIC handed
+#                           only QUIC's first bytes, never channel data from the server on a relaying socket, and the
+#                           IceHost only STUN, every datagram sent a STUN Binding message (A's to its server a TURN
+#                           message or ChannelData), new transactions 5 ms apart across sessions and the relay, no
+#                           437 to a new Allocate but after a replay, no busy-loop deadline, and a QUIC path granted
+#                           exactly when a live session's agent consents there and only where a live session's pair
+#                           carries it.
 crd_fuzz_target(crd-fuzz-net-ice-host
     SOURCES fuzz_ice_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-host")
 
