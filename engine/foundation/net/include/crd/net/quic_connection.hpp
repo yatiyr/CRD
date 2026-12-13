@@ -574,6 +574,10 @@ public:
     [[nodiscard]] const QuicPath& path() const noexcept { return paths().path(paths().active()); }
     [[nodiscard]] const QuicPaths& paths() const noexcept { return tuples(lead_slot()); }
     [[nodiscard]] const QuicPaths& paths(usize slot) const noexcept { return tuples(slot); }
+    // How long a path validation runs before it is abandoned (RFC 9000 section 8.2.4), from the leading path's probe
+    // period. The peer's check of a path this side left (section 9.3.3) runs as long by its own period, so an
+    // application retiring that path's ICE pair keeps it this long after the move to answer it (S83 decision 6).
+    [[nodiscard]] u64 validation_timeout_ns() const noexcept;
     // Whether datagrams moved to the server's preferred address (a client) or socket (a server): section 9.6.
     [[nodiscard]] bool on_preferred_address() const noexcept { return m_on_preferred; }
     // The address the peer last reported seeing this side's datagrams come from on the active path (OBSERVED_ADDRESS,
@@ -1038,7 +1042,6 @@ private:
     void make_path_room(usize slot, u64 now_ns) noexcept;
     // Whether path `index`'s socket is one of `held_sockets`.
     [[nodiscard]] bool path_held(usize slot, usize index, u32 held_sockets) const noexcept;
-    [[nodiscard]] u64 validation_timeout_ns() const noexcept;
     // Starts validating `slot`'s path `index` unless it is underway: at once when address_proven(), else at the
     // paced start of validation_turn().
     void validate_path(usize slot, usize index, u64 now_ns, u64 timeout_ns) noexcept;

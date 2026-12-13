@@ -2202,8 +2202,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
         hosts.client.wake(handle);
         return serve_until([&] { return live->counters().datagrams_received > before; }, 2U);
     };
-    // A generation's move: the client migrates to its selected socket and retires the last generation once the path
-    // is validated, the server once its check of the path it left ended (S83 decision 6).
+    // A generation's move (S83 decision 6): the client migrates to its selected socket and retires the last generation
+    // a validation timeout after the new path is validated, so the server's check of the path it left (RFC 9000
+    // section 9.3.3) is answered there; from the relayed pair that check reaches the client a hop after the direct
+    // path's validation. The server retires its own once that check ended.
     const auto move_to = [&](usize generation, bool client_direct)
     {
         begin_generation(generation, client_direct);
@@ -2218,7 +2220,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
                 return paths.path(paths.active()).socket == socket && paths.validated(paths.active());
             },
             5U));
-        client_ice.remove(client_sessions[generation - 1U]);
+        const u64 retire_ns = clock.monotonic_ns() + live->validation_timeout_ns();
         CHECK(answered());
         QuicConnection* const served = hosts.server.connection(hosts.echo.last);
         REQUIRE(served != nullptr);
@@ -2236,6 +2238,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
         };
         CHECK(serve_until([&] { return !checking_left(); }, 5U));
         server_ice.remove(server_sessions[generation - 1U]);
+        CHECK(serve_until([&] { return clock.monotonic_ns() >= retire_ns; }, 10U));
+        client_ice.remove(client_sessions[generation - 1U]);
+        CHECK(hosts.client.counters().consent_refused == 0U);
+        CHECK(hosts.server.counters().consent_refused == 0U);
     };
 
     // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
@@ -2467,8 +2473,9 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     REQUIRE(client_ice.socket_of(base) == 0);
     CHECK(remote == server_address);
 
-    // The client moves its data to the selected pair's socket and retires the previous generation once the new path
-    // is validated (S83 decision 6): a validation that failed would fall back to the previous pair.
+    // The client moves its data to the selected pair's socket and retires the previous generation a validation timeout
+    // after the new path is validated (S83 decision 6): a validation that failed would fall back to the previous pair,
+    // and the server's check of the path left is answered there.
     REQUIRE(hosts.client.migrate(handle, 0U, hosts.clock.monotonic_ns()) == QuicMigration::Started);
     CHECK(answered());
     CHECK(hosts.serve_until(
@@ -2478,14 +2485,14 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
             return paths.path(paths.active()).socket == 0U && paths.validated(paths.active());
         },
         5U));
-    client_ice.remove(0U);
+    const u64 retire_ns = hosts.clock.monotonic_ns() + live->validation_timeout_ns();
     CHECK(answered());
     CHECK(live->path().socket == 0U);
     QuicConnection* const served = hosts.server.connection(hosts.echo.last);
     REQUIRE(served != nullptr);
     CHECK(hosts.serve_until([&] { return served->path().peer == client_sockets[0].local_endpoint(); }, 5U));
     // Following, the server checks the path it left (RFC 9000 section 9.3.3). It retires its generation once that
-    // check ended, answered or timed out with the client gone: sooner, the check's resends would be refused there.
+    // check ended: sooner, the check's resends would be refused there.
     const Endpoint left = client_sockets[1].local_endpoint();
     const auto checking_left = [&]
     {
@@ -2500,6 +2507,8 @@ TEST_CASE("QUIC hosts: an ICE restart moves a guarded connection to the next gen
     CHECK(hosts.serve_until([&] { return !checking_left(); }, 5U));
     CHECK(hosts.server.counters().consent_refused == 0U);
     server_ice.remove(0U);
+    CHECK(hosts.serve_until([&] { return hosts.clock.monotonic_ns() >= retire_ns; }, 10U));
+    client_ice.remove(0U);
     for (usize ping = 0U; ping < 3U; ++ping)
     {
         CHECK(answered());
