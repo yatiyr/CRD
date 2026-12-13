@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 
 #if CRD_OS_WINDOWS
@@ -410,6 +411,71 @@ TEST_CASE("TickClock: a read is the counter scaled from the anchor", "[diag11b][
     CHECK(second > first);
     // The second read came after `ticks` had passed: at least that many microseconds past the anchor.
     CHECK(second - 1'000'000'000'000'000 >= static_cast<crd::i64>(ticks) * 1000);
+}
+
+namespace
+{
+// A counter reading and MonotonicClock's, the tightest bracket of 8: a preemption between the two reads widens
+// only the brackets it falls in.
+struct TightPair
+{
+    u64      ticks = 0U;
+    crd::i64 ns    = 0;
+};
+
+TightPair tight_pair()
+{
+    TightPair best;
+    u64       best_spread = ~u64{0};
+    for (int i = 0; i < 8; ++i)
+    {
+        const u64      before = CycleCounter::now();
+        const crd::i64 ns     = MonotonicClock::now().ns_since_epoch();
+        const u64      after  = CycleCounter::now();
+        if (after - before < best_spread)
+        {
+            best_spread = after - before;
+            best        = TightPair{before + ((after - before) / 2U), ns};
+        }
+    }
+    return best;
+}
+} // namespace
+
+TEST_CASE("TickClock: a rate lowered for a lead ends with its period, however long the next read waits",
+          "[diag11b][clocks][tick]")
+{
+    TickClock::warm(); // the calibration's origin, which the re-anchor's slope counts from
+    const TightPair first = tight_pair();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const TightPair second = tight_pair();
+    const f64 slope = static_cast<f64>(second.ns - first.ns) / static_cast<f64>(second.ticks - first.ticks);
+    // The map a re-anchor leaves when it found the clock 500 us ahead: anchored there, its rate lowered so that
+    // MonotonicClock catches up by the end of its 1 ms period. A period of 1 ms, not kReanchorNs, so the 100 ms with
+    // no read below spans 99 periods past it.
+    constexpr crd::i64 lead_ns   = 500'000;
+    const u64          period    = static_cast<u64>(1'000'000.0 / slope);
+    const TightPair    at        = tight_pair();
+    TickClock::test_force_map(at.ticks, at.ns + lead_ns, slope - (static_cast<f64>(lead_ns) / static_cast<f64>(period)),
+                              period);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // The first read re-anchors. The lowered rate kept past its period would leave the map 99 leads behind
+    // MonotonicClock (49.5 ms), and the re-anchor would step it forward by that much; spent by its period's end, the
+    // map is on MonotonicClock within the timeline test's 20 us, widened by this test's own pairing.
+    constexpr crd::i64 slack_ns = 50'000;
+    const crd::i64     before   = MonotonicClock::now().ns_since_epoch();
+    const crd::i64     reading  = TickClock::now_ns();
+    const crd::i64     between  = MonotonicClock::now().ns_since_epoch();
+    const crd::i64     next     = TickClock::now_ns();
+    const crd::i64     after    = MonotonicClock::now().ns_since_epoch();
+    TickClock::test_reset();
+    INFO("re-anchoring read " << (reading - before) << " ns past its bracket's start, " << (between - reading)
+                              << " ns before its end; the next read " << (next - between) << " ns past its start");
+    CHECK(reading >= before - slack_ns);
+    CHECK(reading <= between + slack_ns);
+    CHECK(next >= reading);
+    CHECK(next >= between - slack_ns);
+    CHECK(next <= after + slack_ns);
 }
 
 TEST_CASE("TickClock: prefer_system before the first read keeps every read on MonotonicClock",

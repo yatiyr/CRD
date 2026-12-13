@@ -6,6 +6,7 @@
 #include "fine_wait_fixture.hpp"
 
 #include <crd/net/udp.hpp>
+#include <crd/time/clocks.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -21,6 +22,7 @@
 
 namespace
 {
+using crd::i64;
 using crd::u16;
 using crd::u32;
 using crd::u64;
@@ -608,24 +610,36 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     auto two = one;
     crd::net::testing::HostTimer timer;
     auto host = one;
+    // TickClock's spans of the shortest waits, which time themselves on it: a wait short on steady_clock but full on
+    // TickClock names the clocks, not the wait.
+    i64 one_tick = 0;
+    i64 two_tick = 0;
     for (usize round = 0U; round < 64U; ++round)
     {
         // The host's timer waits beside the two waits, before them in even rounds and after them in odd ones.
         const bool host_first = (round & 1U) == 0U;
         const auto host_before = host_first ? timer.wait(fine_ns) : host;
+        const i64 tick_start = crd::time::TickClock::now_ns();
         const auto start = std::chrono::steady_clock::now();
         CHECK_FALSE(a.wait_readable(fine_ns));
         const auto middle = std::chrono::steady_clock::now();
+        const i64 tick_middle = crd::time::TickClock::now_ns();
         CHECK_FALSE(set.wait_readable(fine_ns));
         const auto end = std::chrono::steady_clock::now();
+        const i64 tick_end = crd::time::TickClock::now_ns();
         const auto host_span = host_first ? host_before : timer.wait(fine_ns);
         host = (host_span < host) ? host_span : host;
+        one_tick = (middle - start < one) ? tick_middle - tick_start : one_tick;
         one = (middle - start < one) ? middle - start : one;
+        two_tick = (end - middle < two) ? tick_end - tick_middle : two_tick;
         two = (end - middle < two) ? end - middle : two;
     }
+    INFO("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns; the shortest waits "
+                                      << std::chrono::nanoseconds(one).count() << " and "
+                                      << std::chrono::nanoseconds(two).count() << " ns, on TickClock " << one_tick
+                                      << " and " << two_tick << " ns");
     CHECK(one >= clock_floor);
     CHECK(two >= clock_floor);
-    INFO("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns");
     CHECK(one < crd::net::testing::fine_wait_bound(host, fine_ns));
     CHECK(two < crd::net::testing::fine_wait_bound(host, fine_ns));
 }

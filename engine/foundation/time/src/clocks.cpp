@@ -337,25 +337,42 @@ void raise_floor(crd::i64 ns) noexcept
     }
 }
 
-// Re-anchor at MonotonicClock, by the reader that found the anchor `seq` older than its period; another reader
-// already re-anchoring makes this one return at once. The new anchor never lies below where the map stood; when the
-// map ran ahead, the next period's slope is lowered by the lead (at most halved) so MonotonicClock catches up.
-CRD_NOINLINE void reanchor(crd::u32 seq) noexcept
+// Re-anchor at MonotonicClock, by the reader that found the anchor `seq` older than its period when it read `ticks`:
+// true with that reading in `read`, false when another reader re-anchors (this one then reads that reader's map). The
+// new anchor never lies below where the map stood; when the map ran ahead, the next period's rate is lowered by the
+// lead (at most halved) so MonotonicClock catches up by that period's end, and only until then: past it the map runs
+// at the slope measured now, over everything since the calibration began. A lowered rate kept past its period left
+// the map behind by the rate's shortfall over the whole time to the next read, which the re-anchor then stepped
+// forward: a 0.5 us lead and a second with no read left it 62 us behind, and a wait timed on this clock across the
+// step ended that much early (2026-12-13).
+CRD_NOINLINE bool reanchor(crd::u32 seq, crd::u64 ticks, crd::i64& read) noexcept
 {
     if (!g_tick_map.seq.compare_exchange_strong(seq, seq + 1U, std::memory_order_acquire,
                                                 std::memory_order_relaxed))
     {
-        return;
+        return false;
     }
     std::atomic_thread_fence(std::memory_order_release);
-    const Pair     now     = read_pair();
-    const crd::u64 at      = g_tick_map.anchor_ticks.load(std::memory_order_relaxed);
-    const crd::i64 ns_at   = g_tick_map.anchor_ns.load(std::memory_order_relaxed);
-    const crd::u64 rate    = g_tick_map.rate_q32.load(std::memory_order_relaxed);
-    const crd::u64 period  = g_tick_map.period_ticks.load(std::memory_order_relaxed);
-    const crd::i64 mapped  = ns_at + scale(now.ticks > at ? now.ticks - at : 0U, rate);
-    const crd::i64 anchor  = mapped > now.ns ? mapped : now.ns;
-    crd::f64       slope   = measured_slope(now);
+    const Pair     now      = read_pair();
+    const crd::u64 at       = g_tick_map.anchor_ticks.load(std::memory_order_relaxed);
+    const crd::i64 ns_at    = g_tick_map.anchor_ns.load(std::memory_order_relaxed);
+    const crd::u64 rate     = g_tick_map.rate_q32.load(std::memory_order_relaxed);
+    const crd::u64 period   = g_tick_map.period_ticks.load(std::memory_order_relaxed);
+    crd::f64       slope    = measured_slope(now);
+    const crd::u64 measured = slope > 0.0 ? to_q32(slope) : rate;
+    const auto     mapped_at = [&](crd::u64 reading) noexcept
+    {
+        const crd::u64 elapsed = reading > at ? reading - at : 0U;
+        if (elapsed <= period)
+        {
+            return ns_at + scale(elapsed, rate);
+        }
+        return ns_at + scale(period, rate) + scale(elapsed - period, measured);
+    };
+    read                  = mapped_at(ticks);
+    const crd::i64 mapped = mapped_at(now.ticks);
+    crd::i64       anchor = mapped > now.ns ? mapped : now.ns;
+    anchor                = anchor > read ? anchor : read; // `ticks` came first, so this holds but for a counter skew
     if (slope > 0.0)
     {
         const crd::f64 lead = static_cast<crd::f64>(anchor - now.ns) / static_cast<crd::f64>(period);
@@ -365,6 +382,7 @@ CRD_NOINLINE void reanchor(crd::u32 seq) noexcept
     g_tick_map.anchor_ticks.store(now.ticks, std::memory_order_relaxed);
     g_tick_map.anchor_ns.store(anchor, std::memory_order_relaxed);
     g_tick_map.seq.store(seq + 2U, std::memory_order_release);
+    return true;
 }
 
 // The mapped read: the counter scaled from the anchor of one map, re-anchored by the reader that finds the anchor's
@@ -392,7 +410,12 @@ CRD_FORCEINLINE crd::i64 mapped_now() noexcept
         const crd::u64 elapsed = ticks > at ? ticks - at : 0U;
         if (elapsed >= period)
         {
-            reanchor(seq);
+            crd::i64 read = 0;
+            if (reanchor(seq, ticks, read))
+            {
+                return read;
+            }
+            continue;
         }
         return ns_at + scale(elapsed, rate);
     }
@@ -531,12 +554,12 @@ bool TickClock::counter_mapped() noexcept
 }
 
 #if CRD_ENABLE_ASSERTS
-void TickClock::test_force_map(crd::u64 ticks_at, crd::i64 ns_at, crd::f64 ns_per_tick) noexcept
+void TickClock::test_force_map(crd::u64 ticks_at, crd::i64 ns_at, crd::f64 ns_per_tick, crd::u64 period_ticks) noexcept
 {
     g_tick_map.anchor_ticks.store(ticks_at, std::memory_order_relaxed);
     g_tick_map.anchor_ns.store(ns_at, std::memory_order_relaxed);
     g_tick_map.rate_q32.store(to_q32(ns_per_tick), std::memory_order_relaxed);
-    g_tick_map.period_ticks.store(~crd::u64{0}, std::memory_order_relaxed);
+    g_tick_map.period_ticks.store(period_ticks, std::memory_order_relaxed);
     g_tick_map.seq.store(0U, std::memory_order_relaxed);
     g_tick_map.state.store(kMapped, std::memory_order_release);
 }

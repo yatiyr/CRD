@@ -3011,7 +3011,10 @@ Settled (2026-10-16, [session](../sessions/2026-10-16-diag-11b-overhead-harness.
   TickClock promises per-thread monotonic readings through the calibration, the hand-off to the first map and every
   re-anchor (a reader stepped back at the hand-off until 2026-10-26, the shape of the hosted failure,
   [session](../sessions/2026-10-26-tick-clock-cross-thread.md)), not an order that agrees with happens-before across
-  threads: the recorder's order is its claim word's.
+  threads: the recorder's order is its claim word's. Nor does it step forward at a re-anchor by more than the
+  slope's error: a rate lowered so MonotonicClock catches up with a lead ends with its period (until 2026-12-13 it ran
+  to the next read, so a long time with no read left a lag the re-anchor stepped over,
+  [session](../sessions/2026-12-13-net-reach-tick-clock-catch-up.md)).
 - Not settled here: the repairs and the measurement gaps above; a recording of the repaired sampling on an unloaded machine; follow-ups (q)
   and (r), each awaiting the user's decision;
   the cost of device validation and of the generation checks, recording and probes, and the hosted audit's per-label

@@ -72,8 +72,10 @@ public:
 //     calibration, the hand-off to the first map and every re-anchor. The first map is anchored at or above every
 //     MonotonicClock reading a read returned before it (a reader whose reading raced the publication reads again);
 //     a re-anchor never moves the map below where it stood, and when the map ran ahead of MonotonicClock the next
-//     period runs slower until MonotonicClock catches up. A read that meets a publication (the first map's or a
-//     re-anchor's, one MonotonicClock read beside the counter) waits for it; none waits for the calibration.
+//     period runs slower until MonotonicClock catches up, that period only: a read past it maps the rest at the
+//     measured slope, so a long time with no read leaves no lag for the next re-anchor to step over. A read that meets
+//     a publication (the first map's or a re-anchor's, one MonotonicClock read beside the counter) waits for it; none
+//     waits for the calibration.
 //   - Every thread reads one map, so readings of different threads agree as far as the processors' counters do
 //     (the invariant-counter bit is the host's, or hypervisor's, promise that they run together). It is a clock, not
 //     an order: the counter's read is not ordered with memory operations, so of two events tens of nanoseconds apart
@@ -108,9 +110,10 @@ public:
 
 #if CRD_ENABLE_ASSERTS
     // Test seams, compiled only where asserts are (never in a shipping build), for a single-threaded test.
-    // Map the counter as `ns = ns_at + (ticks - ticks_at) * ns_per_tick`, re-anchoring no more (a deliberately wrong
-    // slope shows whether a consumer reads this clock).
-    static void test_force_map(crd::u64 ticks_at, crd::i64 ns_at, crd::f64 ns_per_tick) noexcept;
+    // Map the counter as `ns = ns_at + (ticks - ticks_at) * ns_per_tick`, re-anchored once `period_ticks` have passed
+    // (never by default: a deliberately wrong slope shows whether a consumer reads this clock).
+    static void test_force_map(crd::u64 ticks_at, crd::i64 ns_at, crd::f64 ns_per_tick,
+                               crd::u64 period_ticks = ~crd::u64{0}) noexcept;
     // Start over: the next read calibrates again.
     static void test_reset() noexcept;
     // Start a calibration now from a given counter origin (one past every reading shows a counter that ran backwards).
