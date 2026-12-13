@@ -344,7 +344,10 @@ void raise_floor(crd::i64 ns) noexcept
 // at the slope measured now, over everything since the calibration began. A lowered rate kept past its period left
 // the map behind by the rate's shortfall over the whole time to the next read, which the re-anchor then stepped
 // forward: a 0.5 us lead and a second with no read left it 62 us behind, and a wait timed on this clock across the
-// step ended that much early (2026-12-13).
+// step ended that much early (2026-12-13). A step the slope still leaves (MonotonicClock slewed against the counter
+// since the calibration) lands inside the re-anchoring read: it reads the new map at its reading, never below the old
+// one, so an interval it starts never spans the step (a ring wait begun by such a read ended 88 us early on WSL after
+// 100 ms with no read, 2026-12-13).
 CRD_NOINLINE bool reanchor(crd::u32 seq, crd::u64 ticks, crd::i64& read) noexcept
 {
     if (!g_tick_map.seq.compare_exchange_strong(seq, seq + 1U, std::memory_order_acquire,
@@ -379,6 +382,8 @@ CRD_NOINLINE bool reanchor(crd::u32 seq, crd::u64 ticks, crd::i64& read) noexcep
         slope               = (slope - lead) > (slope * 0.5) ? (slope - lead) : (slope * 0.5);
         g_tick_map.rate_q32.store(to_q32(slope), std::memory_order_relaxed);
     }
+    const crd::i64 landed = anchor - scale(now.ticks > ticks ? now.ticks - ticks : 0U, measured);
+    read                  = landed > read ? landed : read;
     g_tick_map.anchor_ticks.store(now.ticks, std::memory_order_relaxed);
     g_tick_map.anchor_ns.store(anchor, std::memory_order_relaxed);
     g_tick_map.seq.store(seq + 2U, std::memory_order_release);

@@ -478,6 +478,37 @@ TEST_CASE("TickClock: a rate lowered for a lead ends with its period, however lo
     CHECK(next <= after + slack_ns);
 }
 
+TEST_CASE("TickClock: a step forward at a re-anchor lands inside the re-anchoring read", "[diag11b][clocks][tick]")
+{
+    TickClock::warm();
+    const TightPair first = tight_pair();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const TightPair second = tight_pair();
+    const f64 slope = static_cast<f64>(second.ns - first.ns) / static_cast<f64>(second.ticks - first.ticks);
+    // A calibration's origin 200 us of ticks before its time: the slope measured over everything since it runs slow
+    // by 200 us over any span from it, as MonotonicClock slewed against the counter would leave it. An exact map with
+    // a 1 ms period, then 100 ms with no read: past its period the map lags MonotonicClock by about 200 us, and the
+    // first read re-anchors, stepping the map forward.
+    constexpr crd::i64 lag_ns = 200'000;
+    const TightPair    at     = tight_pair();
+    TickClock::test_calibrate_from(at.ticks - static_cast<u64>(static_cast<f64>(lag_ns) / slope));
+    TickClock::test_force_map(at.ticks, at.ns, slope, static_cast<u64>(1'000'000.0 / slope));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // The step lands inside the re-anchoring read: it reads MonotonicClock's time (the old map's lagging reading would
+    // start a wait 200 us early, ending it that much early), and the next read runs on from it.
+    constexpr crd::i64 slack_ns = 50'000;
+    const crd::i64     before   = MonotonicClock::now().ns_since_epoch();
+    const crd::i64     reading  = TickClock::now_ns();
+    const crd::i64     between  = MonotonicClock::now().ns_since_epoch();
+    const crd::i64     next     = TickClock::now_ns();
+    TickClock::test_reset();
+    INFO("re-anchoring read " << (reading - before) << " ns past its bracket's start, " << (between - reading)
+                              << " ns before its end");
+    CHECK(reading >= before - slack_ns);
+    CHECK(reading <= between + slack_ns);
+    CHECK(next >= reading);
+}
+
 TEST_CASE("TickClock: prefer_system before the first read keeps every read on MonotonicClock",
           "[diag11b][clocks][tick]")
 {
