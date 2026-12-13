@@ -221,7 +221,8 @@ struct Host
     SocketSet set(const Endpoint* locals, usize open)
     {
         DatagramSocket* list[3] = {&sockets[0], &sockets[1], &sockets[2]};
-        for (usize index = 0U; index < count; ++index)
+        // Every socket, not `count`: GCC's LTO reads a bound it cannot see as a write past the array.
+        for (usize index = 0U; index < 3U; ++index)
         {
             sockets[index].local = (index < open) ? locals[index] : Endpoint{};
             sockets[index].open = index < open;

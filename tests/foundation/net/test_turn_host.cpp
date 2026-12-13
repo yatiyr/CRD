@@ -317,8 +317,12 @@ TEST_CASE("TURN server host: relayed ports are drawn at random from the range, e
     CHECK(!port_free(static_cast<u16>(base + 1U)));
     CHECK(host.relays_open() == 3U);
     u8 token[kTurnTokenBytes] = {};
-    REQUIRE(paired.client.token().size() == kTurnTokenBytes);
-    std::memcpy(token, paired.client.token().data(), kTurnTokenBytes);
+    const ConstSpan<u8> issued = paired.client.token();
+    REQUIRE(issued.size() == kTurnTokenBytes);
+    for (usize index = 0U; index < kTurnTokenBytes; ++index) // no memcpy: GCC's LTO reads an empty span as null
+    {
+        token[index] = issued[index];
+    }
     ClientEnd reserved(allocator, host.listener(0U), TurnPorts::Any, ConstSpan<u8>(token, kTurnTokenBytes));
     REQUIRE(allocate(host, clock, reserved));
     CHECK(reserved.client.relayed(AddressFamily::V4).port == base + 1U);
