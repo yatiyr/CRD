@@ -2693,3 +2693,44 @@ TEST_CASE("TURN client: only the 5-tuple's datagrams, its configuration's bounds
     CHECK(second.client.relayed(AddressFamily::V4).port == first.client.relayed(AddressFamily::V4).port + 1U);
     CHECK(!has(pair.sent(kStunMethodAllocate), kStunAttributeEvenPort));
 }
+
+TEST_CASE("TURN client: a Binding indication holds the NAT's binding while nothing else goes to the server",
+          "[net][turn][turn-client][net-reach]")
+{
+    // Section 9's note: NATs forget a UDP binding long before a refresh is due. 61 s after the Allocate's answer, the
+    // silence holds a keepalive every 15 s: four, each a Binding indication the server takes and answers nothing.
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    const u64 requests = client.counters().requests;
+    wire.run(a.start_ns + 61U * kSecond);
+    CHECK(client.counters().keepalives == 4U);
+    CHECK(wire.server->counters().keepalives == 4U);
+    CHECK(wire.server->counters().not_turn == 0U);
+    CHECK(client.counters().requests == requests);
+    CHECK(client.state() == TurnClientState::Allocated);
+    // Data to a peer every 10 s is traffic enough: no keepalive goes while it flows.
+    REQUIRE(client.permit(kPeer1.address, wire.now));
+    wire.run(wire.now + kSecond);
+    REQUIRE(client.permitted(kPeer1.address, wire.now));
+    const u64 held = client.counters().keepalives;
+    const u8 hello[] = {1U, 2U, 3U};
+    for (u32 round = 0U; round < 6U; ++round)
+    {
+        REQUIRE(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::Sent);
+        wire.run(wire.now + 10U * kSecond);
+    }
+    CHECK(client.counters().keepalives == held);
+    // Without a keepalive period, none; a period below a second is out of the configuration's bounds.
+    TurnClientConfig quiet = Wire::client_config();
+    quiet.keepalive_ns = 0U;
+    Allocated b(wire, quiet, 1U);
+    wire.run(wire.now + 61U * kSecond);
+    CHECK(b.client.counters().keepalives == 0U);
+    Application application;
+    TurnClientConfig fast = Wire::client_config();
+    fast.keepalive_ns = kTurnMinKeepaliveNs - 1U;
+    CHECK(!TurnClient(*crd::memory::default_allocator(), fast, application).ready());
+    fast.keepalive_ns = kTurnMinKeepaliveNs;
+    CHECK(TurnClient(*crd::memory::default_allocator(), fast, application).ready());
+}

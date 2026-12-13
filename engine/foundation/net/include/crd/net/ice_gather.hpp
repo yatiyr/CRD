@@ -75,6 +75,12 @@ public:
     // server of its family. False when it is not a host candidate with a port, it is known, or the table is full.
     bool add_base(const IceGathered& host) noexcept;
 
+    // Section 5.1.1.2: a TURN server that lacks the resources for an allocation (486, 508) is asked for the base's
+    // server-reflexive address by a Binding request instead (IceRelay): a binding from `base` to `server`, paced, kept
+    // alive and reported as a configured server's. False when the base is unknown or lost, of another family than the
+    // server, the binding exists, the gatherer stopped, or a table is full.
+    bool add_binding(const Endpoint& base, const Endpoint& server) noexcept;
+
     // The next request due now (a retransmission, a new or retried transaction paced by Ta, a keepalive), written into
     // `out`; empty bytes when none is. Call until it returns none, then again at deadline_ns().
     [[nodiscard]] IceTransmit poll(u64 now_ns, cont::Span<u8> out) noexcept;

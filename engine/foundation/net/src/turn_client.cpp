@@ -67,7 +67,8 @@ constexpr u32 kMaxTransactions = 64U;
            !(config.families == TurnFamilies::Dual && config.ports == TurnPorts::EvenPair) &&
            config.permissions != 0U && config.permissions <= kMaxPermissions && config.channels != 0U &&
            config.channels <= u32{kTurnChannelLast - kTurnChannelFirst + 1U} && config.transactions != 0U &&
-           config.transactions <= kMaxTransactions;
+           config.transactions <= kMaxTransactions &&
+           (config.keepalive_ns == 0U || config.keepalive_ns >= kTurnMinKeepaliveNs);
 }
 
 // TURN's own STUN rules: its attributes understood, SHA-256 whenever offered beside MD5 (section 6).
@@ -311,10 +312,33 @@ bool TurnClient::write(u32 slot, const StunId& id) noexcept
     return true;
 }
 
-void TurnClient::transmit(u32 slot) noexcept
+void TurnClient::to_server(cont::ConstSpan<u8> bytes, Ecn ecn, u64 now_ns) noexcept
 {
-    m_output.to_server(m_socket, m_config.server, cont::ConstSpan<u8>(request_bytes(slot).data(), m_slots[slot].size),
-                       Ecn::NotEct);
+    m_sent_ns = now_ns;
+    m_output.to_server(m_socket, m_config.server, bytes, ecn);
+}
+
+// Section 9's note: a Binding indication holds the NAT's binding toward the server; the server answers nothing.
+void TurnClient::keepalive(u64 now_ns) noexcept
+{
+    StunId id;
+    if (!stun_new_id(id))
+    {
+        m_sent_ns = now_ns; // no entropy now: the next keepalive is a period away, never a spin
+        return;
+    }
+    StunWriter writer(cont::Span<u8>(m_scratch, kStunMaxBytes), iana::kStunMethodBinding, StunClass::Indication, id);
+    if (m_config.stun.fingerprint)
+    {
+        static_cast<void>(writer.add_fingerprint());
+    }
+    to_server(writer.bytes(), Ecn::NotEct, now_ns);
+    ++m_counters.keepalives;
+}
+
+void TurnClient::transmit(u32 slot, u64 now_ns) noexcept
+{
+    to_server(cont::ConstSpan<u8>(request_bytes(slot).data(), m_slots[slot].size), Ecn::NotEct, now_ns);
     ++m_counters.requests;
 }
 
@@ -328,7 +352,7 @@ bool TurnClient::start(u32 slot, u64 now_ns) noexcept
     Pending& pending = m_slots[slot];
     pending.first_ns = (pending.first_ns == 0U) ? now_ns : pending.first_ns;
     pending.transaction.start(id, false, m_rto.rto_ns(m_config.timers, now_ns), m_config.timers, now_ns);
-    transmit(slot);
+    transmit(slot, now_ns);
     return true;
 }
 
@@ -724,7 +748,7 @@ TurnSend TurnClient::send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ec
     {
         return TurnSend::TooLarge;
     }
-    m_output.to_server(m_socket, m_config.server, bytes, ecn);
+    to_server(bytes, ecn, now_ns);
     ++m_counters.to_peer;
     return TurnSend::Sent;
 }
@@ -1252,7 +1276,7 @@ u64 TurnClient::on_timers(u64 now_ns) noexcept
         }
         if (pending.transaction.on_timer(now_ns))
         {
-            transmit(slot); // the same request's bytes (RFC 8489 section 6.2.1)
+            transmit(slot, now_ns); // the same request's bytes (RFC 8489 section 6.2.1)
             ++m_counters.retransmissions;
         }
         else if (pending.transaction.outcome() != StunOutcome::Pending)
@@ -1283,6 +1307,14 @@ u64 TurnClient::on_timers(u64 now_ns) noexcept
             earliest(next, at);
         }
     };
+    if (m_config.keepalive_ns != 0U)
+    {
+        if (now_ns >= m_sent_ns + m_config.keepalive_ns)
+        {
+            keepalive(now_ns);
+        }
+        earliest(next, m_sent_ns + m_config.keepalive_ns);
+    }
     earliest(next, m_expiry_ns);
     due(m_refresh_ns);
     for (u32 index = 0U; index < m_config.permissions; ++index)

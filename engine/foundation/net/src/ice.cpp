@@ -1057,6 +1057,16 @@ IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) no
         return transmit; // another loop claimed the host's floor first
     }
     Pair& pair = m_pairs[index];
+    if (permission(pair) == IcePermission::Absent)
+    {
+        // Section 7.2.1: the permission first, in this check's Ta slot; the check goes once it is granted.
+        const Local& local = m_local[pair.local];
+        if (!m_config.permits->ask(local.base, m_remote[pair.remote].candidate.address.address, now_ns))
+        {
+            fail_pair(index, pair.checks[0]);
+        }
+        return transmit;
+    }
     const u64 rto = check_rto();
     // A check still in flight here was moved to the other slot and cancelled by the request that queued this one.
     Check& check = pair.checks[0];
@@ -1077,14 +1087,35 @@ IceTransmit IceAgent::send_check(usize index, u64 now_ns, cont::Span<u8> out) no
     return transmit;
 }
 
+IcePermission IceAgent::permission(const Pair& pair) const noexcept
+{
+    const Local& local = m_local[pair.local];
+    if (m_config.permits == nullptr || local.candidate.type != IceCandidateType::Relayed)
+    {
+        return IcePermission::Granted;
+    }
+    return m_config.permits->permission(local.base, m_remote[pair.remote].candidate.address.address);
+}
+
 isize IceAgent::next_check() noexcept
 {
+    // Section 7.2.1: a pair whose permission was refused fails; one whose permission is in flight waits its answer.
+    for (usize index = 0U; index < m_pairs.size(); ++index)
+    {
+        const Pair& pair = m_pairs[index];
+        if (!pair.removed && (pair.queued != 0U || pair.state == IcePairState::Waiting) &&
+            permission(pair) == IcePermission::Refused)
+        {
+            fail_pair(index, pair.checks[0]);
+        }
+    }
     // Section 6.1.4.2, step 1: the triggered-check queue, first in first out.
     isize best = -1;
     for (usize index = 0U; index < m_pairs.size(); ++index)
     {
         const Pair& pair = m_pairs[index];
-        if (pair.queued != 0U && !pair.removed && (best < 0 || pair.queued < m_pairs[static_cast<usize>(best)].queued))
+        if (pair.queued != 0U && !pair.removed && permission(pair) != IcePermission::Asked &&
+            (best < 0 || pair.queued < m_pairs[static_cast<usize>(best)].queued))
         {
             best = static_cast<isize>(index);
         }
@@ -1129,7 +1160,7 @@ isize IceAgent::next_check() noexcept
     for (usize index = 0U; index < m_pairs.size(); ++index)
     {
         const Pair& pair = m_pairs[index];
-        if (!pair.removed && pair.state == IcePairState::Waiting &&
+        if (!pair.removed && pair.state == IcePairState::Waiting && permission(pair) != IcePermission::Asked &&
             (best < 0 || pair_priority(pair) > pair_priority(m_pairs[static_cast<usize>(best)])))
         {
             best = static_cast<isize>(index);
@@ -1140,10 +1171,12 @@ isize IceAgent::next_check() noexcept
 
 bool IceAgent::check_ready() const noexcept
 {
-    // What next_check() would find: a queued pair, a Waiting one, or a Frozen one step 2 unfreezes.
+    // What next_check() would find: a queued pair, a Waiting one, or a Frozen one step 2 unfreezes; a pair whose
+    // permission is in flight waits for its answer, which changes the relay's revision, never for Ta.
     for (const Pair& pair : m_pairs)
     {
-        if (!pair.removed && (pair.queued != 0U || pair.state == IcePairState::Waiting))
+        if (!pair.removed && (pair.queued != 0U || pair.state == IcePairState::Waiting) &&
+            permission(pair) != IcePermission::Asked)
         {
             return true;
         }
@@ -1293,7 +1326,7 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
     if (checkable() && m_pacer->due(now_ns))
     {
         const isize index = next_check();
-        if (index >= 0)
+        if (index >= 0 && m_state == IceState::Running)
         {
             return send_check(static_cast<usize>(index), now_ns, out);
         }

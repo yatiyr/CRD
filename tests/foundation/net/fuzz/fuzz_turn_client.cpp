@@ -14,7 +14,8 @@
 //   - an Allocate goes out only while the client is allocating (508 and the other refusals are never resent), a
 //     CreatePermission, ChannelBind or Send only while it is allocated, and data only to a peer it asked for;
 //   - every datagram goes to the configured server on the socket of the 5-tuple, each request a well-formed STUN
-//     request of TURN's methods within kTurnRequestBytes;
+//     request of TURN's methods within kTurnRequestBytes, each Binding indication (the NAT keepalive) bare and sent
+//     only while allocated;
 //   - an Allocated client holds a relayed address and a live lifetime, a Sent datagram had a live permission;
 //   - on_timers never asks for a busy loop; the server's relays all close.
 #include <crd/fuzz/harness.hpp>
@@ -160,7 +161,15 @@ public:
             StunMessage message;
             CRD_FUZZ_REQUIRE(message.parse(bytes) == StunRefusal::None);
             const u16 method = message.method();
-            if (message.klass() == StunClass::Indication)
+            if (message.klass() == StunClass::Indication && method == kStunMethodBinding)
+            {
+                // The NAT keepalive (section 9's note): only while allocated, carrying nothing but its FINGERPRINT.
+                usize at = 0U;
+                StunAttribute attribute;
+                CRD_FUZZ_REQUIRE(state == TurnClientState::Allocated && !message.next(at, attribute) &&
+                                 message.integrity() == StunIntegrity::None);
+            }
+            else if (message.klass() == StunClass::Indication)
             {
                 StunAttribute attribute;
                 Endpoint peer;
@@ -588,6 +597,10 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
          {0x02U, 0x00U, 0x0AU, 0x04U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x0AU, 0x04U, 0x40U,
           0x01U, 0x02U, 0x03U, 0x03U, 0x0BU, 0x40U, 0x0DU, 0x06U, 0x00U, 0x07U, 0x00U},
          23U},
+        // An allocation left quiet past the keepalive period: the bare Binding indication (2026-12-13).
+        {"keepalive",
+         {0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0xFDU, 0xAAU, 0x06U, 0x00U},
+         15U},
     };
     for (const Seed& seed : seeds)
     {

@@ -207,6 +207,7 @@ struct TurnServerCounters
     u64 answered = 0U;      // success responses
     u64 refused = 0U;       // error responses
     u64 bindings = 0U;      // Binding requests answered
+    u64 keepalives = 0U;    // Binding indications taken, unanswered (a client's NAT keepalive)
     u64 to_peer = 0U;       // datagrams relayed to peers
     u64 to_client = 0U;     // Data indications and ChannelData messages sent
     u64 icmp = 0U;          // ICMP errors relayed
@@ -383,7 +384,13 @@ struct TurnClientConfig
     u32 permissions = 32U;            // peer addresses at once
     u32 channels = 32U;               // channels at once, numbered from kTurnChannelFirst (at most 4096)
     u32 transactions = 8U;            // requests in flight at once
+    // Section 9's note: NATs forget a UDP binding long before an allocation's refreshes are due, so a Binding
+    // indication goes to the server whenever nothing else has for this long while allocated (RFC 8445 section 11's
+    // Tr, 15 s; at least kTurnMinKeepaliveNs); 0 for none (a path without a NAT, or one kept alive otherwise).
+    u64 keepalive_ns = 15'000'000'000U;
 };
+
+inline constexpr u64 kTurnMinKeepaliveNs = 1'000'000'000U;
 
 enum class TurnClientState : u8
 {
@@ -448,6 +455,7 @@ struct TurnClientCounters
     u64 no_permission = 0U;   // dropped: data or ICMP from a peer without a permission (sections 11.4 and 12.6)
     u64 no_channel = 0U;      // dropped: ChannelData on a channel neither bound nor being bound
     u64 malformed = 0U;       // dropped: a Data indication without its attributes, or an unknown required one
+    u64 keepalives = 0U;      // Binding indications sent to hold the NAT's binding (TurnClientConfig::keepalive_ns)
 };
 
 class TurnClientOutput
@@ -597,7 +605,9 @@ private:
     [[nodiscard]] bool start(u32 slot, u64 now_ns) noexcept;
     // Takes a free transaction for `request` and sends it: its slot, or ~0U when none is free or it cannot be sent.
     u32 open(const Pending& request, u64 now_ns) noexcept;
-    void transmit(u32 slot) noexcept;
+    void transmit(u32 slot, u64 now_ns) noexcept;
+    void to_server(cont::ConstSpan<u8> bytes, Ecn ecn, u64 now_ns) noexcept;
+    void keepalive(u64 now_ns) noexcept;
     void abandon(u32 slot) noexcept;
     void remove(TurnEnd end, u64 now_ns) noexcept;
     void ended(TurnEnd end) noexcept;
@@ -634,6 +644,7 @@ private:
     Endpoint m_mapped;
     u64 m_expiry_ns = 0U;
     u64 m_refresh_ns = kNeverNs; // when the next Refresh is due
+    u64 m_sent_ns = 0U;          // the last datagram to the server: the keepalive counts from it
     u8 m_token[kTurnTokenBytes] = {};
     bool m_token_held = false;
     bool m_dont_fragment = false;

@@ -257,6 +257,26 @@ private:
     bool m_seeded = false;
 };
 
+// Section 7.2.1: a check from a relayed candidate goes only once its TURN server holds a permission toward the remote
+// candidate's IP address. Where that permission stands, as IceRelay keeps it.
+enum class IcePermission : u8
+{
+    Absent,  // never asked, or no longer kept: ask() in the check's Ta slot
+    Asked,   // its CreatePermission is in flight: the check waits, spending no Ta
+    Granted, // installed and kept until ICE concludes: the check goes
+    Refused, // refused, timed out or lost with its allocation: the pair fails
+};
+
+class IcePermits
+{
+public:
+    virtual ~IcePermits() = default;
+    [[nodiscard]] virtual IcePermission permission(const Endpoint& relayed, const IpAddress& peer) const noexcept = 0;
+    // Sends the CreatePermission (a TURN transaction, paced as the check it precedes); false when it cannot be asked
+    // (no allocation behind `relayed`, a full table): the pair fails.
+    [[nodiscard]] virtual bool ask(const Endpoint& relayed, const IpAddress& peer, u64 now_ns) noexcept = 0;
+};
+
 struct IceTimers
 {
     u64 ta_ns = 50'000'000U; // section 14.2: one new check per Ta
@@ -278,6 +298,9 @@ struct IceConfig
     cont::ConstSpan<u8> software;     // SOFTWARE on responses (valid text); empty for none
     cont::ConstSpan<u8> entropy_seed; // kPrfKeyBytes for a deterministic run (tests, NET-SIM); empty: the CSPRNG
     IcePacer* pacer = nullptr;        // the session's Ta budget shared with its IceGatherer; null: the agent's own
+    // Relayed bases' TURN permissions (IceRelay), asked before a check from one (section 7.2.1); null: checks from a
+    // relayed base go at once (its relay keeps the permissions itself).
+    IcePermits* permits = nullptr;
 };
 
 // A datagram to send: from the local socket `from` (a base) to `to`.
@@ -486,6 +509,7 @@ private:
     [[nodiscard]] bool start_check(Check& check, const Pair& pair, u64 rto_ns, u64 now_ns) noexcept;
     [[nodiscard]] IceTransmit send_check(usize pair, u64 now_ns, cont::Span<u8> out) noexcept;
     [[nodiscard]] isize next_check() noexcept;
+    [[nodiscard]] IcePermission permission(const Pair& pair) const noexcept;
     [[nodiscard]] u64 check_rto() const noexcept;
     void nominate(u64 now_ns) noexcept;
     void update_state(u64 now_ns) noexcept;

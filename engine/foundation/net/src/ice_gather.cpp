@@ -254,6 +254,45 @@ bool IceGatherer::add_base(const IceGathered& host) noexcept
     return true;
 }
 
+bool IceGatherer::add_binding(const Endpoint& base, const Endpoint& server) noexcept
+{
+    ++m_revision;
+    const isize base_slot = find_base(base);
+    if (base_slot < 0 || m_bases[static_cast<usize>(base_slot)].lost || m_stopped || m_bindings.full() ||
+        !same_family(base, server) || server.port == 0U || server.address.is_unspecified())
+    {
+        return false;
+    }
+    isize server_slot = -1;
+    for (usize slot = 0U; slot < m_servers.size(); ++slot)
+    {
+        server_slot = (server_slot < 0 && m_servers[slot] == server) ? static_cast<isize>(slot) : server_slot;
+    }
+    for (const Binding& binding : m_bindings)
+    {
+        if (binding.base == base && binding.server == server)
+        {
+            return false;
+        }
+    }
+    if (server_slot < 0)
+    {
+        if (m_servers.full())
+        {
+            return false;
+        }
+        server_slot = static_cast<isize>(m_servers.size());
+        m_servers.push_back(server);
+    }
+    Binding binding;
+    binding.base = base;
+    binding.server = server;
+    binding.base_slot = static_cast<u8>(base_slot);
+    binding.server_slot = static_cast<u8>(server_slot);
+    m_bindings.push_back(binding);
+    return true;
+}
+
 u64 IceGatherer::rto_ns(const Binding& binding, u64 now_ns) const noexcept
 {
     // Section 14.3: MAX(500 ms, Ta x the server-reflexive candidates gathered), and never below what the server's own

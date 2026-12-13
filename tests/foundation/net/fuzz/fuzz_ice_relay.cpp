@@ -1,0 +1,543 @@
+// crd-fuzz-net-ice-relay: ICE's relayed candidates in crd-net (NET-REACH; docs/design/network-foundation.md#ice-relay)
+// under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
+//
+// Input: one control byte (FINGERPRINT, a second TURN server, the server's one allocation per user), then a program of
+// operations: host bases added and lost, time, a wire between the relay and an honest TurnServer that the input
+// delivers, drops and duplicates, peers' datagrams at the relays, the agent's calls (permissions asked, checks and
+// answers sent from relayed bases, completion, release), and hostile datagrams of the input's bytes from a server's
+// address or another source.
+//
+// Oracles:
+//   - every datagram leaves a base the relay was given and has not lost, toward a configured server of its family, as
+//     a TURN request, a Send or Binding indication, or ChannelData;
+//   - a relayed candidate is reported once, never at a host candidate's address, and lost at most once, only after it
+//     was reported; nothing is relayed through it after;
+//   - a peer's datagram comes out only on a reported relayed base, from a peer a permission was asked for, its bytes
+//     inside the datagram handed in;
+//   - a permission is Granted only to a peer asked for; a send is Sent only with it Granted or Asked (the held answer);
+//   - two polls at one time leave no deadline at that time (no busy loop); the server's relays all close.
+#include <crd/fuzz/harness.hpp>
+#include <crd/net/ice_relay.hpp>
+#include <crd/net/turn.hpp>
+
+#include <cstring>
+
+namespace
+{
+using crd::u16;
+using crd::u32;
+using crd::u64;
+using crd::u8;
+using crd::usize;
+using crd::containers::ConstSpan;
+using crd::containers::Span;
+using namespace crd::net;
+using namespace crd::net::iana;
+
+constexpr u64 kMs = 1'000'000U;
+constexpr usize kBases = 2U;
+constexpr usize kPeers = 3U;
+constexpr usize kQueue = 16U;
+constexpr usize kKnown = 8U;
+constexpr const char* kRealm = "relay.example";
+
+ConstSpan<u8> text(const char* value)
+{
+    return ConstSpan<u8>(reinterpret_cast<const u8*>(value), std::strlen(value));
+}
+
+class Users final : public StunLongTermUsers
+{
+public:
+    bool key(ConstSpan<u8> username, u16 algorithm, StunKey& key, u32& user) const noexcept override
+    {
+        const ConstSpan<u8> alice = text("alice");
+        if (username.size() != alice.size() || std::memcmp(username.data(), alice.data(), alice.size()) != 0)
+        {
+            return false;
+        }
+        user = 1U;
+        return stun_long_term_key(algorithm, username, text(kRealm), text("wonderland"), key) == StunTextError::None;
+    }
+
+    bool key_by_userhash(ConstSpan<u8>, u16, StunKey&, u32&) const noexcept override { return false; }
+};
+
+const Users kUsers;
+// Two configured addresses of the one honest server (it listens on both), and a third no relay knows.
+const Endpoint kServers[3] = {{IpAddress::v4(192U, 0U, 2U, 100U), 3478U},
+                              {IpAddress::v4(192U, 0U, 2U, 101U), 3478U},
+                              {IpAddress::v4(192U, 0U, 2U, 102U), 3478U}};
+const Endpoint kBase[kBases] = {{IpAddress::v4(198U, 51U, 100U, 7U), 41000U},
+                                {IpAddress::v4(198U, 51U, 100U, 8U), 41001U}};
+const Endpoint kPeer[kPeers] = {{IpAddress::v4(203U, 0U, 113U, 10U), 5000U},
+                                {IpAddress::v4(203U, 0U, 113U, 20U), 6000U},
+                                {IpAddress::v4(198U, 51U, 100U, 7U), 41000U}}; // a host base's own address
+
+struct Input
+{
+    const u8* data;
+    usize size;
+    usize at = 0U;
+
+    [[nodiscard]] bool more() const { return at < size; }
+    u8 byte() { return (at < size) ? data[at++] : u8{0U}; }
+    ConstSpan<u8> bytes(usize count)
+    {
+        const usize taken = (count < size - at) ? count : size - at;
+        const ConstSpan<u8> out(data + at, taken);
+        at += taken;
+        return out;
+    }
+};
+
+class Relays final : public TurnRelays
+{
+public:
+    bool open(AddressFamily family, TurnPorts, TurnRelay& out, TurnRelay&) noexcept override
+    {
+        if (family != AddressFamily::V4 || count >= kMax)
+        {
+            return false;
+        }
+        out.id = static_cast<u32>(count + 1U);
+        out.endpoint = Endpoint{IpAddress::v4(192U, 0U, 2U, 1U), static_cast<u16>(49152U + count)};
+        open_now[count++] = true;
+        return true;
+    }
+
+    void close(u32 relay) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(relay >= 1U && relay <= count && open_now[relay - 1U]);
+        open_now[relay - 1U] = false;
+        ++closed;
+    }
+
+    static constexpr usize kMax = 32U;
+    bool open_now[kMax] = {};
+    usize count = 0U;
+    usize closed = 0U;
+};
+
+struct Datagram
+{
+    u8 bytes[600] = {};
+    usize size = 0U;
+    Endpoint base;
+    u16 server = 0U; // index into kServers
+    bool live = false;
+};
+
+// The wire, the agent above the relay, and what the oracles hold against them.
+class Run final : public IceRelayOutput, public TurnServerOutput
+{
+public:
+    void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(!bytes.empty() && bytes.size() <= sizeof(up[0].bytes));
+        CRD_FUZZ_REQUIRE(holds(base) && !lost(base));
+        u16 index = 0U;
+        CRD_FUZZ_REQUIRE(configured(server, index));
+        if ((bytes[0] & 0xF0U) == 0x40U)
+        {
+            TurnChannelData data;
+            CRD_FUZZ_REQUIRE(turn_read_channel_data(bytes, data));
+        }
+        else
+        {
+            StunMessage message;
+            CRD_FUZZ_REQUIRE(message.parse(bytes) == StunRefusal::None);
+            const u16 method = message.method();
+            const bool indication =
+                message.klass() == StunClass::Indication && (method == kStunMethodSend || method == kStunMethodBinding);
+            const bool request = message.klass() == StunClass::Request &&
+                                 (method == kStunMethodAllocate || method == kStunMethodRefresh ||
+                                  method == kStunMethodCreatepermission || method == kStunMethodChannelbind);
+            CRD_FUZZ_REQUIRE(indication || request);
+        }
+        queue(up, base, index, bytes);
+    }
+
+    void to_client(u16 listener, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
+    {
+        queue(down, to, listener, bytes);
+    }
+
+    void to_peer(u32, const Endpoint&, ConstSpan<u8>, Ecn, bool) noexcept override {}
+
+    static bool configured(const Endpoint& server, u16& index)
+    {
+        for (u16 at = 0U; at < 2U; ++at)
+        {
+            if (kServers[at] == server)
+            {
+                index = at;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool holds(const Endpoint& base) const
+    {
+        for (usize index = 0U; index < kBases; ++index)
+        {
+            if (added[index] && kBase[index] == base)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool lost(const Endpoint& base) const
+    {
+        for (usize index = 0U; index < kBases; ++index)
+        {
+            if (gone[index] && kBase[index] == base)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool asked_for(const IpAddress& peer) const
+    {
+        for (usize index = 0U; index < kPeers; ++index)
+        {
+            if (asked[index] && kPeer[index].address == peer)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The reported relayed candidate at `address`; -1 for none.
+    [[nodiscard]] int find(const Endpoint& address) const
+    {
+        for (usize index = 0U; index < known_count; ++index)
+        {
+            if (known[index] == address)
+            {
+                return static_cast<int>(index);
+            }
+        }
+        return -1;
+    }
+
+    static void queue(Datagram* slots, const Endpoint& base, u16 server, ConstSpan<u8> bytes)
+    {
+        for (usize index = 0U; index < kQueue; ++index)
+        {
+            if (!slots[index].live && bytes.size() <= sizeof(slots[index].bytes))
+            {
+                std::memcpy(slots[index].bytes, bytes.data(), bytes.size());
+                slots[index].size = bytes.size();
+                slots[index].base = base;
+                slots[index].server = server;
+                slots[index].live = true;
+                return;
+            }
+        }
+    }
+
+    // The relay's events, held against what was reported and lost before.
+    void drain(IceRelay& relay)
+    {
+        IceRelayEvent event;
+        while (relay.next(event))
+        {
+            const IceGathered& candidate = event.candidate;
+            CRD_FUZZ_REQUIRE(candidate.type == IceCandidateType::Relayed && candidate.address == candidate.base);
+            const int at = find(candidate.address);
+            if (event.kind == IceRelayEventKind::Candidate)
+            {
+                u16 server = 0U;
+                CRD_FUZZ_REQUIRE(at < 0 && known_count < kKnown && configured(candidate.server, server));
+                CRD_FUZZ_REQUIRE(!(candidate.address == kBase[0]) && !(candidate.address == kBase[1]));
+                known[known_count] = candidate.address;
+                known_lost[known_count++] = false;
+            }
+            else
+            {
+                CRD_FUZZ_REQUIRE(at >= 0 && !known_lost[at]);
+                known_lost[at] = true;
+            }
+        }
+    }
+
+    Datagram up[kQueue];
+    Datagram down[kQueue];
+    bool added[kBases] = {};
+    bool gone[kBases] = {};
+    bool asked[kPeers] = {};
+    Endpoint known[kKnown];
+    bool known_lost[kKnown] = {};
+    usize known_count = 0U;
+    u64 now = kMs;
+};
+
+// A relayed address the program names: a reported one, or (past them) one nothing reported.
+Endpoint relayed_of(const Run& run, u8 choice)
+{
+    if (run.known_count != 0U && (choice & 0x80U) == 0U)
+    {
+        return run.known[choice % run.known_count];
+    }
+    return Endpoint{IpAddress::v4(192U, 0U, 2U, 1U), static_cast<u16>(49152U + (choice & 7U))};
+}
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
+{
+    if (size == 0U || size > crd::fuzz::kMaxInputBytes)
+    {
+        return 0;
+    }
+    crd::fuzz::BudgetAllocator allocator;
+    Input input{data, size};
+    const u8 control = input.byte();
+    Run run;
+    Relays relays;
+    TurnServerConfig server_config;
+    server_config.auth.realm = text(kRealm);
+    server_config.auth.users = &kUsers;
+    server_config.allocations = 4U;
+    server_config.user_allocations = ((control & 4U) != 0U) ? 1U : 4U;
+    server_config.permissions = 3U;
+    server_config.channels = 2U;
+    server_config.fingerprint = (control & 1U) != 0U;
+    TurnClientConfig servers[2];
+    for (usize index = 0U; index < 2U; ++index)
+    {
+        servers[index].server = kServers[index];
+        servers[index].stun.mechanism = StunMechanism::LongTerm;
+        servers[index].stun.username = text("alice");
+        servers[index].stun.password = text("wonderland");
+        servers[index].stun.fingerprint = (control & 1U) != 0U;
+        servers[index].permissions = 3U;
+        servers[index].channels = 2U;
+        servers[index].transactions = 4U;
+    }
+    {
+        TurnServer server(allocator, server_config, relays, run);
+        IceRelayConfig config;
+        config.allocator = &allocator;
+        config.servers = ConstSpan<TurnClientConfig>(servers, ((control & 2U) != 0U) ? 2U : 1U);
+        IceRelay relay(config, run);
+        CRD_FUZZ_REQUIRE(server.ready() && relay.ready());
+        u8 bytes[600] = {};
+        u32 operations = 0U;
+        while (input.more() && operations++ < 256U)
+        {
+            const u8 op = input.byte();
+            switch (op & 0x0FU) // the low nibble names the operation, the high one its parameter
+            {
+                case 0U:
+                {
+                    const usize index = (op >> 4U) % kBases;
+                    IceGathered host;
+                    host.address = kBase[index];
+                    host.base = host.address;
+                    run.added[index] = relay.add_base(host) || run.added[index];
+                    break;
+                }
+                case 1U:
+                {
+                    run.now += u64{input.byte()} * 10U * kMs;
+                    relay.poll(run.now);
+                    relay.poll(run.now);
+                    // No busy loop: after two polls at one time, nothing is due then.
+                    CRD_FUZZ_REQUIRE(relay.deadline_ns() > run.now);
+                    break;
+                }
+                case 2U:
+                case 3U:
+                {
+                    // A datagram up to the server, or down to the relay: delivered, dropped or delivered twice.
+                    const bool upward = (op & 0x0FU) == 2U;
+                    Datagram& datagram = (upward ? run.up : run.down)[input.byte() % kQueue];
+                    if (!datagram.live)
+                    {
+                        break;
+                    }
+                    const u32 copies = (op >> 4U) % 3U;
+                    for (u32 copy = 0U; copy < copies; ++copy)
+                    {
+                        const ConstSpan<u8> payload(datagram.bytes, datagram.size);
+                        if (upward)
+                        {
+                            server.on_client(datagram.server, datagram.base, payload, Ecn::NotEct, run.now);
+                            continue;
+                        }
+                        IceRelayed out;
+                        const IceRelayResult result = relay.on_datagram(datagram.base, kServers[datagram.server],
+                                                                        payload, Ecn::NotEct, run.now, out);
+                        if (result == IceRelayResult::Data)
+                        {
+                            const int at = run.find(out.base);
+                            CRD_FUZZ_REQUIRE(at >= 0 && !run.known_lost[at] && run.asked_for(out.source.address));
+                            CRD_FUZZ_REQUIRE(out.bytes.empty() ||
+                                             (out.bytes.data() >= payload.data() &&
+                                              out.bytes.data() + out.bytes.size() <= payload.data() + payload.size()));
+                        }
+                    }
+                    datagram.live = false;
+                    break;
+                }
+                case 4U:
+                {
+                    const Endpoint relayed = relayed_of(run, input.byte());
+                    const usize peer = input.byte() % kPeers;
+                    if (relay.ask(relayed, kPeer[peer].address, run.now))
+                    {
+                        run.asked[peer] = true;
+                    }
+                    break;
+                }
+                case 5U:
+                {
+                    const Endpoint relayed = relayed_of(run, input.byte());
+                    const Endpoint& peer = kPeer[input.byte() % kPeers];
+                    const IcePermission before = relay.permission(relayed, peer.address);
+                    CRD_FUZZ_REQUIRE(before != IcePermission::Granted || run.asked_for(peer.address));
+                    const ConstSpan<u8> payload = input.bytes(input.byte() % 64U);
+                    if (relay.send(relayed, peer, payload, Ecn::NotEct, run.now) == TurnSend::Sent)
+                    {
+                        const int at = run.find(relayed);
+                        CRD_FUZZ_REQUIRE(at >= 0 && !run.known_lost[at]);
+                        CRD_FUZZ_REQUIRE(before == IcePermission::Granted || before == IcePermission::Asked);
+                    }
+                    break;
+                }
+                case 6U:
+                {
+                    const u8 choice = input.byte();
+                    const Endpoint base = ((choice & 0x40U) != 0U) ? kBase[choice & 1U] : relayed_of(run, choice);
+                    const usize peer = input.byte() % kPeers;
+                    run.asked[peer] = run.asked[peer] || run.find(base) >= 0; // a channel holds its permission
+                    relay.complete(base, kPeer[peer], run.now);
+                    break;
+                }
+                case 7U:
+                    relay.release(run.now);
+                    break;
+                case 8U:
+                {
+                    const usize index = (op >> 4U) % kBases;
+                    if (relay.lose_base(kBase[index]))
+                    {
+                        run.gone[index] = true;
+                    }
+                    break;
+                }
+                case 9U:
+                {
+                    // Hostile bytes from a configured server's address or another, on a base.
+                    const u8 choice = input.byte();
+                    const ConstSpan<u8> payload = input.bytes(input.byte() % 96U);
+                    std::memcpy(bytes, payload.data(), payload.size());
+                    IceRelayed out;
+                    const IceRelayResult result =
+                        relay.on_datagram(kBase[choice & 1U], kServers[(choice >> 1U) % 3U],
+                                          ConstSpan<u8>(bytes, payload.size()), Ecn::NotEct, run.now, out);
+                    if (result == IceRelayResult::Data)
+                    {
+                        const int at = run.find(out.base);
+                        CRD_FUZZ_REQUIRE(at >= 0 && !run.known_lost[at] && run.asked_for(out.source.address));
+                    }
+                    break;
+                }
+                case 10U:
+                {
+                    // A peer's datagram at a relay of the server.
+                    const u8 choice = input.byte();
+                    const ConstSpan<u8> payload = input.bytes(input.byte() % 32U);
+                    if (relays.count != 0U)
+                    {
+                        server.on_peer(static_cast<u32>(1U + choice % relays.count), kPeer[(choice >> 4U) % kPeers],
+                                       payload, Ecn::NotEct, run.now);
+                    }
+                    break;
+                }
+                default:
+                    run.now += u64{input.byte()} * 1000U * kMs;
+                    static_cast<void>(server.on_timers(run.now));
+                    break;
+            }
+            run.drain(relay);
+            // A peer's permission is Granted only when it was asked for.
+            for (usize index = 0U; index < run.known_count; ++index)
+            {
+                for (const Endpoint& peer : kPeer)
+                {
+                    CRD_FUZZ_REQUIRE(relay.permission(run.known[index], peer.address) != IcePermission::Granted ||
+                                     run.asked_for(peer.address));
+                }
+            }
+        }
+    }
+    CRD_FUZZ_REQUIRE(relays.closed == relays.count);
+    return 0;
+}
+
+void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
+{
+    struct Seed
+    {
+        const char* name;
+        u8 bytes[48];
+        usize size;
+    };
+    // Programs (control byte first; each operation's bytes as LLVMFuzzerTestOneInput reads them). A delivery's byte
+    // names the queue slot: the Allocate is slot 0 up, its 401 slot 0 down, and so on as slots free.
+    const Seed seeds[] = {
+        // Base 0; poll (the Allocate); its challenge both ways; the authenticated Allocate both ways; ask peer 0's
+        // permission from the relayed candidate; deliver it both ways; send to peer 0; a peer's datagram back.
+        {"allocate-permit-send",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x12U, 0x00U, 0x13U,
+          0x00U, 0x04U, 0x00U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
+          0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x02U, 0x01U, 0x02U, 0x13U, 0x00U},
+         33U},
+        // Two servers and two bases, then completion, a lost base and a release.
+        {"two-servers-complete-lose",
+         {0x02U, 0x00U, 0x10U, 0x01U, 0x01U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U,
+          0x12U, 0x00U, 0x13U, 0x00U, 0x06U, 0x00U, 0x00U, 0x08U, 0x07U, 0x01U, 0x20U},
+         22U},
+        // One allocation per user: the second server's Allocate meets 486.
+        {"quota",
+         {0x06U, 0x00U, 0x01U, 0x01U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U, 0x12U, 0x01U, 0x13U, 0x01U},
+         14U},
+        // Hostile bytes from each source, and a time jump past the allocation's lifetime.
+        {"hostile",
+         {0x01U, 0x00U, 0x01U, 0x01U, 0x09U, 0x00U, 0x04U, 0x00U, 0x01U, 0x00U, 0x00U,
+          0x09U, 0x02U, 0x04U, 0x40U, 0x00U, 0x00U, 0x04U, 0x0BU, 0xFFU, 0x01U, 0x01U},
+         22U},
+        // Completion before any Allocate started: the allocations still due end, and no deadline waits for Ta
+        // (a busy loop libFuzzer found, 2026-12-13).
+        {"complete-before-allocate",
+         {0xFFU, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x26U, 0x26U, 0x26U, 0x26U,
+          0x26U, 0x00U, 0x00U, 0x01U, 0x01U, 0x01U, 0x05U, 0x06U, 0x00U, 0x00U, 0x00U,
+          0x00U, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U, 0xCBU, 0x06U, 0x01U, 0x02U, 0x01U},
+         33U},
+        // Completion binds the selected peer's channel, whose permission the relay then reports (libFuzzer,
+        // 2026-12-13: a send went out while the relay still reported that permission absent).
+        {"complete-then-send",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x12U, 0x00U, 0x13U,
+          0x00U, 0x06U, 0x00U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
+          0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x2FU, 0x01U, 0x02U, 0x13U, 0x00U},
+         33U},
+        // A base lost while its Allocate's answer is on the wire: the answer is taken, and nothing more leaves the
+        // base (libFuzzer, 2026-12-13: the client sent its authenticated retry from the lost base).
+        {"lost-base-late-answer",
+         {0x02U, 0x00U, 0x30U, 0x01U, 0x01U, 0xE2U, 0x9CU, 0x48U, 0x25U, 0x52U, 0x75U, 0x00U, 0x00U, 0x13U, 0x00U,
+          0x06U, 0x1DU, 0x00U, 0x13U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x00U, 0x08U, 0x07U, 0x01U, 0x20U},
+         29U},
+    };
+    for (const Seed& seed : seeds)
+    {
+        sink.add(seed.name, seed.bytes, seed.size);
+    }
+}

@@ -547,6 +547,11 @@ void TurnServer::on_client(u16 listener, const Endpoint& client, cont::ConstSpan
         on_send(listener, client, request.message, ecn, now_ns);
         return;
     }
+    if (klass == StunClass::Indication && method == iana::kStunMethodBinding)
+    {
+        ++m_counters.keepalives; // a client holding its NAT's binding (section 9's note): nothing to answer
+        return;
+    }
     // RFC 8489 section 6.3: a method this server does not support, or a class its method does not allow, is dropped.
     const bool turn_request = method == iana::kStunMethodAllocate || method == iana::kStunMethodRefresh ||
                               method == iana::kStunMethodCreatepermission || method == iana::kStunMethodChannelbind;

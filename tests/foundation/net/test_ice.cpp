@@ -2,11 +2,16 @@
 // NATs of every mapping and filtering class (RFC 4787), with loss, duplication, reordering and latency; scripted peers
 // for the responses a real one never sends.
 
+#include "turn_fixture.hpp"
+
 #include <crd/containers/fixed_array.hpp>
+#include <crd/memory/allocator.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_gather.hpp>
+#include <crd/net/ice_relay.hpp>
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
+#include <crd/net/turn.hpp>
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
@@ -128,6 +133,68 @@ struct Nat
     }
 };
 
+// The TURN server between the sides (S85), on the public side of every NAT, and its relayed addresses: 192.0.2.21,
+// from port 49152 by relay ID.
+Endpoint turn_server()
+{
+    return endpoint("192.0.2.20:3478");
+}
+
+Endpoint relayed_at(u32 relay)
+{
+    Endpoint out = endpoint("192.0.2.21:49152");
+    out.port = static_cast<u16>(out.port + relay);
+    return out;
+}
+
+class LabRelays final : public TurnRelays
+{
+public:
+    bool open(AddressFamily family, TurnPorts ports, TurnRelay& out, TurnRelay& pair) noexcept override
+    {
+        static_cast<void>(ports);
+        static_cast<void>(pair);
+        if (family != AddressFamily::V4)
+        {
+            return false;
+        }
+        out.id = next++;
+        out.endpoint = relayed_at(out.id);
+        return true;
+    }
+
+    void close(u32 relay) noexcept override
+    {
+        static_cast<void>(relay);
+        ++closed;
+    }
+
+    u32 next = 0U;
+    u32 closed = 0U;
+};
+
+struct Net;
+
+// What the TURN server sends, onto the wire.
+class TurnLink final : public TurnServerOutput
+{
+public:
+    void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override;
+    void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool dont_fragment) noexcept override;
+
+    Net* net = nullptr;
+};
+
+// What a side's IceRelay sends to the TURN server, out through the side's NAT.
+class RelayLink final : public IceRelayOutput
+{
+public:
+    void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override;
+
+    Net* net = nullptr;
+    usize side = 0U;
+};
+
 struct Side
 {
     std::unique_ptr<IceAgent> agent;
@@ -149,6 +216,14 @@ struct Side
     FixedArray<StunId, 512> started;
     u64 last_started = kNeverNs;
     u32 unpaced = 0U;
+    // A relayed candidate from turn_server() through IceRelay (live gathering only), as this user.
+    bool relayed = false;
+    const char* turn_user = "alice";
+    const char* turn_password = "wonderland";
+    TurnClientConfig turn_config;
+    RelayLink link;
+    std::unique_ptr<IceRelay> relay;
+    bool relay_completed = false;
 };
 
 struct Datagram
@@ -182,6 +257,16 @@ struct Net
     u32 sent = 0U;
     bool live = false; // connect() gathers through IceGatherer and stun_server() instead of writing the candidates
     u8 out[2048] = {};
+    // The TURN server, made when a side is relayed. Its default policy admits the lab's documentation ranges as peers
+    // (none is special-purpose); with `lab_peers` false it denies them: 403 to every CreatePermission.
+    TurnServerConfig turn_config;
+    LabRelays turn_relays;
+    TurnLink turn_link;
+    std::unique_ptr<TurnServer> turn; // after its relays and output: its destructor closes the relays
+    IpPrefix lab[3];
+    bool lab_peers = true;
+    u64 turn_due = kNeverNs;
+    u32 refused_sends = 0U; // sends from a relayed base the relay did not send
 
     Net(u8 seed_a, u8 seed_b, IceRole role_a = IceRole::Controlling, IceRole role_b = IceRole::Controlled)
     {
@@ -191,6 +276,8 @@ struct Net
         sides[1].seed[0] = seed_b;
         sides[0].hosts[0] = endpoint("203.0.113.10:5000");
         sides[1].hosts[0] = endpoint("198.51.100.20:6000");
+        sides[1].turn_user = "bob";
+        sides[1].turn_password = "builder";
     }
 
     void put_behind_nat(usize index, Behaviour mapping, Behaviour filtering)
@@ -205,8 +292,23 @@ struct Net
 
     void start()
     {
-        for (Side& side : sides)
+        if (sides[0].relayed || sides[1].relayed)
         {
+            const char* ranges[3] = {"192.0.2.0", "198.51.100.0", "203.0.113.0"};
+            for (usize index = 0U; index < 3U; ++index)
+            {
+                REQUIRE(parse_address(ranges[index], lab[index].address));
+                lab[index].bits = 24U;
+            }
+            turn_config.auth = crd::net::testing::auth_config();
+            turn_config.peers.deny = lab_peers ? ConstSpan<IpPrefix>() : ConstSpan<IpPrefix>(lab, 3U);
+            turn_link.net = this;
+            turn = std::make_unique<TurnServer>(*crd::memory::default_allocator(), turn_config, turn_relays, turn_link);
+            REQUIRE(turn->ready());
+        }
+        for (usize index = 0U; index < 2U; ++index)
+        {
+            Side& side = sides[index];
             side.config.entropy_seed = side.seed;
             if (live)
             {
@@ -217,6 +319,24 @@ struct Net
                 side.gather_config.pacer = &side.pacer;
                 side.gatherer = std::make_unique<IceGatherer>(side.gather_config);
                 REQUIRE(side.gatherer->ready());
+            }
+            if (live && side.relayed)
+            {
+                side.turn_config.server = turn_server();
+                side.turn_config.stun.mechanism = StunMechanism::LongTerm;
+                side.turn_config.stun.username = crd::net::testing::text(side.turn_user);
+                side.turn_config.stun.password = crd::net::testing::text(side.turn_password);
+                side.link.net = this;
+                side.link.side = index;
+                IceRelayConfig relay_config;
+                relay_config.allocator = crd::memory::default_allocator();
+                relay_config.servers = ConstSpan<TurnClientConfig>(&side.turn_config, 1U);
+                relay_config.ta_ns = side.config.timers.ta_ns;
+                relay_config.pacer = &side.pacer;
+                relay_config.gatherer = side.gatherer.get();
+                side.relay = std::make_unique<IceRelay>(relay_config, side.link);
+                REQUIRE(side.relay->ready());
+                side.config.permits = side.relay.get();
             }
             side.agent = std::make_unique<IceAgent>(side.config);
             REQUIRE(side.agent->ready());
@@ -288,6 +408,10 @@ struct Net
             gathered.local_preference = static_cast<u16>(65535U - host * kIceHostPreferenceStride);
             trickle(index, gathered);
             REQUIRE(side.gatherer->add_base(gathered));
+            if (side.relay != nullptr)
+            {
+                REQUIRE(side.relay->add_base(gathered));
+            }
         }
     }
 
@@ -297,7 +421,7 @@ struct Net
         for (usize index = 0U; index < 2U && live; ++index)
         {
             Side& side = sides[index];
-            if (!side.local_ended && side.gatherer->done())
+            if (!side.local_ended && side.gatherer->done() && (side.relay == nullptr || side.relay->done()))
             {
                 side.local_ended = true;
                 side.agent->end_of_local_candidates();
@@ -307,7 +431,100 @@ struct Net
             {
                 side.gatherer->stop();
             }
+            Endpoint base;
+            Endpoint remote;
+            if (side.relay != nullptr && !side.relay_completed && side.agent->state() == IceState::Completed &&
+                side.agent->selected(base, remote))
+            {
+                side.relay_completed = true;
+                side.relay->complete(base, remote, now);
+            }
         }
+    }
+
+    // A side's relay: its due work, then the candidates it found or lost.
+    void drive_relay(usize index)
+    {
+        Side& side = sides[index];
+        if (side.relay == nullptr)
+        {
+            return;
+        }
+        side.relay->poll(now);
+        IceRelayEvent event;
+        while (side.relay->next(event))
+        {
+            if (event.kind == IceRelayEventKind::Candidate)
+            {
+                trickle(index, event.candidate);
+            }
+            else
+            {
+                static_cast<void>(side.agent->lose_base(event.candidate.address, now));
+            }
+        }
+    }
+
+    // Section 14.2's record of one side's new transactions: while running, each a Ta after the one before.
+    void count_start(Side& side, const StunMessage& message)
+    {
+        bool repeat = false;
+        for (const StunId& id : side.started)
+        {
+            repeat = repeat || id == message.id();
+        }
+        if (message.klass() == StunClass::Request && !repeat && side.agent->state() == IceState::Running &&
+            !side.started.full())
+        {
+            side.started.push_back(message.id());
+            side.unpaced +=
+                (side.last_started != kNeverNs && now < side.last_started + side.config.timers.ta_ns) ? 1U : 0U;
+            side.last_started = now;
+        }
+    }
+
+    // A datagram from a side's local socket `from`, out through its NAT unless the side is blocked.
+    void out_from(usize index, const Endpoint& from, const Endpoint& to, ConstSpan<u8> bytes)
+    {
+        Side& side = sides[index];
+        if (blocked[index])
+        {
+            return;
+        }
+        emit(side.natted ? side.nat.map(from, to, now) : from, to, bytes);
+    }
+
+    // What a side's relay sends to the TURN server. Its paced transactions (section 5.1.1.2's first Allocate, and
+    // section 7.2.1's CreatePermission) are new transactions of the session's Ta; the authenticated retry of a
+    // challenged request follows its 401 at once.
+    void to_turn(usize index, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes)
+    {
+        Side& side = sides[index];
+        StunMessage message;
+        StunAttribute attribute;
+        if (message.parse(bytes) == StunRefusal::None &&
+            ((message.method() == kStunMethodAllocate && !message.find(kStunAttributeNonce, attribute)) ||
+             message.method() == kStunMethodCreatepermission))
+        {
+            count_start(side, message);
+        }
+        out_from(index, base, server, bytes);
+    }
+
+    // Whether either side's selected pair runs through the relay.
+    [[nodiscard]] bool via_relay() const
+    {
+        for (const Side& side : sides)
+        {
+            Endpoint base;
+            Endpoint remote;
+            if (side.agent->selected(base, remote) &&
+                (base.address == relayed_at(0U).address || remote.address == relayed_at(0U).address))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     void signal(usize from, bool credentials = true, bool candidates = true, bool end = true)
@@ -367,24 +584,15 @@ struct Net
         {
             side.consent_sent.push_back(now);
         }
-        bool repeat = false;
-        for (const StunId& id : side.started)
+        count_start(side, message);
+        if (side.relay != nullptr && side.relay->client(transmit.from) != nullptr)
         {
-            repeat = repeat || id == message.id();
-        }
-        if (message.klass() == StunClass::Request && !repeat && side.agent->state() == IceState::Running &&
-            !side.started.full())
-        {
-            side.started.push_back(message.id());
-            side.unpaced +=
-                (side.last_started != kNeverNs && now < side.last_started + side.config.timers.ta_ns) ? 1U : 0U;
-            side.last_started = now;
-        }
-        if (blocked[index])
-        {
+            // From a relayed base: through the TURN server (section 7.2.1 holds the check until its permission).
+            const TurnSend result = side.relay->send(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct, now);
+            refused_sends += (result == TurnSend::Sent) ? 0U : 1U;
             return;
         }
-        emit(side.natted ? side.nat.map(transmit.from, transmit.to, now) : transmit.from, transmit.to, transmit.bytes);
+        out_from(index, transmit.from, transmit.to, transmit.bytes);
     }
 
     // Puts a datagram on the wire, through the loss and duplication drawn.
@@ -438,11 +646,31 @@ struct Net
         return false;
     }
 
+    // Where a datagram to `to` lands: on a side's relayed base when `to` is one, else route()'s.
+    bool arrival(const Endpoint& to, const Endpoint& from, usize& index, Endpoint& base) const
+    {
+        for (usize candidate = 0U; candidate < 2U; ++candidate)
+        {
+            if (sides[candidate].relay != nullptr && sides[candidate].relay->client(to) != nullptr)
+            {
+                index = candidate;
+                base = to;
+                return true;
+            }
+        }
+        return route(to, from, index, base);
+    }
+
     void poll_all()
     {
         settle();
+        if (turn != nullptr)
+        {
+            turn_due = turn->on_timers(now);
+        }
         for (usize index = 0U; index < 2U; ++index)
         {
+            drive_relay(index);
             for (usize guard = 0U; live && guard < 1000U; ++guard)
             {
                 const IceTransmit transmit = sides[index].gatherer->poll(now, out);
@@ -486,7 +714,10 @@ struct Net
                 next = (deadline < next) ? deadline : next;
                 const u64 gathering = live ? side.gatherer->deadline_ns() : kNeverNs;
                 next = (gathering < next) ? gathering : next;
+                const u64 relaying = (side.relay != nullptr) ? side.relay->deadline_ns() : kNeverNs;
+                next = (relaying < next) ? relaying : next;
             }
+            next = (turn_due < next) ? turn_due : next;
             if (next >= until && wire.empty())
             {
                 now = (until > now) ? until : now;
@@ -542,6 +773,17 @@ struct Net
                 }
                 continue;
             }
+            if (turn != nullptr && datagram.to == turn_server())
+            {
+                turn->on_client(0U, datagram.from, bytes, Ecn::NotEct, now);
+                continue;
+            }
+            if (turn != nullptr && datagram.to.address == relayed_at(0U).address)
+            {
+                turn->on_peer(static_cast<u32>(datagram.to.port - relayed_at(0U).port), datagram.from, bytes,
+                              Ecn::NotEct, now);
+                continue;
+            }
             usize index = 0U;
             Endpoint base;
             if (!route(datagram.to, datagram.from, index, base))
@@ -558,6 +800,25 @@ struct Net
                     trickle(index, gathered);
                 }
                 if (result != IceGatherResult::Ignored)
+                {
+                    continue;
+                }
+            }
+            if (sides[index].relay != nullptr)
+            {
+                IceRelayed relayed;
+                const IceRelayResult result =
+                    sides[index].relay->on_datagram(base, datagram.from, bytes, Ecn::NotEct, now, relayed);
+                if (result == IceRelayResult::Data)
+                {
+                    const IceTransmit reply =
+                        sides[index].agent->on_datagram(relayed.base, relayed.source, relayed.bytes, now, out);
+                    if (!reply.bytes.empty())
+                    {
+                        send(index, reply);
+                    }
+                }
+                if (result != IceRelayResult::Ignored)
                 {
                     continue;
                 }
@@ -591,10 +852,11 @@ struct Net
             Endpoint remote;
             REQUIRE(sides[index].agent->selected(base, remote));
             Side& side = sides[index];
-            const Endpoint from = side.natted ? side.nat.map(base, remote, now) : base;
+            const bool relayed = side.relay != nullptr && side.relay->client(base) != nullptr;
+            const Endpoint from = (side.natted && !relayed) ? side.nat.map(base, remote, now) : base;
             usize peer = 0U;
             Endpoint arrives;
-            REQUIRE(route(remote, from, peer, arrives));
+            REQUIRE(arrival(remote, from, peer, arrives));
             CHECK(peer == 1U - index);
             Endpoint peer_base;
             Endpoint peer_remote;
@@ -605,6 +867,26 @@ struct Net
         }
     }
 };
+
+void TurnLink::to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept
+{
+    static_cast<void>(listener);
+    static_cast<void>(ecn);
+    net->emit(turn_server(), client, bytes);
+}
+
+void TurnLink::to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool dont_fragment) noexcept
+{
+    static_cast<void>(ecn);
+    static_cast<void>(dont_fragment);
+    net->emit(relayed_at(relay), peer, bytes);
+}
+
+void RelayLink::to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept
+{
+    static_cast<void>(ecn);
+    net->to_turn(side, base, server, bytes);
+}
 
 // A request the agent sent, read back.
 struct Request
@@ -1050,6 +1332,448 @@ TEST_CASE("ICE: every NAT class pair connects or fails as its mappings allow", "
             }
         }
     }
+}
+
+// Two sides behind symmetric NATs with port-dependent filters: no path but through a relay.
+std::unique_ptr<Net> relayed_net(u8 seed, bool relay_a, bool relay_b)
+{
+    auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 1U));
+    net->live = true;
+    net->put_behind_nat(0U, Behaviour::AddressPort, Behaviour::AddressPort);
+    net->put_behind_nat(1U, Behaviour::AddressPort, Behaviour::AddressPort);
+    net->sides[0].relayed = relay_a;
+    net->sides[1].relayed = relay_b;
+    return net;
+}
+
+bool has_candidate(const Side& side, IceCandidateType type, const Endpoint& address)
+{
+    return std::any_of(side.signalled.begin(), side.signalled.end(), [&](const IceCandidate& candidate)
+                       { return candidate.type == type && candidate.address == address; });
+}
+
+TEST_CASE("ICE relay: every NAT class pair completes, through the relay exactly where no direct path exists",
+          "[net][ice][ice-relay][net-reach]")
+{
+    const Behaviour kinds[] = {Behaviour::Independent, Behaviour::Address, Behaviour::AddressPort};
+    struct Class
+    {
+        Behaviour mapping;
+        Behaviour filtering;
+    };
+    const Class classes[] = {{kinds[0], kinds[0]}, {kinds[0], kinds[1]}, {kinds[0], kinds[2]}, {kinds[2], kinds[2]}};
+    u8 seed = 40U;
+    for (const Class a : classes)
+    {
+        for (const Class b : classes)
+        {
+            auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 1U));
+            seed = static_cast<u8>(seed + 2U);
+            net->live = true;
+            net->put_behind_nat(0U, a.mapping, a.filtering);
+            net->put_behind_nat(1U, b.mapping, b.filtering);
+            net->sides[0].relayed = true;
+            net->sides[1].relayed = true;
+            net->connect();
+            net->run(120U * kSecond, [&] { return net->completed(); });
+            const bool direct = !(a.mapping == Behaviour::AddressPort && b.filtering == Behaviour::AddressPort) &&
+                                !(b.mapping == Behaviour::AddressPort && a.filtering == Behaviour::AddressPort);
+            INFO("A mapping " << int(a.mapping) << " filtering " << int(a.filtering) << ", B mapping " << int(b.mapping)
+                              << " filtering " << int(b.filtering));
+            REQUIRE(net->completed());
+            net->check_path();
+            // A relayed candidate has the lowest type preference: the relay carries the session only without a path.
+            CHECK(net->via_relay() == !direct);
+            for (const Side& side : net->sides)
+            {
+                CHECK(side.unpaced == 0U); // Allocates and permissions in Ta slots of their own
+                CHECK(side.relay->relay_count() == 1U);
+            }
+            CHECK(net->refused_sends == 0U); // no check went before its permission
+        }
+    }
+}
+
+TEST_CASE("ICE relay: a check from a relayed base waits for its permission, which a Ta slot of its own asks for",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // Only A is relayed: B reaches A's relayed address, A answers and checks from it. No check from the relayed base
+    // went before the client held its permission (the server had installed it: its answer came back).
+    auto net = relayed_net(60U, true, false);
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    net->check_path();
+    CHECK(net->via_relay());
+    CHECK(net->refused_sends == 0U);
+    CHECK(net->turn->counters().to_peer > 0U);
+    CHECK(net->sides[0].unpaced == 0U);
+    CHECK(net->sides[1].unpaced == 0U);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(net->sides[0].agent->selected(base, remote));
+    const TurnClient* client = net->sides[0].relay->client(base);
+    REQUIRE(client != nullptr);
+    CHECK(client->permitted(remote.address, net->now));
+    CHECK(net->sides[0].relay->permission(base, remote.address) == IcePermission::Granted);
+    // The relayed candidate and the Allocate's mapped address, each signalled once.
+    CHECK(has_candidate(net->sides[0], IceCandidateType::Relayed, base));
+    CHECK(has_candidate(net->sides[0], IceCandidateType::ServerReflexive, client->mapped()));
+}
+
+TEST_CASE("ICE relay: a permission the server refuses fails its pairs at once", "[net][ice][ice-relay][net-reach]")
+{
+    // The server's policy denies the lab's addresses as peers: every CreatePermission meets 403, and each pair from
+    // a relayed base fails on that answer, within 5 s, long before a check's 39.5 s timeout. The checks toward a
+    // relayed address the server will not open time out as checks; then, with no path but the relay, both sides fail.
+    auto net = relayed_net(62U, true, true);
+    net->lab_peers = false;
+    net->connect();
+    net->run(5U * kSecond);
+    usize relayed_pairs = 0U;
+    for (const Side& side : net->sides)
+    {
+        for (usize index = 0U; index < side.agent->pair_count(); ++index)
+        {
+            const IcePairInfo pair = side.agent->pair_info(index);
+            if (pair.local.type == IceCandidateType::Relayed)
+            {
+                ++relayed_pairs;
+                CHECK(pair.state == IcePairState::Failed);
+            }
+        }
+    }
+    CHECK(relayed_pairs >= 4U); // each relayed base to the peer's host, reflexive and relayed candidates
+    net->run(120U * kSecond, [&] { return net->ended(); });
+    REQUIRE(net->ended());
+    for (const Side& side : net->sides)
+    {
+        CHECK(side.agent->failure() == IceFailure::NoPath);
+    }
+    CHECK(net->refused_sends == 0U);
+    CHECK(net->turn->counters().to_peer == 0U);
+    CHECK(net->turn->counters().refused > 0U);
+}
+
+TEST_CASE("ICE relay: a server without the resources for an allocation is asked by Binding instead",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // Section 5.1.1.2: one allocation per user, and both sides are alice. B's Allocate meets 486, and B's gatherer
+    // asks the TURN server for B's mapping by Binding: a server-reflexive candidate toward it (B's NAT is symmetric, so
+    // it differs from the STUN server's). A's relay alone carries the session.
+    auto net = relayed_net(64U, true, true);
+    net->turn_config.user_allocations = 1U;
+    net->sides[1].turn_user = "alice";
+    net->sides[1].turn_password = "wonderland";
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    net->check_path();
+    CHECK(net->turn->counters().bindings >= 1U);
+    CHECK(net->turn->allocations() == 1U);
+    usize reflexive = 0U;
+    for (const IceCandidate& candidate : net->sides[1].signalled)
+    {
+        reflexive += (candidate.type == IceCandidateType::ServerReflexive) ? 1U : 0U;
+        CHECK(candidate.type != IceCandidateType::Relayed);
+    }
+    CHECK(reflexive == 2U); // the STUN server's mapping and the TURN server's
+    CHECK(net->sides[1].relay->done());
+}
+
+TEST_CASE("ICE relay: completion binds the selected pair's channel and deletes the other allocations 3 s later",
+          "[net][ice][ice-relay][net-reach]")
+{
+    auto net = relayed_net(66U, true, true);
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    REQUIRE(net->via_relay());
+    usize selected = 0U;
+    for (Side& side : net->sides)
+    {
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(side.agent->selected(base, remote));
+        selected += (side.relay->client(base) != nullptr) ? 1U : 0U;
+    }
+    // Consent runs over the selected pairs for two minutes; past release_ns only the selected allocations stay, and
+    // each binds its channel to the remote and keeps that permission alone.
+    net->run(net->now + 120U * kSecond);
+    REQUIRE(net->completed());
+    net->check_path();
+    CHECK(net->turn->allocations() == selected);
+    for (Side& side : net->sides)
+    {
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(side.agent->selected(base, remote));
+        const TurnClient* client = side.relay->client(base);
+        if (client != nullptr)
+        {
+            CHECK(client->channel(remote, net->now) != 0U);
+            CHECK(client->state() == TurnClientState::Allocated);
+        }
+    }
+    CHECK(net->turn->counters().no_channel == 0U);
+}
+
+TEST_CASE("ICE relay: the TURN client's keepalives hold its NAT binding until the peer's credentials come",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // Both NATs forget a mapping after 30 s of silence, and the credentials come a minute after gathering. With the
+    // keepalive every 15 s the relayed candidates still work; without it the next request leaves from a new mapping,
+    // the server holds no allocation there (437), and with no path but the relay both sides fail.
+    for (const u64 keepalive : {15U * kSecond, u64{0U}})
+    {
+        auto net = relayed_net(68U, true, true);
+        for (Side& side : net->sides)
+        {
+            side.nat.timeout = 30U * kSecond;
+            side.turn_config.keepalive_ns = keepalive;
+        }
+        net->connect(false);
+        net->run(60U * kSecond);
+        net->signal(0U, true, false, false);
+        net->signal(1U, true, false, false);
+        net->run(180U * kSecond, [&] { return net->ended(); });
+        INFO("keepalive every " << keepalive / kSecond << " s");
+        if (keepalive != 0U)
+        {
+            REQUIRE(net->completed());
+            net->check_path();
+            CHECK(net->via_relay());
+        }
+        else
+        {
+            CHECK(net->sides[0].agent->state() == IceState::Failed);
+            CHECK(net->sides[1].agent->state() == IceState::Failed);
+        }
+    }
+}
+
+TEST_CASE("ICE relay: a host address that leaves loses its relayed candidates, failing a session selected on one",
+          "[net][ice][ice-relay][net-reach]")
+{
+    auto net = relayed_net(70U, true, false);
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(net->sides[0].agent->selected(base, remote));
+    REQUIRE(net->sides[0].relay->client(base) != nullptr);
+    const Endpoint host = net->sides[0].hosts[0];
+    CHECK(net->sides[0].relay->lose_base(host));
+    CHECK(!net->sides[0].relay->lose_base(endpoint("10.9.9.9:1")));
+    static_cast<void>(net->sides[0].gatherer->lose_base(host));
+    static_cast<void>(net->sides[0].agent->lose_base(host, net->now));
+    net->run(net->now + kSecond);
+    CHECK(net->sides[0].agent->state() == IceState::Failed);
+    CHECK(net->sides[0].agent->failure() == IceFailure::BaseLost);
+    CHECK(net->sides[0].relay->client(base) == nullptr); // its relayed candidate is gone
+    CHECK(net->sides[0].relay->permission(base, remote.address) == IcePermission::Refused);
+    u8 bytes[4] = {};
+    CHECK(net->sides[0].relay->send(base, remote, bytes, Ecn::NotEct, net->now) == TurnSend::NoAllocation);
+}
+
+TEST_CASE("ICE relay: loss, duplication, reordering and jitter", "[net][ice][ice-relay][net-reach]")
+{
+    // Under loss a peer's check can reach a relayed base after the server installed its permission and before the
+    // answer reaches the client: the agent's answer is held, and sent on the grant.
+    u64 held = 0U;
+    for (u8 seed = 0U; seed < 8U; ++seed)
+    {
+        auto net = relayed_net(static_cast<u8>(80U + 2U * seed), true, (seed & 1U) != 0U);
+        net->loss_percent = 10U;
+        net->duplicate_percent = 10U;
+        net->jitter = 40U * kMs;
+        net->random ^= seed;
+        net->connect();
+        net->run(120U * kSecond, [&] { return net->completed(); });
+        INFO("seed " << int(seed));
+        REQUIRE(net->completed());
+        net->check_path();
+        CHECK(net->via_relay());
+        CHECK(net->refused_sends == 0U);
+        held += net->sides[0].relay->held_answers();
+    }
+    CHECK(held >= 1U);
+}
+
+TEST_CASE("ICE relay: a relayed address identical to a host candidate is discarded", "[net][ice][ice-relay][net-reach]")
+{
+    // Section 5.1.1.2's rare case: the server relays from the very address a host candidate holds (192.0.2.21:49152,
+    // its first relay). The other base's allocation is the only relayed candidate.
+    struct Pump final : IceRelayOutput, TurnServerOutput
+    {
+        void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+        {
+            static_cast<void>(server);
+            static_cast<void>(ecn);
+            put(up, base, bytes);
+        }
+        void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+        {
+            static_cast<void>(listener);
+            static_cast<void>(ecn);
+            put(down, client, bytes);
+        }
+        void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool df) noexcept override
+        {
+            static_cast<void>(relay);
+            static_cast<void>(peer);
+            static_cast<void>(bytes);
+            static_cast<void>(ecn);
+            static_cast<void>(df);
+        }
+        static void put(FixedArray<Datagram, 16>& queue, const Endpoint& at, ConstSpan<u8> bytes)
+        {
+            REQUIRE(!queue.full());
+            REQUIRE(bytes.size() <= sizeof(Datagram::bytes));
+            Datagram datagram;
+            datagram.from = at;
+            std::memcpy(datagram.bytes, bytes.data(), bytes.size());
+            datagram.size = bytes.size();
+            queue.push_back(datagram);
+        }
+        FixedArray<Datagram, 16> up;
+        FixedArray<Datagram, 16> down;
+    } pump;
+    TurnServerConfig server_config;
+    server_config.auth = crd::net::testing::auth_config();
+    LabRelays relays;
+    TurnServer server(*crd::memory::default_allocator(), server_config, relays, pump);
+    TurnClientConfig turn;
+    turn.server = turn_server();
+    turn.stun.mechanism = StunMechanism::LongTerm;
+    turn.stun.username = crd::net::testing::text("alice");
+    turn.stun.password = crd::net::testing::text("wonderland");
+    IceRelayConfig config;
+    config.allocator = crd::memory::default_allocator();
+    config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
+    IceRelay relay(config, pump);
+    REQUIRE(relay.ready());
+    for (const Endpoint& address : {relayed_at(0U), endpoint("10.0.0.1:5000")})
+    {
+        IceGathered host;
+        host.address = address;
+        host.base = address;
+        REQUIRE(relay.add_base(host));
+    }
+    FixedArray<Endpoint, 4> found;
+    for (u64 now = 0U; now < 2U * kSecond; now += 10U * kMs)
+    {
+        relay.poll(now);
+        while (!pump.up.empty() || !pump.down.empty())
+        {
+            for (const Datagram& datagram : pump.up)
+            {
+                server.on_client(0U, datagram.from, ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now);
+            }
+            pump.up.clear();
+            FixedArray<Datagram, 16> arrived = pump.down;
+            pump.down.clear();
+            for (const Datagram& datagram : arrived)
+            {
+                IceRelayed out;
+                CHECK(relay.on_datagram(datagram.from, turn_server(), ConstSpan<u8>(datagram.bytes, datagram.size),
+                                        Ecn::NotEct, now, out) == IceRelayResult::Taken);
+            }
+        }
+        IceRelayEvent event;
+        while (relay.next(event))
+        {
+            REQUIRE(event.kind == IceRelayEventKind::Candidate);
+            found.push_back(event.candidate.address);
+        }
+    }
+    CHECK(server.allocations() == 2U);
+    REQUIRE(found.size() == 1U);
+    CHECK(found[0] == relayed_at(1U));
+    CHECK(relay.done());
+}
+
+TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach]")
+{
+    class Quiet final : public IceRelayOutput
+    {
+    public:
+        void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+        {
+            static_cast<void>(base);
+            static_cast<void>(server);
+            static_cast<void>(bytes);
+            static_cast<void>(ecn);
+            ++sent;
+        }
+        u32 sent = 0U;
+    } quiet;
+    TurnClientConfig servers[kIceMaxServers + 1U];
+    for (TurnClientConfig& server : servers)
+    {
+        server.server = turn_server();
+        server.stun.mechanism = StunMechanism::LongTerm;
+        server.stun.username = crd::net::testing::text("alice");
+        server.stun.password = crd::net::testing::text("wonderland");
+    }
+    IceRelayConfig config;
+    config.servers = ConstSpan<TurnClientConfig>(servers, 1U);
+    CHECK(!IceRelay(config, quiet).ready()); // no allocator
+    config.allocator = crd::memory::default_allocator();
+    config.servers = ConstSpan<TurnClientConfig>(servers, kIceMaxServers + 1U);
+    CHECK(!IceRelay(config, quiet).ready());
+    config.servers = ConstSpan<TurnClientConfig>(servers, 1U);
+    IceRelay relay(config, quiet);
+    REQUIRE(relay.ready());
+    IceGathered host;
+    host.address = endpoint("10.0.0.1:5000");
+    host.base = host.address;
+    IceGathered reflexive = host;
+    reflexive.type = IceCandidateType::ServerReflexive;
+    CHECK(!relay.add_base(reflexive));
+    IceGathered unbound = host;
+    unbound.address.port = 0U;
+    unbound.base = unbound.address;
+    CHECK(!relay.add_base(unbound));
+    IceGathered six;
+    six.address = endpoint("[2001:db8::1]:5000");
+    six.base = six.address;
+    CHECK(relay.add_base(six)); // known, but no TURN server of its family: no allocation
+    CHECK(relay.relay_count() == 0U);
+    CHECK(relay.add_base(host));
+    CHECK(!relay.add_base(host));
+    CHECK(relay.relay_count() == 1U);
+    CHECK(!relay.done());
+    // Nothing is relayed before the Allocate's answer: no permission, no send, nothing taken from elsewhere.
+    relay.poll(0U);
+    CHECK(quiet.sent == 1U);
+    const Endpoint peer = endpoint("198.51.100.1:7000");
+    CHECK(relay.permission(endpoint("192.0.2.21:49152"), peer.address) == IcePermission::Refused);
+    CHECK(!relay.ask(endpoint("192.0.2.21:49152"), peer.address, 0U));
+    u8 bytes[4] = {};
+    CHECK(relay.send(endpoint("192.0.2.21:49152"), peer, bytes, Ecn::NotEct, 0U) == TurnSend::NoAllocation);
+    IceRelayed out;
+    CHECK(relay.on_datagram(host.address, peer, bytes, Ecn::NotEct, 0U, out) == IceRelayResult::Ignored);
+    CHECK(relay.on_datagram(endpoint("10.0.0.2:5000"), turn_server(), bytes, Ecn::NotEct, 0U, out) ==
+          IceRelayResult::Ignored);
+    CHECK(relay.on_datagram(host.address, turn_server(), bytes, Ecn::NotEct, 0U, out) == IceRelayResult::Taken);
+    IceRelayEvent event;
+    CHECK(!relay.next(event));
+    // The session ends before an answer: no allocation is made after it, and it is done.
+    relay.release(0U);
+    CHECK(relay.done());
+    CHECK(!relay.add_base(six));
+    // ICE completes before an Allocate started: none starts, and no deadline waits for Ta (a busy loop until
+    // release_ns, which libFuzzer found).
+    IceRelay early(config, quiet);
+    REQUIRE(early.add_base(host));
+    early.complete(host.address, peer, 0U);
+    CHECK(early.done());
+    CHECK(early.deadline_ns() == config.release_ns); // the release step alone
+    const u32 sent = quiet.sent;
+    early.poll(kSecond);
+    CHECK(quiet.sent == sent);
 }
 
 TEST_CASE("ICE: gathering's keepalives keep a server-reflexive candidate usable past the NAT's timeout",

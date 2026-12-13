@@ -3014,7 +3014,10 @@ Settled (2026-10-16, [session](../sessions/2026-10-16-diag-11b-overhead-harness.
   threads: the recorder's order is its claim word's. Nor does it step forward at a re-anchor by more than the
   slope's error: a rate lowered so MonotonicClock catches up with a lead ends with its period (until 2026-12-13 it ran
   to the next read, so a long time with no read left a lag the re-anchor stepped over,
-  [session](../sessions/2026-12-13-net-reach-tick-clock-catch-up.md)).
+  [session](../sessions/2026-12-13-net-reach-tick-clock-catch-up.md)), and the step the slope's error still leaves
+  lands inside the re-anchoring read, which reads the new map at its reading, never below the old one: an interval it
+  starts never spans the step (a ring wait begun by such a read ended 88 us early on WSL after 100 ms with no read,
+  [session](../sessions/2026-12-13-net-reach-ice-relay.md)).
 - Not settled here: the repairs and the measurement gaps above; a recording of the repaired sampling on an unloaded machine; follow-ups (q)
   and (r), each awaiting the user's decision;
   the cost of device validation and of the generation checks, recording and probes, and the hosted audit's per-label
