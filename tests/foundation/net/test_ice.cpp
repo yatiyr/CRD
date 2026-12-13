@@ -218,10 +218,15 @@ struct Side
     IcePacer pacer;
     Endpoint servers[1];
     bool local_ended = false;
-    // Section 14.2: while running, new transactions (first sends of an ID) go at least Ta apart.
+    // Section 14.2: while running, new transactions (first sends of an ID) go at least Ta apart; with `floored`, every
+    // one of the side's, at any time, at least its host floor's interval apart.
     FixedArray<StunId, 512> started;
     u64 last_started = kNeverNs;
     u32 unpaced = 0U;
+    IceFloor floor;
+    bool floored = false;
+    u64 last_any = kNeverNs;
+    u32 unfloored = 0U;
     // A relayed candidate from turn_server() through IceRelay (live gathering only), as this user.
     bool relayed = false;
     const char* turn_user = "alice";
@@ -272,7 +277,8 @@ struct Net
     IpPrefix lab[3];
     bool lab_peers = true;
     u64 turn_due = kNeverNs;
-    u32 refused_sends = 0U; // sends from a relayed base the relay did not send
+    u32 refused_sends = 0U;  // sends from a relayed base the relay did not send
+    u16 drop_answer_to = 0U; // the TURN server's next success to a request of this method is lost
 
     Net(u8 seed_a, u8 seed_b, IceRole role_a = IceRole::Controlling, IceRole role_b = IceRole::Controlled)
     {
@@ -316,6 +322,7 @@ struct Net
         {
             Side& side = sides[index];
             side.config.entropy_seed = side.seed;
+            side.pacer.floor = side.floored ? &side.floor : nullptr;
             if (live)
             {
                 side.config.pacer = &side.pacer;
@@ -471,7 +478,8 @@ struct Net
         }
     }
 
-    // Section 14.2's record of one side's new transactions: while running, each a Ta after the one before.
+    // Section 14.2's record of one side's new transactions: while running, each a Ta after the one before, and with a
+    // floor, each at any time the floor's interval after the one before.
     void count_start(Side& side, const StunMessage& message)
     {
         bool repeat = false;
@@ -479,10 +487,18 @@ struct Net
         {
             repeat = repeat || id == message.id();
         }
-        if (message.klass() == StunClass::Request && !repeat && side.agent->state() == IceState::Running &&
-            !side.started.full())
+        if (message.klass() != StunClass::Request || repeat || side.started.full())
         {
-            side.started.push_back(message.id());
+            return;
+        }
+        side.started.push_back(message.id());
+        if (side.floored)
+        {
+            side.unfloored += (side.last_any != kNeverNs && now < side.last_any + side.floor.interval_ns()) ? 1U : 0U;
+            side.last_any = now;
+        }
+        if (side.agent->state() == IceState::Running)
+        {
             side.unpaced +=
                 (side.last_started != kNeverNs && now < side.last_started + side.config.timers.ta_ns) ? 1U : 0U;
             side.last_started = now;
@@ -500,19 +516,15 @@ struct Net
         emit(side.natted ? side.nat.map(from, to, now) : from, to, bytes);
     }
 
-    // What a side's relay sends to the TURN server. Its paced transactions (section 5.1.1.2's first Allocate, and
-    // section 7.2.1's CreatePermission) are new transactions of the session's Ta; the authenticated retry of a
-    // challenged request follows its 401 at once.
+    // What a side's relay sends to the TURN server. Each of its requests is a new transaction of the session's Ta
+    // (section 5.1.1.2: a first Allocate, an Allocate or CreatePermission again after a challenge, section 7.2.1's
+    // CreatePermission), and of the host's floor (section 14.2).
     void to_turn(usize index, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes)
     {
-        Side& side = sides[index];
         StunMessage message;
-        StunAttribute attribute;
-        if (message.parse(bytes) == StunRefusal::None &&
-            ((message.method() == kStunMethodAllocate && !message.find(kStunAttributeNonce, attribute)) ||
-             message.method() == kStunMethodCreatepermission))
+        if (message.parse(bytes) == StunRefusal::None)
         {
-            count_start(side, message);
+            count_start(sides[index], message);
         }
         out_from(index, base, server, bytes);
     }
@@ -878,6 +890,13 @@ void TurnLink::to_client(u16 listener, const Endpoint& client, ConstSpan<u8> byt
 {
     static_cast<void>(listener);
     static_cast<void>(ecn);
+    StunMessage message;
+    if (net->drop_answer_to != 0U && message.parse(bytes) == StunRefusal::None &&
+        message.method() == net->drop_answer_to && message.klass() == StunClass::Success)
+    {
+        net->drop_answer_to = 0U;
+        return;
+    }
     net->emit(turn_server(), client, bytes);
 }
 
@@ -1432,6 +1451,25 @@ TEST_CASE("ICE relay: a check from a relayed base waits for its permission, whic
     CHECK(has_candidate(net->sides[0], IceCandidateType::ServerReflexive, client->mapped()));
 }
 
+TEST_CASE("ICE relay: an answer to a check the server let through before the client saw its permission is held",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // A's CreatePermission is installed on the server, but its success is lost: until the retransmission's answer,
+    // the client does not believe in the permission (decision S89.2), while B's checks already come through to A's
+    // relayed base. A's answer to them is held and sent on the grant.
+    auto net = relayed_net(76U, true, false);
+    net->drop_answer_to = kStunMethodCreatepermission;
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    net->check_path();
+    CHECK(net->via_relay());
+    CHECK(net->drop_answer_to == 0U);
+    CHECK(net->sides[0].relay->held_answers() >= 1U);
+    CHECK(net->refused_sends == 0U);
+    CHECK(net->sides[0].unpaced == 0U);
+}
+
 TEST_CASE("ICE relay: a permission the server refuses fails its pairs at once", "[net][ice][ice-relay][net-reach]")
 {
     // The server's policy denies the lab's addresses as peers: every CreatePermission meets 403, and each pair from
@@ -1529,6 +1567,55 @@ TEST_CASE("ICE relay: completion binds the selected pair's channel and deletes t
     CHECK(net->turn->counters().no_channel == 0U);
 }
 
+TEST_CASE("ICE relay: a challenge's retry takes a Ta slot of its own, and the deletes and the channel the host's floor",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // Every Allocate meets a 401 (long-term credentials) a round trip of 40 ms after it left, inside Ta: section
+    // 5.1.1.2 makes its retry a new transaction of the session's Ta. A has two host addresses, so two allocations;
+    // completion's ChannelBind, the unselected allocation's delete 3 s later and the session's release then go a host
+    // floor apart, as every other request of the side does.
+    auto net = relayed_net(74U, true, true);
+    net->sides[0].host_count = 2U;
+    net->sides[0].hosts[1] = endpoint("10.0.0.2:5001");
+    for (Side& side : net->sides)
+    {
+        side.floored = true;
+    }
+    net->connect();
+    net->run(60U * kSecond, [&] { return net->completed(); });
+    REQUIRE(net->completed());
+    net->check_path();
+    REQUIRE(net->via_relay());
+    CHECK(net->sides[0].relay->relay_count() == 2U);
+    for (Side& side : net->sides)
+    {
+        CHECK(side.unpaced == 0U);
+        for (const IceCandidate& candidate : side.signalled)
+        {
+            const TurnClient* client =
+                (candidate.type == IceCandidateType::Relayed) ? side.relay->client(candidate.address) : nullptr;
+            if (client != nullptr)
+            {
+                CHECK(client->counters().paced >= 1U); // the retry waited for Ta
+            }
+        }
+    }
+    CHECK(net->turn->allocations() == 3U);
+    net->run(net->now + 5U * kSecond);
+    REQUIRE(net->completed());
+    for (Side& side : net->sides)
+    {
+        side.relay->release(net->now);
+    }
+    net->run(net->now + 5U * kSecond);
+    CHECK(net->turn->allocations() == 0U);
+    for (const Side& side : net->sides)
+    {
+        CHECK(side.unfloored == 0U);
+        CHECK(side.started.size() >= 8U);
+    }
+}
+
 TEST_CASE("ICE relay: the TURN client's keepalives hold its NAT binding until the peer's credentials come",
           "[net][ice][ice-relay][net-reach]")
 {
@@ -1591,8 +1678,7 @@ TEST_CASE("ICE relay: a host address that leaves loses its relayed candidates, f
 TEST_CASE("ICE relay: loss, duplication, reordering and jitter", "[net][ice][ice-relay][net-reach]")
 {
     // Under loss a peer's check can reach a relayed base after the server installed its permission and before the
-    // answer reaches the client: the agent's answer is held, and sent on the grant.
-    u64 held = 0U;
+    // answer reaches the client: the agent's answer is held, and sent on the grant (the case above proves it).
     for (u8 seed = 0U; seed < 8U; ++seed)
     {
         auto net = relayed_net(static_cast<u8>(80U + 2U * seed), true, (seed & 1U) != 0U);
@@ -1607,9 +1693,11 @@ TEST_CASE("ICE relay: loss, duplication, reordering and jitter", "[net][ice][ice
         net->check_path();
         CHECK(net->via_relay());
         CHECK(net->refused_sends == 0U);
-        held += net->sides[0].relay->held_answers();
+        for (const Side& side : net->sides)
+        {
+            CHECK(side.unpaced == 0U);
+        }
     }
-    CHECK(held >= 1U);
 }
 
 namespace

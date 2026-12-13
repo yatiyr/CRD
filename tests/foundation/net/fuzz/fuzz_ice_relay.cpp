@@ -15,6 +15,9 @@
 //   - a peer's datagram comes out only on a reported relayed base, from a peer a permission was asked for, its bytes
 //     inside the datagram handed in;
 //   - a permission is Granted only to a peer asked for; a send is Sent only with it Granted or Asked (the held answer);
+//   - each new transaction (a request whose ID never went before) a host floor after the one before, and each Allocate
+//     (a first one or a challenge's retry) a Ta after the one before (RFC 8445 sections 5.1.1.2 and 14.2), none
+//     unpaid by a claim of the session's pacer (permissions are asked as IceAgent asks them, in a Ta slot it claimed);
 //   - two polls at one time leave no deadline at that time (no busy loop); the server's relays all close.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/ice_relay.hpp>
@@ -40,6 +43,8 @@ constexpr usize kPeers = 3U;
 constexpr usize kQueue = 16U;
 constexpr usize kKnown = 8U;
 constexpr const char* kRealm = "relay.example";
+constexpr u64 kTaNs = 50U * kMs;   // IceRelayConfig::ta_ns's default
+constexpr u64 kFloorNs = 5U * kMs; // the host's floor
 
 ConstSpan<u8> text(const char* value)
 {
@@ -154,6 +159,17 @@ public:
                                  (method == kStunMethodAllocate || method == kStunMethodRefresh ||
                                   method == kStunMethodCreatepermission || method == kStunMethodChannelbind);
             CRD_FUZZ_REQUIRE(indication || request);
+            if (request && fresh(message.id()))
+            {
+                CRD_FUZZ_REQUIRE(last_new == kNeverNs || now >= last_new + kFloorNs);
+                last_new = now;
+                if (method == kStunMethodAllocate)
+                {
+                    CRD_FUZZ_REQUIRE(last_allocate == kNeverNs || now >= last_allocate + kTaNs);
+                    last_allocate = now;
+                }
+                ++transactions;
+            }
         }
         queue(up, base, index, bytes);
     }
@@ -164,6 +180,24 @@ public:
     }
 
     void to_peer(u32, const Endpoint&, ConstSpan<u8>, Ecn, bool) noexcept override {}
+
+    // Whether a request's ID never went before (a retransmission's did); false once kIds are held.
+    bool fresh(const StunId& id)
+    {
+        for (usize index = 0U; index < id_count; ++index)
+        {
+            if (ids[index] == id)
+            {
+                return false;
+            }
+        }
+        if (id_count == kIds)
+        {
+            return false;
+        }
+        ids[id_count++] = id;
+        return true;
+    }
 
     static bool configured(const Endpoint& server, u16& index)
     {
@@ -277,6 +311,12 @@ public:
     bool known_lost[kKnown] = {};
     usize known_count = 0U;
     u64 now = kMs;
+    static constexpr usize kIds = 1024U; // every ID a run sends: past it, none is held to the oracle
+    StunId ids[kIds] = {};
+    usize id_count = 0U;
+    u64 last_new = kNeverNs;
+    u64 last_allocate = kNeverNs;
+    u64 transactions = 0U;
 };
 
 // A relayed address the program names: a reported one, or (past them) one nothing reported.
@@ -323,8 +363,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     }
     {
         TurnServer server(allocator, server_config, relays, run);
+        IceFloor floor(kFloorNs);
+        IcePacer pacer;
+        pacer.floor = &floor;
         IceRelayConfig config;
         config.allocator = &allocator;
+        config.pacer = &pacer;
         config.servers = ConstSpan<TurnClientConfig>(servers, ((control & 2U) != 0U) ? 2U : 1U);
         IceRelay relay(config, run);
         CRD_FUZZ_REQUIRE(server.ready() && relay.ready());
@@ -391,7 +435,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 {
                     const Endpoint relayed = relayed_of(run, input.byte());
                     const usize peer = input.byte() % kPeers;
-                    if (relay.ask(relayed, kPeer[peer].address, run.now))
+                    // IceAgent asks in a check's Ta slot: only once it claimed one.
+                    if (pacer.claim(run.now, config.ta_ns) && relay.ask(relayed, kPeer[peer].address, run.now))
                     {
                         run.asked[peer] = true;
                     }
@@ -478,6 +523,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 }
             }
         }
+        CRD_FUZZ_REQUIRE(run.transactions <= pacer.claims); // each paid by a claim
     }
     CRD_FUZZ_REQUIRE(relays.closed == relays.count);
     return 0;
@@ -501,6 +547,13 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
           0x00U, 0x04U, 0x00U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
           0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x02U, 0x01U, 0x02U, 0x13U, 0x00U},
          33U},
+        // As above, with the challenge's retry and the permission's Ta slot each a poll 50 ms on (S89: a retry is a
+        // new transaction of Ta).
+        {"allocate-permit-send-paced",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U,
+          0x00U, 0x01U, 0x05U, 0x04U, 0x00U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
+          0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x02U, 0x01U, 0x02U, 0x13U, 0x00U},
+         37U},
         // Two servers and two bases, then completion, a lost base and a release.
         {"two-servers-complete-lose",
          {0x02U, 0x00U, 0x10U, 0x01U, 0x01U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U,
@@ -529,12 +582,27 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
           0x00U, 0x06U, 0x00U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
           0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x2FU, 0x01U, 0x02U, 0x13U, 0x00U},
          33U},
+        // As above, paced: the challenge's retry after Ta, completion's ChannelBind after the host's floor.
+        {"complete-then-send-paced",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U,
+          0x00U, 0x06U, 0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x05U, 0x00U, 0x00U,
+          0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0AU, 0x00U, 0x2FU, 0x01U, 0x02U, 0x13U, 0x00U},
+         37U},
         // A base lost while its Allocate's answer is on the wire: the answer is taken, and nothing more leaves the
         // base (libFuzzer, 2026-12-13: the client sent its authenticated retry from the lost base).
         {"lost-base-late-answer",
          {0x02U, 0x00U, 0x30U, 0x01U, 0x01U, 0xE2U, 0x9CU, 0x48U, 0x25U, 0x52U, 0x75U, 0x00U, 0x00U, 0x13U, 0x00U,
           0x06U, 0x1DU, 0x00U, 0x13U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x00U, 0x08U, 0x07U, 0x01U, 0x20U},
          29U},
+        // The challenge comes back at once and a poll 10 ms on is inside Ta: the retry waits for the poll at 61 ms.
+        {"challenge-retry-waits-ta",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x01U, 0x01U, 0x04U, 0x12U, 0x00U, 0x13U,
+          0x00U},
+         16U},
+        // A base lost while its challenged Allocate's retry waits for Ta: the retry never leaves it.
+        {"lost-base-held-retry",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x08U, 0x01U, 0x05U, 0x07U, 0x01U, 0x20U},
+         14U},
     };
     for (const Seed& seed : seeds)
     {

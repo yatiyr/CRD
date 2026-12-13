@@ -356,7 +356,21 @@ bool TurnClient::start(u32 slot, u64 now_ns) noexcept
     return true;
 }
 
-u32 TurnClient::open(const Pending& request, u64 now_ns) noexcept
+bool TurnClient::launch(u32 slot, TurnPace pace, u64 now_ns) noexcept
+{
+    Pending& pending = m_slots[slot];
+    if (!m_output.pace(pace, now_ns))
+    {
+        m_counters.paced += pending.held ? 0U : 1U;
+        pending.held = true;
+        pending.pace = pace;
+        return true;
+    }
+    pending.held = false;
+    return start(slot, now_ns);
+}
+
+u32 TurnClient::open(const Pending& request, TurnPace pace, u64 now_ns) noexcept
 {
     const u32 slot = free_slot();
     if (slot == kNone)
@@ -364,7 +378,7 @@ u32 TurnClient::open(const Pending& request, u64 now_ns) noexcept
         return kNone;
     }
     m_slots[slot] = request;
-    if (!start(slot, now_ns))
+    if (!launch(slot, pace, now_ns))
     {
         m_slots[slot] = Pending{};
         return kNone;
@@ -412,7 +426,7 @@ TurnStart TurnClient::allocate(u32 socket, u64 now_ns) noexcept
     Pending request;
     request.kind = Kind::Allocate;
     request.dont_fragment = m_config.dont_fragment;
-    if (open(request, now_ns) == kNone)
+    if (open(request, TurnPace::New, now_ns) == kNone)
     {
         m_state = TurnClientState::Idle;
         return TurnStart::Failed;
@@ -422,9 +436,18 @@ TurnStart TurnClient::allocate(u32 socket, u64 now_ns) noexcept
 
 void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
 {
+    // An Allocate waiting for its pace was refused the last time it went (a challenge, or a 420): the server holds no
+    // allocation, so none is deleted.
+    bool refused = false;
     for (u32 slot = 0U; slot < m_config.transactions; ++slot)
     {
+        refused = refused || (m_slots[slot].kind == Kind::Allocate && m_slots[slot].held);
         abandon(slot);
+    }
+    if (refused)
+    {
+        ended(end);
+        return;
     }
     m_end = end;
     m_state = TurnClientState::Deleting;
@@ -433,7 +456,7 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     Pending request;
     request.kind = Kind::Refresh;
     request.deletes = true;
-    if (open(request, now_ns) == kNone)
+    if (open(request, TurnPace::New, now_ns) == kNone)
     {
         ended(end);
     }
@@ -465,7 +488,7 @@ void TurnClient::release_family(AddressFamily family, u64 now_ns) noexcept
     request.kind = Kind::Refresh;
     request.deletes = true;
     request.family = (index == 0U) ? kFamilyIpv4 : kFamilyIpv6;
-    static_cast<void>(open(request, now_ns));
+    static_cast<void>(open(request, TurnPace::New, now_ns));
 }
 
 void TurnClient::drop_family(u32 family, u64 now_ns) noexcept
@@ -779,7 +802,7 @@ void TurnClient::on_datagram(u32 socket, const Endpoint& source, cont::ConstSpan
     {
         for (u32 slot = 0U; slot < m_config.transactions; ++slot)
         {
-            if (m_slots[slot].kind != Kind::None && m_slots[slot].transaction.matches(message))
+            if (m_slots[slot].kind != Kind::None && !m_slots[slot].held && m_slots[slot].transaction.matches(message))
             {
                 on_response(slot, message, now_ns);
                 settle(now_ns); // a transaction ended: what waited for one starts now
@@ -888,8 +911,9 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             }
             return;
         case StunReplyKind::Retry:
-            // A challenge or a 5xx is sent again as a new transaction; 508 never is (section 7.4, decision S85.7).
-            if (reply.error == iana::kStunErrorInsufficientCapacity || !start(slot, now_ns))
+            // A challenge or a 5xx is sent again as a new transaction, paced as one; 508 never is (section 7.4,
+            // decision S85.7).
+            if (reply.error == iana::kStunErrorInsufficientCapacity || !launch(slot, TurnPace::Retry, now_ns))
             {
                 on_failed(slot, TurnError{reply.error, reply.failure, StunOutcome::Answered}, &message, now_ns);
             }
@@ -977,8 +1001,10 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 ended(TurnEnd::Lost);
                 return;
             }
-            // Unanswered, it is asked again at once (the allocation still lives); refused, it runs to its expiry.
+            // Unanswered, it is asked again at once as a retry (the allocation still lives); refused, it runs to its
+            // expiry.
             m_refresh_ns = unanswered(error) ? now_ns : kNeverNs;
+            m_refresh_again = unanswered(error);
             return;
         case Kind::Permission:
         case Kind::Channel:
@@ -1000,7 +1026,16 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
     }
     if (unanswered(error))
     {
-        return; // asked again by settle while still wanted
+        // Asked again by settle while still wanted, as a retry.
+        if (done.kind == Kind::Permission)
+        {
+            m_permissions[done.target].again = true;
+        }
+        else
+        {
+            m_channels[done.target].again = true;
+        }
+        return;
     }
     if (done.kind == Kind::Permission)
     {
@@ -1023,7 +1058,7 @@ void TurnClient::fail_allocate(const Pending& done, const TurnError& error, cons
     {
         Pending request;
         request.kind = Kind::Allocate;
-        if (open(request, now_ns) != kNone)
+        if (open(request, TurnPace::Retry, now_ns) != kNone)
         {
             return;
         }
@@ -1204,9 +1239,10 @@ void TurnClient::settle(u64 now_ns) noexcept
         {
             request.family = (m_relayed[0].port != 0U) ? kFamilyIpv4 : kFamilyIpv6;
         }
-        if (open(request, now_ns) != kNone)
+        if (open(request, m_refresh_again ? TurnPace::Retry : TurnPace::New, now_ns) != kNone)
         {
             m_refresh_ns = kNeverNs;
+            m_refresh_again = false;
         }
     }
     for (u32 index = 0U; index < m_config.permissions; ++index)
@@ -1231,7 +1267,10 @@ void TurnClient::settle(u64 now_ns) noexcept
             Pending request;
             request.kind = Kind::Permission;
             request.target = index;
-            static_cast<void>(open(request, now_ns));
+            if (open(request, permission.again ? TurnPace::Retry : TurnPace::New, now_ns) != kNone)
+            {
+                permission.again = false;
+            }
         }
     }
     for (u32 index = 0U; index < m_config.channels; ++index)
@@ -1256,7 +1295,10 @@ void TurnClient::settle(u64 now_ns) noexcept
             Pending request;
             request.kind = Kind::Channel;
             request.target = index;
-            static_cast<void>(open(request, now_ns));
+            if (open(request, channel.again ? TurnPace::Retry : TurnPace::New, now_ns) != kNone)
+            {
+                channel.again = false;
+            }
         }
     }
 }
@@ -1270,6 +1312,18 @@ u64 TurnClient::on_timers(u64 now_ns) noexcept
     for (u32 slot = 0U; slot < m_config.transactions; ++slot)
     {
         Pending& pending = m_slots[slot];
+        if (pending.held)
+        {
+            if (m_output.pace(pending.pace, now_ns))
+            {
+                pending.held = false;
+                if (!start(slot, now_ns))
+                {
+                    on_failed(slot, TurnError{0U, StunFailure::None, StunOutcome::Failed}, nullptr, now_ns);
+                }
+            }
+            continue;
+        }
         if (pending.kind == Kind::None || now_ns < pending.transaction.deadline_ns())
         {
             continue;
@@ -1289,7 +1343,11 @@ u64 TurnClient::on_timers(u64 now_ns) noexcept
     u64 next = kNeverNs;
     for (u32 slot = 0U; slot < m_config.transactions; ++slot)
     {
-        if (m_slots[slot].kind != Kind::None)
+        if (m_slots[slot].held)
+        {
+            earliest(next, m_output.pace_at_ns(m_slots[slot].pace)); // after now: its pace was refused at now
+        }
+        else if (m_slots[slot].kind != Kind::None)
         {
             earliest(next, m_slots[slot].transaction.deadline_ns());
         }

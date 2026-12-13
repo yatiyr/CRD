@@ -443,6 +443,14 @@ enum class TurnSend : u8
     Failed,         // no entropy for the indication's transaction ID
 };
 
+// What a new transaction the client starts is, for TurnClientOutput::pace (RFC 8445 sections 5.1.1.2 and 14.2).
+enum class TurnPace : u8
+{
+    New,   // a request asked for (allocate, permit, bind, release) or a refresh: a host's floor
+    Retry, // a request again as a new transaction, after a challenge, a stale nonce, a 5xx, section 7.4's 420 or no
+           // answer: an ICE session's Ta (section 5.1.1.2)
+};
+
 struct TurnClientCounters
 {
     u64 requests = 0U;        // requests sent, retries included
@@ -456,6 +464,7 @@ struct TurnClientCounters
     u64 no_channel = 0U;      // dropped: ChannelData on a channel neither bound nor being bound
     u64 malformed = 0U;       // dropped: a Data indication without its attributes, or an unknown required one
     u64 keepalives = 0U;      // Binding indications sent to hold the NAT's binding (TurnClientConfig::keepalive_ns)
+    u64 paced = 0U;           // new transactions held for TurnClientOutput::pace
 };
 
 class TurnClientOutput
@@ -471,6 +480,20 @@ public:
     {
         static_cast<void>(peer);
         static_cast<void>(icmp);
+    }
+    // Whether a new transaction may leave now: an ICE session's Ta and a host's floor (RFC 8445 sections 5.1.1.2 and
+    // 14.2). Refused, it waits in its transaction slot and is asked again at pace_at_ns(pace), which is then after
+    // `now_ns`. Retransmissions are never asked. By default every one goes at once.
+    [[nodiscard]] virtual bool pace(TurnPace pace, u64 now_ns) noexcept
+    {
+        static_cast<void>(pace);
+        static_cast<void>(now_ns);
+        return true;
+    }
+    [[nodiscard]] virtual u64 pace_at_ns(TurnPace pace) const noexcept
+    {
+        static_cast<void>(pace);
+        return 0U;
     }
     // The client's state changed: Allocated (relayed(), mapped(), lifetime), or Idle (error(), end()).
     virtual void on_state(TurnClientState state) noexcept { static_cast<void>(state); }
@@ -574,8 +597,10 @@ private:
         u8 family = 0U;             // Refresh: REQUESTED-ADDRESS-FAMILY's byte, 0 for every family
         bool deletes = false;       // Refresh: LIFETIME 0
         bool dont_fragment = false; // Allocate: DONT-FRAGMENT carried
-        u64 first_ns = 0U;          // the request's first send: what it grants counts from here
-        usize size = 0U;            // its bytes, kept for retransmissions
+        bool held = false;          // waiting for TurnClientOutput::pace: not sent, and no answer is its
+        TurnPace pace = TurnPace::New;
+        u64 first_ns = 0U; // the request's first send: what it grants counts from here
+        usize size = 0U;   // its bytes, kept for retransmissions
         StunTransaction transaction;
         StunAttempt attempt;
     };
@@ -587,6 +612,7 @@ private:
         u32 holds = 0U;      // wanted channels on the address
         bool wanted = false; // permit()ed
         bool used = false;
+        bool again = false; // its last request went unanswered: the next is a retry
     };
     struct Channel
     {
@@ -595,7 +621,8 @@ private:
         u64 quiet_ns = 0U;  // section 12: neither number nor peer binds elsewhere before this
         u32 pending = ~0U;  // the slot of its ChannelBind
         bool wanted = false;
-        bool used = false; // holds a peer: bound, being bound or quiet
+        bool used = false;  // holds a peer: bound, being bound or quiet
+        bool again = false; // its last ChannelBind went unanswered: the next is a retry
     };
 
     [[nodiscard]] TurnStart refusal(u32 socket, u64 now_ns) const noexcept;
@@ -603,8 +630,11 @@ private:
     [[nodiscard]] cont::Span<u8> request_bytes(u32 slot) const noexcept;
     [[nodiscard]] bool write(u32 slot, const StunId& id) noexcept;
     [[nodiscard]] bool start(u32 slot, u64 now_ns) noexcept;
-    // Takes a free transaction for `request` and sends it: its slot, or ~0U when none is free or it cannot be sent.
-    u32 open(const Pending& request, u64 now_ns) noexcept;
+    // Sends the request in `slot` as a new transaction when the output's pace lets it go now, else holds it there;
+    // false when it cannot be sent.
+    [[nodiscard]] bool launch(u32 slot, TurnPace pace, u64 now_ns) noexcept;
+    // Takes a free transaction for `request` and launches it: its slot, or ~0U when none is free or it cannot be sent.
+    u32 open(const Pending& request, TurnPace pace, u64 now_ns) noexcept;
     void transmit(u32 slot, u64 now_ns) noexcept;
     void to_server(cont::ConstSpan<u8> bytes, Ecn ecn, u64 now_ns) noexcept;
     void keepalive(u64 now_ns) noexcept;
@@ -643,8 +673,9 @@ private:
     bool m_dual = false;   // the allocation was made with both families
     Endpoint m_mapped;
     u64 m_expiry_ns = 0U;
-    u64 m_refresh_ns = kNeverNs; // when the next Refresh is due
-    u64 m_sent_ns = 0U;          // the last datagram to the server: the keepalive counts from it
+    u64 m_refresh_ns = kNeverNs;  // when the next Refresh is due
+    bool m_refresh_again = false; // the last Refresh went unanswered: the next is a retry
+    u64 m_sent_ns = 0U;           // the last datagram to the server: the keepalive counts from it
     u8 m_token[kTurnTokenBytes] = {};
     bool m_token_held = false;
     bool m_dont_fragment = false;

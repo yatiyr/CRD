@@ -63,6 +63,24 @@ void IceRelay::Output::on_permission(const IpAddress& peer, const TurnError& err
     ++relay->m_revision;
 }
 
+// Section 5.1.1.2: a request again after a recoverable error is a new transaction of the session's Ta; every other one
+// the client starts (a refresh, a delete, completion's ChannelBind) the host's floor alone (section 14.2), as consent.
+bool IceRelay::Output::pace(TurnPace pace, u64 now_ns) noexcept
+{
+    if (relay->m_claimed)
+    {
+        relay->m_claimed = false;
+        return true;
+    }
+    return (pace == TurnPace::Retry) ? relay->m_pacer->claim(now_ns, relay->m_config.ta_ns)
+                                     : relay->m_pacer->claim_floor(now_ns);
+}
+
+u64 IceRelay::Output::pace_at_ns(TurnPace pace) const noexcept
+{
+    return (pace == TurnPace::Retry) ? relay->m_pacer->at() : relay->m_pacer->floor_at();
+}
+
 // ---- The relay ----
 
 IceRelay::IceRelay(const IceRelayConfig& config, IceRelayOutput& output) noexcept : m_config(config), m_output(output)
@@ -185,7 +203,10 @@ void IceRelay::poll(u64 now_ns) noexcept
         {
             break;
         }
-        if (relay.client->allocate(0U, now_ns) == TurnStart::Started)
+        m_claimed = true;
+        const bool started = relay.client->allocate(0U, now_ns) == TurnStart::Started;
+        m_claimed = false;
+        if (started)
         {
             relay.phase = Phase::Allocating;
             timers(relay, now_ns);
@@ -419,7 +440,14 @@ bool IceRelay::ask(const Endpoint& relayed, const IpAddress& peer, u64 now_ns) n
         return false;
     }
     Relay& relay = m_relays[static_cast<usize>(index)];
-    if (relay.phase != Phase::Allocated || relay.asked.full() || !relay.client->permit(peer, now_ns))
+    if (relay.phase != Phase::Allocated || relay.asked.full())
+    {
+        return false;
+    }
+    m_claimed = true; // the check's Ta slot, which IceAgent claimed
+    const bool asked = relay.client->permit(peer, now_ns);
+    m_claimed = false;
+    if (!asked)
     {
         return false;
     }

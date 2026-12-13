@@ -169,6 +169,8 @@ private:
         void on_data(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn) noexcept override;
         void on_state(TurnClientState state) noexcept override;
         void on_permission(const IpAddress& peer, const TurnError& error) noexcept override;
+        [[nodiscard]] bool pace(TurnPace pace, u64 now_ns) noexcept override;
+        [[nodiscard]] u64 pace_at_ns(TurnPace pace) const noexcept override;
 
         IceRelay* relay = nullptr;
         u8 index = 0U;
@@ -206,6 +208,10 @@ private:
     IcePacer m_own_pacer;
     IcePacer* m_pacer = &m_own_pacer;
     bool m_ready = false;
+    // A Ta slot already claimed for the request the next call into a client asks for: the first Allocate's, or the
+    // check's whose permission IceAgent asks (section 7.2.1). Taken by that request's pace, else dropped after the
+    // call.
+    bool m_claimed = false;
     u64 m_revision = 0U;
     u64 m_held_answers = 0U;
     bool m_completed = false;       // complete() was called: nothing more is allocated

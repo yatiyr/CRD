@@ -1,7 +1,8 @@
 // crd-fuzz-net-turn-client: the TURN client of crd-net (NET-REACH; docs/design/network-foundation.md#turn-client)
 // under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
-// Input: one control byte (FINGERPRINT, DONT-FRAGMENT, a dual allocation, the server's IPv6), then a program of
+// Input: one control byte (FINGERPRINT, DONT-FRAGMENT, a dual allocation, the server's IPv6, a pace as an ICE
+// session's), then a program of
 // operations: the application's calls (allocate on either socket, permit, forget, bind, unbind, send, release, release
 // a family, reset), a wire between the client and an honest TurnServer that the input delivers, drops and duplicates,
 // peers' datagrams and ICMP errors at the relays, time, and a hostile server: datagrams of the input's bytes from the
@@ -17,6 +18,10 @@
 //     request of TURN's methods within kTurnRequestBytes, each Binding indication (the NAT keepalive) bare and sent
 //     only while allocated;
 //   - an Allocated client holds a relayed address and a live lifetime, a Sent datagram had a live permission;
+//   - each new transaction (a request whose ID never went before) leaves at the instant a grant of the pace let it, one
+//     grant each: none bypasses TurnClientOutput::pace, held or not;
+//   - a permission or a channel is reported installed only for a peer a CreatePermission or ChannelBind of the
+//     allocation named (a request held for its pace never went, and no answer is its);
 //   - on_timers never asks for a busy loop; the server's relays all close.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/turn.hpp>
@@ -37,6 +42,8 @@ using namespace crd::net;
 using namespace crd::net::iana;
 
 constexpr u64 kSecond = 1'000'000'000U;
+constexpr u64 kTaNs = 50'000'000U;   // RFC 8445 section 14.2's default Ta
+constexpr u64 kFloorNs = 5'000'000U; // and its floor across sessions
 constexpr usize kPeers = 4U;
 constexpr usize kQueue = 16U;
 constexpr const char* kRealm = "relay.example";
@@ -180,6 +187,25 @@ public:
             else
             {
                 CRD_FUZZ_REQUIRE(message.klass() == StunClass::Request && bytes.size() <= kTurnRequestBytes);
+                if (fresh(message.id()))
+                {
+                    CRD_FUZZ_REQUIRE(grant_open && granted_at == now);
+                    grant_open = false;
+                }
+                if (method == kStunMethodCreatepermission || method == kStunMethodChannelbind)
+                {
+                    usize at = 0U;
+                    StunAttribute attribute;
+                    while (message.next(at, attribute))
+                    {
+                        Endpoint peer;
+                        if (attribute.type == kStunAttributeXorPeerAddress &&
+                            stun_read_address(message, attribute, true, peer))
+                        {
+                            named(peer.address);
+                        }
+                    }
+                }
                 const bool allowed = (method == kStunMethodAllocate && state == TurnClientState::Allocating) ||
                                      (method == kStunMethodRefresh && state != TurnClientState::Idle) ||
                                      ((method == kStunMethodCreatepermission || method == kStunMethodChannelbind) &&
@@ -202,9 +228,58 @@ public:
         ++delivered;
     }
 
+    // With `pacing`, as an ICE session's (RFC 8445 sections 5.1.1.2 and 14.2): a retry a Ta after the last retry, and
+    // any new transaction a floor after the last one. Without it, every one at once.
+    bool pace(TurnPace kind, u64 now_ns) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(now_ns == now);
+        if (now_ns < pace_at_ns(kind))
+        {
+            return false;
+        }
+        floor_next = pacing ? now_ns + kFloorNs : 0U;
+        ta_next = (pacing && kind == TurnPace::Retry) ? now_ns + kTaNs : ta_next;
+        grant_open = true;
+        granted_at = now_ns;
+        return true;
+    }
+
+    [[nodiscard]] u64 pace_at_ns(TurnPace kind) const noexcept override
+    {
+        return (kind == TurnPace::Retry && ta_next > floor_next) ? ta_next : floor_next;
+    }
+
+    // Whether a request's ID never went before (a retransmission's did); false once kIds are held.
+    bool fresh(const StunId& id)
+    {
+        for (usize index = 0U; index < id_count; ++index)
+        {
+            if (ids[index] == id)
+            {
+                return false;
+            }
+        }
+        if (id_count == kIds)
+        {
+            return false;
+        }
+        ids[id_count++] = id;
+        return true;
+    }
+
     void on_icmp(const Endpoint& peer, const TurnIcmp&) noexcept override
     {
         CRD_FUZZ_REQUIRE(from_server && asked_for(peer.address));
+    }
+
+    void on_permission(const IpAddress& peer, const TurnError& error) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(error.code != 0U || error.outcome != StunOutcome::Answered || was_named(peer));
+    }
+
+    void on_channel(const Endpoint& peer, u16, const TurnError& error) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(error.code != 0U || error.outcome != StunOutcome::Answered || was_named(peer.address));
     }
 
     void on_state(TurnClientState state) noexcept override
@@ -212,6 +287,7 @@ public:
         if (state == TurnClientState::Idle)
         {
             asked_count = 0U; // a new allocation hears only the peers asked for again
+            named_count = 0U;
         }
         CRD_FUZZ_REQUIRE(state != TurnClientState::Allocated || client->relayed(AddressFamily::V4).port != 0U ||
                          client->relayed(AddressFamily::V6).port != 0U);
@@ -229,6 +305,26 @@ public:
         for (usize index = 0U; index < asked_count; ++index)
         {
             if (asked[index] == address)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void named(const IpAddress& address)
+    {
+        if (!was_named(address) && named_count < kPeers)
+        {
+            named_peers[named_count++] = address;
+        }
+    }
+
+    [[nodiscard]] bool was_named(const IpAddress& address) const
+    {
+        for (usize index = 0U; index < named_count; ++index)
+        {
+            if (named_peers[index] == address)
             {
                 return true;
             }
@@ -292,6 +388,8 @@ public:
     Datagram down[kQueue];
     IpAddress asked[kPeers];
     usize asked_count = 0U;
+    IpAddress named_peers[kPeers]; // peers a CreatePermission or ChannelBind of the allocation named
+    usize named_count = 0U;
     u32 current_socket = 0U;
     bool from_server = false;
     bool refusing = false; // a final refusal of the Allocate is being handed to the client
@@ -300,6 +398,14 @@ public:
     u8 newest[kTurnRequestBytes] = {};
     usize newest_size = 0U;
     StunKey key;
+    bool pacing = false;
+    u64 ta_next = 0U;
+    u64 floor_next = 0U;
+    bool grant_open = false;
+    u64 granted_at = 0U;
+    static constexpr usize kIds = 1024U; // every ID a run sends: past it, none is held to the oracle
+    StunId ids[kIds] = {};
+    usize id_count = 0U;
 };
 
 // An answer forged to the client's newest Allocate or Refresh: its class, error code and TURN attributes chosen by the
@@ -407,6 +513,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     Input input{data, size};
     const u8 control = input.byte();
     Run run;
+    run.pacing = (control & 0x10U) != 0U;
     Relays relays;
     TurnServerConfig server_config;
     server_config.auth.realm = text(kRealm);
@@ -601,6 +708,20 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         {"keepalive",
          {0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0xFDU, 0xAAU, 0x06U, 0x00U},
          15U},
+        // Paced: the challenge's retry waits for the floor, goes 50 ms later; two permissions asked together a floor
+        // apart; a release while a request waits.
+        {"paced-retry",
+         {0x10U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x0DU, 0x01U, 0x06U, 0x00U, 0x07U, 0x00U, 0x01U,
+          0x11U, 0x0DU, 0x01U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x01U, 0x07U, 0x01U, 0x05U, 0x02U,
+          0xAAU, 0xBBU, 0x01U, 0x21U, 0x0EU, 0x0DU, 0x01U, 0x06U, 0x00U, 0x07U, 0x00U},
+         37U},
+        // Paced: peer 1's CreatePermission waits for the floor when a success with an all-zero transaction ID comes
+        // from the server's address. No transaction holds that ID: a held request never went.
+        {"held-request-forged-answer",
+         {0x10U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x0DU, 0x01U, 0x06U, 0x00U, 0x07U, 0x00U, 0x01U,
+          0x11U, 0x0AU, 0x14U, 0x01U, 0x08U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U, 0x00U, 0x00U,
+          0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U},
+         37U},
     };
     for (const Seed& seed : seeds)
     {

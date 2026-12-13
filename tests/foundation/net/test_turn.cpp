@@ -30,6 +30,8 @@ using crd::net::testing::same;
 using crd::net::testing::text;
 
 constexpr u64 kSecond = 1'000'000'000U;
+constexpr u64 kMs = 1'000'000U;
+constexpr u64 kTa = 50U * kMs; // RFC 8445 section 14.2's default Ta
 
 const Endpoint kClientA{IpAddress::v4(198U, 51U, 100U, 7U), 40000U};
 const Endpoint kClientB{IpAddress::v4(198U, 51U, 100U, 8U), 40001U};
@@ -1598,6 +1600,15 @@ public:
         ++((error.code == 0U && error.outcome == StunOutcome::Answered) ? channels : refused_channels);
     }
 
+    // A pace as an ICE session's (RFC 8445 sections 5.1.1.2 and 14.2): a retry waits until `ta_next` (a test sets it
+    // where the session's Ta slot would end), each retry moving it `ta_ns` on; any new transaction waits `floor_ns`
+    // after the last one. Without either, every one goes at once.
+    bool pace(TurnPace kind, u64 now_ns) noexcept override;
+    [[nodiscard]] u64 pace_at_ns(TurnPace kind) const noexcept override
+    {
+        return (kind == TurnPace::Retry && ta_next > floor_next) ? ta_next : floor_next;
+    }
+
     Wire* wire = nullptr;
     u32 data_count = 0U;
     Endpoint last_peer;
@@ -1615,6 +1626,25 @@ public:
     u32 refused_permissions = 0U;
     u32 channels = 0U;
     u32 refused_channels = 0U;
+    u64 ta_ns = 0U;
+    u64 floor_ns = 0U;
+    u64 ta_next = 0U;
+    u64 floor_next = 0U;
+    u32 asks[2] = {};   // TurnPace::New, TurnPace::Retry
+    u32 grants[2] = {}; // of them, let go
+    // Each new transaction the client sent (a request whose ID went never before): when, its method and its pace.
+    struct Start
+    {
+        StunId id;
+        u64 at = 0U;
+        u16 method = 0U;
+        TurnPace pace = TurnPace::New;
+    };
+    Start starts[64] = {};
+    u32 start_count = 0U;
+    u32 ungranted = 0U; // a new transaction no grant let go at that instant
+    TurnPace granted = TurnPace::New;
+    u64 granted_at = kNeverNs;
 };
 
 // The 5-tuples between clients and a server, with peers behind the relays: every datagram queued with a delivery
@@ -1851,9 +1881,12 @@ public:
     u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
     bool drop_to_server = false;
     u16 drop_answer_to = 0U; // the next answer to a request of this method is lost
-    // A ChannelBind's success turned into an authenticated 400 under this key (section 12.3's out-of-sync server).
-    bool bad_channel_bind = false;
-    StunKey channel_key;
+    // The next `forge_count` successes to requests of `forge_method` turned into authenticated `forge_code` errors
+    // under `forge_key` (section 12.3's out-of-sync server's 400, a 500).
+    u16 forge_method = 0U;
+    u16 forge_code = 0U;
+    u32 forge_count = 0U;
+    StunKey forge_key;
     u32 peer_count = 0U;
     u32 peer_relay = kTurnNoRelay;
     Endpoint peer_to;
@@ -1906,14 +1939,15 @@ private:
     ConstSpan<u8> rewrite(ConstSpan<u8> bytes)
     {
         StunMessage message;
-        if (!bad_channel_bind || message.parse(bytes) != StunRefusal::None ||
-            message.method() != kStunMethodChannelbind || message.klass() != StunClass::Success)
+        if (forge_count == 0U || message.parse(bytes) != StunRefusal::None || message.method() != forge_method ||
+            message.klass() != StunClass::Success)
         {
             return bytes;
         }
-        StunWriter writer(m_rewritten, kStunMethodChannelbind, StunClass::Error, message.id());
-        static_cast<void>(writer.add_error_code(400U, stun_reason_phrase(400U)));
-        static_cast<void>(writer.add_integrity_sha256(channel_key.span()));
+        --forge_count;
+        StunWriter writer(m_rewritten, forge_method, StunClass::Error, message.id());
+        static_cast<void>(writer.add_error_code(forge_code, stun_reason_phrase(forge_code)));
+        static_cast<void>(writer.add_integrity_sha256(forge_key.span()));
         faults += writer.ok() ? 0U : 1U;
         return writer.bytes();
     }
@@ -1929,7 +1963,39 @@ private:
 void Application::to_server(u32 socket, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept
 {
     wire->faults += (server == kServerAddress) ? 0U : 1U;
+    StunMessage message;
+    bool repeat = false;
+    if (message.parse(bytes) == StunRefusal::None && message.klass() == StunClass::Request)
+    {
+        for (u32 index = 0U; index < start_count; ++index)
+        {
+            repeat = repeat || starts[index].id == message.id();
+        }
+        if (!repeat && start_count < 64U)
+        {
+            // Each new transaction is the one its grant let go at this instant (a grant is spent by one).
+            ungranted += (granted_at == wire->now) ? 0U : 1U;
+            starts[start_count++] = Start{message.id(), wire->now, message.method(), granted};
+            granted_at = kNeverNs;
+        }
+    }
     wire->queue(true, socket, bytes, ecn);
+}
+
+bool Application::pace(TurnPace kind, u64 now_ns) noexcept
+{
+    const u32 index = (kind == TurnPace::Retry) ? 1U : 0U;
+    ++asks[index];
+    if (now_ns < pace_at_ns(kind))
+    {
+        return false;
+    }
+    ++grants[index];
+    floor_next = now_ns + floor_ns;
+    ta_next = (kind == TurnPace::Retry) ? now_ns + ta_ns : ta_next;
+    granted = kind;
+    granted_at = now_ns;
+    return true;
 }
 
 // A client on socket 0 of `wire`, allocated.
@@ -2376,15 +2442,204 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
     }
 }
 
+TEST_CASE("TURN client: every new transaction waits for its pace, a retry for a Ta slot of its own (RFC 8445 5.1.1.2)",
+          "[net][turn][turn-client][net-reach]")
+{
+    const auto paced = [](Application& app)
+    {
+        app.ta_ns = kTa;
+        app.floor_ns = 5U * kMs;
+    };
+    // The newest new transaction of `method`, `skip` back.
+    const auto started = [](const Application& app, u16 method, u32 skip = 0U)
+    {
+        for (u32 index = app.start_count; index-- > 0U;)
+        {
+            if (app.starts[index].method == method && skip-- == 0U)
+            {
+                return app.starts[index];
+            }
+        }
+        FAIL("no such transaction");
+        return Application::Start{};
+    };
+    SECTION("a challenge's retry waits for Ta; a copy of the challenge starts nothing")
+    {
+        Wire wire;
+        wire.duplicate_permille = 1000U;
+        Application app;
+        paced(app);
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        const u64 start = wire.now;
+        app.ta_next = start + kTa; // the session's Ta slot the first Allocate took
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 30U * kMs); // both copies of the 401 came at 20 ms
+        CHECK(client.state() == TurnClientState::Allocating);
+        CHECK(client.counters().requests == 1U);
+        CHECK(client.counters().paced == 1U);
+        const u64 unmatched = client.counters().unmatched;
+        CHECK(unmatched >= 1U); // the second copy: no transaction holds its ID
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.counters().requests == 2U);
+        REQUIRE(app.start_count == 2U);
+        CHECK(app.starts[0].at == start);
+        CHECK(app.starts[0].pace == TurnPace::New);
+        CHECK(app.starts[1].at == start + kTa);
+        CHECK(app.starts[1].pace == TurnPace::Retry);
+        CHECK(app.ungranted == 0U);
+    }
+    SECTION("a stale nonce's and a 5xx's retries wait for Ta; a refresh for the floor alone")
+    {
+        Wire wire;
+        Allocated a(wire);
+        Application& app = a.application;
+        paced(app);
+        const u32 retries = app.asks[1]; // the challenged Allocate's
+        wire.run(a.start_ns + 541U * kSecond);
+        CHECK(started(app, kStunMethodRefresh).pace == TurnPace::New);
+        CHECK(app.asks[1] == retries);
+        // The nonce (600 s, S85's default) went stale at 600 s; the refresh at 540 s used it, and nothing renews it
+        // before the next at 1080 s: the CreatePermission meets 438.
+        wire.run(a.start_ns + 700U * kSecond);
+        const u64 asked = wire.now;
+        app.ta_next = asked + kTa; // the Ta slot of the check that asked for the permission
+        REQUIRE(a.client.permit(kPeer1.address, asked));
+        wire.run(asked + 40U * kMs);
+        CHECK(!a.client.permitted(kPeer1.address, wire.now));
+        CHECK(a.client.counters().paced == 1U);
+        wire.run(asked + kSecond);
+        CHECK(a.client.permitted(kPeer1.address, wire.now));
+        CHECK(started(app, kStunMethodCreatepermission, 1U).at == asked);
+        CHECK(started(app, kStunMethodCreatepermission).at == asked + kTa);
+        CHECK(started(app, kStunMethodCreatepermission).pace == TurnPace::Retry);
+        // A 500: sent again (section 6.3.4) in a Ta slot of its own.
+        wire.forge_method = kStunMethodCreatepermission;
+        wire.forge_code = 500U;
+        wire.forge_count = 1U;
+        REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
+                                   wire.forge_key) == StunTextError::None);
+        const u64 again = wire.now;
+        app.ta_next = again + kTa;
+        REQUIRE(a.client.permit(kPeer2.address, again));
+        wire.run(again + kSecond);
+        CHECK(a.client.permitted(kPeer2.address, wire.now));
+        CHECK(wire.forge_count == 0U);
+        CHECK(started(app, kStunMethodCreatepermission, 1U).at == again);
+        CHECK(started(app, kStunMethodCreatepermission).at == again + kTa);
+        CHECK(started(app, kStunMethodCreatepermission).pace == TurnPace::Retry);
+        CHECK(a.client.counters().paced == 2U);
+        CHECK(app.ungranted == 0U);
+    }
+    SECTION("420 naming DONT-FRAGMENT: each Allocate again a Ta slot apart")
+    {
+        TurnServerConfig no_df;
+        no_df.dont_fragment = false;
+        Wire wire(no_df);
+        TurnClientConfig df = Wire::client_config();
+        df.dont_fragment = true;
+        Application app;
+        paced(app);
+        TurnClient client(*crd::memory::default_allocator(), df, app);
+        wire.attach(0U, client, app);
+        const u64 start = wire.now;
+        app.ta_next = start + kTa;
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(!client.dont_fragment());
+        REQUIRE(app.start_count == 3U);
+        for (u32 index = 0U; index < 3U; ++index)
+        {
+            CHECK(app.starts[index].at == start + index * kTa);
+            CHECK(app.starts[index].pace == ((index == 0U) ? TurnPace::New : TurnPace::Retry));
+        }
+        CHECK(client.counters().paced == 2U);
+    }
+    SECTION("a request that went unanswered is asked again as a retry")
+    {
+        Wire wire;
+        Allocated a(wire);
+        Application& app = a.application;
+        paced(app);
+        wire.drop_to_server = true;
+        REQUIRE(a.client.permit(kPeer1.address, wire.now));
+        wire.run(wire.now + 45U * kSecond); // its transaction ends unanswered at 39.5 s, and goes again
+        CHECK(started(app, kStunMethodCreatepermission, 1U).pace == TurnPace::New);
+        CHECK(started(app, kStunMethodCreatepermission).pace == TurnPace::Retry);
+        wire.drop_to_server = false;
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(a.client.permitted(kPeer1.address, wire.now));
+        // The allocation's refresh, unanswered, the same way.
+        wire.run(a.start_ns + 539U * kSecond);
+        wire.drop_to_server = true;
+        wire.run(a.start_ns + 585U * kSecond);
+        wire.drop_to_server = false;
+        CHECK(started(app, kStunMethodRefresh, 1U).pace == TurnPace::New);
+        CHECK(started(app, kStunMethodRefresh).pace == TurnPace::Retry);
+        wire.run(a.start_ns + 600U * kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(a.client.expiry_ns() > a.start_ns + 600U * kSecond);
+        CHECK(app.ungranted == 0U);
+    }
+    SECTION("requests asked together go a floor apart; a release while the challenged Allocate waits deletes nothing")
+    {
+        Wire wire;
+        Allocated a(wire);
+        Application& app = a.application;
+        paced(app);
+        const u64 asked = wire.now;
+        REQUIRE(a.client.permit(kPeer1.address, asked));
+        REQUIRE(a.client.permit(kPeer2.address, asked));
+        CHECK(a.client.bind(kPeer1, asked) != 0U);
+        wire.run(asked + kSecond);
+        CHECK(a.client.permitted(kPeer2.address, wire.now));
+        CHECK(a.client.channel(kPeer1, wire.now) != 0U);
+        CHECK(started(app, kStunMethodChannelbind).at == asked + 10U * kMs);
+        CHECK(started(app, kStunMethodCreatepermission).at == asked + 5U * kMs);
+        CHECK(started(app, kStunMethodCreatepermission, 1U).at == asked);
+        CHECK(a.client.counters().paced == 2U);
+        // The delete, asked at once after a request, waits for the floor too.
+        REQUIRE(a.client.permit(IpAddress::v4(203U, 0U, 113U, 30U), wire.now));
+        const u64 released = wire.now;
+        a.client.release(released);
+        CHECK(a.client.state() == TurnClientState::Deleting);
+        wire.run(released + kSecond);
+        CHECK(a.client.end() == TurnEnd::Deleted);
+        CHECK(started(app, kStunMethodRefresh).at == released + 5U * kMs);
+        CHECK(wire.server->allocations() == 0U);
+        CHECK(app.ungranted == 0U);
+
+        // A 401 refused the only Allocate that went: the server holds no allocation to delete.
+        Application waiting;
+        paced(waiting);
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), waiting);
+        wire.attach(1U, client, waiting);
+        waiting.ta_next = wire.now + kTa;
+        REQUIRE(client.allocate(1U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + 30U * kMs);
+        CHECK(client.counters().paced == 1U);
+        client.release(wire.now);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        wire.run(wire.now + kSecond);
+        CHECK(waiting.start_count == 1U);
+        CHECK(client.counters().requests == 1U);
+        CHECK(wire.server->allocations() == 0U);
+    }
+}
+
 TEST_CASE("TURN client: a retransmission is the request sent before, byte for byte, beside a retry under a new nonce",
           "[net][turn][turn-client][net-reach]")
 {
-    // The nonce lives an hour (S85); the refresh at 3240 s used it, so at 3601 s it is stale and nothing has renewed
-    // it.
+    // The nonce lives 600 s (S85's default); the refresh at 540 s used it, so at 700 s it is stale and nothing has
+    // renewed it (the next refresh is at 1080 s).
     Wire wire;
     Allocated a(wire);
-    wire.run(a.start_ns + 3601U * kSecond);
+    wire.run(a.start_ns + 700U * kSecond);
     const u64 retransmissions = a.client.counters().retransmissions;
+    const u64 transactions = a.client.counters().requests - retransmissions;
     // CreatePermission and ChannelBind leave together under the stale nonce; the ChannelBind's 438 is lost, the
     // CreatePermission's teaches the new nonce, and the ChannelBind is sent again as it was (the wire counts a fault
     // for a transaction ID sent with other bytes) before its own 438 has it retried under the new nonce.
@@ -2393,6 +2648,8 @@ TEST_CASE("TURN client: a retransmission is the request sent before, byte for by
     REQUIRE(number != 0U);
     wire.run(wire.now + 5U * kSecond);
     CHECK(a.client.counters().retransmissions > retransmissions);
+    // Each request twice: under the stale nonce, then retried under the new one.
+    CHECK(a.client.counters().requests - a.client.counters().retransmissions == transactions + 4U);
     CHECK(a.client.channel(kPeer1, wire.now) == number);
     CHECK(a.client.permitted(kPeer1.address, wire.now));
     CHECK(wire.faults == 0U);
@@ -2542,9 +2799,11 @@ TEST_CASE("TURN client: an allocation expires unrefreshed, is lost to a restarte
         // Section 12.3: a ChannelBind's unexpected 400 deletes the allocation for a fresh one.
         Wire wire;
         Allocated a(wire);
-        wire.bad_channel_bind = true;
+        wire.forge_method = kStunMethodChannelbind;
+        wire.forge_code = 400U;
+        wire.forge_count = ~0U;
         REQUIRE(stun_long_term_key(kStunPasswordSha256, text("alice"), text(kRealm), text("wonderland"),
-                                   wire.channel_key) == StunTextError::None);
+                                   wire.forge_key) == StunTextError::None);
         CHECK(a.client.bind(kPeer1, wire.now) != 0U);
         wire.run(wire.now + kSecond);
         CHECK(a.client.state() == TurnClientState::Idle);
