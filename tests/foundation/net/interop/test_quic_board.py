@@ -146,7 +146,7 @@ def report(own, connections=1):
     report.update({key: '7' for key in quic_board.COUNTS})
     if own:
         report.update({key: '3' for key in quic_board.OWN + quic_board.LEVELS})
-        report.update(exchanges=str(connections), due='0', missed='0')
+        report.update(exchanges=str(connections), due='0', missed='0', probe_least_ns='0', idle_most_ns='0')
     return report
 
 
@@ -160,6 +160,32 @@ def row(own_server, own_client, sleeps, system):
         counts[(role, 'system')] = system[role] / quic_board.MIB
     levels = {(role, key): 1 for role in ('client', 'server') for key in quic_board.LEVELS}
     return 2e-9, 1e-9, 1e-9, 1e-9, counts, (1, 1), levels
+
+
+class Trims(unittest.TestCase):
+    arm = quic_board.Arm('crd-net', 'crd', offload=True, trims=True)
+
+    @staticmethod
+    def counts(due):
+        return {(role, key): value for role in ('server', 'client')
+                for key, value in (('trimmed', due), ('allocations', due), ('due', due))}
+
+    def test_a_long_gap_never_due_names_each_runs_probe_period_and_idle(self):
+        tries = [{(role, key): value for role in ('server', 'client')
+                  for key, value in (('probe_least_ns', probe), ('idle_most_ns', 301_000_000))}
+                 for probe in (52_700_000, 61_000_000, 55_500_000)]
+        expected = ('in 3 runs the server began no burst 300 ms apart with its trim due \\(run 1: probe period 52.7 '
+                    'ms at least, idle 301.0 ms at most; run 2: probe period 61.0 ms .*; run 3: probe period 55.5 ms')
+        with self.assertRaisesRegex(AssertionError, expected):
+            quic_board.check_allocations(self.arm, 300, (20, 300), self.counts(0), tries)
+        quic_board.check_allocations(self.arm, 300, (20, 300), self.counts(1), tries[:1])
+
+    def test_a_trim_reporting_end_owes_what_decided_due(self):
+        client = dict(report(True), bytes_sent='4096', work_ns='9')
+        del client['idle_most_ns']
+        with self.assertRaisesRegex(AssertionError, 'the client reported idle_most_ns=None'):
+            quic_board.check(self.arm, (0, 0), (client, dict(report(True), bytes_received='4096')), 1, 4096, False,
+                             1, '')
 
 
 class Crossed(unittest.TestCase):

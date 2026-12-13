@@ -96,6 +96,9 @@ WAITS = ('waits', 'wait_timeouts', 'wait_asked_ns', 'wait_ns')  # crd-net's loop
 OWN = WAITS + ('exchanges', 'allocations', 'trimmed')  # crd-net's program only
 TRIMS = ('due', 'missed')  # crd-net's program from this tree (Arm.trims)
 MEASURES = 3  # runs a bursts row may take for each end to begin a burst with its trim due
+# What decided `due` at an end (crd-net's program from this tree): the least probe period a counted burst began with and
+# the longest idle before one, levels read at the larger size, named in a failure
+IDLE = ('probe_least_ns', 'idle_most_ns')
 # crd-net's controller as it closed, read at the larger size, not a slope
 LEVELS = ('host_turn_ns', 'train_cap', 'window', 'slow_start_threshold', 'reductions', 'smoothed_rtt_ns')
 # msquic's client also reports its sender's packets declared lost (less the spurious) and the spurious ones, as it
@@ -330,7 +333,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
                   for key in COUNTS + OWN + TRIMS}
-        counts.update(reported(reports, LEVELS + SENDER))
+        counts.update(reported(reports, LEVELS + SENDER + IDLE))
         counts[('link', 'drops')] = drops
         for role, usage in (('client', client_usage), ('server', server_usage)):
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
@@ -371,7 +374,7 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
         for key, want in (('cipher', 'aes128'), ('version', '1'), ('group', GROUP if end.group else 'unreported')):
             if report.get(key) != want:
                 raise AssertionError(f'{arm.name}: the {name} negotiated {key}={report.get(key)}, not {want}')
-        for key in COUNTS + (OWN + LEVELS if end.offload is not None else ()) + (TRIMS if end.trims else ()):
+        for key in COUNTS + (OWN + LEVELS if end.offload is not None else ()) + (TRIMS + IDLE if end.trims else ()):
             if not report.get(key, '').isdigit():
                 raise AssertionError(f'{arm.name}: the {name} reported {key}={report.get(key)}')
         if end.trims and report['missed'] != '0':
@@ -412,9 +415,9 @@ def slope(arm, small, large, parallel, window, workload, burst_bytes=0, gap=0, l
     units = large - small
     return ((client1 + server1 - client0 - server0) / units, (server1 - server0) / units, (client1 - client0) / units,
             (wall1 - wall0) / units,
-            {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS + SENDER},
+            {key: (counts1[key] - counts0[key]) / units for key in counts1 if key[1] not in LEVELS + SENDER + IDLE},
             (counts1[('server', 'peak_kib')], counts1[('client', 'peak_kib')]),
-            {key: counts1[key] for key in counts1 if key[1] in LEVELS + SENDER},
+            {key: counts1[key] for key in counts1 if key[1] in LEVELS + SENDER + IDLE},
             ((small, wall0, counts0), (large, wall1, counts1)))
 
 
@@ -430,13 +433,13 @@ def board(arms, rounds, sizes, parallel, window, burst_bytes, gaps, link=None):
                 for arm in (arms if round_index % 2 == 0 else arms[::-1]):
                     if workload == 'bursts' and not arm.own():
                         continue
-                    row = slope(arm, small, large, parallel, window, workload, burst_bytes, gap, link)
-                    for _ in range(MEASURES - 1 if workload == 'bursts' else 0):
-                        if measured(arm, gap, gaps, row[4]):
-                            break
-                        row = slope(arm, small, large, parallel, window, workload, burst_bytes, gap, link)
+                    tries = [slope(arm, small, large, parallel, window, workload, burst_bytes, gap, link)]
+                    while (workload == 'bursts' and len(tries) < MEASURES
+                           and not measured(arm, gap, gaps, tries[-1][4])):
+                        tries.append(slope(arm, small, large, parallel, window, workload, burst_bytes, gap, link))
+                    row = tries[-1]
                     if workload == 'bursts':
-                        check_allocations(arm, gap, gaps, row[4])
+                        check_allocations(arm, gap, gaps, row[4], [attempt[6] for attempt in tries])
                     results.setdefault((arm.name, key), []).append(row)
         print(f'round {round_index + 1} of {rounds} done', file=sys.stderr, flush=True)
     return results
@@ -448,11 +451,17 @@ def measured(arm, gap, gaps, counts):
     return gap != gaps[1] or not arm.trims or all(counts[(role, 'due')] > 0 for role in ('server', 'client'))
 
 
-def check_allocations(arm, gap, gaps, counts):
+def idle_detail(role, tries):
+    """What decided `due` at the `role` end in each run of a row (its levels, IDLE)."""
+    return '; '.join(f'run {index}: probe period {levels[(role, "probe_least_ns")] / 1e6:.1f} ms at least, idle '
+                     f'{levels[(role, "idle_most_ns")] / 1e6:.1f} ms at most' for index, levels in enumerate(tries, 1))
+
+
+def check_allocations(arm, gap, gaps, counts, tries):
     """The short gap keeps what each end grew (no burst begins trimmed, under one allocation per burst), and the long
     gap's trim gave it back where the arm is built from this tree: each end began a burst with its trim due in one of
-    MEASURES runs, began every such burst trimmed (run() holds `missed` at 0), and retook at least one allocation per
-    burst it began trimmed: the two gaps measure what they claim."""
+    MEASURES runs (`tries`, each run's levels), began every such burst trimmed (run() holds `missed` at 0), and retook
+    at least one allocation per burst it began trimmed: the two gaps measure what they claim."""
     for role in ('server', 'client'):
         trimmed, taken = counts[(role, 'trimmed')], counts[(role, 'allocations')]
         if gap == gaps[0] and trimmed != 0:
@@ -460,8 +469,8 @@ def check_allocations(arm, gap, gaps, counts):
         if gap == gaps[0] and taken >= 1:
             raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart')
         if gap == gaps[1] and arm.trims and counts[(role, 'due')] <= 0:
-            raise AssertionError(f'{arm.name}: in {MEASURES} runs the {role} began no burst {gap} ms apart with its '
-                                 'trim due')
+            raise AssertionError(f'{arm.name}: in {len(tries)} runs the {role} began no burst {gap} ms apart with its '
+                                 f'trim due ({idle_detail(role, tries)})')
         if gap == gaps[1] and arm.trims and taken < trimmed:
             raise AssertionError(f'{arm.name}: the {role} took {taken:.2f} allocations per burst {gap} ms apart, '
                                  f'{trimmed:.2f} of them begun trimmed: nothing was retaken')

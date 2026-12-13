@@ -51,7 +51,9 @@
 // ended (QuicConnection::buffer_allocations: a buffer or table retaken after an idle trim counts; the first exchange's
 // turn may still write the server's session ticket, which takes its CRYPTO buffer once), the exchanges after the second
 // an end began `trimmed` (its streams' buffers given back by the idle trim, so its stream takes new ones), those it
-// began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), the congestion
+// began once the trim was `due` (idle twice three probe timeouts), the untrimmed among them (`missed`), what decided
+// `due` (`probe_least_ns`, the least probe period such a burst began with, 0 for none; `idle_most_ns`, the longest
+// idle before one), the congestion
 // controller's `host_turn_ns`, `train_cap`, `window`, `slow_start_threshold` (kCongestionMaxWindow while slow start
 // lasts) and `reductions`, and the path's `smoothed_rtt_ns`, as the connections closed (each the largest; 0 where it
 // measures none), the ACK and PATH_ACK frames they sent (`acks_sent`, their sum), what every established connection
@@ -290,6 +292,9 @@ public:
                     static_cast<unsigned long long>(m_exchanges), static_cast<unsigned long long>(m_allocations),
                     static_cast<unsigned long long>(m_trimmed), static_cast<unsigned long long>(m_trim_due),
                     static_cast<unsigned long long>(m_trim_missed));
+        std::printf("probe_least_ns=%llu\nidle_most_ns=%llu\n",
+                    static_cast<unsigned long long>(m_probe_least_ns == kNeverNs ? 0U : m_probe_least_ns),
+                    static_cast<unsigned long long>(m_idle_most_ns));
         std::printf("host_turn_ns=%llu\ntrain_cap=%llu\nwindow=%llu\nslow_start_threshold=%llu\nreductions=%llu\n",
                     static_cast<unsigned long long>(m_host_turn_ns), static_cast<unsigned long long>(m_train_cap),
                     static_cast<unsigned long long>(m_window), static_cast<unsigned long long>(m_threshold),
@@ -355,7 +360,11 @@ private:
         {
             return;
         }
-        const bool due = connection.recovery().largest_probe_period_ns() <= (now_ns - work.ended_ns) / 6U;
+        const u64 probe_ns = connection.recovery().largest_probe_period_ns();
+        const u64 idle_ns = now_ns - work.ended_ns;
+        const bool due = probe_ns <= idle_ns / 6U;
+        m_probe_least_ns = probe_ns < m_probe_least_ns ? probe_ns : m_probe_least_ns;
+        m_idle_most_ns = idle_ns > m_idle_most_ns ? idle_ns : m_idle_most_ns;
         m_trimmed += trimmed ? 1U : 0U;
         m_trim_due += due ? 1U : 0U;
         m_trim_missed += due && !trimmed ? 1U : 0U;
@@ -447,8 +456,11 @@ private:
     u64 m_exchanges = 0U;
     u64 m_allocations = 0U;
     u64 m_trimmed = 0U;
-    u64 m_trim_due = 0U;     // bursts that began once the idle trim was due (begin_burst)
-    u64 m_trim_missed = 0U;  // among them, those that began untrimmed
+    u64 m_trim_due = 0U;    // bursts that began once the idle trim was due (begin_burst)
+    u64 m_trim_missed = 0U; // among them, those that began untrimmed
+    // What decided `due` (begin_burst): the least probe period a counted burst began with, the longest idle before one.
+    u64 m_probe_least_ns = kNeverNs;
+    u64 m_idle_most_ns = 0U;
     u64 m_host_turn_ns = 0U; // the largest among the closed connections'
     u64 m_train_cap = 0U;
     u64 m_window = 0U;
