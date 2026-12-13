@@ -9,6 +9,7 @@
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_gather.hpp>
 #include <crd/net/ice_relay.hpp>
+#include <crd/net/ice_sdp.hpp>
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
 #include <crd/net/turn.hpp>
@@ -154,12 +155,16 @@ public:
     {
         static_cast<void>(ports);
         static_cast<void>(pair);
-        if (family != AddressFamily::V4)
+        if (family != AddressFamily::V4 && !v6)
         {
             return false;
         }
         out.id = next++;
         out.endpoint = relayed_at(out.id);
+        if (family == AddressFamily::V6)
+        {
+            out.endpoint.address = endpoint("[2001:db8::21]:1").address;
+        }
         return true;
     }
 
@@ -171,6 +176,7 @@ public:
 
     u32 next = 0U;
     u32 closed = 0U;
+    bool v6 = false; // IPv6 relays too, at 2001:db8::21 (no route in Net: for the pump's cases)
 };
 
 struct Net;
@@ -1334,6 +1340,9 @@ TEST_CASE("ICE: every NAT class pair connects or fails as its mappings allow", "
     }
 }
 
+namespace
+{
+
 // Two sides behind symmetric NATs with port-dependent filters: no path but through a relay.
 std::unique_ptr<Net> relayed_net(u8 seed, bool relay_a, bool relay_b)
 {
@@ -1351,6 +1360,8 @@ bool has_candidate(const Side& side, IceCandidateType type, const Endpoint& addr
     return std::any_of(side.signalled.begin(), side.signalled.end(), [&](const IceCandidate& candidate)
                        { return candidate.type == type && candidate.address == address; });
 }
+
+} // namespace
 
 TEST_CASE("ICE relay: every NAT class pair completes, through the relay exactly where no direct path exists",
           "[net][ice][ice-relay][net-reach]")
@@ -1601,54 +1612,104 @@ TEST_CASE("ICE relay: loss, duplication, reordering and jitter", "[net][ice][ice
     CHECK(held >= 1U);
 }
 
-TEST_CASE("ICE relay: a relayed address identical to a host candidate is discarded", "[net][ice][ice-relay][net-reach]")
+namespace
 {
-    // Section 5.1.1.2's rare case: the server relays from the very address a host candidate holds (192.0.2.21:49152,
-    // its first relay). The other base's allocation is the only relayed candidate.
-    struct Pump final : IceRelayOutput, TurnServerOutput
+
+// One relay and S85's server with nothing between: each datagram handed across at once.
+struct Pump final : IceRelayOutput, TurnServerOutput
+{
+    void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
-        void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+        static_cast<void>(server);
+        static_cast<void>(ecn);
+        put(up, base, bytes);
+    }
+    void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+    {
+        static_cast<void>(listener);
+        static_cast<void>(ecn);
+        put(down, client, bytes);
+    }
+    void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool df) noexcept override
+    {
+        static_cast<void>(bytes);
+        static_cast<void>(ecn);
+        static_cast<void>(df);
+        peer_relay = relay;
+        peer_to = peer;
+        ++to_peer_count;
+    }
+    static void put(FixedArray<Datagram, 16>& queue, const Endpoint& at, ConstSpan<u8> bytes)
+    {
+        REQUIRE(!queue.full());
+        REQUIRE(bytes.size() <= sizeof(Datagram::bytes));
+        Datagram datagram;
+        datagram.from = at;
+        std::memcpy(datagram.bytes, bytes.data(), bytes.size());
+        datagram.size = bytes.size();
+        queue.push_back(datagram);
+    }
+    // Every datagram across until none is left; the relay's events kept, a peer's data in `data` when it comes.
+    void exchange(IceRelay& relay, TurnServer& server, u64 now, IceRelayed* data = nullptr)
+    {
+        while (!up.empty() || !down.empty())
         {
-            static_cast<void>(server);
-            static_cast<void>(ecn);
-            put(up, base, bytes);
+            for (const Datagram& datagram : up)
+            {
+                server.on_client(0U, datagram.from, ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now);
+            }
+            up.clear();
+            FixedArray<Datagram, 16> arrived = down;
+            down.clear();
+            for (const Datagram& datagram : arrived)
+            {
+                IceRelayed out;
+                const IceRelayResult result = relay.on_datagram(
+                    datagram.from, turn_server(), ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now, out);
+                CHECK(result != IceRelayResult::Ignored);
+                if (result == IceRelayResult::Data && data != nullptr)
+                {
+                    *data = out;
+                }
+            }
         }
-        void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+        IceRelayEvent event;
+        while (relay.next(event))
         {
-            static_cast<void>(listener);
-            static_cast<void>(ecn);
-            put(down, client, bytes);
+            REQUIRE(!events.full());
+            events.push_back(event);
         }
-        void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool df) noexcept override
-        {
-            static_cast<void>(relay);
-            static_cast<void>(peer);
-            static_cast<void>(bytes);
-            static_cast<void>(ecn);
-            static_cast<void>(df);
-        }
-        static void put(FixedArray<Datagram, 16>& queue, const Endpoint& at, ConstSpan<u8> bytes)
-        {
-            REQUIRE(!queue.full());
-            REQUIRE(bytes.size() <= sizeof(Datagram::bytes));
-            Datagram datagram;
-            datagram.from = at;
-            std::memcpy(datagram.bytes, bytes.data(), bytes.size());
-            datagram.size = bytes.size();
-            queue.push_back(datagram);
-        }
-        FixedArray<Datagram, 16> up;
-        FixedArray<Datagram, 16> down;
-    } pump;
-    TurnServerConfig server_config;
-    server_config.auth = crd::net::testing::auth_config();
-    LabRelays relays;
-    TurnServer server(*crd::memory::default_allocator(), server_config, relays, pump);
+    }
+    FixedArray<Datagram, 16> up;
+    FixedArray<Datagram, 16> down;
+    FixedArray<IceRelayEvent, 8> events;
+    u32 peer_relay = 0U;
+    Endpoint peer_to;
+    u32 to_peer_count = 0U;
+};
+
+TurnClientConfig alice_at_turn()
+{
     TurnClientConfig turn;
     turn.server = turn_server();
     turn.stun.mechanism = StunMechanism::LongTerm;
     turn.stun.username = crd::net::testing::text("alice");
     turn.stun.password = crd::net::testing::text("wonderland");
+    return turn;
+}
+
+} // namespace
+
+TEST_CASE("ICE relay: a relayed address identical to a host candidate is discarded", "[net][ice][ice-relay][net-reach]")
+{
+    // Section 5.1.1.2's rare case: the server relays from the very address a host candidate holds (192.0.2.21:49152,
+    // its first relay). The other base's allocation is the only relayed candidate.
+    Pump pump;
+    TurnServerConfig server_config;
+    server_config.auth = crd::net::testing::auth_config();
+    LabRelays relays;
+    TurnServer server(*crd::memory::default_allocator(), server_config, relays, pump);
+    const TurnClientConfig turn = alice_at_turn();
     IceRelayConfig config;
     config.allocator = crd::memory::default_allocator();
     config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
@@ -1661,37 +1722,86 @@ TEST_CASE("ICE relay: a relayed address identical to a host candidate is discard
         host.base = address;
         REQUIRE(relay.add_base(host));
     }
-    FixedArray<Endpoint, 4> found;
     for (u64 now = 0U; now < 2U * kSecond; now += 10U * kMs)
     {
         relay.poll(now);
-        while (!pump.up.empty() || !pump.down.empty())
-        {
-            for (const Datagram& datagram : pump.up)
-            {
-                server.on_client(0U, datagram.from, ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now);
-            }
-            pump.up.clear();
-            FixedArray<Datagram, 16> arrived = pump.down;
-            pump.down.clear();
-            for (const Datagram& datagram : arrived)
-            {
-                IceRelayed out;
-                CHECK(relay.on_datagram(datagram.from, turn_server(), ConstSpan<u8>(datagram.bytes, datagram.size),
-                                        Ecn::NotEct, now, out) == IceRelayResult::Taken);
-            }
-        }
-        IceRelayEvent event;
-        while (relay.next(event))
-        {
-            REQUIRE(event.kind == IceRelayEventKind::Candidate);
-            found.push_back(event.candidate.address);
-        }
+        pump.exchange(relay, server, now);
     }
     CHECK(server.allocations() == 2U);
-    REQUIRE(found.size() == 1U);
-    CHECK(found[0] == relayed_at(1U));
+    REQUIRE(pump.events.size() == 1U);
+    CHECK(pump.events[0].candidate.address == relayed_at(1U));
     CHECK(relay.done());
+}
+
+TEST_CASE("ICE relay: a dual allocation's relayed candidates, each relaying its own family",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // RFC 8656's dual allocation: an IPv4 and an IPv6 relayed address from one Allocate, each a relayed candidate of
+    // its own preference whose related address (RFC 8839 section 5.1's rel-addr) is the Allocate's mapped address.
+    Pump pump;
+    TurnServerConfig server_config;
+    server_config.auth = crd::net::testing::auth_config();
+    LabRelays relays;
+    relays.v6 = true;
+    TurnServer server(*crd::memory::default_allocator(), server_config, relays, pump);
+    TurnClientConfig turn = alice_at_turn();
+    turn.families = TurnFamilies::Dual;
+    IceRelayConfig config;
+    config.allocator = crd::memory::default_allocator();
+    config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
+    IceRelay relay(config, pump);
+    IceGathered host;
+    host.address = endpoint("10.0.0.1:5000");
+    host.base = host.address;
+    REQUIRE(relay.add_base(host));
+    u64 now = 0U;
+    for (; now < kSecond; now += 10U * kMs)
+    {
+        relay.poll(now);
+        pump.exchange(relay, server, now);
+    }
+    REQUIRE(pump.events.size() == 2U);
+    const IceRelayEvent& four = pump.events[0];
+    const IceRelayEvent& six = pump.events[1];
+    CHECK(four.candidate.address.address.family == AddressFamily::V4);
+    CHECK(six.candidate.address.address.family == AddressFamily::V6);
+    CHECK(four.candidate.local_preference == 65535U);
+    CHECK(six.candidate.local_preference == 65534U);
+    for (const IceRelayEvent& event : pump.events)
+    {
+        CHECK(event.kind == IceRelayEventKind::Candidate);
+        CHECK(event.candidate.type == IceCandidateType::Relayed);
+        CHECK(event.candidate.base == event.candidate.address);
+        CHECK(event.related == host.address); // no NAT here: the server saw the base itself
+    }
+    // The signalled text carries the related address as raddr and rport.
+    IceCandidate candidate;
+    candidate.type = IceCandidateType::Relayed;
+    candidate.address = six.candidate.address;
+    candidate.priority = ice_priority(IceCandidateType::Relayed, six.candidate.local_preference, 1U);
+    REQUIRE(candidate.foundation.assign(text("7")));
+    char line[kIceMaxCandidateText] = {};
+    const usize size = write_ice_candidate(candidate, 1U, &six.related, Span<char>(line, sizeof(line)));
+    REQUIRE(size != 0U);
+    CHECK(std::strstr(line, " typ relay raddr 10.0.0.1 rport 5000") != nullptr);
+    // An IPv6 peer through the IPv6 relayed address alone: its permission, a send, and its datagram back on it.
+    const Endpoint peer = endpoint("[2001:db8::99]:7000");
+    CHECK(relay.permission(six.candidate.address, peer.address) == IcePermission::Absent);
+    REQUIRE(relay.ask(six.candidate.address, peer.address, now));
+    pump.exchange(relay, server, now);
+    CHECK(relay.permission(six.candidate.address, peer.address) == IcePermission::Granted);
+    const u8 hello[] = {1U, 2U, 3U};
+    CHECK(relay.send(four.candidate.address, peer, hello, Ecn::NotEct, now) == TurnSend::Family);
+    REQUIRE(relay.send(six.candidate.address, peer, hello, Ecn::NotEct, now) == TurnSend::Sent);
+    pump.exchange(relay, server, now);
+    REQUIRE(pump.to_peer_count == 1U);
+    CHECK(pump.peer_to == peer);
+    server.on_peer(pump.peer_relay, peer, hello, Ecn::NotEct, now);
+    IceRelayed data;
+    pump.exchange(relay, server, now, &data);
+    CHECK(data.base == six.candidate.address);
+    CHECK(data.source == peer);
+    CHECK(data.bytes.size() == sizeof(hello));
 }
 
 TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach]")

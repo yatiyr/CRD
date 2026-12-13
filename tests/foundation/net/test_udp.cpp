@@ -651,7 +651,10 @@ TEST_CASE("a UDP socket's wait holds its time across a re-anchor of the clock it
     // The map TickClock's re-anchor leaves when it found the clock 500 us ahead (its rate lowered so MonotonicClock
     // catches up within a 1 ms period), then 100 ms with no read. The wait's first read re-anchors. Had the lowered
     // rate run to that read, the map would lag 49.5 ms and the wait's next read step over it, ending the wait at once
-    // (2026-12-13); a ring socket's wait reads the clock before and after its sleeps, as a set's does.
+    // (2026-12-13); a ring socket's wait reads the clock before and after its sleeps, as a set's does. The
+    // calibration's origin 200 us of ticks early makes the slope past the period lag MonotonicClock by that much, as a
+    // clock slewed against the counter does: had the re-anchoring read returned the old map's time, the wait would have
+    // started 200 us early (a full run's 212 us of 300, 2026-12-13).
     const u64 ticks_before = crd::time::CycleCounter::now();
     const auto steady_before = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -664,6 +667,7 @@ TEST_CASE("a UDP socket's wait holds its time across a re-anchor of the clock it
     UdpSocket socket = open_on(IpAddress::v4_loopback());
     const u64 at = crd::time::CycleCounter::now();
     const i64 ahead = crd::time::MonotonicClock::now().ns_since_epoch() + lead_ns;
+    crd::time::TickClock::test_calibrate_from(at - static_cast<u64>(200'000.0 / slope));
     crd::time::TickClock::test_force_map(at, ahead,
                                          slope - (static_cast<double>(lead_ns) / static_cast<double>(period)), period);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

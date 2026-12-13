@@ -61,6 +61,9 @@ struct IceRelayEvent
 {
     IceRelayEventKind kind = IceRelayEventKind::Candidate;
     IceGathered candidate;
+    // A relayed candidate's related address for its signalled text (RFC 8839 section 5.1's rel-addr and rel-port,
+    // write_ice_candidate): the mapped address of the Allocate that gave it. The base for a server-reflexive one.
+    Endpoint related;
 };
 
 // A peer's datagram a TURN server relayed, as if it arrived on the relayed base from the peer (section 7.3.1.2: the
@@ -190,7 +193,7 @@ private:
     };
 
     [[nodiscard]] isize find_relayed(const Endpoint& relayed) const noexcept;
-    void push(IceRelayEventKind kind, const IceGathered& candidate) noexcept;
+    void push(IceRelayEventKind kind, const IceGathered& candidate, const Endpoint& related) noexcept;
     void on_state(Relay& relay, TurnClientState state) noexcept;
     void on_allocated(Relay& relay) noexcept;
     void end(Relay& relay) noexcept;

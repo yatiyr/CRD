@@ -262,7 +262,10 @@ TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::Con
     if (sent == TurnSend::NoPermission && data.size() <= kIceMaxHeldBytes &&
         permission(relayed, peer.address) == IcePermission::Asked)
     {
-        std::memcpy(relay.held, data.data(), data.size());
+        if (!data.empty())
+        {
+            std::memcpy(relay.held, data.data(), data.size());
+        }
         relay.held_size = data.size();
         relay.held_peer = peer;
         relay.held_ecn = ecn;
@@ -464,11 +467,11 @@ isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept
     return -1;
 }
 
-void IceRelay::push(IceRelayEventKind kind, const IceGathered& candidate) noexcept
+void IceRelay::push(IceRelayEventKind kind, const IceGathered& candidate, const Endpoint& related) noexcept
 {
     if (!m_events.full())
     {
-        m_events.push_back(IceRelayEvent{kind, candidate});
+        m_events.push_back(IceRelayEvent{kind, candidate, related});
     }
 }
 
@@ -531,14 +534,14 @@ void IceRelay::on_allocated(Relay& relay) noexcept
         candidate.server = server;
         // Unique among relayed candidates: two per allocation, the more preferred server's and base's first.
         candidate.local_preference = static_cast<u16>(65535U - index * 2U - family_slot(family));
-        push(IceRelayEventKind::Candidate, candidate);
+        push(IceRelayEventKind::Candidate, candidate, relay.client->mapped());
     }
     // The Allocate's XOR-MAPPED-ADDRESS is the base's server-reflexive address, under the gatherer's preferences.
     IceGathered reflexive;
     if (m_config.gatherer != nullptr &&
         m_config.gatherer->on_observed_address(relay.base, server, relay.client->mapped(), reflexive))
     {
-        push(IceRelayEventKind::Candidate, reflexive);
+        push(IceRelayEventKind::Candidate, reflexive, reflexive.base);
     }
 }
 
@@ -557,7 +560,7 @@ void IceRelay::end(Relay& relay) noexcept
             lost.address = relayed;
             lost.base = relayed;
             lost.server = m_config.servers[relay.server].server;
-            push(IceRelayEventKind::Lost, lost);
+            push(IceRelayEventKind::Lost, lost, Endpoint{});
         }
         relayed = Endpoint{};
     }

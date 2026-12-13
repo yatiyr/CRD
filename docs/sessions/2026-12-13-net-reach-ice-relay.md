@@ -12,14 +12,17 @@ are the register's, plus linux-gcc-arm64-debug's re-anchor wait case at 238 us o
 
 **TickClock (ac8a2a67d).** 30 `[udp]` runs with kept logs all pass. One of three full `[net]` runs ended the re-anchor
 wait case at 212 us of 300: after 100 ms with no read the map lagged MonotonicClock, and the wait's re-anchoring
-first read returned the lagging time. That read now reads the new map, never below the old one. A calibration origin
-200 us early fails the new `[tick]` case by 196 us without the fix. After it, three full runs show no early end.
+first read returned the lagging time. That read now reads the new map, never below the old one. With a calibration
+origin 200 us early, the new `[tick]` case fails by 196 us without the fix, and the `[udp]` wait case (now inducing
+that lag itself) ends at 165 to 189 us of 300 in 3 of 3 linux-gcc-debug runs; with it both pass (3 of 3), as do three
+full `[net]` runs. Windows' wait does not time itself on TickClock, so it passes either way.
 
 ## What landed (S89)
 
-- `IceRelay`: an Allocate per host base and TURN server under the session's Ta. It reports relayed candidates and the
-  mapped address (through the gatherer), falls back to a Binding on 486 or 508, and drops a relayed address equal to a
-  host.
+- `IceRelay`: an Allocate per host base and TURN server under the session's Ta. It reports relayed candidates (with
+  the mapped address as RFC 8839's rel-addr) and the mapped address itself through the gatherer, falls back to a
+  Binding on 486 or 508, and drops a relayed address equal to a host. Open: `TurnClient`'s retries (401, 438, 5xx,
+  420) still skip Ta and the floor.
 - `IcePermits`: `IceAgent` asks a relayed check's permission in its own Ta slot; a refusal fails the pair at once. An
   answer that beats its permission is held until the grant. Completion binds the channel; 3 s later the rest are
   deleted. A lost base or allocation reports Lost.
@@ -27,10 +30,12 @@ first read returned the lagging time. That read now reads the new map, never bel
 
 ## Evidence
 
-- `[ice-relay]`, 10 cases: all 16 NAT class pairs complete, via the relay exactly where no direct path exists, nothing
-  unpaced; 403 fails relayed pairs within 5 s; 486 falls back; channel and deletion; keepalive 15 s holds, 0 fails;
-  BaseLost; 8 lossy seeds hold answers; host-equal discard; bounds. Plus `[turn-client]`'s keepalive case.
-- 17 mutations, one per rule: all fail a case.
+- `[ice-relay]`, 11 cases: all 16 NAT class pairs complete, via the relay exactly where no direct path exists, first
+  Allocates, permissions and checks a Ta apart; 403 fails relayed pairs within 5 s; 486 falls back; channel and
+  deletion; keepalive 15 s holds, 0 fails; BaseLost; 8 lossy seeds hold answers; host-equal discard; a dual allocation
+  (raddr, an IPv6 peer on the IPv6 candidate alone); bounds. Plus `[turn-client]`'s keepalive case.
+- 16 mutations, one per rule: all fail a case. linux-gcc-release (LTO) builds the changed targets with no warning; the
+  `crd-check*`/`crd-no-*` guards pass on win-debug but `crd-check-registers` (Sudan).
 - win-debug full `[net]`: 1258 pass, 10 skipped. linux-gcc-debug `[ice],[turn],[stun],[ice-relay],[ice-gather],[udp]`
   passes but the two namespace cases. crd-time-tests pass three times on both.
 - libFuzzer, three findings in `crd-fuzz-net-ice-relay`, fixed and kept as seeds: completion before any Allocate left
@@ -41,5 +46,6 @@ first read returned the lagging time. That read now reads the new map, never bel
 
 ## Next
 
-The lite implementation (sections 5.2, 7.3.2, 8.2); TURN's client host on the I/O loop's sockets (a board before it
-lands); then NET-REACH's Remaining in order.
+CI: the rest of 49062956894 and the first hosted run of this push (ARM64's wait case, f3056e59d on linux-gcc-asan,
+the crate's server-close hold over WebSocket); S/RES/2841 once listed. Then the TURN retries under Ta, the lite
+implementation (sections 5.2, 7.3.2, 8.2), TURN's client host on the I/O loop's sockets, and the rest in order.
