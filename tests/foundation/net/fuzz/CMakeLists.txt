@@ -21,6 +21,13 @@ crd_fuzz_target(crd-fuzz-net-endpoint
 crd_fuzz_target(crd-fuzz-net-stun
     SOURCES fuzz_stun.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-stun")
 
+# ICE's SDP attributes (NET-REACH).
+#   crd-fuzz-net-ice-sdp   any text as an attribute line, and a candidate the input builds for the writer: what the
+#                          reader takes holds RFC 8839's ranges and writes back to one text that reads the same; the
+#                          writer writes exactly what the reader would take back.
+crd_fuzz_target(crd-fuzz-net-ice-sdp
+    SOURCES fuzz_ice_sdp.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-sdp")
+
 # TURN (NET-REACH).
 #   crd-fuzz-net-turn   a TURN server and three long-term clients over programs of forged datagrams, sealed requests
 #                       with attributes of the input's choosing, Send, ChannelData, peers' datagrams, ICMP, time and

@@ -73,6 +73,8 @@ TARGETS = {
                 'executable': 'tests/net/fuzz/crd-fuzz-net-ice'},
     'net-ice-gather': {'corpus': 'tests/foundation/net/fuzz/corpus-ice-gather',
                        'executable': 'tests/net/fuzz/crd-fuzz-net-ice-gather'},
+    'net-ice-sdp': {'corpus': 'tests/foundation/net/fuzz/corpus-ice-sdp',
+                    'executable': 'tests/net/fuzz/crd-fuzz-net-ice-sdp'},
     'net-ice-host': {'corpus': 'tests/foundation/net/fuzz/corpus-ice-host',
                      'executable': 'tests/net/fuzz/crd-fuzz-net-ice-host'},
     'net-netlink': {'corpus': 'tests/foundation/net/fuzz/corpus-netlink',
