@@ -97,9 +97,14 @@ void ring_close(UdpRing* ring) noexcept;
 // the move now (tried again on the next call).
 [[nodiscard]] bool ring_follow(UdpRing& ring) noexcept;
 
-// The oldest completion, false when none waits (or, `ends_only`, when it carries a datagram, which stays). A
-// datagram's buffer is lent until ring_recycle().
-[[nodiscard]] bool ring_next(UdpRing& ring, RingCompletion& completion, bool ends_only = false) noexcept;
+// Which errors ending the receive carry nothing for its caller, beside ENOBUFS and ECANCELED (ring_next).
+using RingQuietError = bool (*)(int code) noexcept;
+
+// The oldest completion, false when none waits. With `quiet` it reads only completions without a datagram or the
+// current receive's error (a replaced or cancelled request's end, an empty end, a cancellation's answer, the watch's
+// report, an end whose error `quiet` names) and is false at the first that carries one, which stays. A datagram's
+// buffer is lent until ring_recycle().
+[[nodiscard]] bool ring_next(UdpRing& ring, RingCompletion& completion, RingQuietError quiet = nullptr) noexcept;
 // Hands every buffer lent since the last call back to the host.
 void ring_recycle(UdpRing& ring) noexcept;
 // The kRingReports report buffers of kRingReportBytes each, end to end, for the ICMP reports lent slots hold.

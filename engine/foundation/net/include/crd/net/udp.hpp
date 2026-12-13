@@ -261,9 +261,10 @@ public:
     // object that is set while the socket has something to read; kNoWaitHandle (the default) for a socket the host
     // cannot wait on, such as a simulated one.
     [[nodiscard]] virtual u64 wait_handle() const noexcept { return kNoWaitHandle; }
-    // A SocketSet's wait found this socket readable, `error` when the host also flagged an error: what
-    // wait_readable() notes for the next receive().
-    virtual void waited(bool /*error*/) noexcept {}
+    // A SocketSet's wait found `handle` (this socket's wait_handle() as it waited) readable, `error` when the host also
+    // flagged an error: what wait_readable() notes for the next receive(). False when all it held was what a receive
+    // skips (a ring's ends, read now): the set then sleeps on for the time left. True by default.
+    [[nodiscard]] virtual bool waited(u64 /*handle*/, bool /*error*/) noexcept { return true; }
     // False for a socket not open, such as a free slot of a SocketSet: the set, its loop and its hosts then read, wait
     // on and judge features by its open sockets alone, and take it up once it opens. True by default.
     [[nodiscard]] virtual bool is_open() const noexcept { return true; }
@@ -340,7 +341,7 @@ public:
     [[nodiscard]] SocketFeatures features() const noexcept override { return m_features; }
     // The ring's descriptor where it receives; on Windows an event object (wait_handle's note).
     [[nodiscard]] u64 wait_handle() const noexcept override;
-    void waited(bool error) noexcept override;
+    [[nodiscard]] bool waited(u64 handle, bool error) noexcept override;
     [[nodiscard]] const OffloadCounters& offload_counters() const noexcept { return m_offloads; }
     // Forbids fragmentation of what is sent from now on (as the socket opened: SocketFeatures::dont_fragment), or
     // allows it: IPv4's DF clear, and the host fragments what its MTU cannot carry, as a TURN relay sends without
@@ -375,6 +376,14 @@ private:
 #elif CRD_OS_LINUX
     // The ring's receive into `slots` from `count` on (receive's io_uring path).
     void receive_ring(cont::Span<ReceivedDatagram> slots, BatchResult& result) noexcept;
+    // Reads the ring's completions up to the first that carries a datagram or an error, which stays for receive(): the
+    // end of a receive the host cancelled when the thread that armed it ended, a replaced one's, an empty end, and a
+    // report (noted for receive()). True when receive() has something: a report, a datagram or an error. False for a
+    // socket without the ring.
+    [[nodiscard]] bool settle() noexcept;
+    // wait_readable() on the ring: a wake on such ends alone (waited() false) sleeps on for the time left, so it says
+    // readable only for what receive() returns.
+    [[nodiscard]] bool wait_ring(u64 timeout_ns) noexcept;
 
     bool m_reports_waiting = false; // the error queue may hold reports: the next receive() reads them first
     UdpRing* m_ring = nullptr;      // the io_uring receive, in pages of its own; null for recvmmsg

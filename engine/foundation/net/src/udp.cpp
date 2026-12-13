@@ -1321,9 +1321,9 @@ bool UdpSocket::wait_readable(u64 timeout_ns) noexcept
         return false;
     }
 #if CRD_NET_RING
-    if (m_ring != nullptr && !ring_armed(*m_ring))
+    if (m_ring != nullptr)
     {
-        static_cast<void>(ring_arm(*m_ring, true)); // what waits in the socket then completes into the ring
+        return wait_ring(timeout_ns);
     }
 #endif
 #if CRD_OS_WINDOWS
@@ -1334,10 +1334,10 @@ bool UdpSocket::wait_readable(u64 timeout_ns) noexcept
     const HANDLE event = event_of(wait_handle());
     return wait_events(&event, 1U, timeout_ns);
 #else
-    const short events = wait_native(native(wait_handle()), kPollReadable, timeout_ns);
+    const short events = wait_native(native(m_handle), kPollReadable, timeout_ns);
     if (events != 0)
     {
-        waited((events & POLLERR) != 0);
+        static_cast<void>(waited(m_handle, (events & POLLERR) != 0)); // the socket itself: what it holds is real
     }
     return events != 0;
 #endif
@@ -1442,15 +1442,71 @@ void UdpSocket::receive_ring([[maybe_unused]] cont::Span<ReceivedDatagram> slots
     }
     // An end the host posted right behind the last datagram taken, which carries nothing: read now, so it wakes no
     // wait (the host ends a receive once it has filled every free buffer, whether more is coming or not).
-    RingCompletion end;
-    while (result.error == SocketError::None && ring_next(ring, end, true))
+    if (result.error == SocketError::None)
     {
-        m_reports_waiting = m_reports_waiting || end.report || stale_report(end.error);
+        static_cast<void>(settle());
     }
     // Armed for the next wait unless every buffer is lent to these slots: the wait then watches the socket itself
     // (wait_handle), and the next receive arms it once it has the buffers back. The error queue's watch, armed here
     // alone, completes at once when reports are left past this call.
     static_cast<void>(ring_arm(ring, true));
+#endif
+}
+
+bool UdpSocket::settle() noexcept
+{
+#if CRD_NET_RING
+    if (m_ring == nullptr)
+    {
+        return false;
+    }
+    // The watch's report, or a report's error ending the receive in place of a datagram, says the error queue holds a
+    // report, which the next receive() reads. A later wait still wakes for it: the error that queued it also ended
+    // the receive, so that wait arms the receive and the watch again (wait_ring), whose watch completes at once, or
+    // waits on the socket's own descriptor, whose POLLERR it wakes for (a set's).
+    bool report = false;
+    RingCompletion end;
+    while (ring_next(*m_ring, end, &stale_report))
+    {
+        report = report || end.report || stale_report(end.error);
+    }
+    m_reports_waiting = m_reports_waiting || report;
+    return report || ring_pending(*m_ring); // or a datagram or an error heads what is left, for receive()
+#else
+    return false;
+#endif
+}
+
+bool UdpSocket::wait_ring([[maybe_unused]] u64 timeout_ns) noexcept
+{
+#if CRD_NET_RING
+    // A wake on ends alone reads at least one (waited() false), so the wait sleeps on for the time left, never
+    // spinning; a datagram, a report or an error already waiting wakes it at once.
+    const i64 start = time::TickClock::now_ns();
+    for (;;)
+    {
+        if (!ring_armed(*m_ring))
+        {
+            static_cast<void>(ring_arm(*m_ring, true)); // what waits in the socket then completes into the ring
+        }
+        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - start);
+        const u64 handle = wait_handle();
+        const short events = wait_native(native(handle), kPollReadable, spent < timeout_ns ? timeout_ns - spent : 0U);
+        if (events == 0)
+        {
+            return false;
+        }
+        if (waited(handle, (events & POLLERR) != 0))
+        {
+            return true;
+        }
+        if (spent >= timeout_ns)
+        {
+            return false;
+        }
+    }
+#else
+    return false;
 #endif
 }
 #endif
@@ -1599,14 +1655,21 @@ bool UdpSocket::forbid_fragments([[maybe_unused]] bool forbid) noexcept
 #endif
 }
 
-void UdpSocket::waited([[maybe_unused]] bool error) noexcept
+bool UdpSocket::waited([[maybe_unused]] u64 handle, [[maybe_unused]] bool error) noexcept
 {
 #if CRD_OS_LINUX
     if (error)
     {
         m_reports_waiting = true; // the error queue holds a report, or the socket an error one left
     }
+#if CRD_NET_RING
+    if (m_ring != nullptr && handle != m_handle)
+    {
+        return settle(); // the ring's own descriptor: what it holds may be ends alone
+    }
 #endif
+#endif
+    return true;
 }
 
 // ---- SocketSet ----
@@ -1723,19 +1786,40 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
     };
     if (host)
     {
-        if (wait_native(entries, count, timeout_ns) == 0U)
+        // A wake on what a receive skips (a ring's ends) reads it (waited() false) and sleeps on for the time left:
+        // the set says readable only for what a receive returns.
+        const i64 start = time::TickClock::now_ns();
+        for (;;)
         {
-            return false;
-        }
-        for (u32 index = 0U; index < opened; ++index)
-        {
-            if (entries[index].revents != 0)
+            u64 handles[kMaxSetSockets] = {};
+            for (u32 index = 0U; index < opened; ++index)
             {
-                live[index]->waited((entries[index].revents & POLLERR) != 0);
+                handles[index] = live[index]->wait_handle(); // a settled ring may wait on its socket instead
+                entries[index].fd = native(handles[index]);
+            }
+            const u64 spent = static_cast<u64>(time::TickClock::now_ns() - start);
+            if (wait_native(entries, count, spent < timeout_ns ? timeout_ns - spent : 0U) == 0U)
+            {
+                return false;
+            }
+            bool woken = false;
+            for (u32 index = 0U; index < opened; ++index)
+            {
+                if (entries[index].revents != 0)
+                {
+                    woken = live[index]->waited(handles[index], (entries[index].revents & POLLERR) != 0) || woken;
+                }
+            }
+            also_ready = other && entries[opened].revents != 0;
+            if (woken || also_ready)
+            {
+                return true;
+            }
+            if (spent >= timeout_ns)
+            {
+                return false;
             }
         }
-        also_ready = other && entries[opened].revents != 0;
-        return true;
     }
 #endif
     // Not host: an open socket has no wait handle, so at least one is open.

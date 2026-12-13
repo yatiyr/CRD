@@ -681,6 +681,110 @@ TEST_CASE("a ring socket opened on one thread is read on another, after the firs
     }
 }
 
+TEST_CASE("a ring socket's wait sleeps through the end the host posts once the thread that armed its receive ends",
+          "[net][udp][net-path]")
+{
+    // The host cancels a receive when the thread that armed it ends, and posts that end to the ring, a while after the
+    // thread is gone (CI's linux-gcc-asan met it once in the case above): a wait reads it and keeps waiting, so it
+    // says readable only for what receive() returns.
+    UdpSocket sender = open_with(UdpOptions{});
+    UdpSocket receiver = open_ring();
+    REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U));
+    usize got = 0U;
+    std::thread job([&] { got = take_lent(receiver, sender.local_endpoint(), 1U, 1U); });
+    job.join();
+    REQUIRE(got == 1U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50)); // the end is posted by now
+    CHECK_FALSE(receiver.wait_readable(0U));
+    CHECK_FALSE(receiver.wait_readable(20'000'000U));
+    ReceivedDatagram slot;
+    CHECK(receiver.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 0U);
+
+    // And when the end lands during a wait: the wait reads it and sleeps on for the time left.
+    REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U, 1U));
+    std::atomic<bool> taken{false};
+    std::thread lingering(
+        [&]
+        {
+            got = take_lent(receiver, sender.local_endpoint(), 1U, 1U, 1U); // its receive is armed from here on
+            taken.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        });
+    while (!taken.load())
+    {
+        std::this_thread::yield();
+    }
+    const auto began = std::chrono::steady_clock::now();
+    CHECK_FALSE(receiver.wait_readable(400'000'000U));
+    CHECK(std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(350));
+    lingering.join();
+    CHECK(got == 1U);
+
+    // This thread's wait armed the receive again: a datagram that arrives now wakes it.
+    std::thread late(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            static_cast<void>(send_burst(sender, receiver.local_endpoint(), 1U, 2U));
+        });
+    CHECK(receiver.wait_readable(kPatience));
+    late.join();
+    CHECK(take_lent(receiver, sender.local_endpoint(), 1U, 1U, 2U) == 1U);
+}
+
+TEST_CASE("a set of two ring sockets sleeps through the end the host posts once the thread that armed a receive ends",
+          "[net][udp][net-path]")
+{
+    // The set's own wait (two sockets, one host wait) reads such ends as the socket's wait does, before it sleeps
+    // (settle) and after a wake (waited).
+    UdpSocket sender = open_with(UdpOptions{});
+    UdpSocket first = open_ring();
+    UdpSocket second = open_ring();
+    crd::net::DatagramSocket* both[] = {&first, &second};
+    const SocketSet set{ConstSpan<crd::net::DatagramSocket*>(both, 2U)};
+    for (const bool during : {false, true})
+    {
+        INFO((during ? "during" : "before") << " the wait");
+        const u32 number = during ? 1U : 0U;
+        REQUIRE(send_burst(sender, first.local_endpoint(), 1U, number));
+        std::atomic<bool> taken{false};
+        usize got = 0U;
+        std::thread job(
+            [&]
+            {
+                got = take_lent(first, sender.local_endpoint(), 1U, 1U, number); // its receive armed from here on
+                taken.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(during ? 100 : 0));
+            });
+        while (!taken.load())
+        {
+            std::this_thread::yield();
+        }
+        if (!during)
+        {
+            job.join();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); // the end is posted by now
+        }
+        const auto began = std::chrono::steady_clock::now();
+        CHECK_FALSE(set.wait_readable(400'000'000U));
+        CHECK(std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(350));
+        if (during)
+        {
+            job.join();
+        }
+        CHECK(got == 1U);
+    }
+    std::thread late(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            static_cast<void>(send_burst(sender, first.local_endpoint(), 1U, 2U));
+        });
+    CHECK(set.wait_readable(kPatience));
+    late.join();
+    CHECK(take_lent(first, sender.local_endpoint(), 1U, 1U, 2U) == 1U);
+}
+
 TEST_CASE("a ring socket's wait wakes for a datagram that arrives after a receive, alone and in a set of two",
           "[net][udp][net-path]")
 {
@@ -766,10 +870,14 @@ TEST_CASE("a lent slot takes a router's Packet Too Big report in a buffer of the
     {
         INFO("report " << round);
         REQUIRE(near.send(large).count == 1U);
+        // Both of the report's signals (the watch's POLLERR and the receive's end with its error) have come by now:
+        // the first wait reads them, and the report stays signalled for the next wait until a receive takes it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
         ReceivedDatagram slot;
         usize got = 0U;
         while (got == 0U && near.wait_readable(kPatience))
         {
+            CHECK(near.wait_readable(0U));
             got = near.receive(Span<ReceivedDatagram>(&slot, 1U)).count;
         }
         REQUIRE(got == 1U);

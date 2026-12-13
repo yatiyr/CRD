@@ -482,7 +482,21 @@ bool ring_follow(UdpRing& ring) noexcept
     return ring.owner == this_thread() || arm(ring, true, true, true);
 }
 
-bool ring_next(UdpRing& ring, RingCompletion& completion, bool ends_only) noexcept
+// Whether `entry` carries neither a datagram nor the current receive's error, but for ENOBUFS and ECANCELED (it
+// ended for want of a buffer or of the thread that armed it, and is armed again) and what `quiet_error` names. The
+// watch's report is read here too (RingCompletion::report): the error queue holds it for the receive.
+[[nodiscard]] bool quiet(const UdpRing& ring, const io_uring_cqe& entry, RingQuietError quiet_error) noexcept
+{
+    const bool current = (entry.user_data >> 8U) == ring.generation;
+    if ((entry.user_data & kTagMask) != kReceiveTag)
+    {
+        return true;
+    }
+    return (entry.flags & IORING_CQE_F_BUFFER) == 0U &&
+           (!current || entry.res >= 0 || entry.res == -ENOBUFS || entry.res == -ECANCELED || quiet_error(-entry.res));
+}
+
+bool ring_next(UdpRing& ring, RingCompletion& completion, RingQuietError quiet_error) noexcept
 {
     completion = RingCompletion{};
     bool ran = false;
@@ -499,7 +513,7 @@ bool ring_next(UdpRing& ring, RingCompletion& completion, bool ends_only) noexce
             continue;
         }
         const io_uring_cqe entry = ring.cqes[head & ring.cq_mask];
-        if (ends_only && (entry.flags & IORING_CQE_F_BUFFER) != 0U)
+        if (quiet_error != nullptr && !quiet(ring, entry, quiet_error))
         {
             return false;
         }
