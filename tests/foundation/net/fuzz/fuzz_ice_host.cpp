@@ -3,32 +3,41 @@
 //
 // Input: one control byte (sessions per host, 1 to 3; bit 7: A holds a TURN relay), then operations, one byte each with
 // their arguments: advance the clock and turn both I/O loops, the datagrams they sent joining the wire; deliver,
-// duplicate or drop a datagram of the wire; inject one into a socket of either host from any source (the TURN server's
-// address among them) with a first byte, length and bytes of the input's choosing (STUN, QUIC, TURN channel data, DTLS,
-// anything); replay a wire datagram with one byte flipped; remove a session of A, or restart a session on both hosts
-// (IceHost::restart: new agents, A's on a base host_candidates() lists); read A's addresses, any of its two and two
-// more it may gain (IceHost::on_addresses, S84), its slot opener failing or its slots refused by the loop as the input
-// says.
+// duplicate or drop a datagram of the wire; inject one into a socket of either host, or (bit 7) to a relayed address of
+// A at the TURN server, from any source (the TURN server's address among them) with a first byte, length and bytes of
+// the input's choosing (STUN, QUIC, TURN channel data, DTLS, anything); replay a wire datagram with one byte flipped;
+// remove a session of A, or restart a session on both hosts (IceHost::restart: new agents, A's on a base
+// host_candidates() lists); read A's addresses, any of its two and two more it may gain (IceHost::on_addresses, S84),
+// its slot opener failing or its slots refused by the loop as the input says; block or unblock the direct path between
+// the hosts (the wire drops what either sends to the other's host addresses, so only the relay connects them); wrap a
+// datagram of the input's on a relayed socket of A toward a peer (IceHost::wrap, S92), with that sender's hint kept
+// from its last call or (bit 7) a new one, as a QUIC connection on the relayed path does.
 //
-// Host A has two sockets and a free slot it opens for a gained address (S84 decision 7), B one socket, every socket
+// Host A has two sockets and a free slot it opens for a gained address (S84 decision 7), B two sockets, every socket
 // shared by QUIC and the host's IceHost (RFC 9443), each session of A controlling a session of B over their host
-// candidates. With a relay (S91), A's host makes its allocations on an honest TurnServer (S85) the wire carries, every
-// session of A a user of them. Oracles. QUIC's handler is handed only datagrams whose first byte is QUIC's (64 to 127,
-// 192 to 255), never 64 to 79 from the TURN server on a socket the host names as relaying; the IceHost only STUN ones,
-// each counted. Every datagram an IceHost sends is a STUN Binding message no longer than kIceHostDatagram, but A's to
-// its TURN server, each a TURN message or ChannelData. A host's new transactions (checks, 5xx resends, consent
-// requests, every TURN request) leave at least 5 ms apart (section 14.2's floor across sessions and the relay). The
-// server never answers a new Allocate of A with 437 (one allocation per 5-tuple, S89 decision 3) unless an old Allocate
-// the wire replayed made it one A's relay never asked for, still alive; A puts no delete (a Refresh of LIFETIME 0) on
-// the wire from a socket whose latest Allocate has not had its success delivered (S91 decision 4: a delete beside an
-// unanswered Allocate may overtake it and leave the allocation it makes); a candidate names a related address exactly
-// when it is not a host one; the relaying sockets are served bases. A turn never asks to run again at the time it ran.
-// Each host grants a QUIC path (PathConsent, RFC 7675 section 5.1) exactly when a live session's agent consents to it,
-// and only a path a live session's pair carries. A restart is refused exactly when the session is gone or A's base for
-// it is lost, and leaves its previous generation live exactly when that had completed. A read loses a base lost exactly
-// while its address is absent; a socket that is no base (lost, a free slot, opening or closing for a gained address) is
-// never granted and sends nothing; a slot is a base exactly when the loop took it up, the loop's count of slots taken
-// up the host's; host_candidates() lists served bases only, under unique descending preferences.
+// candidates (B's even sessions on its first socket, its odd ones on its second). With a relay (S91), A's host makes
+// its allocations on an honest TurnServer (S85) the wire carries, every session of A a user of them. Oracles. QUIC's
+// handler is handed only datagrams whose first byte is QUIC's (64 to 127, 192 to 255), never 64 to 79 from the TURN
+// server on a socket the host names as relaying, and on a relayed socket only while its allocation stands, from a peer
+// of B's addresses (the only ones permitted); the IceHost only STUN ones, each counted. Every datagram an IceHost sends
+// is a STUN Binding message no longer than kIceHostDatagram, but A's to its TURN server, each a TURN message or
+// ChannelData. A host's new transactions (checks, 5xx resends, consent requests, every TURN request) leave at least 5
+// ms apart (section 14.2's floor across sessions and the relay). The server never answers a new Allocate of A with 437
+// (one allocation per 5-tuple, S89 decision 3) unless an old Allocate the wire replayed made it one A's relay never
+// asked for, still alive; A puts no delete (a Refresh of LIFETIME 0) on the wire from a socket whose latest Allocate
+// has not had its success delivered (S91 decision 4: a delete beside an unanswered Allocate may overtake it and leave
+// the allocation it makes); a candidate names a related address exactly when it is not a host one; the relaying sockets
+// are served bases. A turn never asks to run again at the time it ran. Each host grants a QUIC path (PathConsent, RFC
+// 7675 section 5.1), a relayed socket's too, exactly when a live session's agent consents to it, and only a path a live
+// session's pair carries. A wrap moves exactly its result's counter: ChannelData only toward the peer a live, completed
+// session of A selected from that relayed address, under the channel the relay names for it now, leaving by a served
+// base toward the server; a Send indication only toward a pair a live session of A that has not failed carries; nothing
+// where no allocation stands (S92 decision 6: the relay sends to no peer no live session asked for). A restart is
+// refused exactly when the session is gone or A's base for it is lost, and leaves its previous generation live exactly
+// when that had completed. A read loses a base lost exactly while its address is absent; a socket that is no base
+// (lost, a free slot, opening or closing for a gained address) is never granted and sends nothing; a slot is a base
+// exactly when the loop took it up, the loop's count of slots taken up the host's; host_candidates() lists served bases
+// only, under unique descending preferences.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -82,15 +91,33 @@ constexpr Endpoint at(u8 a, u8 b, u8 c, u8 d, u16 port)
     return endpoint;
 }
 
-// A's two sockets, B's, and an address nobody owns (an attacker).
+// A's two sockets, B's first, and an address nobody owns (an attacker).
 constexpr Endpoint kEndpoints[] = {at(10, 0, 0, 1, 5000), at(10, 0, 0, 2, 5001), at(10, 0, 1, 1, 6000),
                                    at(192, 0, 2, 66, 7000)};
+// B's two sockets.
+constexpr Endpoint kB[] = {kEndpoints[2], at(10, 0, 1, 2, 6001)};
 // Addresses A may gain, each opened at port 5000 + its socket.
 constexpr IpAddress kGained[] = {IpAddress::v4(10, 0, 0, 3), IpAddress::v4(10, 0, 0, 4)};
 // The TURN server and its relayed addresses, 192.0.2.21 from port 49152 by relay ID.
 constexpr Endpoint kTurn = at(192, 0, 2, 20, 3478);
 constexpr IpAddress kRelayed = IpAddress::v4(192, 0, 2, 21);
 constexpr const char* kRealm = "relay.example";
+// The relayed sockets a wrap names, kFirstRelayedSocket on: the first four allocations' IPv4 and IPv6 numbers.
+constexpr u32 kRelayNumbers = 8U;
+// The peers a wrap sends toward: B's sockets, B's first address at another port (a permission is per address, a pair
+// per transport address) and the attacker.
+constexpr usize kWrapPeerCount = 4U;
+constexpr Endpoint kWrapPeers[kWrapPeerCount] = {kB[0], kB[1], at(10, 0, 1, 1, 6001), kEndpoints[3]};
+// Every address a host's consent is asked about: the wrap's peers, A's sockets and A's first relayed addresses.
+constexpr Endpoint kPeers[] = {kB[0],
+                               kB[1],
+                               kWrapPeers[2],
+                               kEndpoints[3],
+                               kEndpoints[0],
+                               kEndpoints[1],
+                               at(192, 0, 2, 21, 49152),
+                               at(192, 0, 2, 21, 49153),
+                               at(192, 0, 2, 21, 49154)};
 
 ConstSpan<u8> text(const char* value)
 {
@@ -213,8 +240,9 @@ public:
     FixedArray<Packet, 64> outbound;
 };
 
-// QUIC's side of a shared socket: only QUIC's first bytes may reach it, and channel data from the TURN server only
-// on a socket the host does not name as relaying.
+// QUIC's side of a shared socket: only QUIC's first bytes may reach it, channel data from the TURN server only on a
+// socket the host does not name as relaying, and a peer's QUIC on a relayed socket only while its allocation stands,
+// from a peer A's relay permits (RFC 8656 section 11.6).
 class QuicSide final : public IngressHandler
 {
 public:
@@ -237,6 +265,14 @@ private:
         CRD_FUZZ_REQUIRE(ice_demultiplex(datagram.storage[0], false) == IceDatagram::Quic);
         const bool relaying = ((ice->channel_sockets() >> datagram.socket) & 1U) != 0U;
         CRD_FUZZ_REQUIRE(datagram.truncated || !relaying || !(datagram.peer == kTurn) || datagram.storage[0] > 79U);
+        if (is_relayed_socket(datagram.socket))
+        {
+            IceRelayRoute route;
+            CRD_FUZZ_REQUIRE(ice->relay() != nullptr &&
+                             ice->relay()->relayed_route(datagram.socket - kFirstRelayedSocket, route));
+            // Only B's addresses hold permissions: they are the only remote candidates A's sessions check.
+            CRD_FUZZ_REQUIRE(datagram.peer.address == kB[0].address || datagram.peer.address == kB[1].address);
+        }
     }
 };
 
@@ -436,7 +472,7 @@ struct World
         : turn(turn_config()), server(heap, server_config(), relays, link),
           a(heap, clock, 2U, &kEndpoints[0], &slots, 1U,
             relayed ? ConstSpan<TurnClientConfig>(&turn, 1U) : ConstSpan<TurnClientConfig>()),
-          b(heap, clock, 1U, &kEndpoints[2])
+          b(heap, clock, 2U, kB)
     {
         link.world = this;
     }
@@ -461,6 +497,8 @@ struct World
     IceAgent* peer_of[kMaxAgents] = {}; // the B agent each A session index was paired with
     u32 current[2][kMaxSessions] = {};  // each session's latest generation's index on each host
     usize sessions = 0U;
+    bool direct_blocked = false;                    // the wire drops what each host sends to the other's
+    RelayHint hints[kRelayNumbers][kWrapPeerCount]; // each sender's on A's relayed sockets (wrap)
 };
 
 void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept
@@ -512,11 +550,11 @@ void ServerLink::to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, E
     }
 }
 
-// RFC 7675 in the host: socket `socket` of `host` (based at `base`) grants each address exactly when a live session's
-// agent of `side` consents there, and carries every address it grants.
-void check_consent(const World& world, const Host& host, usize side, u32 socket, const Endpoint& base)
+// RFC 7675 in the host: socket `socket` of `host` (based at `base`, served or not) grants each address exactly when a
+// live session's agent of `side` consents there, and carries every address it grants.
+void check_consent(const World& world, const Host& host, usize side, u32 socket, const Endpoint& base, bool serving)
 {
-    for (const Endpoint& peer : kEndpoints)
+    for (const Endpoint& peer : kPeers)
     {
         bool consented = false;
         for (const IceAgent* agent : world.live[side])
@@ -524,7 +562,6 @@ void check_consent(const World& world, const Host& host, usize side, u32 socket,
             consented = consented || (agent != nullptr && agent->consent(base, peer, world.clock.now));
         }
         CRD_FUZZ_REQUIRE(!consented || !host.ice.base_lost(socket));
-        const bool serving = host.pipes[socket].open && host.ice.socket_of(base) == static_cast<isize>(socket);
         // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
         u32 hint = ~0U; // out of every range
         const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
@@ -586,6 +623,20 @@ bool deletes(const StunMessage& message)
            lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U;
 }
 
+// `packet` onto the wire, unless the direct path between the hosts is blocked and it would take it: only datagrams to
+// or from the TURN server and its relayed addresses pass then.
+void put(World& world, const Packet& packet)
+{
+    const auto relay_side = [](const Endpoint& endpoint)
+    {
+        return endpoint == kTurn || endpoint.address == kRelayed;
+    };
+    if (!world.direct_blocked || relay_side(packet.from) || relay_side(packet.to))
+    {
+        static_cast<void>(world.wire.try_push_back(packet));
+    }
+}
+
 // What a host sent: STUN Binding messages, and A's TURN messages and ChannelData to its server; section 14.2's floor
 // on its new transactions.
 void collect(World& world, Host& host, u32 lost)
@@ -603,7 +654,7 @@ void collect(World& world, Host& host, u32 lost)
                 // ChannelData (RFC 8656 section 12.4): a channel number of 0x4000 to 0x4FFF, then its length.
                 CRD_FUZZ_REQUIRE(to_server && packet.size >= 4U && packet.bytes[0] >= 0x40U &&
                                  packet.bytes[0] <= 0x4FU);
-                static_cast<void>(world.wire.try_push_back(packet));
+                put(world, packet);
                 continue;
             }
             CRD_FUZZ_REQUIRE(to_server || message.method() == kStunMethodBinding);
@@ -633,7 +684,7 @@ void collect(World& world, Host& host, u32 lost)
                 host.last_started = world.clock.now;
                 static_cast<void>(host.started.try_push_back(message.id()));
             }
-            static_cast<void>(world.wire.try_push_back(packet));
+            put(world, packet);
         }
         host.pipes[socket].outbound.clear();
     }
@@ -648,7 +699,14 @@ Pipe* pipe_at(World& world, const Endpoint& to)
             return &pipe;
         }
     }
-    return (world.b.pipes[0].local == to) ? &world.b.pipes[0] : nullptr;
+    for (Pipe& pipe : world.b.pipes)
+    {
+        if (pipe.local == to)
+        {
+            return &pipe;
+        }
+    }
+    return nullptr;
 }
 
 void deliver(World& world, const Packet& packet)
@@ -836,11 +894,23 @@ void turn(World& world)
     // A slot taken up this turn may send in it: what is no base after the turn sent nothing.
     collect(world, world.a, lost | idle_of(world.a));
     collect(world, world.b, 0U);
-    for (u32 socket = 0U; socket < world.a.count; ++socket)
+    for (const Host* host : {&world.a, &world.b})
     {
-        check_consent(world, world.a, 0U, socket, world.a.pipes[socket].local);
+        for (u32 socket = 0U; socket < host->count; ++socket)
+        {
+            const Endpoint& base = host->pipes[socket].local;
+            const bool serving = host->pipes[socket].open && host->ice.socket_of(base) == static_cast<isize>(socket);
+            check_consent(world, *host, (host == &world.a) ? 0U : 1U, socket, base, serving);
+        }
     }
-    check_consent(world, world.b, 1U, 0U, kEndpoints[2]);
+    // A's relayed sockets, based at their relayed addresses while their allocations stand (S92).
+    for (u32 number = 0U; number < kRelayNumbers; ++number)
+    {
+        IceRelayRoute route;
+        const bool standing = world.a.ice.relay() != nullptr && world.a.ice.relay()->relayed_route(number, route);
+        check_consent(world, world.a, 0U, kFirstRelayedSocket + number, standing ? route.relayed : Endpoint{},
+                      standing);
+    }
     check_hosts(world.a);
     // The relay's counts, and only served bases relaying.
     const IceHostCounters& counted = world.a.ice.counters();
@@ -855,6 +925,68 @@ void sent_between_turns(World& world)
 {
     collect(world, world.a, lost_of(world.a) | idle_of(world.a));
     collect(world, world.b, 0U);
+}
+
+// A datagram of the input's wrapped on relayed socket kFirstRelayedSocket + `number` of A toward one of kWrapPeers
+// (IceHost::wrap, as the QUIC host sends on a relayed path, S92), under that sender's hint, new when `fresh`. Exactly
+// the result's counter moves. ChannelData goes only toward the peer a live, completed session selected from the
+// socket's relayed address, under the channel the relay names for it now, by a served base toward the server, and
+// joins the wire; a Send indication only toward a pair a live session that has not failed carries; with no allocation
+// standing, nothing (S92 decision 6).
+void wrap(World& world, Reader& input, bool fresh)
+{
+    const u32 number = input.byte() % kRelayNumbers;
+    const usize which = input.byte() % kWrapPeerCount;
+    const Endpoint& peer = kWrapPeers[which];
+    Packet packet;
+    packet.size = kRelayHeaderBytes + input.byte();
+    for (usize index = kRelayHeaderBytes; index < packet.size; ++index)
+    {
+        packet.bytes[index] = input.byte();
+    }
+    RelayHint& hint = world.hints[number][which];
+    hint = fresh ? RelayHint{} : hint;
+    const IceHostCounters before = world.a.ice.counters();
+    RelayRoute route;
+    const RelayWrap result = world.a.ice.wrap(kFirstRelayedSocket + number, peer, Span<u8>(packet.bytes, packet.size),
+                                              Ecn::NotEct, world.clock.now, hint, route);
+    const IceHostCounters& after = world.a.ice.counters();
+    CRD_FUZZ_REQUIRE(after.relayed_wrapped - before.relayed_wrapped == ((result == RelayWrap::Wrapped) ? 1U : 0U));
+    CRD_FUZZ_REQUIRE(after.relayed_indicated - before.relayed_indicated == ((result == RelayWrap::Sent) ? 1U : 0U));
+    CRD_FUZZ_REQUIRE(after.relayed_dropped - before.relayed_dropped == ((result == RelayWrap::Dropped) ? 1U : 0U));
+    // What A's live sessions ask for from the socket's relayed address, by the world's own account of them.
+    IceRelayRoute under;
+    const IceRelay* const relay = world.a.ice.relay();
+    const bool standing = relay != nullptr && relay->relayed_route(number, under);
+    bool selected = false;
+    bool carried = false;
+    for (const IceAgent* agent : world.live[0])
+    {
+        Endpoint base;
+        Endpoint remote;
+        selected = selected || (standing && agent != nullptr && agent->state() == IceState::Completed &&
+                                agent->selected(base, remote) && base == under.relayed && remote == peer);
+        carried = carried || (standing && agent != nullptr && agent->state() != IceState::Failed &&
+                              agent->carries(under.relayed, peer));
+    }
+    CRD_FUZZ_REQUIRE(result != RelayWrap::Sent || carried);
+    if (result != RelayWrap::Wrapped)
+    {
+        return;
+    }
+    // ChannelData's header (RFC 8656 section 12.4): the channel, then the data's length.
+    const u16 channel = static_cast<u16>((u32{packet.bytes[0]} << 8U) | packet.bytes[1]);
+    const usize length = (usize{packet.bytes[2]} << 8U) | packet.bytes[3];
+    u64 until = 0U;
+    CRD_FUZZ_REQUIRE(selected);
+    CRD_FUZZ_REQUIRE(channel >= 0x4000U && channel <= 0x4FFFU && length == packet.size - kRelayHeaderBytes);
+    CRD_FUZZ_REQUIRE(relay->channel(number, peer, world.clock.now, until) == channel);
+    CRD_FUZZ_REQUIRE(route.server == kTurn && route.socket < world.a.count &&
+                     (((lost_of(world.a) | idle_of(world.a)) >> route.socket) & 1U) == 0U &&
+                     world.a.ice.socket_of(under.base) == static_cast<isize>(route.socket));
+    packet.from = world.a.pipes[route.socket].local;
+    packet.to = route.server;
+    put(world, packet);
 }
 
 // A's addresses read (IceHost::on_addresses): bit i of `mask` holds A's socket i's (0 and 1), bits 2 and 3 the gained
@@ -924,9 +1056,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         a_hosts[index].base = kEndpoints[index];
         a_hosts[index].local_preference = static_cast<u16>(65535U - 256U * index);
     }
-    IceGathered b_host;
-    b_host.address = kEndpoints[2];
-    b_host.base = kEndpoints[2];
+    IceGathered b_hosts[2];
+    for (usize index = 0U; index < 2U; ++index)
+    {
+        b_hosts[index].address = kB[index];
+        b_hosts[index].base = kB[index];
+    }
     for (usize index = 0U; index < sessions; ++index)
     {
         IceAgent& a = make_agent(world, 0U, index, IceRole::Controlling);
@@ -935,7 +1070,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         CRD_FUZZ_REQUIRE(b.set_remote_credentials(a.local_ufrag(), a.local_password()));
         CRD_FUZZ_REQUIRE(world.a.ice.add(IceSession{&a, nullptr}, ConstSpan<IceGathered>(a_hosts, 2U)) ==
                          static_cast<isize>(index));
-        CRD_FUZZ_REQUIRE(world.b.ice.add(IceSession{&b, nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) ==
+        CRD_FUZZ_REQUIRE(world.b.ice.add(IceSession{&b, nullptr}, ConstSpan<IceGathered>(&b_hosts[index % 2U], 1U)) ==
                          static_cast<isize>(index));
         world.live[0][index] = &a;
         world.live[1][index] = &b;
@@ -981,7 +1116,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 Packet packet;
                 const u8 source = input.byte() % 5U;
                 packet.from = (source < 4U) ? kEndpoints[source] : kTurn;
-                packet.to = kEndpoints[input.byte() % 3U];
+                const u8 target = input.byte();
+                // Bit 7: to a relayed address of A at the server, which relays it as a peer's (B's when it is the
+                // source) once A permits it.
+                packet.to = ((operation & 0x80U) != 0U) ? Endpoint{kRelayed, static_cast<u16>(49152U + target % 4U)}
+                                                        : kEndpoints[target % 3U];
                 packet.size = input.byte();
                 for (usize index = 0U; index < packet.size; ++index)
                 {
@@ -1015,7 +1154,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     const usize served = world.a.ice.host_candidates(Span<IceGathered>(choices, 4U));
                     choices[served] = a_hosts[0];
                     choices[served + 1U] = a_hosts[1];
-                    restart(world, session, choices[input.byte() % (served + 2U)], b_host);
+                    restart(world, session, choices[input.byte() % (served + 2U)], b_hosts[session % 2U]);
                     sent_between_turns(world);
                     break;
                 }
@@ -1025,14 +1164,25 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 break;
             }
             default:
-                if ((operation & 0x10U) == 0U)
+                if ((operation & 0x10U) != 0U)
                 {
-                    world.clock.now += 1U;
-                    turn(world);
+                    change_addresses(world, input.byte());
+                    sent_between_turns(world);
                     break;
                 }
-                change_addresses(world, input.byte());
-                sent_between_turns(world);
+                if ((operation & 0x60U) == 0x60U) // the direct path between the hosts blocked or unblocked
+                {
+                    world.direct_blocked = !world.direct_blocked;
+                    break;
+                }
+                if ((operation & 0x20U) != 0U) // a wrap, with a new hint on bit 7
+                {
+                    wrap(world, input, (operation & 0x80U) != 0U);
+                    sent_between_turns(world);
+                    break;
+                }
+                world.clock.now += 1U;
+                turn(world);
                 break;
         }
     }
@@ -1204,4 +1354,66 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         }
     }
     sink.add("relayed", relayed, length);
+    // With A's relay, two sessions and the direct path between the hosts blocked, so each completes through the relay
+    // (B's session 0 on its first socket, its session 1 on its second): turned every 10 ms with six datagrams
+    // delivered a turn for two seconds (allocations, permissions, checks as Send and Data indications, nomination,
+    // ChannelBind, then consent as ChannelData); B's QUIC to A's relayed addresses at the server; wraps on both
+    // allocations toward every wrap peer; session 0 removed, the same wraps under the hints kept and under new ones;
+    // then 0.4 s more and the wraps again. Each of S92 decision 6's rules fails it alone: the routes a leave changes,
+    // the selection a channel needs and the pair a Send indication needs.
+    u8 through[kMaxInput] = {0x81U};
+    length = 1U;
+    const auto wraps = [&](u8 operation)
+    {
+        for (const u8 number : {u8{0U}, u8{2U}})
+        {
+            for (u8 peer = 0U; peer < kWrapPeerCount; ++peer)
+            {
+                const u8 bytes[] = {operation, number, peer, 8U, 0x40U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+                for (const u8 byte : bytes)
+                {
+                    through[length++] = byte;
+                }
+            }
+        }
+    };
+    through[length++] = 0x67U; // the direct path blocked
+    for (usize step = 0U; step < 240U; ++step)
+    {
+        if (step == 190U)
+        {
+            for (u8 target = 0U; target < 4U; ++target)
+            {
+                // B's first socket to A's relayed address `target`: 44 bytes from a QUIC short header's first byte,
+                // long enough for the ingress to hand on.
+                const u8 head[] = {0x84U, 0x02U, target, 44U};
+                for (const u8 byte : head)
+                {
+                    through[length++] = byte;
+                }
+                for (u8 index = 0U; index < 44U; ++index)
+                {
+                    through[length++] = static_cast<u8>(0x41U + index);
+                }
+            }
+        }
+        if (step == 200U)
+        {
+            wraps(0x27U);
+            through[length++] = 0x06U; // A's session 0 removed
+            through[length++] = 0x00U;
+            wraps(0x27U);
+            wraps(0xA7U);
+        }
+        through[length++] = 0x00U; // advance 10 ms and turn
+        through[length++] = 9U;
+        for (usize datagram = 0U; datagram < 6U; ++datagram)
+        {
+            through[length++] = 0x01U; // deliver the first datagram of the wire
+            through[length++] = 0x00U;
+        }
+    }
+    wraps(0x27U);
+    wraps(0xA7U);
+    sink.add("through-relay", through, length);
 }
