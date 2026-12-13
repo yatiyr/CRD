@@ -2,13 +2,13 @@
 // credential and end-of-candidates lines of RFC 8839 and RFC 8840 as Chrome, libnice and libjuice write them, every
 // field's grammar and range, the writer's forms and its round trip into the reader and the agent.
 
+#include <crd/containers/string.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_sdp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
 #include <memory>
-#include <string>
 #include <string_view>
 
 namespace
@@ -18,6 +18,7 @@ using crd::u32;
 using crd::u8;
 using crd::usize;
 using crd::containers::ConstSpan;
+using crd::containers::String;
 using namespace crd::net;
 
 ConstSpan<u8> text(std::string_view value)
@@ -42,11 +43,28 @@ Endpoint endpoint(const char* value)
     return out;
 }
 
-std::string written(const IceCandidate& candidate, u32 component, const Endpoint* related)
+// A written candidate's text, held by value.
+struct Written
 {
-    char out[kIceMaxCandidateText];
-    const usize size = write_ice_candidate(candidate, component, related, out);
-    return std::string(out, size);
+    char bytes[kIceMaxCandidateText] = {};
+    usize size = 0U;
+
+    [[nodiscard]] std::string_view view() const { return std::string_view(bytes, size); }
+};
+
+Written written(const IceCandidate& candidate, u32 component, const Endpoint* related)
+{
+    Written out;
+    out.size = write_ice_candidate(candidate, component, related, out.bytes);
+    return out;
+}
+
+// `prefix` and `count` copies of `fill`.
+String repeated(std::string_view prefix, usize count, char fill)
+{
+    String out(prefix);
+    out += std::string_view(String(count, fill));
+    return out;
 }
 
 IceCandidate candidate(IceCandidateType type, const char* address, u32 priority, std::string_view foundation)
@@ -155,13 +173,14 @@ TEST_CASE("ICE SDP: every field's grammar and range", "[net][ice][ice-sdp][net-r
         CHECK(kind(line) == IceSdpKind::Malformed);
     }
     // Too many fields to be any peer's: 64 at most.
-    std::string longest = "candidate:1 1 UDP 100 192.0.2.1 9 typ host";
+    String longest("candidate:1 1 UDP 100 192.0.2.1 9 typ host");
     for (int pair = 0; pair < 28; ++pair)
     {
         longest += " x 1";
     }
     CHECK(kind(longest) == IceSdpKind::Candidate);
-    CHECK(kind(longest + " x 1") == IceSdpKind::Malformed);
+    longest += " x 1";
+    CHECK(kind(longest) == IceSdpKind::Malformed);
 }
 
 TEST_CASE("ICE SDP: credentials, end-of-candidates and other attributes", "[net][ice][ice-sdp][net-reach]")
@@ -175,11 +194,11 @@ TEST_CASE("ICE SDP: credentials, end-of-candidates and other attributes", "[net]
     CHECK(password.credential.size() == 22U);
     // Section 5.4's lengths: 4 to 256 for a fragment, 22 to 256 for a password, ice-chars alone.
     CHECK(kind("ice-ufrag:abc") == IceSdpKind::Malformed);
-    CHECK(kind("ice-ufrag:" + std::string(256U, 'u')) == IceSdpKind::Ufrag);
-    CHECK(kind("ice-ufrag:" + std::string(257U, 'u')) == IceSdpKind::Malformed);
+    CHECK(kind(repeated("ice-ufrag:", 256U, 'u')) == IceSdpKind::Ufrag);
+    CHECK(kind(repeated("ice-ufrag:", 257U, 'u')) == IceSdpKind::Malformed);
     CHECK(kind("ice-ufrag:ab-cd") == IceSdpKind::Malformed);
-    CHECK(kind("ice-pwd:" + std::string(21U, 'p')) == IceSdpKind::Malformed);
-    CHECK(kind("ice-pwd:" + std::string(256U, 'p')) == IceSdpKind::Password);
+    CHECK(kind(repeated("ice-pwd:", 21U, 'p')) == IceSdpKind::Malformed);
+    CHECK(kind(repeated("ice-pwd:", 256U, 'p')) == IceSdpKind::Password);
     CHECK(kind("ice-pwd:") == IceSdpKind::Malformed);
     // RFC 8840 section 9.2: "a" and "end-of-candidates" in this case alone.
     CHECK(kind("a=end-of-candidates\r\n") == IceSdpKind::EndOfCandidates);
@@ -197,45 +216,48 @@ TEST_CASE("ICE SDP: credentials, end-of-candidates and other attributes", "[net]
 TEST_CASE("ICE SDP: the writer's forms, refusals and round trip", "[net][ice][ice-sdp][net-reach]")
 {
     const IceCandidate host = candidate(IceCandidateType::Host, "192.0.2.1:5000", 2130706431U, "1");
-    CHECK(written(host, 1U, nullptr) == "candidate:1 1 UDP 2130706431 192.0.2.1 5000 typ host");
+    CHECK(written(host, 1U, nullptr).view() == "candidate:1 1 UDP 2130706431 192.0.2.1 5000 typ host");
     const Endpoint base = endpoint("192.168.1.5:5000");
-    CHECK(written(host, 1U, &base) == "candidate:1 1 UDP 2130706431 192.0.2.1 5000 typ host"); // host: never raddr
+    // A host candidate never has raddr.
+    CHECK(written(host, 1U, &base).view() == "candidate:1 1 UDP 2130706431 192.0.2.1 5000 typ host");
     const IceCandidate reflexive =
         candidate(IceCandidateType::ServerReflexive, "203.0.113.7:50123", 1694498815U, "f+/2");
-    CHECK(written(reflexive, 1U, &base) ==
+    CHECK(written(reflexive, 1U, &base).view() ==
           "candidate:f+/2 1 UDP 1694498815 203.0.113.7 50123 typ srflx raddr 192.168.1.5 rport 5000");
     // Section 5.1's privacy form where the base is concealed, in the candidate's family.
-    CHECK(written(reflexive, 1U, nullptr) ==
+    CHECK(written(reflexive, 1U, nullptr).view() ==
           "candidate:f+/2 1 UDP 1694498815 203.0.113.7 50123 typ srflx raddr 0.0.0.0 rport 9");
     const IceCandidate relayed = candidate(IceCandidateType::Relayed, "[2001:db8::9]:3478", 16777215U, "r");
-    CHECK(written(relayed, 1U, nullptr) == "candidate:r 1 UDP 16777215 2001:db8::9 3478 typ relay raddr :: rport 9");
+    CHECK(written(relayed, 1U, nullptr).view() ==
+          "candidate:r 1 UDP 16777215 2001:db8::9 3478 typ relay raddr :: rport 9");
     // RFC 5952's text, and a zone left out: the reader takes none.
     IceCandidate scoped = candidate(IceCandidateType::PeerReflexive, "[FE80:0:0:0:0:0:0:1%7]:9", 1U, "p");
-    CHECK(written(scoped, 256U, &base) == "candidate:p 256 UDP 1 fe80::1 9 typ prflx raddr 192.168.1.5 rport 5000");
+    CHECK(written(scoped, 256U, &base).view() ==
+          "candidate:p 256 UDP 1 fe80::1 9 typ prflx raddr 192.168.1.5 rport 5000");
     // Refusals: what the reader would not take back.
     IceCandidate refused = host;
     refused.priority = 0U;
-    CHECK(written(refused, 1U, nullptr).empty());
+    CHECK(written(refused, 1U, nullptr).view().empty());
     refused.priority = 0x80000000U;
-    CHECK(written(refused, 1U, nullptr).empty());
-    CHECK(written(host, 0U, nullptr).empty());
-    CHECK(written(host, 257U, nullptr).empty());
+    CHECK(written(refused, 1U, nullptr).view().empty());
+    CHECK(written(host, 0U, nullptr).view().empty());
+    CHECK(written(host, 257U, nullptr).view().empty());
     refused = host;
     refused.foundation = IceFoundation{};
-    CHECK(written(refused, 1U, nullptr).empty());
+    CHECK(written(refused, 1U, nullptr).view().empty());
     refused = host;
     refused.address = endpoint("0.0.0.0:5000");
-    CHECK(written(refused, 1U, nullptr).empty());
+    CHECK(written(refused, 1U, nullptr).view().empty());
     refused = host;
     refused.type = static_cast<IceCandidateType>(4U);
-    CHECK(written(refused, 1U, nullptr).empty());
+    CHECK(written(refused, 1U, nullptr).view().empty());
     // The longest text is kIceMaxCandidateText, zones left out; one byte short of a text writes nothing.
     IceCandidate longest = candidate(IceCandidateType::Relayed, "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535",
                                      2147483647U, "abcdefghijklmnopqrstuvwxyz+/0123");
     const Endpoint wide = endpoint("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535");
-    const std::string text_written = written(longest, 256U, &wide);
-    CHECK(text_written.size() == kIceMaxCandidateText);
-    for (usize size = 0U; size < text_written.size(); ++size)
+    const Written longest_text = written(longest, 256U, &wide);
+    CHECK(longest_text.size == kIceMaxCandidateText);
+    for (usize size = 0U; size < longest_text.size; ++size)
     {
         char small[kIceMaxCandidateText];
         CAPTURE(size);
@@ -246,9 +268,9 @@ TEST_CASE("ICE SDP: the writer's forms, refusals and round trip", "[net][ice][ic
     {
         for (const Endpoint* related : {static_cast<const Endpoint*>(nullptr), &base})
         {
-            const std::string line = written(each, 7U, related);
-            CAPTURE(line);
-            const IceSdpAttribute again = read(line);
+            const Written line = written(each, 7U, related);
+            CAPTURE(line.view());
+            const IceSdpAttribute again = read(line.view());
             REQUIRE(again.kind == IceSdpKind::Candidate);
             CHECK(again.candidate.type == each.type);
             CHECK(again.candidate.address.address.family == each.address.address.family);
@@ -257,8 +279,8 @@ TEST_CASE("ICE SDP: the writer's forms, refusals and round trip", "[net][ice][ic
             CHECK(again.candidate.priority == each.priority);
             CHECK(again.candidate.foundation == each.foundation);
             CHECK(again.component == 7U);
-            CHECK(written(again.candidate, 7U, each.type == IceCandidateType::Host ? nullptr : &again.related) ==
-                  written(each, 7U, related));
+            const Endpoint* const back = (each.type == IceCandidateType::Host) ? nullptr : &again.related;
+            CHECK(written(again.candidate, 7U, back).view() == line.view());
         }
     }
 }
@@ -278,7 +300,7 @@ TEST_CASE("ICE SDP: a candidate read from text pairs in the agent", "[net][ice][
     IceCandidate local;
     REQUIRE(agent->add_local(gathered, local));
     // The agent's own candidate, written and read back, is one a peer's agent takes.
-    const IceSdpAttribute own = read(written(local, 1U, nullptr));
+    const IceSdpAttribute own = read(written(local, 1U, nullptr).view());
     REQUIRE(own.kind == IceSdpKind::Candidate);
     CHECK(own.candidate.foundation == local.foundation);
     const IceSdpAttribute remote = read("a=candidate:1 1 UDP 2130706431 198.51.100.20 6000 typ host");
