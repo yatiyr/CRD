@@ -10,7 +10,8 @@
 //   ice_priority, ice_pair_priority  sections 5.1.2.1 and 6.1.2.3.
 //   ice_demultiplex                  the first byte of a datagram on the shared socket: STUN, TURN channel data or
 //                                    QUIC (RFC 9443; the socket sends no grease_quic_bit, decision S80.3).
-//   IceAgent                         one ICE session: one data stream of one component (decision S81.1).
+//   IceAgent                         one ICE session: one data stream of one component (decision S81.1), full or
+//                                    lite (sections 2.5, 5.2, 6.2, 7.3.2 and 8.2: host candidates alone, no checks).
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/containers/span.hpp>
@@ -291,8 +292,13 @@ struct IceTimers
 
 struct IceConfig
 {
+    // Section 6.1.1: the initiating agent's side controls when both agents are full or both lite; otherwise the full
+    // agent controls and the lite one is controlled, whatever this says.
     IceRole role = IceRole::Controlling;
-    bool peer_lite = false;         // the peer is a lite agent: this agent takes the controlling role (section 6.1.1)
+    bool peer_lite = false; // the peer is a lite agent (RFC 8839's "ice-lite")
+    // This agent is a lite implementation (S90): host candidates alone, one per IP address; it sends no check and no
+    // consent request and answers the peer's, a full peer's first authenticated nomination selecting its pair.
+    bool lite = false;
     usize max_pairs = kIceMaxPairs; // section 6.1.2.5's configurable limit, at most kIceMaxPairs
     IceTimers timers;
     cont::ConstSpan<u8> software;     // SOFTWARE on responses (valid text); empty for none
@@ -394,6 +400,15 @@ public:
     [[nodiscard]] IceState state() const noexcept { return m_state; }
     [[nodiscard]] IceFailure failure() const noexcept { return m_failure; }
     [[nodiscard]] IceRole role() const noexcept { return m_role; }
+    [[nodiscard]] bool lite() const noexcept { return m_config.lite; }
+    [[nodiscard]] bool peer_lite() const noexcept { return m_config.peer_lite; }
+    // Two lite agents' updated candidate exchange (section 8.2, RFC 8839 sections 4.4.1.3 and 4.4.2.2): the pair the
+    // controlling agent selected, from this agent's candidate at `local` (the "remote-candidates" it signalled) to the
+    // peer's at `remote` (its default destination), becomes the one valid and selected pair, and this agent, which
+    // takes the peer's choice, the controlled one (the signalling resolved any glare). False with nothing changed
+    // unless both agents are lite, the agent has not failed, and both are known candidates of one family, the local
+    // one's base still on the host.
+    bool conclude(const Endpoint& local, const Endpoint& remote, u64 now_ns) noexcept;
     // The selected pair: the local base to send from and the remote address to send to.
     [[nodiscard]] bool selected(Endpoint& base, Endpoint& remote) const noexcept;
     // Whether application data may go from `base` to `remote` now (RFC 7675, RFC 8445 section 12.1): a valid pair
@@ -501,6 +516,16 @@ private:
     void on_check_answer(usize index, usize slot, const Endpoint& base, const Endpoint& source,
                          const StunMessage& response, const StunReply& reply, u64 now_ns) noexcept;
     void on_consent_answer(const Endpoint& base, const Endpoint& source, const StunReply& reply, u64 now_ns) noexcept;
+    void on_lite_request(usize local, const Endpoint& source, const StunBindingRequest& request, u32 priority,
+                         bool controlling, u64 now_ns) noexcept;
+    // Section 7.3.1.3: the remote candidate at `source`, learnt as peer reflexive with `priority` when unknown; -1
+    // when it is unknown and cannot be learnt (the agent no longer running, or the table full).
+    [[nodiscard]] isize learn_remote(const Endpoint& source, u32 priority) noexcept;
+    // Sections 7.3.2 and 8.2: the pair from `local` to `remote` the one valid, nominated and selected pair of a lite
+    // agent, which completes; false when no room is left for it.
+    bool select_lite(usize local, usize remote, u64 now_ns) noexcept;
+    // Section 8.2 between two lite agents, once both sides' candidates are in.
+    void conclude_lite(u64 now_ns) noexcept;
     void on_success(usize pair, const Check& check, const Endpoint& mapped, u64 now_ns) noexcept;
     void fail_pair(usize pair, const Check& check) noexcept;
     void switch_role(IceRole role) noexcept;

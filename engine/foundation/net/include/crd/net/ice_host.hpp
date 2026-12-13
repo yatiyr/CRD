@@ -189,11 +189,12 @@ public:
     void remove(u32 session) noexcept;
     // An ICE restart of `session` (RFC 8445 section 9): `next` is added as add() adds it, a new generation with its
     // own credentials (add() refuses the old fragment while `session` lives, and an agent draws both together) and
-    // `session`'s current role (sections 6.1.1 and 9: roles are kept). A Completed `session` keeps its selected pair,
-    // its consent and its answers until the application removes it (section 12.1: data stays on the previous pair
-    // until the new one is selected, then moves: S83 decision 6); a Running or Failed one carries nothing on and is
-    // removed now. The new index, or -1 with nothing changed when `session` is not live, `next`'s role differs from
-    // its own, or add() refuses `next`. Callable from the host's own events.
+    // `session`'s current role (sections 6.1.1 and 9: roles are kept, unless either side changes between full and
+    // lite, IceAgent::lite and peer_lite, when `next` takes section 6.1.1's). A Completed `session` keeps its selected
+    // pair, its consent and its answers until the application removes it (section 12.1: data stays on the previous
+    // pair until the new one is selected, then moves: S83 decision 6); a Running or Failed one carries nothing on and
+    // is removed now. The new index, or -1 with nothing changed when `session` is not live, `next`'s role differs from
+    // its own where it is kept, or add() refuses `next`. Callable from the host's own events.
     [[nodiscard]] isize restart(u32 session, const IceSession& next, cont::ConstSpan<IceGathered> hosts) noexcept;
     // QUIC address discovery (S77): `peer`, the QUIC peer of a connection on `base`, reported `observed` as that
     // base's address: a new server-reflexive candidate of `session`'s gatherer goes to its agent and on_candidate.

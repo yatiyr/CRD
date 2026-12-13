@@ -1,12 +1,12 @@
 // crd-fuzz-net-ice: ICE agents of crd-net (NET-REACH; docs/design/network-foundation.md#ice) under the bounded fuzz
 // harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
-// Input: one control byte (both agents' roles, whether B is told A's candidates, the pair limit), then operations,
-// one byte each with their arguments: advance the clock and poll both agents; deliver, drop or duplicate the oldest
-// datagram between them; hand agent A any datagram from a chosen source; hand A a check signed with its own password
-// whose priority, role, tiebreaker and nomination the input chooses; answer A's latest request with a class, error
-// code, mapped address, source and integrity the input chooses; trickle a remote candidate, credentials or
-// end-of-candidates to A.
+// Input: one control byte (both agents' roles, whether B is told A's candidates, whether A is a lite agent facing a
+// full B, the pair limit), then operations, one byte each with their arguments: advance the clock and poll both
+// agents; deliver, drop or duplicate the oldest datagram between them; hand agent A any datagram from a chosen source;
+// hand A a check signed with its own password whose priority, role, tiebreaker and nomination the input chooses; answer
+// A's latest request with a class, error code, mapped address, source and integrity the input chooses; trickle a
+// remote candidate, credentials or end-of-candidates to A.
 //
 // Oracles. Every table stays within its bound. A's state only moves Running to Completed to Failed (or Running to
 // Failed), and it has a selected pair exactly while Completed and consent to nothing once Failed. Every request A
@@ -14,7 +14,10 @@
 // role attribute, a USERNAME of the peer's fragment and its own, MESSAGE-INTEGRITY under the peer's password and
 // FINGERPRINT. Every answer A gives goes from the base the request arrived on back to its source, carries the
 // request's ID, and, when it succeeds, the source as XOR-MAPPED-ADDRESS under A's own password. After A's requests
-// are drained at a time, its next deadline is later than that time: the agent never asks to be polled in a loop.
+// are drained at a time, its next deadline is later than that time: the agent never asks to be polled in a loop. A lite
+// A sends nothing, claims no Ta and keeps no pair until it completes, which only an authenticated request with
+// USE-CANDIDATE and ICE-CONTROLLING that it answered with success does, selecting the pair that request came over for
+// good (decision S90.2).
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/ice.hpp>
@@ -91,6 +94,9 @@ struct World
     FixedArray<Datagram, 64> wire;
     u64 now = 0U;
     IceState state = IceState::Running;
+    bool lite = false;
+    Endpoint chosen_base; // a lite A's selected pair, from the nomination that completed it
+    Endpoint chosen_remote;
     u8 last_request[512] = {};
     usize last_request_size = 0U;
     Endpoint last_from;
@@ -118,6 +124,7 @@ bool known_remote(const IceAgent& agent, const Endpoint& endpoint)
 // A request A sent: its form and its integrity under the peer's password.
 void check_request(World& world, const IceTransmit& sent)
 {
+    CRD_FUZZ_REQUIRE(!world.lite);
     CRD_FUZZ_REQUIRE(is_base(sent.from));
     CRD_FUZZ_REQUIRE(known_remote(*world.a, sent.to));
     StunMessage message;
@@ -171,6 +178,17 @@ void check_answer(World& world, const IceTransmit& reply, ConstSpan<u8> request,
     {
         CRD_FUZZ_REQUIRE(answer.klass() == StunClass::Error);
     }
+    // A lite A completes on an answered nomination of a controlling peer alone, its pair the request's.
+    if (world.lite && world.state == IceState::Running && world.a->state() == IceState::Completed)
+    {
+        StunAttribute attribute;
+        CRD_FUZZ_REQUIRE(answer.klass() == StunClass::Success);
+        CRD_FUZZ_REQUIRE(asked.find(kStunAttributeUseCandidate, attribute));
+        CRD_FUZZ_REQUIRE(asked.find(kStunAttributeIceControlling, attribute));
+        CRD_FUZZ_REQUIRE(world.a->selected(world.chosen_base, world.chosen_remote));
+        CRD_FUZZ_REQUIRE(world.chosen_base == base && world.chosen_remote == source);
+        world.state = IceState::Completed;
+    }
 }
 
 void queue(World& world, const IceTransmit& transmit)
@@ -202,6 +220,13 @@ void check_state(World& world)
     if (state == IceState::Completed)
     {
         CRD_FUZZ_REQUIRE(is_base(base));
+    }
+    if (world.lite)
+    {
+        CRD_FUZZ_REQUIRE(a.pacer().claims == 0U);
+        CRD_FUZZ_REQUIRE(state != IceState::Running || (a.pair_count() == 0U && a.valid_count() == 0U));
+        CRD_FUZZ_REQUIRE(state != IceState::Completed ||
+                         (base == world.chosen_base && remote == world.chosen_remote && a.pair_count() == 1U));
     }
     if (state == IceState::Failed)
     {
@@ -390,10 +415,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     u8 seed_b[crd::crypto::kPrfKeyBytes] = {2U};
     IceConfig config;
     config.role = ((control & 1U) != 0U) ? IceRole::Controlled : IceRole::Controlling;
-    config.max_pairs = 1U + (control >> 4U);
+    config.max_pairs = 1U + (control >> 5U);
     config.entropy_seed = seed_a;
     World world;
+    world.lite = (control & 16U) != 0U;
+    config.lite = world.lite;
     world.a = std::make_unique<IceAgent>(config);
+    config.lite = false;
+    config.peer_lite = world.lite;
     config.role = ((control & 2U) != 0U) ? IceRole::Controlled : IceRole::Controlling;
     config.max_pairs = kIceMaxPairs;
     config.entropy_seed = seed_b;
@@ -506,4 +535,17 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     sink.add("lossy", lossy, sizeof(lossy));
     sink.add("late", late, sizeof(late));
     sink.add("forged", forged, sizeof(forged));
+    // The clean run with A a lite agent: B's checks reach it, and B's nomination completes it.
+    u8 lite[sizeof(clean)];
+    std::memcpy(lite, clean, sizeof(clean));
+    lite[0] = 0x10U;
+    sink.add("lite", lite, sizeof(lite));
+    // A lite A nominated by two controlling checks from one peer over its two bases: the first selects, the second
+    // changes nothing.
+    const u8 renominated[] = {0x10U, 0x05U, 0x07U, 0x6EU, 0x00U, 0x00U, 0xFFU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+                              0x00U, 0x01U, 0x03U, 0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U,
+                              0x0AU, 0x0BU, 0x0CU, 0x05U, 0x07U, 0x6EU, 0x00U, 0x00U, 0xFEU, 0x00U, 0x00U, 0x00U, 0x00U,
+                              0x00U, 0x00U, 0x00U, 0x02U, 0x03U, 0x01U, 0x0DU, 0x0EU, 0x0FU, 0x10U, 0x11U, 0x12U, 0x13U,
+                              0x14U, 0x15U, 0x16U, 0x17U, 0x18U};
+    sink.add("lite-renominated", renominated, sizeof(renominated));
 }

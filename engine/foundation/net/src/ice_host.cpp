@@ -531,8 +531,15 @@ void IceHost::remove(u32 session) noexcept
 
 isize IceHost::restart(u32 session, const IceSession& next, cont::ConstSpan<IceGathered> hosts) noexcept
 {
-    if (session >= m_session_end || m_sessions[session].agent == nullptr || next.agent == nullptr ||
-        next.agent->role() != m_sessions[session].agent->role())
+    if (session >= m_session_end || m_sessions[session].agent == nullptr || next.agent == nullptr)
+    {
+        return -1;
+    }
+    // Sections 6.1.1 and 9: the roles are kept, unless either side changes between full and lite, when the next
+    // generation takes the role section 6.1.1 gives (IceConfig::role).
+    const IceAgent& previous = *m_sessions[session].agent;
+    const bool redetermined = next.agent->lite() != previous.lite() || next.agent->peer_lite() != previous.peer_lite();
+    if (!redetermined && next.agent->role() != previous.role())
     {
         return -1;
     }

@@ -2,13 +2,14 @@
 // fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
 // Input: any bytes, read once as an attribute line; past its first 40 bytes, the same bytes also build a candidate
-// for the writer (its first 40).
+// for the writers (its first 40): its own, and its address as remote candidates.
 //
 // Oracles. A candidate read holds section 5.1's ranges (component 1 to 256, priority 1 to 2^31 - 1, 1 to 32
 // ice-chars of foundation, no zone); the writer writes it back within kIceMaxCandidateText, and that text reads to the
 // same candidate and writes again unchanged (one text per value). A credential lies inside the input and holds
-// section 5.4's lengths and ice-chars. The writer writes exactly the candidates the reader would take back, and nothing
-// into a buffer one byte short.
+// section 5.4's lengths and ice-chars. Remote candidates read hold component 1's IP address, no zone and not
+// unspecified, and write back within kIceMaxRemoteCandidatesText to the same address. The writers write exactly what
+// the reader would take back, and nothing into a buffer one byte short.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/ice_sdp.hpp>
 
@@ -58,6 +59,21 @@ void round_trip(const IceCandidate& candidate, u32 component, const Endpoint* re
     CRD_FUZZ_REQUIRE(std::memcmp(text, twice, size) == 0); // the concealed form reads as the address it writes
 }
 
+// Writes `chosen` as remote candidates and requires that it reads back to the same address; a buffer one byte short
+// takes nothing.
+void remote_trip(const Endpoint& chosen)
+{
+    char text[kIceMaxRemoteCandidatesText];
+    const usize size = write_ice_remote_candidates(chosen, text);
+    CRD_FUZZ_REQUIRE(size != 0U && size <= kIceMaxRemoteCandidatesText);
+    char short_text[kIceMaxRemoteCandidatesText];
+    CRD_FUZZ_REQUIRE(write_ice_remote_candidates(chosen, Span<char>(short_text, size - 1U)) == 0U);
+    const IceSdpAttribute again = read_ice_attribute(ConstSpan<u8>(reinterpret_cast<const u8*>(text), size));
+    CRD_FUZZ_REQUIRE(again.kind == IceSdpKind::RemoteCandidates && again.chosen.port == chosen.port);
+    CRD_FUZZ_REQUIRE(again.chosen.address.family == chosen.address.family &&
+                     std::memcmp(again.chosen.address.bytes, chosen.address.bytes, 16U) == 0);
+}
+
 void check_read(ConstSpan<u8> input)
 {
     const IceSdpAttribute attribute = read_ice_attribute(input);
@@ -83,6 +99,11 @@ void check_read(ConstSpan<u8> input)
         CRD_FUZZ_REQUIRE(value.size() >= least && value.size() <= kIceMaxCredential && ice_chars(value));
         break;
     }
+    case IceSdpKind::RemoteCandidates:
+        CRD_FUZZ_REQUIRE(attribute.credential.empty() && attribute.chosen.address.scope == 0U);
+        CRD_FUZZ_REQUIRE(!attribute.chosen.address.is_unspecified());
+        remote_trip(attribute.chosen);
+        break;
     default:
         CRD_FUZZ_REQUIRE(attribute.credential.empty());
         break;
@@ -116,9 +137,16 @@ void check_write(const u8* data)
     const Endpoint* const shown = (data[28] & 2U) != 0U ? &related : nullptr;
     const usize size = write_ice_candidate(candidate, component, shown, text);
     CRD_FUZZ_REQUIRE((size != 0U) == valid);
+    char remote[kIceMaxRemoteCandidatesText];
+    const bool addressed = !candidate.address.address.is_unspecified();
+    CRD_FUZZ_REQUIRE((write_ice_remote_candidates(candidate.address, remote) != 0U) == addressed);
+    candidate.address.address.scope = 0U; // the writers leave a zone out
+    if (addressed)
+    {
+        remote_trip(candidate.address);
+    }
     if (valid)
     {
-        candidate.address.address.scope = 0U; // the writer leaves a zone out
         round_trip(candidate, component, shown);
     }
 }
@@ -153,6 +181,9 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         {"ufrag", "a=ice-ufrag:F7gI\r\n"},
         {"password", "a=ice-pwd:x9cml/YzichV2+XlhiMu8g"},
         {"end", "a=end-of-candidates\r\n"},
+        {"lite", "a=ice-lite\r\n"},
+        {"remote-candidates", "a=remote-candidates:1 192.0.2.3 45664 2 2001:db8::3 45665\r\n"},
+        {"remote-candidates-rtcp", "a=remote-candidates:2 192.0.2.3 45665"}, // RFC 8839's second line: no component 1
         {"other", "a=group:BUNDLE 0"},
     };
     for (const auto& line : lines)

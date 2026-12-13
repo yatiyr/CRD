@@ -1,4 +1,4 @@
-// ICE's SDP attributes: RFC 8839 sections 5.1 and 5.4, RFC 8840 sections 8.1 and 9.2 (ice_sdp.hpp).
+// ICE's SDP attributes: RFC 8839 sections 5.1 to 5.4, RFC 8840 sections 8.1 and 9.2 (ice_sdp.hpp).
 #include <crd/net/ice_sdp.hpp>
 
 #include <algorithm>
@@ -229,6 +229,47 @@ enum class Address : u8
     return attribute;
 }
 
+// Section 5.2's remote candidates: component, address and port, a triple per component, each component once; the
+// agent's one component (decision S81.1) must be there.
+[[nodiscard]] IceSdpAttribute read_remote_candidates(Field value) noexcept
+{
+    IceSdpAttribute attribute;
+    Field fields[kMaxTokens];
+    usize count = 0U;
+    if (!split(value, fields, count) || count % 3U != 0U)
+    {
+        return attribute;
+    }
+    u64 components[kMaxTokens / 3U] = {};
+    bool first = false;
+    bool usable = false;
+    for (usize at = 0U; at < count; at += 3U)
+    {
+        u64 component = 0U;
+        u64 port = 0U;
+        IpAddress ip;
+        const Address kind = address(fields[at + 1U], ip);
+        if (!number(fields[at], 3U, kMaxComponent, component) || component == 0U || kind == Address::Bad ||
+            !number(fields[at + 2U], 5U, 65535U, port) ||
+            std::ranges::find(components, components + (at / 3U), component) != components + (at / 3U))
+        {
+            return attribute;
+        }
+        components[at / 3U] = component;
+        if (component == 1U)
+        {
+            first = true;
+            usable = kind == Address::Ip && !ip.is_unspecified();
+            attribute.chosen = Endpoint{usable ? ip : IpAddress{}, static_cast<u16>(port)};
+        }
+    }
+    if (first)
+    {
+        attribute.kind = usable ? IceSdpKind::RemoteCandidates : IceSdpKind::Ignored;
+    }
+    return attribute;
+}
+
 // Appends `text` at `at`; false when `out` has no room for it.
 [[nodiscard]] bool put(cont::Span<char> out, usize& at, std::string_view text) noexcept
 {
@@ -300,6 +341,15 @@ IceSdpAttribute read_ice_attribute(cont::ConstSpan<u8> text) noexcept
     {
         return valued ? read_credential(value, IceSdpKind::Password, kIceMinPassword) : attribute;
     }
+    if (literal(name, "remote-candidates"))
+    {
+        return valued ? read_remote_candidates(value) : attribute;
+    }
+    if (literal(name, "ice-lite"))
+    {
+        attribute.kind = valued ? IceSdpKind::Malformed : IceSdpKind::Lite;
+        return attribute;
+    }
     // "end-of-candidates" with a value, where none may be, is malformed.
     attribute.kind = (valued && exact(name, "end-of-candidates")) ? IceSdpKind::Malformed : IceSdpKind::Unknown;
     return attribute;
@@ -332,6 +382,18 @@ usize write_ice_candidate(const IceCandidate& candidate, u32 component, const En
         fits = put(out, at, " raddr ") && put_address(out, at, shown.address) && put(out, at, " rport ") &&
                put_number(out, at, shown.port);
     }
+    return fits ? at : 0U;
+}
+
+usize write_ice_remote_candidates(const Endpoint& chosen, cont::Span<char> out) noexcept
+{
+    if (chosen.address.is_unspecified())
+    {
+        return 0U;
+    }
+    usize at = 0U;
+    const bool fits = put(out, at, "remote-candidates:1 ") && put_address(out, at, chosen.address) &&
+                      put(out, at, " ") && put_number(out, at, chosen.port);
     return fits ? at : 0U;
 }
 

@@ -314,3 +314,78 @@ TEST_CASE("ICE SDP: a candidate read from text pairs in the agent", "[net][ice][
     CHECK(first.to == endpoint("198.51.100.20:6000"));
     CHECK(read("a=end-of-candidates").kind == IceSdpKind::EndOfCandidates);
 }
+
+TEST_CASE("ICE SDP: ice-lite and remote-candidates (RFC 8839 sections 5.2 and 5.3)", "[net][ice][ice-sdp][net-reach]")
+{
+    // "ice-lite": a session-level flag, its name case-insensitive, no value.
+    CHECK(kind("a=ice-lite\r\n") == IceSdpKind::Lite);
+    CHECK(kind("ICE-Lite") == IceSdpKind::Lite);
+    CHECK(kind("ice-lite:") == IceSdpKind::Malformed);
+    CHECK(kind("ice-lite:yes") == IceSdpKind::Malformed);
+    CHECK(kind("ice-lites") == IceSdpKind::Unknown);
+    CHECK(read("a=ice-lite").credential.empty());
+
+    // "remote-candidates": component 1's address and port is the selection; other components are read and left.
+    IceSdpAttribute attribute = read("a=remote-candidates:1 192.0.2.3 45664\r\n");
+    REQUIRE(attribute.kind == IceSdpKind::RemoteCandidates);
+    CHECK(attribute.chosen == endpoint("192.0.2.3:45664"));
+    attribute = read("remote-candidates:2 192.0.2.3 45665 1 2001:db8::3 45664");
+    REQUIRE(attribute.kind == IceSdpKind::RemoteCandidates);
+    CHECK(attribute.chosen == endpoint("[2001:db8::3]:45664"));
+    CHECK(kind("REMOTE-CANDIDATES:1 192.0.2.3 45664") == IceSdpKind::RemoteCandidates);
+    CHECK(read("remote-candidates:001 192.0.2.3 45664").chosen == endpoint("192.0.2.3:45664"));
+    // A name or the unspecified address as component 1's names no candidate of the agent.
+    CHECK(kind("remote-candidates:1 host.example 45664") == IceSdpKind::Ignored);
+    CHECK(kind("remote-candidates:1 0.0.0.0 9") == IceSdpKind::Ignored);
+    CHECK(kind("remote-candidates:1 :: 9") == IceSdpKind::Ignored);
+    // One rule broken each.
+    const char* const malformed[] = {
+        "remote-candidates",                                  // no value
+        "remote-candidates:",                                 // an empty value
+        "remote-candidates:2 192.0.2.3 45665",                // RFC 8839's RTCP line alone: no component 1
+        "remote-candidates:1 192.0.2.3",                      // a triple short
+        "remote-candidates:1 192.0.2.3 45664 2",              // a field over
+        "remote-candidates:1 192.0.2.3 45664 1 192.0.2.4 1",  // component 1 twice
+        "remote-candidates:0 192.0.2.3 45664",                // component 0
+        "remote-candidates:257 192.0.2.3 45664",              // past 256
+        "remote-candidates:1000 192.0.2.3 45664",             // four digits
+        "remote-candidates:1 192.0.2.3 65536",                // port past 65535
+        "remote-candidates:1 192.0.2.3 045664",               // six digits
+        "remote-candidates:1 fe80::1%eth0 45664",             // a zone
+        "remote-candidates:1 2001:db8::zz 45664",             // no address
+        "remote-candidates:1  192.0.2.3 45664",               // two spaces
+        "remote-candidates:1 192.0.2.3 45664 ",               // a trailing space
+        "remote-candidates:x 192.0.2.3 45664",                // no number
+    };
+    for (const char* line : malformed)
+    {
+        INFO(line);
+        CHECK(kind(line) == IceSdpKind::Malformed);
+    }
+
+    // The writer: component 1 alone, an RFC 5952 address with no zone, every truncation refused, the round trip.
+    for (const char* address : {"192.0.2.3:45664", "[2001:db8::3]:9", "[fe80::1]:65535"})
+    {
+        INFO(address);
+        Endpoint chosen = endpoint(address);
+        chosen.address.scope = 7U;
+        char line[kIceMaxRemoteCandidatesText];
+        const usize size = write_ice_remote_candidates(chosen, line);
+        REQUIRE(size != 0U);
+        for (usize shorter = 0U; shorter < size; ++shorter)
+        {
+            CHECK(write_ice_remote_candidates(chosen, crd::containers::Span<char>(line, shorter)) == 0U);
+        }
+        const usize again = write_ice_remote_candidates(chosen, line);
+        const IceSdpAttribute back = read(std::string_view(line, again));
+        REQUIRE(back.kind == IceSdpKind::RemoteCandidates);
+        chosen.address.scope = 0U;
+        CHECK(back.chosen == chosen);
+    }
+    char line[kIceMaxRemoteCandidatesText];
+    CHECK(write_ice_remote_candidates(endpoint("192.0.2.3:45664"), line) == 35U);
+    CHECK(std::string_view(line, 35U) == "remote-candidates:1 192.0.2.3 45664");
+    CHECK(write_ice_remote_candidates(Endpoint{}, line) == 0U);
+    Endpoint widest = endpoint("[1111:2222:3333:4444:5555:6666:7777:8888]:65535");
+    CHECK(write_ice_remote_candidates(widest, line) == kIceMaxRemoteCandidatesText);
+}

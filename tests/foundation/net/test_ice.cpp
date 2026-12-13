@@ -212,6 +212,7 @@ struct Side
     Nat nat;
     FixedArray<IceCandidate, 8> signalled;
     FixedArray<u64, 64> consent_sent; // when this side sent a request after completing
+    u32 requests = 0U;                // requests its agent sent (checks, consent)
     // Live gathering: the gatherer asks stun_server() for the host's mapping and the candidates trickle as they come.
     std::unique_ptr<IceGatherer> gatherer;
     IceGatherConfig gather_config;
@@ -597,6 +598,7 @@ struct Net
         Side& side = sides[index];
         StunMessage message;
         REQUIRE(message.parse(transmit.bytes) == StunRefusal::None);
+        side.requests += (message.klass() == StunClass::Request) ? 1U : 0U;
         if (side.agent->state() == IceState::Completed && message.klass() == StunClass::Request &&
             !side.consent_sent.full())
         {
@@ -2986,4 +2988,529 @@ TEST_CASE("ICE: losing every valid pair starts the nomination wait again from th
     }
     CHECK(nominated);
     CHECK(!(best.transmit.from == third));
+}
+
+namespace
+{
+
+// A lite agent (S90) on one or two host addresses, the peer's credentials given unless `credentials` is false.
+struct Lite
+{
+    u8 seed[crd::crypto::kPrfKeyBytes] = {};
+    std::unique_ptr<IceAgent> agent;
+    u8 out[512] = {};
+    u8 request[512] = {};
+
+    Lite(u8 seed_byte, const char* first, const char* second = nullptr, bool peer_lite = false,
+         IceRole role = IceRole::Controlled, bool credentials = true)
+    {
+        seed[0] = seed_byte;
+        IceConfig config;
+        config.entropy_seed = seed;
+        config.role = role;
+        config.lite = true;
+        config.peer_lite = peer_lite;
+        agent = std::make_unique<IceAgent>(config);
+        REQUIRE(agent->ready());
+        if (credentials)
+        {
+            REQUIRE(agent->set_remote_credentials(text("peer"), text("PeerPasswordOf22Chars+/")));
+        }
+        host(first, 65535U);
+        if (second != nullptr)
+        {
+            host(second, 65534U);
+        }
+    }
+
+    void host(const char* address, u16 preference)
+    {
+        IceGathered gathered;
+        gathered.address = endpoint(address);
+        gathered.base = gathered.address;
+        gathered.local_preference = preference;
+        IceCandidate candidate;
+        REQUIRE(agent->add_local(gathered, candidate));
+    }
+
+    // A check from `source` to `base` as a full peer of fragment `fragment` writes it.
+    IceTransmit check(const char* source, const char* base, bool use_candidate, bool controlling, u64 now,
+                      const char* fragment = "peer")
+    {
+        const ConstSpan<u8> bytes =
+            check_toward(request, *agent, text(fragment), 1862270975U, controlling, 7U, use_candidate);
+        return agent->on_datagram(endpoint(base), endpoint(source), bytes, now, out);
+    }
+};
+
+StunClass class_of(const IceTransmit& reply)
+{
+    StunMessage message;
+    REQUIRE(message.parse(reply.bytes) == StunRefusal::None);
+    return message.klass();
+}
+
+IceCandidateType remote_type(const IceAgent& agent, const Endpoint& address)
+{
+    for (usize index = 0U; index < agent.remote_count(); ++index)
+    {
+        if (agent.remote(index).address == address)
+        {
+            return agent.remote(index).type;
+        }
+    }
+    FAIL("no remote candidate at that address");
+    return IceCandidateType::Host;
+}
+
+// Two lite agents' candidates exchanged and ended on both sides.
+void exchange(IceAgent& a, IceAgent& b)
+{
+    for (usize index = 0U; index < a.local_count(); ++index)
+    {
+        REQUIRE(b.add_remote(a.local(index)));
+    }
+    for (usize index = 0U; index < b.local_count(); ++index)
+    {
+        REQUIRE(a.add_remote(b.local(index)));
+    }
+    a.end_of_local_candidates();
+    a.end_of_remote_candidates();
+    b.end_of_local_candidates();
+    b.end_of_remote_candidates();
+}
+
+} // namespace
+
+TEST_CASE("ICE lite: a full agent behind every NAT class, or none, completes with a public lite agent that never "
+          "sends a request, and its consent checks keep both",
+          "[net][ice][ice-lite][net-reach]")
+{
+    struct Class
+    {
+        Behaviour mapping;
+        Behaviour filtering;
+    };
+    // Full cone, address restricted, port restricted, symmetric; then no NAT.
+    const Class classes[] = {{Behaviour::Independent, Behaviour::Independent},
+                             {Behaviour::Independent, Behaviour::Address},
+                             {Behaviour::Independent, Behaviour::AddressPort},
+                             {Behaviour::AddressPort, Behaviour::AddressPort}};
+    u8 seed = 170U;
+    for (usize kind = 0U; kind < 5U; ++kind)
+    {
+        INFO("class " << kind);
+        // The roles given are the wrong way round: section 6.1.1 makes the full agent control.
+        auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 1U), IceRole::Controlled, IceRole::Controlling);
+        seed = static_cast<u8>(seed + 2U);
+        net->sides[0].config.peer_lite = true;
+        net->sides[1].config.lite = true;
+        const bool natted = kind < 4U;
+        if (natted)
+        {
+            net->put_behind_nat(0U, classes[kind].mapping, classes[kind].filtering);
+        }
+        net->connect();
+        REQUIRE(net->sides[0].agent->role() == IceRole::Controlling);
+        REQUIRE(net->sides[1].agent->role() == IceRole::Controlled);
+        net->run(10U * kSecond, [&] { return net->completed(); });
+        REQUIRE(net->completed());
+        net->check_path();
+        IceAgent& lite = *net->sides[1].agent;
+        CHECK(net->sides[1].requests == 0U);
+        CHECK(lite.pacer().claims == 0U);
+        CHECK(lite.pair_count() == 1U);
+        CHECK(lite.valid_count() == 1U);
+        CHECK(lite.local_count() == 1U);
+        CHECK(lite.local(0U).type == IceCandidateType::Host);
+        // The pair the nomination came over: a symmetric NAT's mapping toward the lite host is learnt from it.
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(lite.selected(base, remote));
+        IceCandidateType expected = IceCandidateType::Host;
+        if (natted)
+        {
+            expected = (classes[kind].mapping == Behaviour::AddressPort) ? IceCandidateType::PeerReflexive
+                                                                         : IceCandidateType::ServerReflexive;
+        }
+        CHECK(remote_type(lite, remote) == expected);
+        // A minute on: the full agent's consent requests, answered, keep the lite agent's consent (decision S90.3).
+        net->run(net->now + 60U * kSecond);
+        CHECK(net->completed());
+        net->check_path();
+        CHECK(net->sides[1].requests == 0U);
+        CHECK(net->sides[0].requests > 10U);
+    }
+}
+
+TEST_CASE("ICE lite: loss, duplication, reordering and jitter", "[net][ice][ice-lite][net-reach]")
+{
+    for (u8 seed = 190U; seed < 222U; seed = static_cast<u8>(seed + 1U))
+    {
+        auto net = std::make_unique<Net>(seed, static_cast<u8>(seed + 40U));
+        net->sides[0].config.peer_lite = true;
+        net->sides[1].config.lite = true;
+        net->put_behind_nat(0U, Behaviour::Independent, Behaviour::AddressPort);
+        net->loss_percent = 10U;
+        net->duplicate_percent = 10U;
+        net->jitter = 40U * kMs;
+        net->random += seed;
+        net->connect();
+        net->run(40U * kSecond, [&] { return net->completed(); });
+        REQUIRE(net->completed());
+        net->check_path();
+        CHECK(net->sides[1].requests == 0U);
+        CHECK(net->sides[1].agent->pair_count() == 1U);
+    }
+}
+
+TEST_CASE("ICE lite: host candidates alone, one per IP address, no checklist and nothing sent",
+          "[net][ice][ice-lite][net-reach]")
+{
+    u8 seed[crd::crypto::kPrfKeyBytes] = {180U};
+    IceConfig config;
+    config.entropy_seed = seed;
+    config.lite = true;
+    config.role = IceRole::Controlling;
+    auto agent = std::make_unique<IceAgent>(config);
+    REQUIRE(agent->ready());
+    CHECK(agent->lite());
+    CHECK_FALSE(agent->peer_lite());
+    CHECK(agent->role() == IceRole::Controlled); // section 6.1.1: facing a full peer, whatever it was given
+
+    IceGathered host;
+    host.address = endpoint("203.0.113.10:5000");
+    host.base = host.address;
+    IceCandidate out;
+    REQUIRE(agent->add_local(host, out));
+    // Section 5.2: zero or one candidate per IP address, host candidates alone.
+    IceGathered other_port = host;
+    other_port.address.port = 5001U;
+    other_port.base = other_port.address;
+    other_port.local_preference = 65000U;
+    CHECK_FALSE(agent->add_local(other_port, out));
+    IceGathered reflexive;
+    reflexive.type = IceCandidateType::ServerReflexive;
+    reflexive.address = endpoint("198.51.100.1:40000");
+    reflexive.base = host.address;
+    reflexive.server = endpoint("192.0.2.10:3478");
+    CHECK_FALSE(agent->add_local(reflexive, out));
+    IceGathered relayed;
+    relayed.type = IceCandidateType::Relayed;
+    relayed.address = endpoint("192.0.2.21:49152");
+    relayed.base = relayed.address;
+    relayed.server = endpoint("192.0.2.20:3478");
+    CHECK_FALSE(agent->add_local(relayed, out));
+    IceGathered second;
+    second.address = endpoint("203.0.113.11:5000");
+    second.base = second.address;
+    second.local_preference = 65000U;
+    REQUIRE(agent->add_local(second, out));
+    IceGathered v6;
+    v6.address = endpoint("[2001:db8::10]:5000");
+    v6.base = v6.address;
+    v6.local_preference = 64000U;
+    REQUIRE(agent->add_local(v6, out));
+    CHECK(agent->local_count() == 3U);
+
+    // The peer's candidates are kept and never paired; nothing is ever sent, nothing claims Ta, and the agent runs
+    // until a nomination whatever both sides' candidates (section 6.1.1: no NoPath).
+    REQUIRE(agent->set_remote_credentials(text("peer"), text("PeerPasswordOf22Chars+/")));
+    IceCandidate remote;
+    remote.address = endpoint("198.51.100.20:6000");
+    remote.priority = 2130706431U;
+    REQUIRE(remote.foundation.assign(text("1")));
+    REQUIRE(agent->add_remote(remote));
+    agent->end_of_local_candidates();
+    agent->end_of_remote_candidates();
+    u8 buffer[512];
+    for (u64 at = 0U; at <= 60U * kSecond; at += kSecond)
+    {
+        CHECK(agent->poll(at, buffer).bytes.empty());
+    }
+    CHECK(agent->pair_count() == 0U);
+    CHECK(agent->state() == IceState::Running);
+    CHECK(agent->deadline_ns() == kNeverNs);
+    CHECK(agent->pacer().claims == 0U);
+    CHECK_FALSE(agent->conclude(host.address, remote.address, kSecond)); // a full peer's lite agent concludes nothing
+}
+
+TEST_CASE("ICE lite: the first nomination of a controlling peer selects its pair, the peer's requests on it keep "
+          "consent, and 30 s without one end it",
+          "[net][ice][ice-lite][net-reach]")
+{
+    Lite lite(181U, "203.0.113.10:5000", "203.0.113.11:5000");
+    const Endpoint base = endpoint("203.0.113.10:5000");
+    const Endpoint peer = endpoint("198.51.100.7:7000");
+    // A plain check is answered and teaches nothing (section 7.3.1.3 is a full agent's).
+    IceTransmit reply = lite.check("198.51.100.7:7000", "203.0.113.10:5000", false, true, 0U);
+    CHECK(class_of(reply) == StunClass::Success);
+    CHECK(lite.agent->remote_count() == 0U);
+    CHECK(lite.agent->pair_count() == 0U);
+    // USE-CANDIDATE from a peer claiming the controlled role is no nomination (section 7.1.2), and a lite agent
+    // repairs no role conflict (section 7.3.1.1 is a full agent's): answered with success.
+    reply = lite.check("198.51.100.7:7000", "203.0.113.10:5000", true, false, kMs);
+    CHECK(class_of(reply) == StunClass::Success);
+    CHECK(lite.agent->state() == IceState::Running);
+    CHECK(lite.agent->role() == IceRole::Controlled);
+    // Another session's fragment is answered and nominates nothing.
+    reply = lite.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, kMs, "else");
+    CHECK(class_of(reply) == StunClass::Success);
+    CHECK(lite.agent->state() == IceState::Running);
+
+    // Section 7.3.2: the nomination's pair, its remote learnt as peer reflexive with the request's priority.
+    reply = lite.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 2U * kMs);
+    CHECK(class_of(reply) == StunClass::Success);
+    REQUIRE(lite.agent->state() == IceState::Completed);
+    Endpoint selected_base;
+    Endpoint selected_remote;
+    REQUIRE(lite.agent->selected(selected_base, selected_remote));
+    CHECK(selected_base == base);
+    CHECK(selected_remote == peer);
+    CHECK(remote_type(*lite.agent, peer) == IceCandidateType::PeerReflexive);
+    CHECK(lite.agent->remote(0U).priority == 1862270975U);
+    CHECK(lite.agent->pair_info(0U).state == IcePairState::Succeeded);
+    CHECK(lite.agent->consent(base, peer, 2U * kMs));
+    CHECK_FALSE(lite.agent->consent(endpoint("203.0.113.11:5000"), peer, 2U * kMs));
+
+    // A later nomination of another pair, from another source or from the peer over the other base, is answered and
+    // changes nothing (decision S90.2).
+    reply = lite.check("198.51.100.8:7000", "203.0.113.11:5000", true, true, kSecond);
+    CHECK(class_of(reply) == StunClass::Success);
+    reply = lite.check("198.51.100.7:7000", "203.0.113.11:5000", true, true, kSecond);
+    CHECK(class_of(reply) == StunClass::Success);
+    REQUIRE(lite.agent->selected(selected_base, selected_remote));
+    CHECK(selected_base == base);
+    CHECK(selected_remote == peer);
+    CHECK(lite.agent->pair_count() == 1U);
+
+    // Consent (decision S90.3): 30 s from the peer's last request on the selected pair, which nothing else renews.
+    CHECK(lite.agent->deadline_ns() == 2U * kMs + 30U * kSecond);
+    CHECK(class_of(lite.check("198.51.100.7:7000", "203.0.113.10:5000", false, true, 10U * kSecond)) ==
+          StunClass::Success);
+    CHECK(lite.agent->deadline_ns() == 40U * kSecond);
+    CHECK(class_of(lite.check("198.51.100.8:7000", "203.0.113.10:5000", false, true, 20U * kSecond)) ==
+          StunClass::Success);
+    CHECK(lite.agent->deadline_ns() == 40U * kSecond);
+    // Section 8.3.2: once completed, the other base no longer answers (after S81's 3 s).
+    CHECK(lite.check("198.51.100.7:7000", "203.0.113.11:5000", false, true, 20U * kSecond).bytes.empty());
+    CHECK(lite.agent->poll(40U * kSecond - 1U, lite.out).bytes.empty());
+    CHECK(lite.agent->state() == IceState::Completed);
+    CHECK(lite.agent->consent(base, peer, 40U * kSecond - 1U));
+    CHECK(lite.agent->poll(40U * kSecond, lite.out).bytes.empty());
+    CHECK(lite.agent->state() == IceState::Failed);
+    CHECK(lite.agent->failure() == IceFailure::ConsentExpired);
+    CHECK_FALSE(lite.agent->consent(base, peer, 40U * kSecond));
+    CHECK(lite.agent->deadline_ns() == kNeverNs);
+    CHECK(lite.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 41U * kSecond).bytes.empty());
+}
+
+TEST_CASE("ICE lite: a nomination before the peer's credentials, and bases that leave the host",
+          "[net][ice][ice-lite][net-reach]")
+{
+    // Section 7.3: a request before the peer's answer is answered at once; its nomination counts (decision S90.5).
+    Lite early(182U, "203.0.113.10:5000", nullptr, false, IceRole::Controlled, false);
+    CHECK(class_of(early.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 0U)) == StunClass::Success);
+    CHECK(early.agent->state() == IceState::Completed);
+
+    // A lost base answers nothing and is nominated on by nothing; a nomination on the other base completes, and
+    // losing that base fails the session (BaseLost: a restart).
+    Lite lost(183U, "203.0.113.10:5000", "203.0.113.11:5000");
+    REQUIRE(lost.agent->lose_base(endpoint("203.0.113.11:5000"), 0U));
+    CHECK(lost.agent->state() == IceState::Running);
+    CHECK(lost.check("198.51.100.7:7000", "203.0.113.11:5000", true, true, kMs).bytes.empty());
+    CHECK(lost.agent->state() == IceState::Running);
+    CHECK(class_of(lost.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 2U * kMs)) == StunClass::Success);
+    REQUIRE(lost.agent->state() == IceState::Completed);
+    REQUIRE(lost.agent->lose_base(endpoint("203.0.113.10:5000"), 3U * kMs));
+    CHECK(lost.agent->state() == IceState::Failed);
+    CHECK(lost.agent->failure() == IceFailure::BaseLost);
+}
+
+TEST_CASE("ICE lite: a full agent facing a lite peer keeps the controlling role through a 487 and a conflicting "
+          "request",
+          "[net][ice][ice-lite][net-reach]")
+{
+    for (const bool lite_peer : {true, false})
+    {
+        INFO("lite peer " << lite_peer);
+        u8 seed[crd::crypto::kPrfKeyBytes] = {184U};
+        IceConfig config;
+        config.entropy_seed = seed;
+        config.peer_lite = lite_peer;
+        auto agent = std::make_unique<IceAgent>(config);
+        IceGathered host;
+        host.address = endpoint("203.0.113.10:5000");
+        host.base = host.address;
+        IceCandidate out;
+        REQUIRE(agent->add_local(host, out));
+        REQUIRE(agent->set_remote_credentials(text("peer"), text("PeerPasswordOf22Chars+/")));
+        IceCandidate remote;
+        remote.address = endpoint("198.51.100.20:6000");
+        remote.priority = 2130706431U;
+        REQUIRE(remote.foundation.assign(text("1")));
+        REQUIRE(agent->add_remote(remote));
+        // A request claiming the controlling role with the largest tiebreaker: a full peer's takes the role, a lite
+        // peer's (which section 6.1.1 never lets control) is told 487.
+        u8 request[512];
+        u8 buffer[512];
+        const ConstSpan<u8> conflicting =
+            check_toward(request, *agent, text("peer"), 1000U, true, ~u64{0U}, false);
+        const IceTransmit reply = agent->on_datagram(host.address, remote.address, conflicting, 0U, buffer);
+        CHECK(error_code(reply.bytes) == (lite_peer ? 487U : 0U));
+        CHECK(agent->role() == (lite_peer ? IceRole::Controlling : IceRole::Controlled));
+        if (!lite_peer)
+        {
+            continue;
+        }
+        // An authenticated 487 to a check fails the pair rather than give up the role.
+        const Request sent(agent->poll(0U, buffer));
+        u8 answer[512];
+        static_cast<void>(agent->on_datagram(
+            sent.transmit.from, sent.transmit.to,
+            scripted(answer, sent.message, StunClass::Error, 487U, Endpoint{}, text("PeerPasswordOf22Chars+/")), kMs,
+            buffer));
+        CHECK(agent->role() == IceRole::Controlling);
+        CHECK(state_of(*agent, remote.address) == IcePairState::Failed);
+    }
+}
+
+TEST_CASE("ICE lite: two lite agents conclude without checks, by RFC 6724 and the controlling agent's updated "
+          "candidates where several pairs remain",
+          "[net][ice][ice-lite][ice-sdp][net-reach]")
+{
+    u8 buffer[512];
+    // One address each: one pair, both completed at once, consent on it for the session's life (decision S90.4).
+    {
+        Lite a(185U, "203.0.113.10:5000", nullptr, true, IceRole::Controlling);
+        Lite b(186U, "198.51.100.20:6000", nullptr, true, IceRole::Controlled);
+        CHECK(a.agent->role() == IceRole::Controlling);
+        CHECK(b.agent->role() == IceRole::Controlled);
+        exchange(*a.agent, *b.agent);
+        CHECK(a.agent->poll(0U, buffer).bytes.empty());
+        CHECK(b.agent->poll(0U, buffer).bytes.empty());
+        REQUIRE(a.agent->state() == IceState::Completed);
+        REQUIRE(b.agent->state() == IceState::Completed);
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(base == endpoint("203.0.113.10:5000"));
+        CHECK(remote == endpoint("198.51.100.20:6000"));
+        CHECK(a.agent->poll(3600U * kSecond, buffer).bytes.empty());
+        CHECK(a.agent->state() == IceState::Completed);
+        CHECK(a.agent->consent(base, remote, 3600U * kSecond));
+        CHECK(a.agent->deadline_ns() == kNeverNs);
+        CHECK(a.agent->pacer().claims == 0U);
+    }
+    // Dual stack: the controlling agent selects the IPv6 pair (RFC 6724 rule 6: precedence 40 over IPv4's 35); the
+    // controlled one waits for its updated candidates, carried as RFC 8839's remote-candidates.
+    {
+        Lite a(187U, "203.0.113.10:5000", "[2001:db8:a::10]:5000", true, IceRole::Controlling);
+        Lite b(188U, "198.51.100.20:6000", "[2001:db8:b::20]:6000", true, IceRole::Controlled);
+        exchange(*a.agent, *b.agent);
+        static_cast<void>(a.agent->poll(0U, buffer));
+        static_cast<void>(b.agent->poll(0U, buffer));
+        REQUIRE(a.agent->state() == IceState::Completed);
+        CHECK(b.agent->state() == IceState::Running);
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(base == endpoint("[2001:db8:a::10]:5000"));
+        CHECK(remote == endpoint("[2001:db8:b::20]:6000"));
+        char line[kIceMaxRemoteCandidatesText];
+        const usize size = write_ice_remote_candidates(remote, line);
+        REQUIRE(size != 0U);
+        const IceSdpAttribute read = read_ice_attribute(ConstSpan<u8>(reinterpret_cast<const u8*>(line), size));
+        REQUIRE(read.kind == IceSdpKind::RemoteCandidates);
+        // Refusals: an unknown address, another family, the peer's address as this agent's.
+        CHECK_FALSE(b.agent->conclude(endpoint("[2001:db8:b::99]:6000"), base, kMs));
+        CHECK_FALSE(b.agent->conclude(endpoint("198.51.100.20:6000"), base, kMs));
+        CHECK_FALSE(b.agent->conclude(base, read.chosen, kMs));
+        CHECK(b.agent->state() == IceState::Running);
+        REQUIRE(b.agent->conclude(read.chosen, base, kMs));
+        Endpoint b_base;
+        Endpoint b_remote;
+        REQUIRE(b.agent->selected(b_base, b_remote));
+        CHECK(b_base == remote);
+        CHECK(b_remote == base);
+        CHECK(b.agent->consent(b_base, b_remote, 3600U * kSecond));
+        // Glare (RFC 8839 section 4.4.2.2): the controlling agent takes the winner's updated candidates instead.
+        REQUIRE(a.agent->conclude(endpoint("203.0.113.10:5000"), endpoint("198.51.100.20:6000"), 2U * kMs));
+        CHECK(a.agent->role() == IceRole::Controlled);
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(base == endpoint("203.0.113.10:5000"));
+        CHECK(remote == endpoint("198.51.100.20:6000"));
+        CHECK(a.agent->valid_count() == 1U);
+    }
+    // RFC 6724 rules 9 and 6: of two IPv6 peers the longer shared prefix (listed second), and IPv4 over a unique local
+    // address (precedence 35 over 3).
+    {
+        Lite a(189U, "[2001:db8:1::10]:5000", nullptr, true, IceRole::Controlling);
+        Lite b(190U, "[2001:db8:2::20]:6000", "[2001:db8:1::20]:6000", true, IceRole::Controlled);
+        exchange(*a.agent, *b.agent);
+        static_cast<void>(a.agent->poll(0U, buffer));
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(remote == endpoint("[2001:db8:1::20]:6000"));
+        // One local candidate against two of one family is two pairs: the controlled side waits.
+        static_cast<void>(b.agent->poll(0U, buffer));
+        CHECK(b.agent->state() == IceState::Running);
+    }
+    {
+        Lite a(191U, "[fd00::10]:5000", "203.0.113.10:5000", true, IceRole::Controlling);
+        Lite b(192U, "[fd00::20]:6000", "198.51.100.20:6000", true, IceRole::Controlled);
+        exchange(*a.agent, *b.agent);
+        static_cast<void>(a.agent->poll(0U, buffer));
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(base == endpoint("203.0.113.10:5000"));
+        CHECK(remote == endpoint("198.51.100.20:6000"));
+    }
+    // Rule 2: a link-local IPv4 base toward a global peer is out of scope, though it shares the longer prefix; rule 5:
+    // a 6to4 base's own label (precedence 30) over a native peer's 40; rule 8: of two pairs alike but for scope, the
+    // smaller (the link-local pair, listed second).
+    struct Choice
+    {
+        const char* locals[2];
+        const char* remotes[2];
+        const char* base;
+        const char* remote;
+    };
+    const Choice choices[] = {
+        {{"169.254.1.1:5000", "203.0.113.10:5000"}, {"169.255.0.20:6000", nullptr}, "203.0.113.10:5000",
+         "169.255.0.20:6000"},
+        {{"[2002:c000:204::10]:5000", nullptr}, {"[2001:db8::20]:6000", "[2002:c633:6414::20]:6000"},
+         "[2002:c000:204::10]:5000", "[2002:c633:6414::20]:6000"},
+        {{"[2001:db8::10]:5000", "[fe80::10]:5000"}, {"[2001:db8::20]:6000", "[fe80::20]:6000"}, "[fe80::10]:5000",
+         "[fe80::20]:6000"},
+    };
+    u8 seed = 195U;
+    for (const Choice& choice : choices)
+    {
+        INFO(choice.base);
+        Lite a(seed, choice.locals[0], choice.locals[1], true, IceRole::Controlling);
+        Lite b(static_cast<u8>(seed + 1U), choice.remotes[0], choice.remotes[1], true, IceRole::Controlled);
+        seed = static_cast<u8>(seed + 2U);
+        exchange(*a.agent, *b.agent);
+        static_cast<void>(a.agent->poll(0U, buffer));
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a.agent->selected(base, remote));
+        CHECK(base == endpoint(choice.base));
+        CHECK(remote == endpoint(choice.remote));
+    }
+    // No pair of one family: both fail, and conclude() refuses a failed agent.
+    {
+        Lite a(193U, "203.0.113.10:5000", nullptr, true, IceRole::Controlling);
+        Lite b(194U, "[2001:db8:b::20]:6000", nullptr, true, IceRole::Controlled);
+        exchange(*a.agent, *b.agent);
+        static_cast<void>(a.agent->poll(0U, buffer));
+        static_cast<void>(b.agent->poll(0U, buffer));
+        CHECK(a.agent->state() == IceState::Failed);
+        CHECK(a.agent->failure() == IceFailure::NoPath);
+        CHECK(b.agent->state() == IceState::Failed);
+        CHECK_FALSE(a.agent->conclude(endpoint("203.0.113.10:5000"), endpoint("[2001:db8:b::20]:6000"), kMs));
+    }
 }

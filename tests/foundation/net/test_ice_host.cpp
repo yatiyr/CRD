@@ -279,7 +279,7 @@ struct Wire
         }
     }
 
-    void make(Session& session, IceRole role, usize index, bool gathers)
+    void make(Session& session, IceRole role, usize index, bool gathers, bool lite = false, bool peer_lite = false)
     {
         session.seed[0] = static_cast<u8>(index);
         session.seed[1] = 0x51U;
@@ -288,6 +288,8 @@ struct Wire
         session.server = server_of(index % kSessions);
         IceConfig config;
         config.role = role;
+        config.lite = lite;
+        config.peer_lite = peer_lite;
         config.entropy_seed = ConstSpan<u8>(session.seed);
         config.pacer = &session.pacer;
         session.agent = std::make_unique<IceAgent>(config);
@@ -1294,6 +1296,55 @@ TEST_CASE("ICE host: a restart runs the next generation beside a completed sessi
     CHECK(both_completed(*wire, 1U));
     CHECK_FALSE(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(0U), wire->clock.now));
     CHECK(granted_by_any_hint(wire->b.ice, 0U, wire->nat_of(1U), wire->clock.now));
+}
+
+// Sessions `index` of A and B made again and given each other's credentials: A full facing `b_lite`, B lite or not.
+void remake(Wire& wire, usize index, IceRole a_role, IceRole b_role, bool b_lite)
+{
+    wire.make(wire.as[index], a_role, index, true, false, b_lite);
+    wire.make(wire.bs[index], b_role, index + 100U, false, b_lite, false);
+    REQUIRE(wire.as[index].agent->set_remote_credentials(wire.bs[index].agent->local_ufrag(),
+                                                         wire.bs[index].agent->local_password()));
+    REQUIRE(wire.bs[index].agent->set_remote_credentials(wire.as[index].agent->local_ufrag(),
+                                                         wire.as[index].agent->local_password()));
+}
+
+TEST_CASE("ICE host: a public lite host completes with a full host behind a NAT, sending no request, keeps its grant "
+          "on the full host's consent checks, and a restart between lite and full takes section 6.1.1's roles",
+          "[net][ice][ice-host][ice-lite][net-reach]")
+{
+    auto wire = std::make_unique<Wire>();
+    remake(*wire, 0U, IceRole::Controlled, IceRole::Controlling, true); // the roles given are overridden
+    REQUIRE(wire->as[0].agent->role() == IceRole::Controlling);
+    REQUIRE(wire->bs[0].agent->role() == IceRole::Controlled);
+    wire->add(0U);
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U); }));
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->bs[0].agent->selected(base, remote));
+    CHECK(base == wire->b_locals[0]);
+    CHECK(wire->bs[0].agent->pacer().claims == 0U);
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, remote, wire->clock.now));
+    // Forty seconds on, past the 30 s expiry: A's consent checks, answered, keep both sides' grants.
+    REQUIRE_FALSE(wire->run(40U * kSecond, [] { return false; }));
+    CHECK(both_completed(*wire, 0U));
+    CHECK(wire->bs[0].agent->pacer().claims == 0U);
+    CHECK(granted_by_any_hint(wire->b.ice, 0U, remote, wire->clock.now));
+    CHECK(granted_by_any_hint(wire->a.ice, 0U, wire->b_locals[0], wire->clock.now));
+
+    // B turns full and A's next generation faces a full peer: section 6.1.1 gives B, now the initiating side, the
+    // controlling role, which a restart that changes neither side's kind refuses.
+    remake(*wire, 1U, IceRole::Controlled, IceRole::Controlling, false);
+    restart_both(*wire);
+    REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 1U); }));
+    CHECK(wire->as[1].agent->role() == IceRole::Controlled);
+    CHECK(wire->bs[1].agent->role() == IceRole::Controlling);
+    CHECK(wire->bs[1].agent->pacer().claims != 0U);
+    Session refused;
+    wire->make(refused, IceRole::Controlling, 4U, false);
+    const IceGathered a_host = wire->a_host(1U);
+    CHECK(wire->a.ice.restart(1U, IceSession{refused.agent.get(), nullptr}, ConstSpan<IceGathered>(&a_host, 1U)) ==
+          -1);
 }
 
 TEST_CASE("ICE host: a restart replaces a running or failed session, also from the host's own event, and a next "

@@ -47,6 +47,105 @@ constexpr char kIceChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
     return a.address == b.address;
 }
 
+// RFC 6724 section 2.1's default policy table: a prefix of IPv6 (IPv4 as IPv4-mapped, section 3.2), its precedence
+// and its label.
+struct Policy
+{
+    u8 prefix[16];
+    u32 bits;
+    u32 precedence;
+    u32 label;
+};
+constexpr Policy kPolicies[] = {
+    {{0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U}, 128U, 50U, 0U},
+    {{}, 0U, 40U, 1U},
+    {{0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0xFFU, 0xFFU}, 96U, 35U, 4U},
+    {{0x20U, 0x02U}, 16U, 30U, 2U},
+    {{0x20U, 0x01U, 0U, 0U}, 32U, 5U, 5U},
+    {{0xFCU}, 7U, 3U, 13U},
+    {{}, 96U, 1U, 3U},
+    {{0xFEU, 0xC0U}, 10U, 1U, 11U},
+    {{0x3FU, 0xFEU}, 16U, 1U, 12U},
+};
+
+// The leading bits `a` and `b` share, at most `limit`.
+[[nodiscard]] u32 common_bits(const u8* a, const u8* b, u32 limit) noexcept
+{
+    u32 bits = 0U;
+    while (bits < limit && ((a[bits / 8U] ^ b[bits / 8U]) & (0x80U >> (bits % 8U))) == 0U)
+    {
+        ++bits;
+    }
+    return bits;
+}
+
+[[nodiscard]] const Policy& policy_of(const IpAddress& address) noexcept
+{
+    const IpAddress mapped = address.mapped();
+    const Policy* best = &kPolicies[1]; // ::/0
+    for (const Policy& policy : kPolicies)
+    {
+        if (policy.bits > best->bits && common_bits(policy.prefix, mapped.bytes, policy.bits) == policy.bits)
+        {
+            best = &policy;
+        }
+    }
+    return *best;
+}
+
+// RFC 6724 sections 3.1 and 3.2: link-local (2) for loopback, fe80::/10 and 169.254/16, site-local (5) for
+// fec0::/10, global (14) for the rest, unique local and private IPv4 addresses included.
+[[nodiscard]] u32 scope_of(const IpAddress& address) noexcept
+{
+    const bool v4_link = address.family == AddressFamily::V4 && address.bytes[0] == 169U && address.bytes[1] == 254U;
+    if (address.is_loopback() || link_local(address) || v4_link)
+    {
+        return 2U;
+    }
+    const bool site = address.family == AddressFamily::V6 && address.bytes[0] == 0xFEU &&
+                      (address.bytes[1] & 0xC0U) == 0xC0U;
+    return site ? 5U : 14U;
+}
+
+// RFC 6724 section 6's destination rules that two candidates' addresses decide (2, 5, 6, 8 and 9: rules 1, 3, 4 and 7
+// rest on state a candidate does not carry, and rule 10 keeps the order): whether the pair from `a_local` to `a_remote`
+// goes before the one from `b_local` to `b_remote`. Rule 9's prefix of the source is taken as IPv6's 64 bits and an
+// IPv4 address's 32.
+[[nodiscard]] bool rfc6724_before(const IpAddress& a_local, const IpAddress& a_remote, const IpAddress& b_local,
+                                  const IpAddress& b_remote) noexcept
+{
+    const u32 scope_a = scope_of(a_remote);
+    const u32 scope_b = scope_of(b_remote);
+    const bool scoped_a = scope_a == scope_of(a_local);
+    const bool scoped_b = scope_b == scope_of(b_local);
+    if (scoped_a != scoped_b)
+    {
+        return scoped_a;
+    }
+    const Policy& policy_a = policy_of(a_remote);
+    const Policy& policy_b = policy_of(b_remote);
+    const bool labelled_a = policy_of(a_local).label == policy_a.label;
+    const bool labelled_b = policy_of(b_local).label == policy_b.label;
+    if (labelled_a != labelled_b)
+    {
+        return labelled_a;
+    }
+    if (policy_a.precedence != policy_b.precedence)
+    {
+        return policy_a.precedence > policy_b.precedence;
+    }
+    if (scope_a != scope_b)
+    {
+        return scope_a < scope_b;
+    }
+    if (a_remote.family != b_remote.family)
+    {
+        return false;
+    }
+    const u32 limit = (a_remote.family == AddressFamily::V6) ? 64U : 32U;
+    return common_bits(a_local.bytes, a_remote.bytes, limit) > common_bits(b_local.bytes, b_remote.bytes, limit);
+}
+
 // Decimal text of `value` into a foundation.
 void decimal_foundation(IceFoundation& out, u32 value, u8 prefix) noexcept
 {
@@ -144,7 +243,15 @@ IceAgent::IceAgent(const IceConfig& config) noexcept
     {
         m_config.timers.consent_interval_ns = kMinConsentIntervalNs;
     }
-    m_role = config.peer_lite ? IceRole::Controlling : config.role;
+    // Section 6.1.1: two full or two lite agents take the role the signalling gave; otherwise the full one controls.
+    if (config.lite != config.peer_lite)
+    {
+        m_role = config.lite ? IceRole::Controlled : IceRole::Controlling;
+    }
+    else
+    {
+        m_role = config.role;
+    }
     m_pacer = (config.pacer != nullptr) ? config.pacer : &m_own_pacer;
     m_ready = m_entropy.init(config.entropy_seed);
     u8 tiebreaker[8];
@@ -350,6 +457,7 @@ bool IceAgent::add_local(const IceGathered& gathered, IceCandidate& out) noexcep
     const bool own_base = gathered.type == IceCandidateType::Host || gathered.type == IceCandidateType::Relayed;
     if (!m_ready || m_local_ended || m_state != IceState::Running || m_local.full() ||
         gathered.type == IceCandidateType::PeerReflexive || !usable(gathered.address) ||
+        (m_config.lite && gathered.type != IceCandidateType::Host) ||
         (own_base && !(gathered.base == gathered.address)) ||
         (!own_base && (find_base(gathered.base) < 0 || !usable(gathered.server))) ||
         (gathered.type == IceCandidateType::Relayed && !usable(gathered.server)))
@@ -359,9 +467,11 @@ bool IceAgent::add_local(const IceGathered& gathered, IceCandidate& out) noexcep
     const u32 priority = ice_priority(gathered.type, gathered.local_preference, 1U);
     for (const Local& other : m_local)
     {
-        // RFC 8838 section 9: redundant whatever its priority; section 5.1.2: every priority unique.
+        // RFC 8838 section 9: redundant whatever its priority; section 5.1.2: every priority unique; section 5.2: a
+        // lite agent's one candidate per IP address.
         if ((other.candidate.address == gathered.address && other.base == gathered.base) ||
-            other.candidate.priority == priority)
+            other.candidate.priority == priority ||
+            (m_config.lite && same_ip(other.candidate.address, gathered.address)))
         {
             return false;
         }
@@ -421,6 +531,11 @@ bool IceAgent::add_remote(const IceCandidate& candidate, u32 component) noexcept
 
 void IceAgent::pair_up(usize local, usize remote) noexcept
 {
+    // A lite agent keeps no checklist (sections 2.5 and 6.2): its pair comes from a nomination or from section 8.2.
+    if (m_config.lite)
+    {
+        return;
+    }
     // A concealed base and the peer-reflexive candidates learnt on either side are never paired by themselves
     // (sections 7.2.5.3.1 and 7.3.1.3); a server-reflexive candidate is replaced by its base (section 6.1.2.4).
     const Local& candidate = m_local[local];
@@ -600,10 +715,11 @@ void IceAgent::on_request(const Endpoint& base, const Endpoint& source, cont::Co
         {
             usage_error = iana::kStunErrorBadRequest;
         }
-        else if (m_role == IceRole::Controlling && is_controlling)
+        else if (!m_config.lite && m_role == IceRole::Controlling && is_controlling)
         {
-            // Section 7.3.1.1: the larger tiebreaker keeps the controlling role.
-            if (m_tiebreaker >= controlling)
+            // Section 7.3.1.1 (a full agent's: a lite one keeps the role section 6.1.1 gave it): the larger tiebreaker
+            // keeps the controlling role, which an agent facing a lite peer never gives up (section 6.1.1).
+            if (m_config.peer_lite || m_tiebreaker >= controlling)
             {
                 usage_error = iana::kStunErrorRoleConflict;
             }
@@ -612,7 +728,7 @@ void IceAgent::on_request(const Endpoint& base, const Endpoint& source, cont::Co
                 switch_role(IceRole::Controlled);
             }
         }
-        else if (m_role == IceRole::Controlled && is_controlled)
+        else if (!m_config.lite && m_role == IceRole::Controlled && is_controlled)
         {
             if (m_tiebreaker >= controlled)
             {
@@ -639,25 +755,17 @@ void IceAgent::on_request(const Endpoint& base, const Endpoint& source, cont::Co
     {
         return;
     }
+    if (m_config.lite)
+    {
+        on_lite_request(static_cast<usize>(local), source, request, priority, is_controlling, now_ns);
+        return;
+    }
     StunAttribute attribute;
     const bool use_candidate = request.message.find(iana::kStunAttributeUseCandidate, attribute);
-    isize remote = find_remote(source);
+    const isize remote = learn_remote(source, priority);
     if (remote < 0)
     {
-        if (m_state != IceState::Running || m_remote.full())
-        {
-            return;
-        }
-        // Section 7.3.1.3: a peer-reflexive remote candidate, its foundation unlike any signalled one ('~' is no
-        // ice-char).
-        Remote learnt;
-        learnt.candidate.type = IceCandidateType::PeerReflexive;
-        learnt.candidate.address = source;
-        learnt.candidate.priority = priority;
-        decimal_foundation(learnt.candidate.foundation, ++m_remote_learnt, '~');
-        learnt.learnt = true;
-        m_remote.push_back(learnt);
-        remote = static_cast<isize>(m_remote.size() - 1U);
+        return;
     }
     // Section 7.3.1.4: the pair the request came over.
     isize index = find_pair(static_cast<usize>(local), static_cast<usize>(remote));
@@ -704,6 +812,140 @@ void IceAgent::on_request(const Endpoint& base, const Endpoint& source, cont::Co
     {
         complete(now_ns);
     }
+}
+
+isize IceAgent::learn_remote(const Endpoint& source, u32 priority) noexcept
+{
+    const isize known = find_remote(source);
+    if (known >= 0)
+    {
+        return known;
+    }
+    if (m_state != IceState::Running || m_remote.full())
+    {
+        return -1;
+    }
+    // Section 7.3.1.3: a peer-reflexive remote candidate, its foundation unlike any signalled one ('~' is no ice-char).
+    Remote learnt;
+    learnt.candidate.type = IceCandidateType::PeerReflexive;
+    learnt.candidate.address = source;
+    learnt.candidate.priority = priority;
+    decimal_foundation(learnt.candidate.foundation, ++m_remote_learnt, '~');
+    learnt.learnt = true;
+    m_remote.push_back(learnt);
+    return static_cast<isize>(m_remote.size() - 1U);
+}
+
+void IceAgent::on_lite_request(usize local, const Endpoint& source, const StunBindingRequest& request, u32 priority,
+                               bool controlling, u64 now_ns) noexcept
+{
+    if (m_state == IceState::Completed)
+    {
+        // Decision S90.3: the peer's requests on the selected pair (its consent checks) keep this agent's consent.
+        // A nomination of another pair changes nothing (decision S90.2).
+        Valid& valid = m_valid[static_cast<usize>(m_selected)];
+        if (valid.local == local && m_remote[valid.remote].candidate.address == source)
+        {
+            valid.answered_ns = now_ns;
+        }
+        return;
+    }
+    // Section 7.3.2: an accepted request with USE-CANDIDATE, which only a controlling peer sends (section 7.1.2).
+    StunAttribute attribute;
+    if (!controlling || m_role != IceRole::Controlled ||
+        !request.message.find(iana::kStunAttributeUseCandidate, attribute))
+    {
+        return;
+    }
+    const isize remote = learn_remote(source, priority);
+    if (remote >= 0)
+    {
+        static_cast<void>(select_lite(local, static_cast<usize>(remote), now_ns));
+    }
+}
+
+bool IceAgent::select_lite(usize local, usize remote, u64 now_ns) noexcept
+{
+    isize index = find_pair(local, remote);
+    if (index < 0)
+    {
+        if (m_pairs.full())
+        {
+            return false;
+        }
+        Pair pair;
+        pair.local = static_cast<u8>(local);
+        pair.remote = static_cast<u8>(remote);
+        pair.local_priority = m_local[local].candidate.priority;
+        m_pairs.push_back(pair);
+        index = static_cast<isize>(m_pairs.size() - 1U);
+    }
+    m_pairs[static_cast<usize>(index)].state = IcePairState::Succeeded;
+    // A lite agent's valid list holds one pair (RFC 8839 section 4.4.1.3), nominated (section 7.3.2).
+    m_valid.clear();
+    m_valid.push_back(Valid{static_cast<u8>(local), static_cast<u8>(remote), static_cast<u8>(index), true, now_ns});
+    m_first_valid_ns = now_ns;
+    complete(now_ns);
+    return true;
+}
+
+void IceAgent::conclude_lite(u64 now_ns) noexcept
+{
+    // Section 8.2: the pairs of one family (one component, one transport); one is the valid pair, of several the
+    // controlling agent selects by RFC 6724 and the controlled one waits for its updated candidates (conclude()).
+    isize best_local = -1;
+    isize best_remote = -1;
+    usize count = 0U;
+    for (usize local = 0U; local < m_local.size(); ++local)
+    {
+        if (m_local[local].lost || m_local[local].conceal)
+        {
+            continue;
+        }
+        for (usize remote = 0U; remote < m_remote.size(); ++remote)
+        {
+            const Endpoint& here = m_local[local].candidate.address;
+            const Endpoint& there = m_remote[remote].candidate.address;
+            if (!pairable(here, there))
+            {
+                continue;
+            }
+            ++count;
+            if (best_local < 0 ||
+                rfc6724_before(here.address, there.address,
+                               m_local[static_cast<usize>(best_local)].candidate.address.address,
+                               m_remote[static_cast<usize>(best_remote)].candidate.address.address))
+            {
+                best_local = static_cast<isize>(local);
+                best_remote = static_cast<isize>(remote);
+            }
+        }
+    }
+    if (count == 0U)
+    {
+        fail(IceFailure::NoPath);
+    }
+    else if (count == 1U || m_role == IceRole::Controlling)
+    {
+        static_cast<void>(select_lite(static_cast<usize>(best_local), static_cast<usize>(best_remote), now_ns));
+    }
+}
+
+bool IceAgent::conclude(const Endpoint& local, const Endpoint& remote, u64 now_ns) noexcept
+{
+    ++m_revision;
+    if (!m_ready || !m_config.lite || !m_config.peer_lite || m_state == IceState::Failed)
+    {
+        return false;
+    }
+    const isize here = find_local(local);
+    const isize there = find_remote(remote);
+    if (here < 0 || there < 0 || m_local[static_cast<usize>(here)].lost || !pairable(local, remote))
+    {
+        return false;
+    }
+    m_role = IceRole::Controlled;
+    return select_lite(static_cast<usize>(here), static_cast<usize>(there), now_ns);
 }
 
 void IceAgent::on_response(const Endpoint& base, const Endpoint& source, const StunMessage& response,
@@ -767,7 +1009,9 @@ void IceAgent::on_check_answer(usize index, usize slot, const Endpoint& base, co
         {
             return; // a cancelled check fails nothing: its pair's new check, or completion, decided
         }
-        if (reply.failure == StunFailure::Rejected && reply.error == iana::kStunErrorRoleConflict)
+        // Facing a lite peer this agent keeps the controlling role (section 6.1.1): a 487 fails the pair.
+        if (reply.failure == StunFailure::Rejected && reply.error == iana::kStunErrorRoleConflict &&
+            !m_config.peer_lite)
         {
             // Section 7.2.5.1: take the role the request did not claim, a new tiebreaker, and check the pair again.
             switch_role(check.controlling ? IceRole::Controlled : IceRole::Controlling);
@@ -1278,11 +1522,21 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
     update_state(now_ns);
     if (m_state == IceState::Completed)
     {
-        // RFC 7675: consent lapses 30 s after the last authenticated answer; a single-send request every 4 to 6 s.
+        // Two lite agents send nothing, so neither obtains consent (decision S90.4).
+        if (m_config.lite && m_config.peer_lite)
+        {
+            return transmit;
+        }
+        // RFC 7675: consent lapses 30 s after the last authenticated answer (a lite agent's: the peer's last request,
+        // decision S90.3); a single-send request every 4 to 6 s, which a lite agent never sends.
         const Valid& valid = m_valid[static_cast<usize>(m_selected)];
         if (now_ns >= valid.answered_ns + m_config.timers.consent_expiry_ns)
         {
             fail(IceFailure::ConsentExpired);
+            return transmit;
+        }
+        if (m_config.lite)
+        {
             return transmit;
         }
         for (Check& check : m_consent)
@@ -1369,6 +1623,16 @@ void IceAgent::update_state(u64 now_ns) noexcept
 {
     if (m_state != IceState::Running)
     {
+        return;
+    }
+    // A lite agent facing a full one runs until a nomination (section 6.1.1); two lite agents conclude once both
+    // sides' candidates are in (section 8.2).
+    if (m_config.lite)
+    {
+        if (m_config.peer_lite && m_local_ended && m_remote_ended)
+        {
+            conclude_lite(now_ns);
+        }
         return;
     }
     for (const Valid& valid : m_valid)
@@ -1469,6 +1733,11 @@ u64 IceAgent::deadline_ns() const noexcept
             }
         }
     }
+    if (m_state == IceState::Completed && m_config.lite)
+    {
+        const u64 since = m_valid[static_cast<usize>(m_selected)].answered_ns;
+        return m_config.peer_lite ? kNeverNs : since + m_config.timers.consent_expiry_ns;
+    }
     if (m_state == IceState::Completed)
     {
         for (const Check& check : m_consent)
@@ -1514,10 +1783,16 @@ bool IceAgent::consent(const Endpoint& base, const Endpoint& remote, u64 now_ns)
         return m_local[valid.local].base == base && m_remote[valid.remote].candidate.address == remote &&
                now_ns < valid.answered_ns + m_config.timers.consent_expiry_ns;
     };
-    // Section 12.1: any valid pair before a pair is selected, only the selected one after.
+    // Section 12.1: any valid pair before a pair is selected, only the selected one after; between two lite agents,
+    // which send nothing, the selected pair for the session's life (decision S90.4).
     if (m_state == IceState::Completed)
     {
-        return fresh(m_valid[static_cast<usize>(m_selected)]);
+        const Valid& selected = m_valid[static_cast<usize>(m_selected)];
+        if (m_config.lite && m_config.peer_lite)
+        {
+            return m_local[selected.local].base == base && m_remote[selected.remote].candidate.address == remote;
+        }
+        return fresh(selected);
     }
     return m_state != IceState::Failed && std::ranges::any_of(m_valid, fresh);
 }
