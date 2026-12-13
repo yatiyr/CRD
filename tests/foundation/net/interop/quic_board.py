@@ -67,7 +67,10 @@ the first past the N - 1 sessions that never pair, and each end must report its 
 refused, STUN carried and nothing foreign (bytes and bursts, one connection; NET-REACH, 2026-12-07), and with
 `--baseline-guarded` the baseline build's guarded arm beside it (a build that has `--guarded`); `--free-slots N` gives
 each end of every arm of this tree's program (no baseline arm) N closed sockets after its own, free slots its loop looks
-at once a turn (S84 decision 7; NET-REACH, 2026-12-12); `--workload` runs one workload alone. The arms run
+at once a turn (S84 decision 7; NET-REACH, 2026-12-12); `--open-sockets N` gives each crd-net end of every arm, a
+baseline build's included (it must have the switch), N more idle open sockets in its set, so each wait is the set's own
+on N + 1 sockets, and each such end must report that every wait saw them open (NET-REACH, 2026-12-13); `--workload`
+runs one workload alone. The arms run
 interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
 median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on
 every connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL
@@ -221,7 +224,8 @@ class Link:
 
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
-                 ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0):
+                 ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0,
+                 open_sockets=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -234,7 +238,8 @@ class Arm:
         self.host_buffer = host_buffer  # crd-net's sockets keep the host's default receive buffer, not its most
         self.version = version  # crd-net's congestion interface version, 0 for the program's
         self.guarded = guarded  # crd-net's ICE sessions on each end's socket shared with STUN, 0 for a plain socket
-        self.free_slots = free_slots  # closed sockets after each crd-net end's own in its set
+        self.free_slots = free_slots  # closed sockets after each crd-net end's open ones in its set
+        self.open_sockets = open_sockets  # idle open sockets after each crd-net end's own in its set
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -267,6 +272,8 @@ class Arm:
             command += ['--congestion-version', str(end.version)]
         if end.guarded:
             command += ['--guarded', str(end.guarded)]
+        if end.open_sockets:
+            command += ['--open-sockets', str(end.open_sockets)]
         if end.free_slots:
             command += ['--free-slots', str(end.free_slots)]
         return command
@@ -342,6 +349,16 @@ def check_guarded(arm, name, report, connections):
             raise AssertionError(f'{arm.name}: the {name} reported {key}={value or None}')
 
 
+def check_open_sockets(arm, name, report):
+    """Every wait of an end with idle open sockets saw them all open beside its own: the set's wait ran, never the one
+    socket's."""
+    want = 1 + arm.end(name).open_sockets
+    waits, sockets = report.get('waits', ''), report.get('wait_sockets', '')
+    if not (waits.isdigit() and sockets.isdigit() and int(waits) > 0 and int(sockets) == want * int(waits)):
+        raise AssertionError(f'{arm.name}: the {name} waited {waits or None} times on {sockets or None} open sockets, '
+                             f'not {want} each')
+
+
 def check(arm, statuses, reports, connections, size, hold, bursts, detail):
     client, server = reports
     if any(os.waitstatus_to_exitcode(status) != 0 for status in statuses):
@@ -365,6 +382,8 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
                                  f'{connections * bursts}')
         if end.guarded:
             check_guarded(arm, name, report, connections)
+        if end.open_sockets:
+            check_open_sockets(arm, name, report)
         if hold and report.get('peak_live') != str(connections):
             raise AssertionError(f'{arm.name}: the {name} held {report.get("peak_live")} connections at once, not '
                                  f'{connections}: {detail}')
@@ -697,6 +716,10 @@ def parser():
     parser.add_argument('--free-slots', type=int, default=0, choices=range(4),
                         help="closed sockets after each end's own in its set, on every arm of --cerid's program (no "
                         "baseline arm): free slots its loop looks at once a turn")
+    parser.add_argument('--open-sockets', type=int, default=0, choices=range(4),
+                        help="idle open sockets after each crd-net end's own in its set, on every arm of crd-net's "
+                        "programs, a baseline build's included: each wait is the set's own on all of them (not with "
+                        "--guarded; with --free-slots at most 3 together)")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -719,6 +742,10 @@ def main():
         options.error("--baseline-guarded pairs two builds' guarded arms: give --guarded and --baseline")
     if arguments.baseline_plain and not arguments.baseline:
         options.error("--baseline-plain pairs two builds' arms without offloads: give --baseline")
+    if arguments.open_sockets and arguments.guarded:
+        options.error('--open-sockets runs plain sockets: a guarded end shares its own with STUN')
+    if arguments.open_sockets + arguments.free_slots > 3:
+        options.error('--open-sockets and --free-slots fill at most 3 places after the end\'s own socket')
     if arguments.netem and os.environ.get(NETNS) != '1':
         # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
         environment = dict(os.environ, **{NETNS: '1'})
@@ -768,6 +795,8 @@ def main():
         if arguments.ack_frequency:
             # Its server sends min_ack_delay, so msquic's client may ask it for its acknowledgement frequency.
             arms.append(Arm('crd-net server asking, msquic client', arguments.msquic, group=False, server=asking))
+    for arm in arms:
+        arm.open_sockets = arguments.open_sockets if arm.offload is not None else 0
     sizes = {workload: getattr(arguments, workload) for workload in WORKLOADS
              if arguments.workload in ('all', workload)}
     try:

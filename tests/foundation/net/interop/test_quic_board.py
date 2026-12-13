@@ -224,6 +224,28 @@ class Crossed(unittest.TestCase):
         quic_board.check(self.cerid, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
                                               dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
 
+    def test_open_sockets_proven_in_every_wait(self):
+        arm = quic_board.Arm('crd-net', 'crd', offload=True, trims=True, open_sockets=2)
+
+        def ends(**changed):
+            client = dict(report(True), bytes_sent='4096', work_ns='9', wait_sockets='9')
+            server = dict(report(True), bytes_received='4096', **dict({'wait_sockets': '9'}, **changed))
+            return client, server
+
+        quic_board.check(arm, (0, 0), ends(), 1, 4096, False, 1, '')
+        # An end whose waits saw only its own socket (the one socket's wait), saw an idle socket closed, never waited,
+        # or reported none of it fails the run.
+        for changed in ({'wait_sockets': '3'}, {'wait_sockets': '8'}, {'waits': '0', 'wait_sockets': '0'},
+                        {'wait_sockets': None}):
+            client, server = ends(**{key: value for key, value in changed.items() if value is not None})
+            if changed.get('wait_sockets', '') is None:
+                del server['wait_sockets']
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, 'the server waited'):
+                quic_board.check(arm, (0, 0), (client, server), 1, 4096, False, 1, '')
+        # An arm without them is not held to the count.
+        quic_board.check(self.cerid, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
+                                              dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
+
     def test_sleeps_column_and_waits_rows(self):
         arms = [self.cerid, self.msquic, self.cerid_client, self.msquic_client]
         owns = {self.cerid.name: (True, True), self.msquic.name: (False, False),
@@ -413,6 +435,26 @@ class Crossed(unittest.TestCase):
         self.assertNotIn('--free-slots', self.arms_of()['crd-net'].command('client', 4433, 1, 1, 4096, 65536, False))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.arms_of('--free-slots', '4')
+
+    def test_open_sockets_on_every_cerid_arm_the_baseline_included(self):
+        arms = self.arms_of('--workload', 'bytes', '--baseline', 'old', '--baseline-plain', '--open-sockets', '1',
+                            '--free-slots', '2', '--msquic', 'ms', '--cross')
+        for name, arm in arms.items():
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                    own = arm.end(role).offload is not None
+                    self.assertEqual('--open-sockets' in command, own)
+                    if own:
+                        self.assertEqual(command[command.index('--open-sockets') + 1], '1')
+        self.assertTrue(arms['crd-net baseline'].open_sockets and arms['crd-net baseline, no offload'].open_sockets)
+        self.assertEqual(arms['msquic'].open_sockets, 0)
+        self.assertNotIn('--open-sockets', self.arms_of()['crd-net'].command('client', 4433, 1, 1, 4096, 65536, False))
+        for flags in (('--open-sockets', '4'), ('--open-sockets', '2', '--free-slots', '2'),
+                      ('--workload', 'bytes', '--open-sockets', '1', '--guarded', '2')):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.arms_of(*flags)
 
     def test_guarded_needs_one_connection(self):
         for workload in ('all', 'handshakes', 'memory'):

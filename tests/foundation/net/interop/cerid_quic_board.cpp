@@ -5,7 +5,7 @@
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
-//                       [--free-slots N]
+//                       [--open-sockets N] [--free-slots N]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -38,9 +38,12 @@
 //                connection on the selected pair once ICE completed, and each QUIC host is guarded by its IceHost
 //                (QuicHost::guard_paths), so every datagram asks for RFC 7675 consent: the first past N - 1 sessions
 //                that never pair, the rest the session its hint names. 0, the default: a plain socket, no ICE
-//   free-slots   N (0 to kMaxSetSockets - 1): each end's socket set holds N closed sockets after its own, free slots
-//                (S84 decision 7) its loop looks at once a turn and its waits leave out, shared with STUN when guarded;
-//                0, the default: the socket alone
+//   open-sockets N (0 to kMaxSetSockets - 1, not guarded): each end's socket set holds N more open sockets after its
+//                own, bound alike to the loopback and idle, so every wait of the loop is the set's wait on N + 1
+//                sockets rather than the one socket's own; 0, the default: the socket alone
+//   free-slots   N (0 to kMaxSetSockets - 1 - open-sockets): each end's socket set holds N closed sockets after its
+//                open ones, free slots (S84 decision 7) its loop looks at once a turn and its waits leave out, shared
+//                with STUN when guarded; 0, the default: none
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -59,7 +62,8 @@
 // the host and took from it: `datagrams_sent` and `send_messages`, `datagrams_received` and `receive_messages`, a
 // message being one datagram or one segmented or coalesced train (one buffer the host's stack carries whole on Linux),
 // and the loop's `waits` for its next event, the `wait_timeouts` among them that no datagram ended, and the time they
-// asked for (`wait_asked_ns`) and took (`wait_ns`): an end idle while the other works. Why a connection ended
+// asked for (`wait_asked_ns`) and took (`wait_ns`), with the open sockets of the set each waited on, summed
+// (`wait_sockets`): an end idle while the other works. Why a connection ended
 // unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
 // dropped as neither STUN nor QUIC (`foreign`). The CPU time and memory are the driver's to measure.
@@ -132,24 +136,8 @@ struct Options
     u64 receive_buffer = kMostSocketBuffer;
     u64 congestion_version = kCongestionInterfaceVersion; // an earlier one runs as a policy of that version would
     u64 guarded = 0U;                                     // ICE sessions on each end's shared socket; 0: none
-    u64 free_slots = 0U;                                  // closed sockets after the end's own in its set
-};
-
-// An end's socket set: its socket, then the free slots `--free-slots` asks for, closed.
-struct EndSockets
-{
-    UdpSocket socket;
-    UdpSocket slots[kMaxSetSockets - 1U];
-
-    [[nodiscard]] SocketSet set(const Options& options) noexcept
-    {
-        DatagramSocket* list[kMaxSetSockets] = {&socket};
-        for (u32 slot = 1U; slot < kMaxSetSockets; ++slot)
-        {
-            list[slot] = &slots[slot - 1U];
-        }
-        return SocketSet(ConstSpan<DatagramSocket*>(list, 1U + options.free_slots));
-    }
+    u64 open_sockets = 0U;                                // idle open sockets after the end's own in its set
+    u64 free_slots = 0U;                                  // closed sockets after those
 };
 
 // One live connection's place in the work, by its slot.
@@ -512,13 +500,15 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     return config;
 }
 
-// The loop's waits for its next event: how many, how many its timeout ended, the time they asked for and took.
+// The loop's waits for its next event: how many, how many its timeout ended, the time they asked for and took, and the
+// open sockets of the set they waited on, summed (the set's own wait once two are open).
 struct Waits
 {
     u64 count = 0U;
     u64 timeouts = 0U;
     u64 asked_ns = 0U;
     u64 taken_ns = 0U;
+    u64 sockets = 0U;
 };
 
 // Turns the loop until the board is done, starting a client's connections as earlier ones finish (and closing a holding
@@ -545,6 +535,10 @@ int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, const 
         if (next > now && !board.pending())
         {
             const u64 asked = next - now < kMaxWaitNs ? next - now : kMaxWaitNs;
+            for (u32 index = 0U; index < sockets.size(); ++index)
+            {
+                waits.sockets += sockets[index].is_open() ? 1U : 0U;
+            }
             const bool readable = sockets.wait_readable(asked);
             ++waits.count;
             waits.timeouts += readable ? 0U : 1U;
@@ -558,9 +552,10 @@ int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, const 
 // The loop's waits, then the socket's datagrams and messages each way: a train counts as one message of its datagrams.
 void report_loop(const UdpSocket& socket, const IoLoop& loop, const Waits& waits) noexcept
 {
-    std::printf("waits=%llu\nwait_timeouts=%llu\nwait_asked_ns=%llu\nwait_ns=%llu\n",
+    std::printf("waits=%llu\nwait_timeouts=%llu\nwait_asked_ns=%llu\nwait_ns=%llu\nwait_sockets=%llu\n",
                 static_cast<unsigned long long>(waits.count), static_cast<unsigned long long>(waits.timeouts),
-                static_cast<unsigned long long>(waits.asked_ns), static_cast<unsigned long long>(waits.taken_ns));
+                static_cast<unsigned long long>(waits.asked_ns), static_cast<unsigned long long>(waits.taken_ns),
+                static_cast<unsigned long long>(waits.sockets));
     const OffloadCounters& offloads = socket.offload_counters();
     const u64 sent = socket.sends_taken();
     const u64 received = loop.counters().received;
@@ -585,6 +580,35 @@ bool open_socket(const Options& options, u64 port, UdpSocket& socket) noexcept
     socket = UdpSocket::open(udp, error);
     return error == SocketError::None;
 }
+
+// An end's socket set: its socket, the idle open sockets `--open-sockets` asks for, then the free slots `--free-slots`
+// asks for, closed.
+struct EndSockets
+{
+    UdpSocket socket;
+    UdpSocket slots[kMaxSetSockets - 1U];
+
+    // The end's socket on `port`, then its idle ones on any port.
+    [[nodiscard]] bool open(const Options& options, u64 port) noexcept
+    {
+        bool opened = open_socket(options, port, socket);
+        for (u64 slot = 0U; opened && slot < options.open_sockets; ++slot)
+        {
+            opened = open_socket(options, 0U, slots[slot]);
+        }
+        return opened;
+    }
+
+    [[nodiscard]] SocketSet set(const Options& options) noexcept
+    {
+        DatagramSocket* list[kMaxSetSockets] = {&socket};
+        for (u32 slot = 1U; slot < kMaxSetSockets; ++slot)
+        {
+            list[slot] = &slots[slot - 1U];
+        }
+        return SocketSet(ConstSpan<DatagramSocket*>(list, 1U + options.open_sockets + options.free_slots));
+    }
+};
 
 // A guarded end's reachability (--guarded N): an IceHost on the end's socket with N sessions, each an agent on the
 // socket's host candidate, the last paired with the other end's last. Every agent's credentials come from a fixed seed
@@ -663,7 +687,7 @@ private:
     bool m_ready = false;
 };
 
-// The loop's configuration: a guarded end's sockets, its free slots included, are shared with STUN.
+// The loop's configuration: a guarded end's sockets (no idle open one), its free slots included, are shared with STUN.
 IoLoopConfig loop_config(const Options& options) noexcept
 {
     IoLoopConfig config;
@@ -717,7 +741,7 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
 {
     EndSockets end;
     UdpSocket& socket = end.socket;
-    if (!open_socket(options, options.port, socket))
+    if (!end.open(options, options.port))
     {
         std::fputs("crd-quic-board: the socket could not be bound\n", stderr);
         return 1;
@@ -775,7 +799,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
 {
     EndSockets end;
     UdpSocket& socket = end.socket;
-    if (!open_socket(options, 0U, socket))
+    if (!end.open(options, 0U))
     {
         return 1;
     }
@@ -855,7 +879,7 @@ int usage()
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
-               "[--free-slots N]\n",
+               "[--open-sockets N] [--free-slots N]\n",
                stderr);
     return 2;
 }
@@ -941,6 +965,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.guarded = number;
         }
+        else if (std::strcmp(name, "--open-sockets") == 0)
+        {
+            options.open_sockets = number;
+        }
         else if (std::strcmp(name, "--free-slots") == 0)
         {
             options.free_slots = number;
@@ -962,7 +990,8 @@ bool parse(int argc, char** argv, Options& options)
            (!options.client || options.port != 0U) && options.bursts != 0U &&
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
-           (options.guarded == 0U || options.connections == 1U) && options.free_slots < kMaxSetSockets &&
+           (options.guarded == 0U || (options.connections == 1U && options.open_sockets == 0U)) &&
+           options.open_sockets < kMaxSetSockets && options.free_slots < kMaxSetSockets - options.open_sockets &&
            options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
 } // namespace
