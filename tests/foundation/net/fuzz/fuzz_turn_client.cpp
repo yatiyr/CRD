@@ -12,8 +12,11 @@
 // Oracles:
 //   - nothing reaches the application but from the 5-tuple's server, and only from a peer it asked for (permit or
 //     bind) since its allocation began (section 11.4's note: a server tricked into a permission delivers nothing);
-//   - an Allocate goes out only while the client is allocating (508 and the other refusals are never resent), a
-//     CreatePermission, ChannelBind or Send only while it is allocated, and data only to a peer it asked for;
+//   - an Allocate goes out only while the client is allocating (508 and the other refusals are never resent), or again
+//     (retransmitted, never a new one) while a release waits for its answer; a CreatePermission, ChannelBind or Send
+//     only while it is allocated, and data only to a peer it asked for;
+//   - a delete (a Refresh of LIFETIME 0) goes out only once the latest Allocate's success reached the client: never
+//     beside an unanswered Allocate, which it could overtake (S91 decision 4);
 //   - every datagram goes to the configured server on the socket of the 5-tuple, each request a well-formed STUN
 //     request of TURN's methods within kTurnRequestBytes, each Binding indication (the NAT keepalive) bare and sent
 //     only while allocated;
@@ -187,7 +190,8 @@ public:
             else
             {
                 CRD_FUZZ_REQUIRE(message.klass() == StunClass::Request && bytes.size() <= kTurnRequestBytes);
-                if (fresh(message.id()))
+                const bool first = fresh(message.id());
+                if (first)
                 {
                     CRD_FUZZ_REQUIRE(grant_open && granted_at == now);
                     grant_open = false;
@@ -206,7 +210,19 @@ public:
                         }
                     }
                 }
+                if (method == kStunMethodAllocate && first)
+                {
+                    latest_allocate = message.id();
+                    allocate_succeeded = false;
+                }
+                StunAttribute lifetime;
+                const bool deletes = method == kStunMethodRefresh && message.find(kStunAttributeLifetime, lifetime) &&
+                                     lifetime.value.size() == 4U && lifetime.value[0] == 0U &&
+                                     lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U;
+                CRD_FUZZ_REQUIRE(!deletes || allocate_succeeded);
+                const bool resent = !first && message.id() == latest_allocate;
                 const bool allowed = (method == kStunMethodAllocate && state == TurnClientState::Allocating) ||
+                                     (method == kStunMethodAllocate && state == TurnClientState::Deleting && resent) ||
                                      (method == kStunMethodRefresh && state != TurnClientState::Idle) ||
                                      ((method == kStunMethodCreatepermission || method == kStunMethodChannelbind) &&
                                       state == TurnClientState::Allocated);
@@ -361,6 +377,11 @@ public:
     {
         from_server = source == kServer && socket == current_socket;
         refusing = final_refusal(bytes);
+        StunMessage message;
+        allocate_succeeded =
+            allocate_succeeded ||
+            (from_server && message.parse(bytes) == StunRefusal::None && message.method() == kStunMethodAllocate &&
+             message.klass() == StunClass::Success && message.id() == latest_allocate);
         client->on_datagram(socket, source, bytes, Ecn::Ect0, now);
         from_server = false;
         refusing = false;
@@ -393,6 +414,8 @@ public:
     u32 current_socket = 0U;
     bool from_server = false;
     bool refusing = false; // a final refusal of the Allocate is being handed to the client
+    StunId latest_allocate;          // the newest Allocate the client sent
+    bool allocate_succeeded = false; // and a success to it handed to the client
     u64 delivered = 0U;
     u64 now = kSecond;
     u8 newest[kTurnRequestBytes] = {};

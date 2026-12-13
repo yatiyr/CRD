@@ -5,59 +5,41 @@
 
 Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S92 decision 6](../design/network-foundation.md#relayed-quic).
 
-CI: nothing from this track. Every finished red job of complete run 49102671745 (015e62bdd) fails only
-`crd-check-registers`, `crd-comply-sanctions-import` and `crd-repository-tools` on the register's Sudan entry;
-S/RES/2841 (2026) is still not in the UN Official Document System (its symbol returns HTML, 2840 a PDF).
+CI: nothing from this track. Every failed job of 49102671745 and 49086521773 fails only the register's Sudan entry
+(`crd-check-registers`, the sanctions import tests, `crd-repository-tools`) or TP-5; S/RES/2841 (2026) is still not in
+the UN Official Document System. Complete run 49115212829 was dispatched on fbf7c8802.
 
-## 1. A relay sends to no peer no live session asked for (security)
+## What landed
 
-The in-place path (6a3d868c7) took `IceRelay::channel`, which asked the TURN client alone: a channel a user that left
-selected stays bound at the server for ten minutes, so a removed session's peer kept receiving a connection's
-ChannelData, from a hint found before (the leave did not change `routes()`) or found afresh. Its Send-indication
-fallback passed `IceRelay::send`'s check, which is per address and keeps a leaver's permission while any other session
-checks. Fixed at the cause:
-
-- `IceRelay::channel` names a channel only when a joined user's completion selected that exact peer on that relayed
-  socket's family; `IceRelay::leave` changes `routes()`.
-- `IceHost::wrap` sends a Send indication only toward a pair a session still using the relay carries.
-- The hinted branch is untouched (no per-datagram cost; the board's rows are direct paths, which never call `wrap`).
-
-Proof (linux-gcc-debug): a new `[ice-host]` case, two sessions on A's one allocation toward B's two addresses, no
-consent guard, session 0 removed before session 1 settled and again after: its peer is Dropped from the old hint and
-a fresh one, the server still holding its channel, and nothing reaches that address for 7 s while session 1's
-consent goes on. `[ice-relay]`: the leaver's channel is no route at the relay; a dual allocation's IPv4 socket names
-no channel to the IPv6 peer selected on its sibling. The existing relayed-socket case now sends its Send indication
-before the bind; another port of B's address is Dropped (no pair carries it). Teeth, each alone: no `routes()` change
-on leave (2 cases fail), the channel ignoring selection (2), no carried check (2), no family check (1); all three
-rules reverted, 0e8350127's code, fails 3 cases. `crd-fuzz-net-ice-relay` gained the oracle "a channel is a route only
-while a joined user selected it" and the seed `leaver-channel-no-route`, which fails the oracle with the selection
-rule removed and passes with it.
-
-## 2. No delete beside an unanswered Allocate (client)
-
-0e8350127 taught the host fuzz oracle to excuse a 437 when A's delete overtook its own Allocate on the wire. The cause
-was the client: `TurnClient::release` abandoned an Allocate on the wire and sent the delete at once. Now the Allocate
-keeps its transaction and retransmissions; its success is deleted when it comes, and a challenge, another error or its
-timeout ends the release with nothing to delete (S91 decision 4 rewritten). The oracle's "overtaken" excuse is gone
-(the replayed one stays) and a new one fails any delete A sends from a socket whose latest Allocate has not had its
-success delivered. Kept seed 9c63d973: fails the new oracle on HEAD's client, and with that oracle off fails the 437
-oracle; passes with the fix. A first cut also refused the delete's own 438 retry; `test_turn` and `test_ice` caught it.
-Cases: `[turn-client]` success after the release (deleted at 40 ms, none before), a challenge (no retry, no delete),
-no answer (retransmitted, Busy to a new Allocate, ended at the timeout); 8 checks fail on HEAD's client.
-
-## 3. A relayed connection under back-pressure
-
-S92's surviving mutation (no hold of a relayed socket while the set's socket under it is held) is not equivalent with
-two set sockets: the connection then writes into the free socket's room and the push to the held one drops it. New
-case over the virtual network with a TURN stand-in (`TurnStandIn`, ChannelData both ways through socket 1): socket 1
-stuck under bulk data queues 6 and holds, nothing reaches socket 0, and the echo completes once it drains. The
-mutation fails it (8 then 12 datagrams dropped).
+1. **Security: a relay sends to no peer no live session asked for (2abe020f1).** The in-place path asked the TURN
+   client for a channel, which stays bound at the server for ten minutes after its user leaves, and kept a hint found
+   before the leave. Now `IceRelay::channel` names only a channel a joined user's completion selected (that exact
+   peer, the socket of its family), `IceRelay::leave` changes `routes()`, and `IceHost::wrap` sends a Send indication
+   only toward a pair a live session carries. The hinted branch is untouched.
+2. **No delete beside an unanswered Allocate (fbf7c8802).** `TurnClient::release` kept no Allocate on the wire, so its
+   delete could overtake it and leave a stale allocation. The Allocate now keeps its transaction; its success is
+   deleted when it comes, and a challenge, an error or its timeout ends the release with nothing to delete (S91
+   decision 4). The host oracle's "overtaken" excuse is removed (the replayed one stays).
+3. **Back-pressure on a relayed connection.** A QUIC client case over a TURN stand-in (ChannelData both ways through
+   socket 1): socket 1 stuck under bulk data queues 6 and holds, nothing goes into socket 0's room, the echo completes
+   once it drains. This kills S92's surviving mutation, which drops 8 then 12 datagrams.
 
 ## Evidence
 
-linux-gcc-debug: `[turn]`, `[relayed-quic]`, `[ice-relay]`, `[ice-host]`, `[ice]` and `[client-migration]` pass but
-the namespace cases that cannot configure here. The whole `[net]` run: 1,293 of 1,307 pass, 9 skip, and the 5 failures
-are the root-only namespace and netlink cases ("Operation not permitted"), none touched. linux-clang-fuzz:
-`crd-fuzz-net-ice-relay` 300 s at 2 jobs, 371,134 executions, no finding; the net fuzz corpora replay clean. LLVM 22
-tidy is clean on all 9 changed C++ files; the Allman check passes. No per-datagram path changed (wrap's hinted branch,
-the loop and the QUIC host's send are untouched), so no board run was owed.
+- **Teeth, item 1.** The host case has two sessions on one allocation, one removed, no consent guard. On 0e8350127's
+  rules 3 cases fail. Each rule alone: the routes change (2), the selection (2), the carried pair (2), the family (1).
+- **Teeth, item 2.** `[turn-client]` fails 8 checks on the old client. Seed 9c63d973 fails the new host oracle ("no
+  delete before the latest Allocate's success") and, with that oracle off, the 437 oracle. Both pass with the fix.
+- **Fuzz oracles.** `crd-fuzz-net-ice-relay` checks every channel it names against the users' selections; seed
+  `leaver-channel-no-route` fails without the rule. `crd-fuzz-net-turn-client` lets an Allocate be resent only while
+  a release waits for it, and refuses a delete before the success. Its first run found the old oracle's "Allocate only
+  while allocating" against the new rule. Finding 79b7b830 is kept in its corpus and fails the old client.
+- **Fuzz runs**, linux-clang-fuzz, 300 s at 2 jobs: ice-host 15,489, ice-relay 367,142, turn-client 522,504
+  executions, no finding. The ice-host, ice-relay, turn-client, turn and stun corpora replay clean.
+- **Builds and suites.** linux-gcc-debug whole `[net]`: 1,293 of 1,307 pass, 9 skip; the 5 failures are the root-only
+  namespace and netlink cases. linux-gcc-release (LTO) builds crd-net-tests and the three fuzz targets with no warning.
+  LLVM 22 tidy is clean on all 10 changed C++ files.
+- **No board run owed.** No per-datagram path changed: wrap's hinted branch, the loop and the QUIC host's send are
+  untouched.
+- **Residual, by design.** The relay's own permission table is per address and keeps a leaver's address while another
+  session checks (S89). Connection data no longer rests on it.
