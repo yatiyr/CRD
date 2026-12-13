@@ -229,6 +229,13 @@ this tree; that audit belongs to the platform/preset matrix row (REPO.DEV.11). c
 dropped: its ASan has no debug-CRT runtime and, linked through lld-link, its objects and runtime disagree on the runtime
 library.
 
+`linux-clang-fuzz-search` is the same configuration compiled `-g -O1`, libFuzzer's documented build, for long
+searches; `linux-clang-fuzz` stays at the default `-O0` because the [host check](#host-separation-diag10a) repeats the
+DIAG.10a rounds' exposure on it. A stateful target whose oracles do most of the work runs several times faster there:
+`crd-fuzz-net-ice-host`, one job, `-seed=11`, 600 s from the committed corpus, ran 5,750 executions at `-O0` and
+23,078 at `-O1` (2026-12-13, [session](../sessions/2026-12-13-net-reach-fuzz-search-build.md)). Both build the same
+replay executables and corpus CTests, and a finding of either is minimised and adopted the same way.
+
 ## What the first bounded runs found
 
 Four rounds on the `linux-clang-fuzz` build (clang 18, ASan+UBSan, two workers per target, 600 s then 300 s,

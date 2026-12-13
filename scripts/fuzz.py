@@ -3,8 +3,9 @@
 corpus merge and minimization, and corpus replay.
 
 Contract: docs/design/test-instruments.md. The targets are built by cmake/CrdFuzz.cmake: every configuration builds
-the replay executable and its `<target>-corpus` CTest; a configuration with CRD_ENABLE_FUZZER=ON (clang; the `linux-clang-fuzz` preset) also
-builds `<target>-libfuzzer`. This script never builds; it drives an existing build directory.
+the replay executable and its `<target>-corpus` CTest; a configuration with CRD_ENABLE_FUZZER=ON (clang; the
+`linux-clang-fuzz` preset, or `linux-clang-fuzz-search` compiled -g -O1 for long searches) also builds
+`<target>-libfuzzer`. This script never builds; it drives an existing build directory.
 
     python scripts/fuzz.py run --build build/linux-clang-fuzz --target ceir-text --seconds 600
     python scripts/fuzz.py merge --build build/linux-clang-fuzz --target ceir-text --from <working corpus>

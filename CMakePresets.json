@@ -373,6 +373,23 @@
             }
         },
         {
+            "name": "linux-clang-fuzz-search",
+            "displayName": "Linux clang -g -O1 + ASan + UBSan + libFuzzer targets, for long searches (diagnostic: warnings shown, not errors; scripts/fuzz.py)",
+            "inherits": "linux-clang-fuzz",
+            "cacheVariables": {
+                "CMAKE_C_FLAGS_DEBUG": "-g -O1",
+                "CMAKE_CXX_FLAGS_DEBUG": "-g -O1"
+            },
+            "vendor": {
+                "microsoft.com/VisualStudioSettings/CMake/1.0": {
+                    "hostOS": [
+                        "Linux"
+                    ],
+                    "intelliSenseMode": "linux-clang-x64"
+                }
+            }
+        },
+        {
             "name": "linux-clang-coverage",
             "displayName": "Linux clang Debug + source-based coverage (diagnostic: warnings shown, not errors; scripts/diag-coverage.py)",
             "inherits": "linux-base",
@@ -736,6 +753,10 @@
             "configurePreset": "linux-clang-fuzz"
         },
         {
+            "name": "linux-clang-fuzz-search",
+            "configurePreset": "linux-clang-fuzz-search"
+        },
+        {
             "name": "linux-clang-coverage",
             "configurePreset": "linux-clang-coverage"
         },
@@ -996,6 +1017,13 @@
         {
             "name": "linux-clang-fuzz",
             "configurePreset": "linux-clang-fuzz",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "linux-clang-fuzz-search",
+            "configurePreset": "linux-clang-fuzz-search",
             "output": {
                 "outputOnFailure": true
             }
