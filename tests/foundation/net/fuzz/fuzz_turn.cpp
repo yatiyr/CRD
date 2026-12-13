@@ -14,7 +14,9 @@
 //     whatever its size (a bounded reflection, threat T13);
 //   - every response to a client's request authenticates under its key (the STUN client never discards it);
 //   - allocations stay within the server's and each user's quota; every relay opened is closed once, and all are
-//     once the server ends; on_timers never asks for a busy loop.
+//     once the server ends; on_timers never asks for a busy loop;
+//   - a datagram reaches a peer with DF exactly when its Send asked DONT-FRAGMENT of a server that understands it and
+//     the peer is IPv4 (sections 13 and 14), so the dual-df-v6 seed's IPv6 Send fails it without section 13's rule.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/turn.hpp>
 
@@ -291,8 +293,9 @@ public:
     {
         CRD_FUZZ_REQUIRE(relay >= 1U && relay <= relays->count && relays->open_now[relay - 1U]);
         CRD_FUZZ_REQUIRE(peer.port != 0U && turn_peer_allowed(TurnPeerPolicy{}, peer.address));
-        // DF only in IPv4-to-IPv4 relaying (RFC 8656 sections 13 and 14): every client here is IPv4.
-        CRD_FUZZ_REQUIRE(!dont_fragment || peer.address.family == AddressFamily::V4);
+        // DF exactly where a Send asked it of a server that understands it, in IPv4-to-IPv4 relaying alone (RFC 8656
+        // sections 13 and 14): every client here is IPv4, and ChannelData never asks it.
+        CRD_FUZZ_REQUIRE(dont_fragment == (asked_df && peer.address.family == AddressFamily::V4));
         const u32 family = (peer.address.family == AddressFamily::V4) ? 0U : 1U;
         bool permitted = false;
         for (const Model& model : models)
@@ -316,6 +319,7 @@ public:
     usize response_size = 0U;
     usize response_to = kClients;
     usize ends = 0U;
+    bool asked_df = false; // the Send being served carries DONT-FRAGMENT, and the server understands it
 };
 
 // The last reservation token any client was given: any client may take it.
@@ -599,7 +603,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     {
                         static_cast<void>(writer.add(kStunAttributeDontFragment, {}));
                     }
+                    run.output.asked_df = (op & 0x80U) != 0U && config.dont_fragment;
                     server.on_client(0U, kClient[client], writer.bytes(), Ecn::Ect0, run.now);
+                    run.output.asked_df = false;
                     break;
                 }
                 case 3U:
@@ -679,6 +685,12 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
          {0x02U, 0x01U, 0x00U, 0x04U, 0x00U, 0x01U, 0x02U, 0x00U, 0x01U, 0x06U, 0x9EU,
           0x02U, 0x00U, 0x02U, 0x01U, 0x02U, 0x06U, 0xBCU, 0x01U, 0x01U, 0x04U, 0x00U},
          22U},
+        // DONT-FRAGMENT understood: a dual allocation, a permission for the IPv6 peer, a Send to it asking DF, which
+        // section 13 ignores in IPv6 relaying (the oracle in to_peer), then a Send to peer 0 asking DF, which it keeps.
+        {"dual-df-v6",
+         {0x02U, 0x01U, 0x00U, 0x10U, 0x08U, 0x01U, 0x02U, 0x00U, 0x05U, 0x92U, 0x02U,
+          0x04U, 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0x92U, 0x00U, 0x02U, 0x11U, 0x22U},
+         21U},
         // A forged Allocate (401), relays refusing, an Allocate answered 508.
         {"forged",
          {0x00U, 0x00U, 0x14U, 0x00U, 0x03U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U, 0x01U, 0x02U, 0x03U,

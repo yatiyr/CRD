@@ -12,6 +12,12 @@
 
 #if CRD_OS_LINUX
 #include "router_namespace_fixture.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <linux/capability.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -599,5 +605,104 @@ TEST_CASE("TURN server host: a Send without DONT-FRAGMENT fragments past a narro
     CHECK((end.icmp.type == 3U && end.icmp.code == 4U && end.icmp.data == RouterPath::kHopMtu));
     CHECK(host.server().counters().icmp == 1U);
     CHECK(!far.wait_readable(100'000'000U));
+}
+
+namespace
+{
+// This thread without CAP_NET_BIND_SERVICE in its effective set while it lives, and this namespace's privileged ports
+// up to `start`: a bind below it then meets EACCES, as Windows' excluded port ranges meet WSAEACCES. Both restored
+// after; `held` is false where the namespace or the capabilities refused.
+class RefusedPorts
+{
+public:
+    explicit RefusedPorts(u32 start)
+    {
+        m_held = read_start(m_start) && write_start(start) && bind_service(false);
+    }
+    ~RefusedPorts()
+    {
+        static_cast<void>(bind_service(true));
+        static_cast<void>(write_start(m_start));
+    }
+    RefusedPorts(const RefusedPorts&) = delete;
+    RefusedPorts& operator=(const RefusedPorts&) = delete;
+
+    [[nodiscard]] bool held() const { return m_held; }
+
+private:
+    static constexpr const char* kStart = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+
+    static bool read_start(u32& start)
+    {
+        FILE* const file = std::fopen(kStart, "r");
+        char line[16] = {};
+        const bool read = file != nullptr && std::fgets(line, sizeof(line), file) != nullptr;
+        if (file != nullptr)
+        {
+            std::fclose(file);
+        }
+        char* end = nullptr;
+        const unsigned long value = read ? std::strtoul(line, &end, 10) : 0UL;
+        start = static_cast<u32>(value);
+        return read && end != line && value <= 65535UL;
+    }
+
+    static bool write_start(u32 start)
+    {
+        FILE* const file = std::fopen(kStart, "w");
+        const bool written = file != nullptr && std::fprintf(file, "%u\n", start) > 0;
+        return file != nullptr && std::fclose(file) == 0 && written;
+    }
+
+    static bool bind_service(bool on)
+    {
+        __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+        __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {};
+        if (::syscall(SYS_capget, &header, data) != 0)
+        {
+            return false;
+        }
+        const u32 bit = u32{1} << CAP_NET_BIND_SERVICE;
+        data[0].effective = on ? (data[0].effective | bit) : (data[0].effective & ~bit);
+        return ::syscall(SYS_capset, &header, data) == 0;
+    }
+
+    u32 m_start = 1024U;
+    bool m_held = false;
+};
+} // namespace
+
+TEST_CASE("TURN server host: a port the host refuses is drawn again, as one it holds is", "[.netns]")
+{
+    // Ports 1024 to 1099 refused and 1100 free: a draw that meets a refused port draws again (RFC 6056's Algorithm 2)
+    // until the free one binds. Four allocations in turn each start from a fresh draw, so at least one meets a refusal
+    // unless the first draw of every one is 1100 (one chance in 77 to the fourth).
+    static_cast<void>(crd::net::testing::RouterPath::get()); // this namespace's loopback up
+    constexpr u16 free_port = 1100U;
+    RefusedPorts refused(free_port);
+    if (!refused.held())
+    {
+        SKIP("this namespace's privileged ports or this thread's capabilities could not be set");
+    }
+    REQUIRE(!port_free(1024U));
+    REQUIRE(port_free(free_port));
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener{IpAddress::v4_loopback(), 0U};
+    TurnHostConfig config = host_config(&listener, 1024U, free_port);
+    config.port_draws = 4096U;
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    for (int round = 0; round < 4; ++round)
+    {
+        ClientEnd served(allocator, host.listener(0U));
+        REQUIRE(allocate(host, clock, served));
+        CHECK(served.client.relayed(AddressFamily::V4).port == free_port);
+        served.client.release(clock.now);
+        ClientEnd* const clients[] = {&served};
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return served.client.state() == TurnClientState::Idle; }));
+    }
+    CHECK(host.counters().port_taken != 0U);
+    CHECK(host.counters().relays_refused == 0U);
 }
 #endif
