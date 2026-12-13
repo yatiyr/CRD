@@ -741,6 +741,18 @@ const TurnClient* IceRelay::client(const Endpoint& relayed) const noexcept
     return (index < 0) ? nullptr : m_relays[static_cast<usize>(index)].client;
 }
 
+bool IceRelay::allocated_on(const Endpoint& base) const noexcept
+{
+    for (const Relay& relay : m_relays)
+    {
+        if (relay.base == base && relay.phase == Phase::Allocated)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept
 {
     if (relayed.port == 0U)

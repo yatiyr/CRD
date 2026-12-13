@@ -1423,7 +1423,10 @@ isize IceAgent::next_check() noexcept
 bool IceAgent::check_ready() const noexcept
 {
     // What next_check() would find: a queued pair, a Waiting one, or a Frozen one step 2 unfreezes; a pair whose
-    // permission is in flight waits for its answer, which changes the relay's revision, never for Ta.
+    // permission is in flight waits for its answer, which changes the relay's revision, never for Ta. Step 2 runs only
+    // while no pair is Waiting, so a Waiting pair whose permission is in flight leaves nothing ready (found by
+    // crd-fuzz-net-ice-host, 2026-12-13: the agent's deadline stayed in the past, its host asking a turn at once).
+    bool waiting = false;
     for (const Pair& pair : m_pairs)
     {
         if (!pair.removed && (pair.queued != 0U || pair.state == IcePairState::Waiting) &&
@@ -1431,10 +1434,11 @@ bool IceAgent::check_ready() const noexcept
         {
             return true;
         }
+        waiting = waiting || (!pair.removed && pair.state == IcePairState::Waiting);
     }
     for (const Pair& candidate : m_pairs)
     {
-        if (candidate.removed || candidate.state != IcePairState::Frozen)
+        if (waiting || candidate.removed || candidate.state != IcePairState::Frozen)
         {
             continue;
         }

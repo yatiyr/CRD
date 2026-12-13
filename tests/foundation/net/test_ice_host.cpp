@@ -3,10 +3,13 @@
 // of one millisecond with per-session STUN servers: many sessions routed by fragment and transaction, the 5 ms floor
 // across them shared in turn, gathering stopped at completion and consent carried on; a stalled socket; refusals;
 // one socket bound per host candidate on the host's loopback; bases lost and restored as the host's addresses change
-// (S84), and on Linux, in a private network namespace ([.netns]), by the kernel's own notices.
+// (S84), and on Linux, in a private network namespace ([.netns]), by the kernel's own notices. With TURN (S91), a host
+// behind a firewall reaching its peer through the host's relay and S85's server: shared allocations, channel data told
+// from QUIC per socket, gained and lost bases, refusals.
 
 #include "ingress_fixture.hpp"
 #include "loop_fixture.hpp"
+#include "turn_fixture.hpp"
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/core/platform.hpp>
@@ -18,6 +21,7 @@
 #include <crd/net/io_loop.hpp>
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
+#include <crd/net/turn.hpp>
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -104,11 +108,25 @@ public:
         u32 session = 0U;
         IceCandidate candidate;
         bool end = false; // end-of-candidates
+        bool has_related = false;
+        Endpoint related; // raddr and rport
     };
 
-    void on_candidate(u32 session, const IceCandidate& candidate) noexcept override
+    // A session's end-of-candidates.
+    static Signal end_of(u32 session)
     {
-        REQUIRE(signals.try_push_back(Signal{session, candidate, false}));
+        Signal out;
+        out.session = session;
+        out.end = true;
+        return out;
+    }
+
+    void on_candidate(u32 session, const IceCandidate& candidate, const Endpoint* related) noexcept override
+    {
+        REQUIRE(signals.try_push_back(
+            Signal{session, candidate, false, related != nullptr, (related != nullptr) ? *related : Endpoint{}}));
+        // Section 5.1 of RFC 8839: a reflexive or relayed candidate names its related address, a host one none.
+        CHECK((related != nullptr) == (candidate.type != IceCandidateType::Host));
         ++candidates[session];
     }
 
@@ -119,7 +137,7 @@ public:
             ends_on_gathered->end_of_local_candidates(); // the application's own end, inside the host's turn
         }
         ++gathered[session];
-        REQUIRE(signals.try_push_back(Signal{session, IceCandidate{}, true}));
+        REQUIRE(signals.try_push_back(end_of(session)));
     }
 
     // The application restarting a session from its failure, inside the host's turn (IceHost::restart).
@@ -329,7 +347,7 @@ struct Wire
         const IceGathered host = b_host();
         bs[index].index = b.ice.add(IceSession{bs[index].agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U));
         REQUIRE(bs[index].index == static_cast<isize>(index));
-        REQUIRE(b.events.signals.try_push_back(Events::Signal{static_cast<u32>(index), IceCandidate{}, true}));
+        REQUIRE(b.events.signals.try_push_back(Events::end_of(static_cast<u32>(index))));
     }
 
     [[nodiscard]] IceGathered a_host(usize socket) const
@@ -1216,7 +1234,7 @@ void restart_both(Wire& wire)
     const IceGathered b_host = wire.b_host();
     CHECK(wire.b.ice.restart(0U, IceSession{wire.bs[1].agent.get(), nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) ==
           1);
-    REQUIRE(wire.b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+    REQUIRE(wire.b.events.signals.try_push_back(Events::end_of(1U)));
 }
 
 bool both_completed(const Wire& wire, usize session)
@@ -1390,7 +1408,7 @@ TEST_CASE("ICE host: a restart replaces a running or failed session, also from t
         const IceGathered b_host = wire->b_host();
         CHECK(wire->b.ice.restart(0U, IceSession{wire->bs[1].agent.get(), nullptr},
                                   ConstSpan<IceGathered>(&b_host, 1U)) == 1);
-        REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+        REQUIRE(wire->b.events.signals.try_push_back(Events::end_of(1U)));
         wire->cut = false;
         REQUIRE(wire->run(60U * kSecond, [&] { return both_completed(*wire, 1U); }));
         Endpoint base;
@@ -1451,7 +1469,7 @@ TEST_CASE("ICE host: a base whose address leaves the host is lost in every sessi
                             ConstSpan<IceGathered>(&on_1, 1U)) == 1);
     const IceGathered b_host = wire->b_host();
     REQUIRE(wire->b.ice.add(IceSession{wire->bs[1].agent.get(), nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 1);
-    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+    REQUIRE(wire->b.events.signals.try_push_back(Events::end_of(1U)));
     REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 0U) && both_completed(*wire, 1U); }));
     Endpoint base;
     Endpoint remote;
@@ -1526,7 +1544,7 @@ TEST_CASE("ICE host: a base whose address leaves the host is lost in every sessi
                         ConstSpan<IceGathered>(hosts, 2U)) == 2);
     REQUIRE(wire->b.ice.restart(0U, IceSession{wire->bs[2].agent.get(), nullptr},
                                 ConstSpan<IceGathered>(&b_host, 1U)) == 2);
-    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{2U, IceCandidate{}, true}));
+    REQUIRE(wire->b.events.signals.try_push_back(Events::end_of(2U)));
     REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 2U); }));
     REQUIRE(wire->as[2].agent->selected(base, remote));
     CHECK(base == wire->a_locals[0]);
@@ -1780,7 +1798,7 @@ TEST_CASE("ICE host: with no free slot, a socket whose address is gone is closed
     const IceGathered b_host = wire->b_host();
     REQUIRE(wire->b.ice.restart(0U, IceSession{wire->bs[1].agent.get(), nullptr},
                                 ConstSpan<IceGathered>(&b_host, 1U)) == 1);
-    REQUIRE(wire->b.events.signals.try_push_back(Events::Signal{1U, IceCandidate{}, true}));
+    REQUIRE(wire->b.events.signals.try_push_back(Events::end_of(1U)));
     const usize from_gained = wire->sent_from_a[0];
     REQUIRE(wire->run(20U * kSecond, [&] { return both_completed(*wire, 1U); }));
     CHECK(wire->sent_from_a[0] > from_gained);
@@ -1870,6 +1888,583 @@ TEST_CASE("ICE host: a degraded watch is read at the loop's turns, every reread_
     static_cast<void>(ice.on_timers(1U * kSecond + 11U * kMs));
     CHECK(watch.counters().reads == 3U);
     CHECK(ice.counters().bases_lost == 1U);
+}
+
+// ---- TURN on the host's sockets (S91) ----
+
+// The TURN server of the relayed cases (S85), on the public side, and its relayed addresses.
+Endpoint turn_at()
+{
+    return at(192, 0, 2, 20, 3478U);
+}
+
+Endpoint relay_at(u32 relay)
+{
+    return at(192, 0, 2, 21, static_cast<crd::u16>(49152U + relay));
+}
+
+Datagram datagram_of(ConstSpan<u8> bytes)
+{
+    Datagram out;
+    REQUIRE(bytes.size() <= sizeof(out.bytes));
+    if (!bytes.empty())
+    {
+        std::memcpy(out.bytes, bytes.data(), bytes.size());
+    }
+    out.size = bytes.size();
+    return out;
+}
+
+// The server's relayed sockets: IPv4 alone, from relay_at(0) on.
+class TestRelays final : public TurnRelays
+{
+public:
+    bool open(AddressFamily family, TurnPorts, TurnRelay& out, TurnRelay&) noexcept override
+    {
+        if (family != AddressFamily::V4)
+        {
+            return false;
+        }
+        out.id = next++;
+        out.endpoint = relay_at(out.id);
+        return true;
+    }
+
+    void close(u32) noexcept override {}
+
+    u32 next = 0U;
+};
+
+// Host A (one socket at 10.0.0.1:5000 and a free slot, its IceHost holding the relay as user "alice") and host B
+// (one public socket), with a firewall between them dropping every datagram from one to the other: only S85's TURN
+// server joins them, also A's STUN server (RFC 8656 section 7.2's servers answer Binding too). A's session i is
+// controlling and gathers, with B's session i, which ends its candidates at once.
+struct RelayWire
+{
+    class ServerLink final : public TurnServerOutput
+    {
+    public:
+        void to_client(crd::u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept override
+        {
+            StunMessage message;
+            if (wire->allocated_ns == 0U && message.parse(bytes) == StunRefusal::None &&
+                message.method() == iana::kStunMethodAllocate && message.klass() == StunClass::Success)
+            {
+                wire->allocated_ns = wire->clock.now;
+            }
+            for (VirtualSocket& socket : wire->a_sockets)
+            {
+                if (socket.open && socket.local == client)
+                {
+                    socket.deliver(datagram_of(bytes), turn_at());
+                    return;
+                }
+            }
+            CHECK(false); // a client none of A's sockets is
+        }
+
+        void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool) noexcept override
+        {
+            CHECK(peer == wire->b_locals[0]);
+            wire->b.sockets[0].deliver(datagram_of(bytes), relay_at(relay));
+        }
+
+        RelayWire* wire = nullptr;
+    };
+
+    explicit RelayWire(usize servers = 1U)
+        : server(*crd::memory::default_allocator(), server_config(), relays, link), routes(allocator, 4U),
+          buckets(allocator, HandshakeRules{}), ingress(IngressConfig{}, routes, buckets, nullptr, nullptr),
+          b(clock, 1U, b_locals, 64U, nullptr)
+    {
+        link.wire = this;
+        REQUIRE(server.ready());
+        turn.server = turn_at();
+        turn.stun.mechanism = StunMechanism::LongTerm;
+        turn.stun.username = text("alice");
+        turn.stun.password = text("wonderland");
+        for (TurnClientConfig& each : turns)
+        {
+            each = turn;
+        }
+        IceHostConfig config;
+        config.relay.servers = ConstSpan<TurnClientConfig>(turns, servers);
+        config.clock = &clock;
+        a_slots.sockets = a_sockets;
+        config.slots = &a_slots;
+        a_sockets[0].local = a_local;
+        a_sockets[1].open = false;
+        DatagramSocket* list[2] = {&a_sockets[0], &a_sockets[1]};
+        const SocketSet set(ConstSpan<DatagramSocket*>(list, 2U));
+        a_ice = std::make_unique<IceHost>(allocator, set, a_events, config);
+        if (!a_ice->ready())
+        {
+            return; // the refusal's case
+        }
+        IoLoopConfig loop;
+        loop.multiplexed = 3U;
+        a_loop = std::make_unique<IoLoop>(allocator, set, clock, ingress, quic, loop, a_ice.get());
+        REQUIRE(a_loop->ready());
+        for (usize index = 0U; index < 2U; ++index)
+        {
+            make(as[index], IceRole::Controlling, index, a_ice->permits(), false, true);
+            make(bs[index], IceRole::Controlled, index + 100U, nullptr);
+            REQUIRE(as[index].agent->set_remote_credentials(bs[index].agent->local_ufrag(),
+                                                            bs[index].agent->local_password()));
+            REQUIRE(bs[index].agent->set_remote_credentials(as[index].agent->local_ufrag(),
+                                                            as[index].agent->local_password()));
+        }
+    }
+
+    static TurnServerConfig server_config()
+    {
+        TurnServerConfig config;
+        config.auth = auth_config();
+        return config;
+    }
+
+    // `gathers`: from turn_at() as its STUN server.
+    static void make(Session& session, IceRole role, usize index, IcePermits* permits, bool lite = false,
+                     bool gathers = false)
+    {
+        session.seed[0] = static_cast<u8>(index);
+        session.seed[1] = 0x61U;
+        session.gather_seed[0] = static_cast<u8>(index);
+        session.gather_seed[1] = 0x62U;
+        session.server = turn_at();
+        IceConfig config;
+        config.role = role;
+        config.lite = lite;
+        config.entropy_seed = ConstSpan<u8>(session.seed);
+        config.pacer = &session.pacer;
+        config.permits = permits;
+        session.agent = std::make_unique<IceAgent>(config);
+        REQUIRE(session.agent->ready());
+        if (gathers)
+        {
+            IceGatherConfig gather;
+            gather.servers = ConstSpan<Endpoint>(&session.server, 1U);
+            gather.entropy_seed = ConstSpan<u8>(session.gather_seed);
+            gather.pacer = &session.pacer;
+            session.gatherer = std::make_unique<IceGatherer>(gather);
+            REQUIRE(session.gatherer->ready());
+        }
+    }
+
+    [[nodiscard]] IceGathered a_host() const
+    {
+        IceGathered host;
+        host.address = a_local;
+        host.base = a_local;
+        return host;
+    }
+
+    // Session `index` on both hosts: A's over its one socket, gathering (with `hosted`; else with its relayed
+    // candidates alone, no candidate on A's base), B's ending its candidates at once.
+    void add(usize index, bool hosted = true)
+    {
+        IceGathered host;
+        host.address = a_local;
+        host.base = a_local;
+        added_ns[index] = clock.now;
+        as[index].index = a_ice->add(IceSession{as[index].agent.get(), hosted ? as[index].gatherer.get() : nullptr},
+                                     ConstSpan<IceGathered>(&host, hosted ? 1U : 0U));
+        REQUIRE(as[index].index == static_cast<isize>(index));
+        IceGathered b_host;
+        b_host.address = b_locals[0];
+        b_host.base = b_locals[0];
+        bs[index].index = b.ice.add(IceSession{bs[index].agent.get(), nullptr}, ConstSpan<IceGathered>(&b_host, 1U));
+        REQUIRE(bs[index].index == static_cast<isize>(index));
+        REQUIRE(b.events.signals.try_push_back(Events::end_of(static_cast<u32>(index))));
+    }
+
+    // The application's signalling, A's relayed candidates and gathering's end recorded in order.
+    void signal(Events& from, Session (&own)[2], Session (&to)[2])
+    {
+        for (const Events::Signal& signal : from.signals)
+        {
+            ++sequence;
+            const bool from_a = &from == &a_events;
+            if (from_a && signal.session == late)
+            {
+                // A's late session, which has no peer: its relayed candidates counted alone.
+                relayed_signals[2] += (signal.candidate.type == IceCandidateType::Relayed) ? 1U : 0U;
+                continue;
+            }
+            if (signal.end)
+            {
+                own[signal.session].agent->end_of_local_candidates();
+                to[signal.session].agent->end_of_remote_candidates();
+                ended_at[signal.session] = from_a ? sequence : ended_at[signal.session];
+                ended_ns[signal.session] = from_a ? clock.now : ended_ns[signal.session];
+                continue;
+            }
+            if (from_a && signal.candidate.type == IceCandidateType::Relayed)
+            {
+                ++relayed_signals[signal.session];
+                relayed_signal_at[signal.session] = sequence;
+                u64& first = relayed_ns[signal.session];
+                first = (first == 0U) ? clock.now : first;
+                related[signal.session] = signal.related;
+            }
+            static_cast<void>(to[signal.session].agent->add_remote(signal.candidate));
+        }
+        from.signals.clear();
+    }
+
+    // One millisecond: signalling, the wire through the server and the firewall, both loops' turns.
+    void tick()
+    {
+        signal(a_events, as, bs);
+        signal(b.events, bs, as);
+        for (VirtualSocket& socket : a_sockets)
+        {
+            for (usize index = 0U; index < socket.sent_count; ++index)
+            {
+                const VirtualSocket::Outbound& out = socket.sent[index];
+                if (out.peer == turn_at())
+                {
+                    const u8 first = (out.datagram.size != 0U) ? out.datagram.bytes[0] : 0U;
+                    channel_from_a += (first >= 64U && first <= 79U) ? 1U : 0U;
+                    note_delete(out.datagram.view());
+                    server.on_client(0U, socket.local, out.datagram.view(), out.ecn, clock.now);
+                    continue;
+                }
+                blocked += (out.peer == b_locals[0]) ? 1U : 0U;
+                stray += (out.peer == b_locals[0]) ? 0U : 1U;
+            }
+            socket.sent_count = 0U;
+        }
+        VirtualSocket& from = b.sockets[0];
+        for (usize index = 0U; index < from.sent_count; ++index)
+        {
+            const VirtualSocket::Outbound& out = from.sent[index];
+            if (out.peer.address == relay_at(0U).address)
+            {
+                server.on_peer(static_cast<u32>(out.peer.port - relay_at(0U).port), b_locals[0], out.datagram.view(),
+                               out.ecn, clock.now);
+                continue;
+            }
+            const bool to_a = out.peer.address.family == AddressFamily::V4 && out.peer.address.bytes[0] == 10U;
+            blocked += to_a ? 1U : 0U; // A's private addresses
+            stray += to_a ? 0U : 1U;
+        }
+        from.sent_count = 0U;
+        static_cast<void>(server.on_timers(clock.now));
+        if (a_loop != nullptr)
+        {
+            static_cast<void>(a_loop->poll());
+        }
+        static_cast<void>(b.loop.poll());
+        clock.now += kMs;
+    }
+
+    template <class Done> bool run(u64 span_ns, Done done)
+    {
+        const u64 end = clock.now + span_ns;
+        while (!done())
+        {
+            if (clock.now >= end)
+            {
+                return false;
+            }
+            tick();
+        }
+        return true;
+    }
+
+    // When A first sent each delete (a Refresh of LIFETIME 0, section 7.2), retransmissions left out.
+    void note_delete(ConstSpan<u8> bytes)
+    {
+        StunMessage message;
+        StunAttribute lifetime;
+        if (message.parse(bytes) != StunRefusal::None || message.method() != iana::kStunMethodRefresh ||
+            message.klass() != StunClass::Request || !message.find(iana::kStunAttributeLifetime, lifetime) ||
+            lifetime.value.size() != 4U || lifetime.value[3] != 0U || lifetime.value[2] != 0U)
+        {
+            return;
+        }
+        for (const StunId& id : delete_ids)
+        {
+            if (id == message.id())
+            {
+                return;
+            }
+        }
+        REQUIRE(delete_ids.try_push_back(message.id()));
+        REQUIRE(delete_ns.try_push_back(clock.now));
+    }
+
+    // Session `index` completed on both hosts, A's selected pair from the relayed base to B's host.
+    void complete(usize index)
+    {
+        REQUIRE(run(10U * kSecond,
+                    [&]
+                    {
+                        return as[index].agent->state() != IceState::Running &&
+                               bs[index].agent->state() != IceState::Running;
+                    }));
+        REQUIRE(as[index].agent->state() == IceState::Completed);
+        REQUIRE(bs[index].agent->state() == IceState::Completed);
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(as[index].agent->selected(base, remote));
+        CHECK(base == relay_at(0U));
+        CHECK(remote == b_locals[0]);
+    }
+
+    // 64 bytes to A's socket from `source`, starting `first` and `second` (a ChannelData header's channel number,
+    // its length 4), and A's loop's turn.
+    void inject(u8 first, u8 second, const Endpoint& source)
+    {
+        Datagram datagram;
+        datagram.bytes[0] = first;
+        datagram.bytes[1] = second;
+        datagram.bytes[3] = 4U;
+        datagram.size = 64U;
+        a_sockets[0].deliver(datagram, source);
+        static_cast<void>(a_loop->poll());
+    }
+
+    TestClock clock;
+    Endpoint a_local = at(10, 0, 0, 1, 5000U);
+    Endpoint b_locals[1] = {at(198, 51, 100, 2, 6000U)};
+    TurnClientConfig turn;
+    TurnClientConfig turns[kIceMaxServers + 1U];
+    TestRelays relays;
+    ServerLink link;
+    TurnServer server;
+    CountingAllocator allocator;
+    ConnectionIdTable routes;
+    HandshakeBuckets buckets;
+    Ingress ingress;
+    QuicCount quic;
+    VirtualSocket a_sockets[2]; // a socket and a free slot
+    VirtualSlots a_slots;
+    Events a_events;
+    Session as[2]; // before the hosts: a host outlives none of its sessions
+    Session bs[2];
+    std::unique_ptr<IceHost> a_ice;
+    std::unique_ptr<IoLoop> a_loop; // after the host it multiplexes for
+    Host b;
+    u64 sequence = 0U;
+    u64 relayed_signal_at[2] = {};
+    usize relayed_signals[3] = {}; // [2]: the late session's
+    u32 late = ~0U;                // A's session added with no peer, its signals counted alone
+    FixedArray<StunId, 8> delete_ids;
+    FixedArray<u64, 8> delete_ns;
+    u64 allocated_ns = 0U;  // when the server first answered an Allocate with success
+    u64 relayed_ns[2] = {}; // when A first signalled a relayed candidate
+    u64 ended_at[2] = {};
+    u64 added_ns[2] = {};
+    u64 ended_ns[2] = {}; // when A's gathering end was signalled
+    Endpoint related[2];
+    usize channel_from_a = 0U; // ChannelData A sent its server
+    usize blocked = 0U;        // datagrams the firewall dropped
+    usize stray = 0U;
+};
+
+TEST_CASE("ICE host: behind a firewall a session completes through the host's relay, its relayed candidate signalled "
+          "with its mapped address and gathering's end after it, and channel data carries consent both ways past 40 s",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U);
+    wire->complete(0U);
+    REQUIRE(wire->run(40U * kSecond, [] { return false; }) == false);
+    CHECK(wire->as[0].agent->state() == IceState::Completed);
+    CHECK(wire->bs[0].agent->state() == IceState::Completed);
+    CHECK(wire->a_events.completed[0] == 1U);
+    CHECK(wire->a_events.failed[0] == 0U);
+    CHECK(wire->b.events.failed[0] == 0U);
+    // The relayed candidate names the Allocate's mapped address (here A's own: no NAT), and gathering ended after it.
+    CHECK(wire->related[0] == wire->a_local);
+    CHECK(wire->relayed_signal_at[0] != 0U);
+    CHECK(wire->ended_at[0] > wire->relayed_signal_at[0]);
+    CHECK(wire->a_events.gathered[0] == 1U);
+    // The relay is polled at the turn its Allocate's success arrives, and the candidate signalled from that turn.
+    CHECK(wire->allocated_ns != 0U);
+    CHECK(wire->relayed_ns[0] - wire->allocated_ns <= kMs);
+    // The server's Binding answers reached the gatherer, not the relay: gathering ended within a second, not after
+    // the Binding transaction's 39.5 s of retransmissions.
+    CHECK(wire->server.counters().bindings != 0U);
+    CHECK(wire->ended_ns[0] - wire->added_ns[0] < 1U * kSecond);
+    // Only the relay joins them, and after completion its channel carries the checks both ways.
+    CHECK(wire->blocked != 0U);
+    CHECK(wire->stray == 0U);
+    CHECK(wire->server.allocations() == 1U);
+    // RFC 7675: each side's consent request at most 6 s apart, each answered, so in 40 s A takes at least six
+    // requests and six answers as channel data, and sends as many.
+    CHECK(wire->a_loop->counters().channel_data >= 12U);
+    CHECK(wire->channel_from_a >= 12U);
+    CHECK(wire->a_ice->channel_sockets() == 1U);
+    const IceHostCounters& counters = wire->a_ice->counters();
+    CHECK(counters.turn_received != 0U);
+    CHECK(counters.relayed_received >= 12U);
+    CHECK(counters.relayed_sent >= 12U);
+    CHECK(counters.relayed_unrouted == 0U);
+    CHECK(counters.relay_bases_refused == 0U);
+    CHECK(wire->quic.seen == 0U);
+    CHECK(wire->a_loop->counters().foreign == 0U);
+}
+
+TEST_CASE("ICE host: channel data is told from QUIC only on a socket whose base holds an allocation, and only from "
+          "its TURN server",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    const Endpoint server = turn_at();
+    // No allocation yet: 64 to 79 is QUIC's, whoever sends it.
+    wire->inject(0x40U, 0x00U, server);
+    CHECK(wire->quic.seen == 1U);
+    CHECK(wire->a_ice->channel_sockets() == 0U);
+    wire->add(0U);
+    wire->complete(0U);
+    REQUIRE(wire->a_ice->channel_sockets() == 1U);
+    const u64 taken = wire->a_loop->counters().channel_data;
+    const u64 turn = wire->a_ice->counters().turn_received;
+    // From anyone else it stays QUIC's; from the server, a channel not bound is the relay's and dropped there.
+    wire->inject(0x45U, 0x10U, wire->b_locals[0]);
+    CHECK(wire->quic.seen == 2U);
+    wire->inject(0x4FU, 0xFFU, server);
+    CHECK(wire->quic.seen == 2U);
+    CHECK(wire->a_loop->counters().channel_data == taken + 1U);
+    CHECK(wire->a_ice->counters().turn_received == turn + 1U);
+    CHECK(wire->a_ice->counters().relayed_unrouted == 0U);
+    // 80 is past the channel range: QUIC's even from the server.
+    wire->inject(0x50U, 0x00U, server);
+    CHECK(wire->quic.seen == 3U);
+    // Both sessions removed: the allocation is deleted on the wire, and the socket carries no channel data again.
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    REQUIRE(wire->run(5U * kSecond,
+                      [&] { return wire->server.allocations() == 0U && wire->a_ice->channel_sockets() == 0U; }));
+    wire->inject(0x40U, 0x00U, server);
+    CHECK(wire->quic.seen == 4U);
+    CHECK(wire->a_loop->counters().channel_data == taken + 1U);
+}
+
+TEST_CASE("ICE host: two sessions share the host's one allocation, which outlives the first removed and is deleted "
+          "on the wire once both are",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U);
+    wire->add(1U);
+    wire->complete(0U);
+    wire->complete(1U);
+    CHECK(wire->server.counters().allocated == 1U); // one 5-tuple, one allocation (RFC 8656 section 7.2)
+    CHECK(wire->server.allocations() == 1U);
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    // A session added at once takes the freed index, a user of the relay again: it joins the allocation at once, its
+    // relayed candidate told with no Allocate (it has no peer: the signal is counted alone).
+    Session late;
+    RelayWire::make(late, IceRole::Controlling, 9U, wire->a_ice->permits());
+    const IceGathered host = wire->a_host();
+    REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) == 0);
+    wire->late = 0U;
+    REQUIRE(wire->run(10U * kSecond, [] { return false; }) == false); // past section 8.3.1's release
+    CHECK(wire->relayed_signals[2] == 1U);
+    CHECK(wire->server.counters().allocated == 1U);
+    wire->a_ice->remove(0U);
+    CHECK(wire->as[1].agent->state() == IceState::Completed);
+    CHECK(wire->bs[1].agent->state() == IceState::Completed);
+    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->a_ice->channel_sockets() == 1U);
+    wire->a_ice->remove(1U);
+    wire->b.ice.remove(1U);
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server.allocations() == 0U; }));
+    CHECK(wire->server.counters().ended == 1U);
+}
+
+TEST_CASE("ICE host: an address the host gains while a session gathers is a base of the relay too, its own allocation "
+          "made for that session",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U);
+    // Before A's gathering ends: a second address, opened in the free slot and taken up at the next turn.
+    Reading reading;
+    reading.add(wire->a_local.address, 1U);
+    reading.add(IpAddress::v4(10, 0, 1, 1), 2U);
+    wire->a_ice->on_addresses(reading.read(), true, wire->clock.now);
+    REQUIRE(wire->a_slots.opens == 1U);
+    wire->tick();
+    REQUIRE(wire->a_ice->counters().slots_opened == 1U);
+    wire->complete(0U);
+    REQUIRE(
+        wire->run(1U * kSecond, [&] { return wire->a_events.gathered[0] == 1U && wire->a_events.signals.empty(); }));
+    // One allocation from each base (RFC 8656 section 7.2: one a 5-tuple), each a relayed candidate of the session.
+    CHECK(wire->server.counters().allocated == 2U);
+    CHECK(wire->a_ice->counters().relay_bases_refused == 0U);
+    CHECK(wire->a_ice->relay()->client(relay_at(1U)) != nullptr);
+    CHECK(wire->relayed_signals[0] == 2U);
+    // Both allocations deleted once the session is removed, each delete a new transaction on the floor (section
+    // 14.2): settled (the selected allocation's channel bound) with the floor free, the first leaves at the removal,
+    // between turns, and the second only 5 ms later, though the next turn comes 10 ms on (sent at that turn, the first
+    // would have gone beside it).
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(base, remote));
+    const TurnClient* selected = wire->a_ice->relay()->client(base);
+    REQUIRE(selected != nullptr);
+    REQUIRE(wire->run(1U * kSecond, [&] { return selected->channel(remote, wire->clock.now) != 0U; }));
+    REQUIRE(wire->run(1U * kSecond, [&] { return wire->a_ice->floor().next_ns() <= wire->clock.now; }));
+    const u64 removed = wire->clock.now;
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    wire->tick(); // what the removal sent reaches the wire at once
+    wire->clock.now += 10U * kMs;
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server.allocations() == 0U; }));
+    REQUIRE(wire->delete_ns.size() == 2U);
+    CHECK(wire->delete_ns[0] == removed);
+    CHECK(wire->delete_ns[1] - wire->delete_ns[0] >= 5U * kMs);
+}
+
+TEST_CASE("ICE host: a base lost under its allocation fails at the next turn the session selected on its relayed "
+          "candidate, which leaves the relay, and the socket carries no channel data",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // The session holds its relayed candidate alone, so the base's loss reaches it through the relay only.
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    REQUIRE(wire->run(1U * kSecond, [] { return false; }) == false); // nothing of the session due for seconds
+    REQUIRE(wire->a_ice->channel_sockets() == 1U);
+    wire->a_ice->on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now); // A's address left the host
+    CHECK(wire->a_ice->channel_sockets() == 0U);
+    REQUIRE(wire->run(1U * kMs, [&] { return wire->as[0].agent->state() == IceState::Failed; }));
+    CHECK(wire->as[0].agent->failure() == IceFailure::BaseLost);
+    CHECK(wire->a_events.failed[0] == 1U);
+    CHECK(wire->a_ice->counters().bases_lost == 1U);
+    wire->tick();
+    CHECK_FALSE(wire->a_ice->relay()->done(0U)); // no longer a user from the next turn
+}
+
+TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite one is served "
+          "without the relay, and a relay that cannot be made leaves the host not ready",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    Session elsewhere;
+    RelayWire::make(elsewhere, IceRole::Controlling, 7U, nullptr);
+    IceGathered host;
+    host.address = wire->a_local;
+    host.base = wire->a_local;
+    CHECK(wire->a_ice->add(IceSession{elsewhere.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) == -1);
+    Session lite;
+    RelayWire::make(lite, IceRole::Controlled, 8U, nullptr, true);
+    const isize index = wire->a_ice->add(IceSession{lite.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U));
+    REQUIRE(index == 0);
+    REQUIRE(wire->run(2U * kSecond, [] { return false; }) == false);
+    CHECK_FALSE(wire->a_ice->relay()->done(0U)); // never a user: no Allocate made for it
+    CHECK(wire->server.counters().allocated == 0U);
+    CHECK(wire->a_events.gathered[0] == 0U);
+    wire->a_ice->remove(0U);
+    // More servers than a relay takes.
+    auto refused = std::make_unique<RelayWire>(kIceMaxServers + 1U);
+    CHECK_FALSE(refused->a_ice->ready());
 }
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID

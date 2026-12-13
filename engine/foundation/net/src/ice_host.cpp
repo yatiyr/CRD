@@ -1,5 +1,6 @@
 // crd-net -- ICE on the host's sockets (NET-REACH; docs/design/network-foundation.md#ice-host).
 
+#include <crd/memory/construct.hpp>
 #include <crd/net/host_watch.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quota.hpp>
@@ -20,6 +21,8 @@ constexpr u64 kSendRetryNs = 1'000'000U; // a datagram the host was too busy to 
 // wanted: a bind can fail for a moment (an address still settling) or for good, and either costs one bind per wait.
 constexpr u64 kSlotRetryNs = 1'000'000'000U;
 constexpr u64 kSlotRetryMaxNs = 32'000'000'000U;
+
+static_assert(kIceMaxSessions <= kIceMaxRelayUsers, "every session of a host is a user of its relay");
 
 // Binds `out`, closed, to `bind` from `options`: a socket bound to one IPv6 address carries no IPv4.
 bool bind_host(UdpOptions options, const Endpoint& bind, UdpSocket& out) noexcept
@@ -124,14 +127,31 @@ void UdpSlotOpener::close(u32 socket) noexcept
 
 IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
                  const IceHostConfig& config) noexcept
-    : m_sockets(sockets), m_events(events), m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()),
-      m_own_floor(config.floor_ns), m_floor((config.floor != nullptr) ? config.floor : &m_own_floor),
-      m_watch(config.watch), m_slots(config.slots), m_ipv6_only(config.ipv6_only),
-      m_conceal_gained(config.conceal_gained)
+    : m_allocator(allocator), m_sockets(sockets), m_events(events),
+      m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()), m_own_floor(config.floor_ns),
+      m_floor((config.floor != nullptr) ? config.floor : &m_own_floor), m_watch(config.watch), m_slots(config.slots),
+      m_ipv6_only(config.ipv6_only), m_conceal_gained(config.conceal_gained), m_clock(config.clock)
 {
+    m_relay_output.host = this;
     if (!sockets.ready() || m_floor->interval_ns() < kMinFloorNs)
     {
         return;
+    }
+    if (!config.relay.servers.empty())
+    {
+        if (m_clock == nullptr)
+        {
+            return;
+        }
+        IceRelayConfig relay = config.relay;
+        relay.allocator = &allocator;
+        relay.users = kIceMaxSessions;
+        relay.floor = m_floor;
+        m_relay = memory::construct<IceRelay>(allocator, relay, m_relay_output);
+        if (m_relay == nullptr || !m_relay->ready())
+        {
+            return;
+        }
     }
     m_valid = true;
     for (u32 socket = 0U; socket < sockets.size(); ++socket)
@@ -142,6 +162,22 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
             continue;
         }
         m_bases[socket] = sockets[socket].local_endpoint();
+        relay_base(socket);
+    }
+}
+
+void IceHost::relay_base(u32 socket) noexcept
+{
+    if (m_relay == nullptr)
+    {
+        return;
+    }
+    IceGathered host;
+    host.address = m_bases[socket];
+    host.base = host.address;
+    if (!m_relay->add_base(host))
+    {
+        ++m_counters.relay_bases_refused;
     }
 }
 
@@ -152,10 +188,15 @@ bool IceHost::serves(u32 socket) const noexcept
 
 IceHost::~IceHost()
 {
+    // The sessions leave the floor; the relay goes with the host, its allocations left to expire at their servers.
     for (u32 session = 0U; session < m_session_end; ++session)
     {
-        remove(session);
+        if (m_sessions[session].agent != nullptr)
+        {
+            m_sessions[session].agent->pacer().floor = nullptr;
+        }
     }
+    memory::destroy(m_allocator, m_relay);
 }
 
 usize IceHost::host_candidates(cont::Span<IceGathered> out) const noexcept
@@ -274,11 +315,14 @@ void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete
     }
     m_backoff_ns = kSlotRetryNs;
     open_slots(now_ns);
-    // The events last: the application may restart or remove sessions from them.
+    read_allocations();
+    // The events last: the application may restart or remove sessions from them. A session failing here leaves the
+    // relay, and what that sends goes now.
     for (u32 session = 0U; session < m_session_end; ++session)
     {
-        report(session);
+        report(session, now_ns);
     }
+    flush();
 }
 
 void IceHost::lose(u32 socket, u64 now_ns) noexcept
@@ -287,6 +331,12 @@ void IceHost::lose(u32 socket, u64 now_ns) noexcept
     m_lost |= 1U << socket;
     ++m_counters.bases_lost;
     m_counters.send_dropped += m_queue.discard(socket); // nothing leaves by it, also once it returns
+    if (m_relay != nullptr)
+    {
+        // Its relayed candidates reach the sessions as lost at their next poll, which every agent's lose_base() below
+        // brings to the next turn.
+        static_cast<void>(m_relay->lose_base(base));
+    }
     for (u32 session = 0U; session < m_session_end; ++session)
     {
         const Entry& entry = m_sessions[session];
@@ -358,6 +408,7 @@ void IceHost::open_slots(u64 now_ns) noexcept
 
 void IceHost::offer(u32 socket) noexcept
 {
+    relay_base(socket); // its allocations are made for the sessions still gathering
     IceGathered host;
     host.address = m_bases[socket];
     host.base = host.address;
@@ -375,13 +426,14 @@ void IceHost::offer(u32 socket) noexcept
         {
             continue; // its candidates ended, it completed or failed, or its table is full: the agent's verdict
         }
-        if (entry.gatherer != nullptr && entry.gatherer->add_base(host))
+        const bool gathers = entry.gatherer != nullptr && entry.gatherer->add_base(host);
+        if (gathers || (entry.relayed && !m_relay->done(session)))
         {
             entry.gathered = false; // gathering runs again, and its end is told again
         }
         if (!host.conceal)
         {
-            m_events.on_candidate(session, candidate); // last: the application may remove the session
+            m_events.on_candidate(session, candidate, nullptr); // last: the application may remove the session
         }
     }
 }
@@ -429,9 +481,10 @@ void IceHost::on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
     m_bases[socket] = Endpoint{};
     m_rank[socket] = 0U;
     m_retry_ns = (m_wanted_count != 0U) ? now_ns : m_retry_ns; // taken for a wanted address at this turn's timers
+    read_allocations();
     for (u32 session = 0U; session < m_session_end; ++session)
     {
-        report(session);
+        report(session, now_ns);
     }
 }
 
@@ -475,9 +528,11 @@ bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) c
 isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept
 {
     IceAgent* const agent = session.agent;
+    // A full agent's relayed checks ask the host's relay for their permissions (section 7.2.1): any other keeper
+    // would answer for allocations this host never sends through.
     if (!ready() || agent == nullptr || !agent->ready() ||
         (session.gatherer != nullptr && &session.gatherer->pacer() != &agent->pacer()) ||
-        session_of(agent->local_ufrag()) >= 0)
+        session_of(agent->local_ufrag()) >= 0 || (!agent->lite() && agent->permits() != m_relay))
     {
         return -1;
     }
@@ -497,15 +552,18 @@ isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts
     {
         return -1;
     }
-    m_sessions[index] = Entry{agent, session.gatherer, agent->state(), false};
+    m_sessions[index] = Entry{agent, session.gatherer, agent->state()};
     m_session_end = (index + 1U > m_session_end) ? index + 1U : m_session_end;
     agent->pacer().floor = m_floor;
+    // A lite agent takes host candidates alone (section 5.2): it holds no allocation.
+    m_sessions[index].relayed =
+        m_relay != nullptr && !agent->lite() && m_relay->join(index, agent->pacer(), session.gatherer);
     for (const IceGathered& host : hosts)
     {
         IceCandidate candidate;
         if (agent->add_local(host, candidate) && !host.conceal)
         {
-            m_events.on_candidate(index, candidate);
+            m_events.on_candidate(index, candidate, nullptr);
         }
         if (session.gatherer != nullptr)
         {
@@ -515,11 +573,28 @@ isize IceHost::add(const IceSession& session, cont::ConstSpan<IceGathered> hosts
     return static_cast<isize>(index);
 }
 
+void IceHost::leave(u32 session, u64 now_ns) noexcept
+{
+    if (m_sessions[session].relayed)
+    {
+        m_sessions[session].relayed = false;
+        m_relay->leave(session, now_ns); // the user's pacer and gatherer are no longer the relay's from here on
+        read_allocations();
+    }
+}
+
 void IceHost::remove(u32 session) noexcept
 {
-    if (session >= m_session_end || m_sessions[session].agent == nullptr)
+    if (session >= kIceMaxSessions || session >= m_session_end || m_sessions[session].agent == nullptr)
     {
         return;
+    }
+    if (m_sessions[session].relayed)
+    {
+        // What leaving sends (section 8.3.1's deletes, a retry the relay's own Ta now pays) claims the floor now and
+        // leaves now, not at the next turn beside that turn's own new transactions.
+        leave(session, m_clock->monotonic_ns());
+        flush();
     }
     m_sessions[session].agent->pacer().floor = nullptr;
     m_sessions[session] = Entry{};
@@ -562,7 +637,7 @@ void IceHost::observed_address(u32 session, const Endpoint& base, const Endpoint
     IceGathered gathered;
     if (m_sessions[session].gatherer->on_observed_address(base, peer, observed, gathered))
     {
-        take_candidate(session, gathered);
+        take_candidate(session, gathered, &gathered.base);
     }
 }
 
@@ -590,23 +665,43 @@ isize IceHost::session_of(cont::ConstSpan<u8> username) const noexcept
     return -1;
 }
 
-void IceHost::take_candidate(u32 session, const IceGathered& gathered) noexcept
+void IceHost::take_candidate(u32 session, const IceGathered& gathered, const Endpoint* related) noexcept
 {
     IceCandidate candidate;
     if (m_sessions[session].agent->add_local(gathered, candidate) && !gathered.conceal)
     {
-        m_events.on_candidate(session, candidate);
+        m_events.on_candidate(session, candidate, related);
     }
 }
 
-void IceHost::report(u32 session) noexcept
+void IceHost::take_relay_events(u32 session, u64 now_ns) noexcept
+{
+    IceRelayEvent event;
+    // A handler may remove the session (which leaves the relay) from on_candidate.
+    while (m_sessions[session].relayed && m_relay->next(session, event))
+    {
+        if (event.kind == IceRelayEventKind::Candidate)
+        {
+            take_candidate(session, event.candidate, &event.related);
+        }
+        else
+        {
+            static_cast<void>(m_sessions[session].agent->lose_base(event.candidate.address, now_ns));
+        }
+    }
+}
+
+void IceHost::report(u32 session, u64 now_ns) noexcept
 {
     Entry& entry = m_sessions[session];
     if (entry.agent == nullptr)
     {
         return;
     }
-    const bool gathered = entry.gatherer != nullptr && !entry.gathered && entry.gatherer->done();
+    // Gathering ends once the gatherer's first transactions and the relay's first Allocates for the session did.
+    const bool gathered = (entry.gatherer != nullptr || entry.relayed) && !entry.gathered &&
+                          (entry.gatherer == nullptr || entry.gatherer->done()) &&
+                          (!entry.relayed || m_relay->done(session));
     const IceState state = entry.agent->state();
     const bool changed = state != entry.state;
     entry.gathered = entry.gathered || gathered;
@@ -614,6 +709,17 @@ void IceHost::report(u32 session) noexcept
     if (changed && state != IceState::Running && entry.gatherer != nullptr)
     {
         entry.gatherer->stop();
+    }
+    Endpoint base;
+    Endpoint remote;
+    if (changed && entry.relayed && state == IceState::Completed && entry.agent->selected(base, remote))
+    {
+        m_relay->complete(session, base, remote, now_ns); // a relayed base binds its channel (section 7.2.1)
+        read_allocations();
+    }
+    else if (changed && state == IceState::Failed)
+    {
+        leave(session, now_ns); // its allocations' release waits for no failed session (section 8.3.1)
     }
     // The events come last: the application may remove the session from either.
     if (gathered)
@@ -626,17 +732,42 @@ void IceHost::report(u32 session) noexcept
     }
 }
 
-void IceHost::send(const IceTransmit& transmit) noexcept
+void IceHost::queue(const Endpoint& from, const Endpoint& to, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
 {
-    const isize socket = socket_of(transmit.from);
+    const isize socket = socket_of(from);
     const cont::Span<u8> room = (socket >= 0) ? m_queue.room(static_cast<u32>(socket)) : cont::Span<u8>();
-    if (room.size() < transmit.bytes.size())
+    if (room.size() < bytes.size())
     {
         ++m_counters.send_dropped; // the path would have lost it as well: its transaction retransmits
         return;
     }
-    std::memcpy(room.data(), transmit.bytes.data(), transmit.bytes.size());
-    static_cast<void>(m_queue.push(transmit.bytes.size(), transmit.to, Ecn::NotEct, static_cast<u32>(socket)));
+    std::memcpy(room.data(), bytes.data(), bytes.size());
+    static_cast<void>(m_queue.push(bytes.size(), to, ecn, static_cast<u32>(socket)));
+}
+
+void IceHost::flush() noexcept
+{
+    const SendFlush flushed = m_queue.flush(m_sockets);
+    m_counters.sent += flushed.sent;
+    m_counters.send_dropped += flushed.dropped;
+}
+
+void IceHost::RelayOutput::to_server(const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes,
+                                     Ecn ecn) noexcept
+{
+    host->queue(base, server, bytes, ecn);
+}
+
+void IceHost::send(const IceTransmit& transmit, u64 now_ns) noexcept
+{
+    // From a relayed base: through its allocation (a check waits there for its permission, section 7.2.1).
+    if (m_relay != nullptr && m_relay->client(transmit.from) != nullptr)
+    {
+        const TurnSend sent = m_relay->send(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct, now_ns);
+        ++((sent == TurnSend::Sent) ? m_counters.relayed_sent : m_counters.send_dropped);
+        return;
+    }
+    queue(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct);
 }
 
 void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
@@ -644,16 +775,76 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     ++m_counters.received;
     const cont::ConstSpan<u8> bytes = datagram.storage.first(datagram.size);
     StunMessage message;
-    if (!serves(datagram.socket) || message.parse(bytes) != StunRefusal::None ||
-        message.method() != iana::kStunMethodBinding)
+    if (!serves(datagram.socket) || message.parse(bytes) != StunRefusal::None)
     {
         ++m_counters.unmatched;
         return;
     }
     const Endpoint& base = m_bases[datagram.socket];
+    if (message.method() == iana::kStunMethodBinding)
+    {
+        // A STUN server's Binding answers go to the gatherers even when it is also a TURN server (RFC 8656 section
+        // 7.2's servers answer both), so Binding is ICE's and the gatherers' alone.
+        m_counters.unmatched += take_stun(base, datagram.peer, bytes, message, now_ns) ? 0U : 1U;
+        return;
+    }
+    IceRelayed relayed;
+    const IceRelayResult result = (m_relay != nullptr)
+                                      ? m_relay->on_datagram(base, datagram.peer, bytes, datagram.ecn, now_ns, relayed)
+                                      : IceRelayResult::Ignored;
+    if (result == IceRelayResult::Ignored)
+    {
+        ++m_counters.unmatched;
+        return;
+    }
+    read_allocations(); // an Allocate answered, or an allocation ended
+    m_relay_due = true; // what it found or lost reaches the sessions at this turn's timers
+    take_turn(result, relayed, now_ns);
+}
+
+bool IceHost::on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+{
+    if (m_relay == nullptr || !serves(datagram.socket))
+    {
+        return false;
+    }
+    IceRelayed relayed;
+    const IceRelayResult result = m_relay->on_datagram(
+        m_bases[datagram.socket], datagram.peer, datagram.storage.first(datagram.size), datagram.ecn, now_ns, relayed);
+    if (result == IceRelayResult::Ignored)
+    {
+        return false; // QUIC's: not from a server the base allocated on
+    }
+    take_turn(result, relayed, now_ns); // a peer's datagram, or channel data the relay drops: nothing for the sessions
+    return true;
+}
+
+void IceHost::take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns) noexcept
+{
+    ++m_counters.turn_received;
+    if (result != IceRelayResult::Data)
+    {
+        return;
+    }
+    // A peer's datagram relayed: STUN reaches the session as on the relayed base; QUIC on a relayed pair is not
+    // carried yet (decision S91.1).
+    StunMessage message;
+    if (relayed.bytes.empty() || relayed.bytes[0] > 3U || message.parse(relayed.bytes) != StunRefusal::None ||
+        message.method() != iana::kStunMethodBinding ||
+        !take_stun(relayed.base, relayed.source, relayed.bytes, message, now_ns))
+    {
+        ++m_counters.relayed_unrouted;
+        return;
+    }
+    ++m_counters.relayed_received;
+}
+
+bool IceHost::take_stun(const Endpoint& base, const Endpoint& peer, cont::ConstSpan<u8> bytes,
+                        const StunMessage& message, u64 now_ns) noexcept
+{
     if (message.klass() == StunClass::Indication)
     {
-        return; // a keepalive (section 11), which needs nothing
+        return true; // a keepalive (section 11), which needs nothing
     }
     if (message.klass() == StunClass::Request)
     {
@@ -662,17 +853,16 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
             message.find(iana::kStunAttributeUsername, username) ? session_of(username.value) : isize{-1};
         if (session < 0)
         {
-            ++m_counters.unmatched; // never answered: an unauthenticated source learns nothing and draws nothing
-            return;
+            return false; // never answered: an unauthenticated source learns nothing and draws nothing
         }
         const IceTransmit reply = m_sessions[static_cast<usize>(session)].agent->on_datagram(
-            base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch));
+            base, peer, bytes, now_ns, cont::Span<u8>(m_scratch));
         if (!reply.bytes.empty())
         {
-            send(reply);
+            send(reply, now_ns);
         }
-        report(static_cast<u32>(session));
-        return;
+        report(static_cast<u32>(session), now_ns);
+        return true;
     }
     for (u32 session = 0U; session < m_session_end; ++session)
     {
@@ -684,26 +874,35 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
         if (entry.gatherer != nullptr)
         {
             IceGathered gathered;
-            const IceGatherResult result = entry.gatherer->on_datagram(base, datagram.peer, bytes, now_ns, gathered);
+            const IceGatherResult result = entry.gatherer->on_datagram(base, peer, bytes, now_ns, gathered);
             if (result == IceGatherResult::Candidate)
             {
-                take_candidate(session, gathered);
+                take_candidate(session, gathered, &gathered.base);
             }
             if (result != IceGatherResult::Ignored)
             {
-                report(session);
-                return;
+                report(session, now_ns);
+                return true;
             }
         }
         if (entry.agent->awaits(message))
         {
-            static_cast<void>(
-                entry.agent->on_datagram(base, datagram.peer, bytes, now_ns, cont::Span<u8>(m_scratch)));
-            report(session);
-            return;
+            static_cast<void>(entry.agent->on_datagram(base, peer, bytes, now_ns, cont::Span<u8>(m_scratch)));
+            report(session, now_ns);
+            return true;
         }
     }
-    ++m_counters.unmatched;
+    return false;
+}
+
+void IceHost::read_allocations() noexcept
+{
+    u32 channels = 0U;
+    for (u32 socket = 0U; m_relay != nullptr && socket < m_sockets.size(); ++socket)
+    {
+        channels |= (serves(socket) && m_relay->allocated_on(m_bases[socket])) ? (1U << socket) : 0U;
+    }
+    m_channels = channels;
 }
 
 u64 IceHost::revision_of(const Entry& entry) noexcept
@@ -721,8 +920,10 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
         {
             break;
         }
-        send(transmit);
+        send(transmit, now_ns);
     }
+    // The relay's candidates before the agent's poll, so they are paired at once.
+    take_relay_events(session, now_ns);
     while (m_sessions[session].agent != nullptr)
     {
         const IceTransmit transmit = m_sessions[session].agent->poll(now_ns, out);
@@ -730,7 +931,11 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
         {
             break;
         }
-        send(transmit);
+        send(transmit, now_ns);
+    }
+    if (m_sessions[session].agent == nullptr)
+    {
+        return; // removed by the application from a candidate's event
     }
     // What the polls left holds until the session changes again; the events come after, so a change their handlers
     // make is one (on_timers then asks for the next turn at once).
@@ -739,7 +944,7 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
     const u64 agent = entry.agent->deadline_ns();
     entry.due_ns = (gatherer < agent) ? gatherer : agent;
     entry.revision = revision_of(entry);
-    report(session);
+    report(session, now_ns);
 }
 
 u64 IceHost::wait_handle() const noexcept
@@ -767,9 +972,19 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
     {
         open_slots(now_ns);
     }
-    SendFlush flushed = m_queue.flush(m_sockets);
-    m_counters.sent += flushed.sent;
-    m_counters.send_dropped += flushed.dropped;
+    // The relay at its deadline and after a datagram it took: what it found or lost for a session (candidates,
+    // permissions a waiting check needs) has that session polled at this turn.
+    if (m_relay != nullptr && (m_relay_due || now_ns >= m_relay->deadline_ns()))
+    {
+        m_relay->poll(now_ns);
+        m_relay_due = false;
+        read_allocations();
+        for (u32 session = 0U; session < m_session_end; ++session)
+        {
+            m_sessions[session].revision = m_sessions[session].relayed ? kNeverNs : m_sessions[session].revision;
+        }
+    }
+    flush();
     // In turn from the session after the one that last claimed the floor, which then waits for every other's turn. A
     // session is polled only when due or changed since its last poll (a datagram, the application's candidates): an
     // idle one costs a comparison a turn, not a poll (2026-12-07: polling 64 sessions every turn cost the loopback
@@ -793,12 +1008,14 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
             m_turn = session + 1U;
         }
     }
-    flushed = m_queue.flush(m_sockets);
-    m_counters.sent += flushed.sent;
-    m_counters.send_dropped += flushed.dropped;
+    flush();
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
     next = (m_watch != nullptr && m_watch->deadline_ns() < next) ? m_watch->deadline_ns() : next;
     next = (m_retry_ns < next) ? m_retry_ns : next;
+    if (m_relay != nullptr)
+    {
+        next = (m_relay->deadline_ns() < next) ? m_relay->deadline_ns() : next;
+    }
     for (u32 session = 0U; session < m_session_end; ++session)
     {
         const Entry& entry = m_sessions[session];

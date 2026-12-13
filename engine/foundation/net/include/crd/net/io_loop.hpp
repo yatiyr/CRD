@@ -31,8 +31,11 @@
 //             path QUIC takes (RFC 9443 section 3; contract: docs/design/network-foundation.md#ice-host): each
 //             datagram is classed by its first byte before any admission stage reads it, STUN (0 to 3) handed whole to
 //             the loop's MultiplexHandler, QUIC (64 to 127, 192 to 255) on as above, anything else (DTLS, RTP, ZRTP,
-//             a cleared QUIC bit) dropped and counted. The loop refuses such a socket under a handler that greases the
-//             QUIC bit, which RFC 9443 forbids there.
+//             a cleared QUIC bit) dropped and counted. TURN channel data (64 to 79) is told from QUIC only by its
+//             source, a TURN server the socket allocated on: only on a socket the handler names as relaying
+//             (MultiplexHandler::channel_sockets, read after each of its calls) is a datagram of that range offered
+//             to it first (on_channel), so a socket with no allocation pays nothing for the test. The loop refuses
+//             a multiplexed socket under a handler that greases the QUIC bit, which RFC 9443 forbids there.
 //   threads   a loop runs on one thread at a time; its ingress, table, socket and handler are its own (the server's
 //             HandshakeBuckets are shared, ingress.hpp).
 
@@ -126,6 +129,18 @@ public:
     // A whole STUN datagram (first byte 0 to 3) on a socket of IoLoopConfig::multiplexed; its bytes are valid for the
     // call.
     virtual void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept = 0;
+    // A whole datagram whose first byte is 64 to 79 on a socket of channel_sockets(): true when it was TURN channel
+    // data from a TURN server the socket allocated on (taken; RFC 9443 section 3), false for QUIC, which the loop
+    // then hands on. Its bytes are valid for the call.
+    [[nodiscard]] virtual bool on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+    {
+        static_cast<void>(datagram);
+        static_cast<void>(now_ns);
+        return false;
+    }
+    // The sockets on which TURN channel data may arrive now (bit i, socket i): those with a TURN allocation. Read by
+    // the loop after each call into the handler; a socket left out loses its channel data to QUIC, which drops it.
+    [[nodiscard]] virtual u32 channel_sockets() const noexcept { return 0U; }
     // Runs what is due at `now_ns` after the ingress handler's timers, each turn; returns when it next needs to run,
     // kNeverNs for no timer.
     [[nodiscard]] virtual u64 on_timers(u64 now_ns) noexcept = 0;
@@ -313,6 +328,7 @@ struct IoLoopCounters
     u64 answers_dropped = 0U; // the queue was full, or the host refused one for good
     u64 multiplexed = 0U;     // STUN datagrams handed to the MultiplexHandler
     u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC, or STUN cut short: dropped
+    u64 channel_data = 0U;    // TURN channel data the MultiplexHandler took (on_channel)
     u64 sockets_opened = 0U;  // free slots taken up once they opened
     u64 sockets_refused = 0U; // opened slots the loop holds no storage for (trains, lent or plain), or receive_bytes
 };
@@ -358,6 +374,8 @@ private:
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
     // A datagram on a multiplexed socket: true when it was not QUIC (handed to the MultiplexHandler, or dropped).
     [[nodiscard]] bool demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept;
+    // Reads the multiplex handler's relaying sockets after a call into it.
+    void read_channels() noexcept;
     void queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 unix_seconds) noexcept;
     void flush_answers() noexcept;
 
@@ -380,6 +398,7 @@ private:
     u32 m_lent_count = 0U;
     u32 m_closed = 0U;   // bit i: socket i was closed when last looked at, and is not read
     u32 m_refused = 0U;  // bit i: socket i opened with features the storage cannot serve, and is not read until closed
+    u32 m_channels = 0U; // bit i: multiplexed socket i may carry TURN channel data (channel_sockets)
     SendQueue m_answers; // `queued_answers` slots of kQuicMaxStatelessAnswerBytes
     IoLoopCounters m_counters;
 };

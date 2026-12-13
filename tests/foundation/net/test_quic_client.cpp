@@ -1579,7 +1579,7 @@ TEST_CASE("QUIC client: a client host is served over the host's loopback through
 class SignalledIce final : public IceHostEvents
 {
 public:
-    void on_candidate(u32, const IceCandidate& candidate) noexcept override
+    void on_candidate(u32, const IceCandidate& candidate, const Endpoint*) noexcept override
     {
         REQUIRE(signalled.try_push_back(candidate));
     }

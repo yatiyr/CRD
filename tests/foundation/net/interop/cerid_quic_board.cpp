@@ -663,7 +663,7 @@ public:
     [[nodiscard]] IceHost& host() noexcept { return m_host; }
     [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
 
-    void on_candidate(u32, const IceCandidate&) noexcept override {}
+    void on_candidate(u32, const IceCandidate&, const Endpoint*) noexcept override {}
     void on_gathered(u32) noexcept override {}
     void on_state(u32, IceState) noexcept override {}
 

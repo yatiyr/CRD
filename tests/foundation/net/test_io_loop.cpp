@@ -146,6 +146,7 @@ class RecordingMultiplex final : public MultiplexHandler
 public:
     void on_stun(const ReceivedDatagram& datagram, u64) noexcept override
     {
+        channels = (stun_names != ~0U) ? stun_names : channels;
         if (stuns < kKept)
         {
             first[stuns] = datagram.storage[0];
@@ -160,6 +161,16 @@ public:
         ++timer_calls;
         return (next_timer == kNeverNs) ? kNeverNs : now_ns + next_timer;
     }
+
+    // Channel data on a socket of `channels`: an even first byte is taken, an odd one left to QUIC.
+    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64) noexcept override
+    {
+        ++channel_calls;
+        channel_socket = datagram.socket;
+        channels = (channel_names != ~0U) ? channel_names : channels;
+        return (datagram.storage[0] & 1U) == 0U;
+    }
+    [[nodiscard]] u32 channel_sockets() const noexcept override { return channels; }
 
     [[nodiscard]] u64 wait_handle() const noexcept override { return handle; }
     void on_wake() noexcept override { ++wakes; }
@@ -185,6 +196,11 @@ public:
     u64 next_timer = kNeverNs;
     u64 handle = kNoWaitHandle; // a source of its own the loop's wait waits on (the host address watch's)
     usize wakes = 0U;
+    u32 channels = 0U;       // the sockets it names as relaying
+    u32 stun_names = ~0U;    // what a STUN datagram has it name then (~0U: no change)
+    u32 channel_names = ~0U; // and channel data
+    usize channel_calls = 0U;
+    u32 channel_socket = ~0U;
 };
 
 // A loop over `socket`, or over `socket` and `second` with `sockets` 2.
@@ -1993,6 +2009,80 @@ TEST_CASE("A multiplexed socket hands STUN to the reachability layer before any 
     CHECK(reached() == before + 1U);
     CHECK(rig.handler.last_socket == 1U);
     CHECK(rig.second.sent_count == 1U);
+}
+
+TEST_CASE("Channel data is offered to the multiplex handler only on a socket it names, whole and 64 to 79, and is "
+          "QUIC's unless the handler takes it",
+          "[net][io-loop][ice-host][net-reach]")
+{
+    RecordingMultiplex multiplex;
+    IoLoopConfig config;
+    config.multiplexed = 3U;
+    config.slot_bytes = 1200U; // a longer datagram is truncated
+    Rig rig(config, HandshakeRules{}, nullptr, 2U, &multiplex);
+    const auto quic = [&rig]
+    {
+        const IngressCounters& counted = rig.ingress.counters();
+        u64 total = counted.routed + counted.admitted + counted.retries + counted.negotiations + counted.early;
+        for (const u64 drops : counted.drops)
+        {
+            total += drops;
+        }
+        return total;
+    };
+    const auto every_first = [&](VirtualSocket& socket)
+    {
+        for (u32 first = 64U; first < 128U; ++first)
+        {
+            Datagram datagram = short_packet(view_of(kDcid, 8U), 64U);
+            datagram.bytes[0] = static_cast<u8>(first);
+            socket.deliver(datagram, kClient);
+            static_cast<void>(rig.loop.poll());
+        }
+    };
+    // Named nowhere: never asked, all QUIC's.
+    every_first(rig.socket);
+    CHECK(multiplex.channel_calls == 0U);
+    CHECK(quic() == 64U);
+    // Socket 0 named, read after the handler's next call (its timers): asked for 64 to 79 there alone, the even ones
+    // taken, the odd ones and 80 to 127 QUIC's.
+    multiplex.channels = 1U;
+    static_cast<void>(rig.loop.poll());
+    every_first(rig.socket);
+    CHECK(multiplex.channel_calls == 16U);
+    CHECK(multiplex.channel_socket == 0U);
+    CHECK(rig.loop.counters().channel_data == 8U);
+    CHECK(quic() == 64U + 56U);
+    every_first(rig.second); // multiplexed, not named
+    CHECK(multiplex.channel_calls == 16U);
+    CHECK(quic() == 64U + 56U + 64U);
+    // A datagram cut short is never offered: QUIC's ingress drops it.
+    Datagram longer = short_packet(view_of(kDcid, 8U), 1300U);
+    longer.bytes[0] = 0x40U;
+    rig.socket.deliver(longer, kClient);
+    static_cast<void>(rig.loop.poll());
+    CHECK(multiplex.channel_calls == 16U);
+    CHECK(rig.loop.counters().channel_data == 8U);
+    // No longer named: never asked again.
+    multiplex.channels = 0U;
+    static_cast<void>(rig.loop.poll());
+    every_first(rig.socket);
+    CHECK(multiplex.channel_calls == 16U);
+    CHECK(rig.loop.counters().foreign == 0U);
+    // The names are read after each call into the handler, within a turn's batch: a STUN datagram naming socket 0 has
+    // the channel data after it offered, and channel data naming none has the next one stay QUIC's.
+    Datagram stun = short_packet(view_of(kDcid, 8U), 64U);
+    stun.bytes[0] = 0x00U;
+    Datagram channel = short_packet(view_of(kDcid, 8U), 64U);
+    channel.bytes[0] = 0x40U;
+    multiplex.stun_names = 1U;
+    multiplex.channel_names = 0U;
+    rig.socket.deliver(stun, kClient);
+    rig.socket.deliver(channel, kClient);
+    rig.socket.deliver(channel, kClient);
+    static_cast<void>(rig.loop.poll());
+    CHECK(multiplex.channel_calls == 17U);
+    CHECK(rig.loop.counters().channel_data == 9U);
 }
 
 TEST_CASE("A multiplexed socket drops STUN cut short, splits a train into whole STUN datagrams, and a turn waits for "

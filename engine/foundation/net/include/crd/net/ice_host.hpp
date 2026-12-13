@@ -29,7 +29,20 @@
 //              (MultiplexHandler::on_slot): its host candidate goes to every session still gathering, under a local
 //              preference free in each, and to its gatherer. With no free slot, a socket whose address is gone is
 //              closed and taken once the loop has seen it close.
-//   memory     the queue from the injected allocator at construction; nothing after.
+//   relaying   with TURN servers (IceHostConfig::relay), one IceRelay over the host's bases (S89 decision 3): every
+//              full session is a user of it under its index (its agent's IceConfig::permits is the host's, permits()),
+//              its relayed and server-reflexive candidates go to the agent and on_candidate, gathering ends once
+//              the relay's first Allocates did too, completion binds the selected pair's channel and failure or
+//              removal leaves. A non-Binding STUN datagram (TURN's answers and Data indications) goes to the relay,
+//              and so does channel data from a server on a socket with an allocation (on_channel; the loop asks only
+//              on those, channel_sockets); a peer's STUN the server relayed reaches the session as if it arrived on
+//              the relayed base, and what a session sends from a relayed base leaves through the relay (decision
+//              S91.1). Once no session uses an allocation it is deleted on the wire (section 8.3.1), so an application
+//              ending the host removes its sessions and turns the loop until channel_sockets() is 0; a host destroyed
+//              with allocations leaves them to expire at their servers. What leaving sends, from remove() between
+//              turns too, claims the floor at the loop clock's time and is sent at once (IceHostConfig::clock).
+//   memory     the queue from the injected allocator at construction, and the relay's tables per base when it joins
+//              (at construction, and a slot taken up); nothing else after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
 #include <crd/containers/span.hpp>
@@ -37,6 +50,7 @@
 #include <crd/net/endpoint.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_gather.hpp>
+#include <crd/net/ice_relay.hpp>
 #include <crd/net/io_loop.hpp>
 #include <crd/net/udp.hpp>
 
@@ -110,8 +124,10 @@ class IceHostEvents
 public:
     virtual ~IceHostEvents() = default;
     // A local candidate of `session` for its peer (RFC 8838's trickle): a host candidate add() took or the host
-    // gained (IceHostConfig::slots), or a server-reflexive one gathered.
-    virtual void on_candidate(u32 session, const IceCandidate& candidate) noexcept = 0;
+    // gained (IceHostConfig::slots), or a server-reflexive or relayed one gathered. `related` is what its signalled
+    // text names (write_ice_candidate's raddr and rport): a server-reflexive candidate's base, a relayed one's mapped
+    // address; null for a host candidate.
+    virtual void on_candidate(u32 session, const IceCandidate& candidate, const Endpoint* related) noexcept = 0;
     // Every binding of the session's gatherer ended its first transaction: once nothing else is gathered, the
     // application ends the agent's local candidates and signals end-of-candidates. Once each time gathering ends: a
     // base the host gains while the agent's candidates are open is gathered from too, and told again when it ends.
@@ -145,6 +161,12 @@ struct IceHostConfig
     IceSlotOpener* slots = nullptr;
     bool ipv6_only = false;      // ice_host_candidates' rule for the gained addresses
     bool conceal_gained = false; // a gained host candidate is a base alone (IceGathered::conceal), never signalled
+    // The host's TURN servers and their allocations' timing (S89): with servers, the host's one IceRelay over its
+    // bases, whose allocator, users (one per session) and floor (the host's) the host sets. No servers: no relay.
+    IceRelayConfig relay;
+    // The loop's clock, which outlives the host; required with TURN servers: remove() and restart(), the
+    // application's calls between turns, leave the relay at its time, and what that sends claims the floor then.
+    const TransportClock* clock = nullptr;
 };
 
 struct IceHostCounters
@@ -161,14 +183,21 @@ struct IceHostCounters
     u64 slots_refused = 0U;   // opened but closed again: weaker than the set's open sockets, or refused by the loop
     u64 slots_failed = 0U;    // opens that failed (retried after 1 s, doubling to 32 s, while the address is wanted)
     u64 slots_reclaimed = 0U; // sockets whose address was gone closed for a gained one
+
+    // The relay (IceHostConfig::relay).
+    u64 turn_received = 0U;       // datagrams of the host's TURN servers the relay took, channel data among them
+    u64 relayed_received = 0U;    // of those, a peer's STUN relayed to a session
+    u64 relayed_unrouted = 0U;    // a peer's datagram relayed that no session takes (not STUN, or STUN none awaits)
+    u64 relayed_sent = 0U;        // datagrams a session sent from a relayed base through the relay
+    u64 relay_bases_refused = 0U; // bases the relay could not take (its table of allocations full)
 };
 
 class IceHost final : public MultiplexHandler, public PathConsent
 {
 public:
     // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
-    // range (no queue slots, a floor under section 14.2's 5 ms, its own or shared), the socket set is empty or the
-    // allocator refused.
+    // range (no queue slots, a floor under section 14.2's 5 ms, its own or shared, TURN servers without a clock or
+    // more than a relay takes), the socket set is empty or the allocator refused.
     IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
             const IceHostConfig& config) noexcept;
     ~IceHost() override;
@@ -185,7 +214,8 @@ public:
     // ready, the gatherer spends another pacer than the agent's, another session holds the agent's fragment, or a
     // host candidate's base is no socket of the set or the agent refuses it (nothing then is added).
     [[nodiscard]] isize add(const IceSession& session, cont::ConstSpan<IceGathered> hosts) noexcept;
-    // Ends `session`: nothing more is routed to or polled from it, and its pacer leaves the floor.
+    // Ends `session`: nothing more is routed to or polled from it, its pacer leaves the floor, and it leaves the relay
+    // at once (IceHostConfig::clock's time), what that sends sent at once on the floor.
     void remove(u32 session) noexcept;
     // An ICE restart of `session` (RFC 8445 section 9): `next` is added as add() adds it, a new generation with its
     // own credentials (add() refuses the old fragment while `session` lives, and an agent draws both together) and
@@ -228,6 +258,10 @@ public:
     }
     [[nodiscard]] const IceHostCounters& counters() const noexcept { return m_counters; }
     [[nodiscard]] const IceFloor& floor() const noexcept { return *m_floor; }
+    // The host's relay, for IceConfig::permits of every full session's agent (add() refuses another); null without
+    // TURN servers.
+    [[nodiscard]] IcePermits* permits() noexcept { return m_relay; }
+    [[nodiscard]] const IceRelay* relay() const noexcept { return m_relay; }
 
     // RFC 7675 section 5.1 enforced by the QUIC host beside this one (QuicHost::guard_paths), from the socket's base:
     // a path some session's pair carries (IceAgent::carries), granted while some session's agent consents to it
@@ -236,6 +270,10 @@ public:
     [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept override;
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    // Channel data from a TURN server the socket's base allocated on, taken by the relay; false for anything else.
+    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    // The sockets whose base holds an allocation, kept as the relay changes.
+    [[nodiscard]] u32 channel_sockets() const noexcept override { return m_channels; }
     // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
     // The watch's handle, which the loop waits on beside the sockets; on_wake() has its next turn read it.
@@ -247,11 +285,22 @@ public:
     void on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept override;
 
 private:
+    // What the relay sends to its servers, queued on its base's socket.
+    class RelayOutput final : public IceRelayOutput
+    {
+    public:
+        void to_server(const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes,
+                       Ecn ecn) noexcept override;
+
+        IceHost* host = nullptr;
+    };
+
     struct Entry
     {
         IceAgent* agent = nullptr; // null: a free entry
         IceGatherer* gatherer = nullptr;
         IceState state = IceState::Running;
+        bool relayed = false;    // a user of the relay (joined, not left)
         bool gathered = false;   // on_gathered was told
         u64 due_ns = 0U;         // the earlier of its agent's and gatherer's deadlines after its last poll
         u64 revision = kNeverNs; // their revisions' sum then: a change since has it polled at the next turn
@@ -266,25 +315,51 @@ private:
     // Offers the base of `socket`, just taken up, to every session whose agent still takes local candidates.
     void offer(u32 socket) noexcept;
     [[nodiscard]] isize session_of(cont::ConstSpan<u8> username) const noexcept;
-    // Hands a gathered candidate to the session's agent and the application.
-    void take_candidate(u32 session, const IceGathered& gathered) noexcept;
-    // Reports what changed in the session since it was last looked at: gathering's end, the agent's state.
-    void report(u32 session) noexcept;
-    void send(const IceTransmit& transmit) noexcept;
+    // Hands a gathered candidate to the session's agent and the application, with its related address.
+    void take_candidate(u32 session, const IceGathered& gathered, const Endpoint* related) noexcept;
+    // Reports what changed in the session since it was last looked at: gathering's end (the relay's too), the
+    // agent's state, which completes or leaves its use of the relay.
+    void report(u32 session, u64 now_ns) noexcept;
+    // Session `session` leaves the relay.
+    void leave(u32 session, u64 now_ns) noexcept;
+    // Sends what the queue holds and the sockets take.
+    void flush() noexcept;
+    // The relay's candidates found and lost for the session since it last looked.
+    void take_relay_events(u32 session, u64 now_ns) noexcept;
+    // A STUN Binding datagram `message` on `base` (a socket's, or a relayed one) from `peer`: to the session it names
+    // or whose gatherer or agent awaits it. False when none takes it.
+    bool take_stun(const Endpoint& base, const Endpoint& peer, cont::ConstSpan<u8> bytes, const StunMessage& message,
+                   u64 now_ns) noexcept;
+    // What the relay made of a TURN server's datagram: a peer's datagram it relayed goes to take_stun.
+    void take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns) noexcept;
+    // Keeps channel_sockets() to the relay's allocations.
+    void read_allocations() noexcept;
+    // The base of `socket` joins the relay, which makes its allocations for the sessions still gathering.
+    void relay_base(u32 socket) noexcept;
+    // Queues a datagram on the socket whose base is `from`; dropped and counted when none is or it is full.
+    void queue(const Endpoint& from, const Endpoint& to, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept;
+    // A session's datagram: from a relayed base through the relay, else queued.
+    void send(const IceTransmit& transmit, u64 now_ns) noexcept;
     void poll_session(u32 session, u64 now_ns) noexcept;
     // The sum of the session's agent's and gatherer's revisions, which changes whenever either does.
     [[nodiscard]] static u64 revision_of(const Entry& entry) noexcept;
 
+    memory::IAllocator& m_allocator;
     SocketSet m_sockets;
     IceHostEvents& m_events;
     SendQueue m_queue;
+    RelayOutput m_relay_output;
+    IceRelay* m_relay = nullptr; // from m_allocator, with TURN servers
+    bool m_relay_due = false;    // a TURN message taken since its last poll: polled at this turn's timers
+    u32 m_channels = 0U;         // bit i: socket i's base holds an allocation
     IceFloor m_own_floor;
     IceFloor* m_floor = &m_own_floor;
     HostAddressWatch* m_watch = nullptr;
     IceSlotOpener* m_slots = nullptr;
     bool m_ipv6_only = false;
     bool m_conceal_gained = false;
-    bool m_valid = false; // the configuration and the socket set
+    const TransportClock* m_clock = nullptr; // what remove() reads the time at (IceHostConfig::clock)
+    bool m_valid = false;                    // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
     u32 m_lost = 0U;    // bit i: socket i's base is lost
     u32 m_free = 0U;    // bit i: socket i is a free slot, closed, and no base

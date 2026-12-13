@@ -165,6 +165,9 @@ public:
     [[nodiscard]] u64 held_answers() const noexcept { return m_held_answers; }
     // The allocation behind relayed candidate `relayed`, for its counters and state; null when none is.
     [[nodiscard]] const TurnClient* client(const Endpoint& relayed) const noexcept;
+    // Whether an allocation from host candidate `base` is made: its server's channel data may arrive there (RFC 9443
+    // section 3, MultiplexHandler::channel_sockets).
+    [[nodiscard]] bool allocated_on(const Endpoint& base) const noexcept;
 
 private:
     enum class Phase : u8

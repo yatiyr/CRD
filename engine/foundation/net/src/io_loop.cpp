@@ -451,6 +451,7 @@ u64 IoLoop::poll() noexcept
         return next;
     }
     const u64 shared = m_multiplex->on_timers(m_clock.monotonic_ns());
+    read_channels();
     return (shared < next) ? shared : next;
 }
 
@@ -494,7 +495,13 @@ void IoLoop::tell_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
     if (((m_config.multiplexed >> socket) & 1U) != 0U)
     {
         m_multiplex->on_slot(socket, turn, now_ns);
+        read_channels();
     }
+}
+
+void IoLoop::read_channels() noexcept
+{
+    m_channels = m_multiplex->channel_sockets() & m_config.multiplexed;
 }
 
 bool IoLoop::take_up(u32 socket, u64 now_ns) noexcept
@@ -632,19 +639,33 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
 bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
 {
     // An empty datagram is not STUN: the ingress drops it as it drops any too short to be a packet.
-    const IceDatagram kind = (datagram.size != 0U) ? ice_demultiplex(datagram.storage[0], false) : IceDatagram::Quic;
-    if (kind == IceDatagram::Quic)
+    if (datagram.size == 0U)
     {
         return false;
+    }
+    const u8 first = datagram.storage[0];
+    const IceDatagram kind = ice_demultiplex(first, false);
+    if (kind == IceDatagram::Quic)
+    {
+        // RFC 9443 section 3: 64 to 79 from a TURN server the socket allocated on is channel data, which only the
+        // handler can tell by its source, and only on a socket it names; anyone else's is QUIC's.
+        if (((m_channels >> datagram.socket) & 1U) == 0U || first > 79U || datagram.truncated ||
+            !m_multiplex->on_channel(datagram, now_ns))
+        {
+            return false;
+        }
+        ++m_counters.channel_data;
+        read_channels();
+        return true;
     }
     if (kind == IceDatagram::Stun && !datagram.truncated)
     {
         ++m_counters.multiplexed;
         m_multiplex->on_stun(datagram, now_ns);
+        read_channels();
         return true;
     }
-    // ZRTP, DTLS and RTP never ride a Cerid shared socket. TURN channel data (64 to 79) is told from QUIC only by its
-    // source, a TURN server the socket allocated on: until the TURN slice names them, those bytes are QUIC's.
+    // ZRTP, DTLS and RTP never ride a Cerid shared socket.
     ++m_counters.foreign;
     return true;
 }

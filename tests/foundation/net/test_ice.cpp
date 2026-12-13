@@ -1427,6 +1427,71 @@ TEST_CASE("ICE relay: every NAT class pair completes, through the relay exactly 
     }
 }
 
+// A keeper whose every permission is in flight once asked (IcePermits).
+class AskedPermits final : public IcePermits
+{
+public:
+    [[nodiscard]] IcePermission permission(const Endpoint&, const IpAddress&) const noexcept override { return state; }
+    [[nodiscard]] bool ask(const Endpoint&, const IpAddress&, u64) noexcept override
+    {
+        ++asks;
+        state = IcePermission::Asked;
+        return true;
+    }
+
+    IcePermission state = IcePermission::Absent;
+    usize asks = 0U;
+};
+
+TEST_CASE("ICE relay: a Waiting pair whose permission is in flight leaves its Frozen sibling unready, so the agent "
+          "asks for no turn until the answer",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // One relayed base, two remote candidates of one foundation: one pair Waiting (its permission asked, in flight),
+    // the other Frozen behind it. Nothing can be checked, so the deadline is never in the past.
+    u8 seed[crd::crypto::kPrfKeyBytes] = {7U};
+    AskedPermits permits;
+    IceConfig config;
+    config.entropy_seed = seed;
+    config.permits = &permits;
+    auto agent = std::make_unique<IceAgent>(config);
+    REQUIRE(agent->ready());
+    REQUIRE(agent->set_remote_credentials(text("abcd"), text("0123456789012345678901")));
+    IceGathered relayed;
+    relayed.type = IceCandidateType::Relayed;
+    relayed.address = relayed_at(0U);
+    relayed.base = relayed_at(0U);
+    relayed.server = turn_server();
+    IceCandidate out;
+    REQUIRE(agent->add_local(relayed, out));
+    const u16 ports[2] = {7000U, 7001U};
+    for (const u16 port : ports)
+    {
+        IceCandidate remote;
+        remote.address = endpoint("198.51.100.7:7000");
+        remote.address.port = port;
+        remote.priority = (port == 7000U) ? 1000U : 900U;
+        REQUIRE(remote.foundation.assign(text("f")));
+        REQUIRE(agent->add_remote(remote));
+    }
+    REQUIRE(agent->pair_count() == 2U);
+    u8 bytes[512] = {};
+    const u64 start = 1U * kSecond;
+    CHECK(agent->poll(start, Span<u8>(bytes)).bytes.empty()); // the Ta slot asks the permission, no check
+    CHECK(permits.asks == 1U);
+    for (u64 at = start + 50U * kMs; at <= start + 500U * kMs; at += 50U * kMs)
+    {
+        CHECK(agent->poll(at, Span<u8>(bytes)).bytes.empty());
+        CHECK(agent->deadline_ns() > at);
+    }
+    CHECK(permits.asks == 1U);
+    // The answer lets the Waiting pair's check go at the next Ta.
+    permits.state = IcePermission::Granted;
+    const IceTransmit check = agent->poll(start + 550U * kMs, Span<u8>(bytes));
+    REQUIRE(!check.bytes.empty());
+    CHECK(check.to == endpoint("198.51.100.7:7000"));
+}
+
 TEST_CASE("ICE relay: a check from a relayed base waits for its permission, which a Ta slot of its own asks for",
           "[net][ice][ice-relay][net-reach]")
 {

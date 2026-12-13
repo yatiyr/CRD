@@ -396,6 +396,8 @@ public:
     [[nodiscard]] bool awaits(const StunMessage& response) const noexcept;
     // The Ta budget the agent spends (IceConfig::pacer, or its own): a host joins it to its IceFloor.
     [[nodiscard]] IcePacer& pacer() noexcept { return *m_pacer; }
+    // Where its relayed bases' permissions are kept (IceConfig::permits): a host holding the relay checks it.
+    [[nodiscard]] const IcePermits* permits() const noexcept { return m_config.permits; }
 
     [[nodiscard]] IceState state() const noexcept { return m_state; }
     [[nodiscard]] IceFailure failure() const noexcept { return m_failure; }
