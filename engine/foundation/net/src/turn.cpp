@@ -1089,6 +1089,10 @@ void TurnServer::install(u32 index, u32 family, const IpAddress& address, u64 no
             entry = (first[at].expiry_ns <= now_ns) ? first + at : nullptr;
         }
     }
+    if (entry == nullptr)
+    {
+        return; // the request counted a free permission for every address before it installs any
+    }
     entry->address = address;
     entry->expiry_ns = now_ns + seconds_ns(kTurnPermissionLifetimeS);
 }

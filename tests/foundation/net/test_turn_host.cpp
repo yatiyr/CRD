@@ -461,15 +461,18 @@ TEST_CASE("TURN server host: IPv6 relays, a dual allocation, an advertised addre
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return dual.data_count == 2U; }));
     CHECK(dual.last_peer == peer4_address);
 
-    // DONT-FRAGMENT from an IPv4 client to an IPv6 peer is ignored (section 13.1); to an IPv4 peer it sets DF.
+    // DONT-FRAGMENT from an IPv4 client to an IPv6 peer is ignored (section 13.1); to an IPv4 peer it sets DF. A
+    // host that cannot switch DF (macOS) takes no DONT-FRAGMENT, so its client asks none.
+    const bool df = dual.client.dont_fragment();
+    CHECK(df == host.switches_df());
     u8 got[kBytes] = {};
     Endpoint from;
-    REQUIRE(dual.client.send(peer6_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, true, clock.now) ==
+    REQUIRE(dual.client.send(peer6_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, df, clock.now) ==
             TurnSend::Sent);
     REQUIRE(receive_one(host, peer6, got, from) == sizeof(hello));
     CHECK(from == relayed6);
     CHECK(host.counters().df_switches == 0U);
-    REQUIRE(dual.client.send(peer4_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, true, clock.now) ==
+    REQUIRE(dual.client.send(peer4_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, df, clock.now) ==
             TurnSend::Sent);
     REQUIRE(receive_one(host, peer4, got, from) == sizeof(hello));
     CHECK(from.port == told.port);
