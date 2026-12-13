@@ -345,11 +345,12 @@ struct Net
                 IceRelayConfig relay_config;
                 relay_config.allocator = crd::memory::default_allocator();
                 relay_config.servers = ConstSpan<TurnClientConfig>(&side.turn_config, 1U);
+                relay_config.users = 1U;
                 relay_config.ta_ns = side.config.timers.ta_ns;
-                relay_config.pacer = &side.pacer;
-                relay_config.gatherer = side.gatherer.get();
+                relay_config.floor = side.pacer.floor;
                 side.relay = std::make_unique<IceRelay>(relay_config, side.link);
                 REQUIRE(side.relay->ready());
+                REQUIRE(side.relay->join(0U, side.pacer, side.gatherer.get()));
                 side.config.permits = side.relay.get();
             }
             side.agent = std::make_unique<IceAgent>(side.config);
@@ -435,7 +436,7 @@ struct Net
         for (usize index = 0U; index < 2U && live; ++index)
         {
             Side& side = sides[index];
-            if (!side.local_ended && side.gatherer->done() && (side.relay == nullptr || side.relay->done()))
+            if (!side.local_ended && side.gatherer->done() && (side.relay == nullptr || side.relay->done(0U)))
             {
                 side.local_ended = true;
                 side.agent->end_of_local_candidates();
@@ -451,7 +452,7 @@ struct Net
                 side.agent->selected(base, remote))
             {
                 side.relay_completed = true;
-                side.relay->complete(base, remote, now);
+                side.relay->complete(0U, base, remote, now);
             }
         }
     }
@@ -466,7 +467,7 @@ struct Net
         }
         side.relay->poll(now);
         IceRelayEvent event;
-        while (side.relay->next(event))
+        while (side.relay->next(0U, event))
         {
             if (event.kind == IceRelayEventKind::Candidate)
             {
@@ -1529,7 +1530,7 @@ TEST_CASE("ICE relay: a server without the resources for an allocation is asked 
         CHECK(candidate.type != IceCandidateType::Relayed);
     }
     CHECK(reflexive == 2U); // the STUN server's mapping and the TURN server's
-    CHECK(net->sides[1].relay->done());
+    CHECK(net->sides[1].relay->done(0U));
 }
 
 TEST_CASE("ICE relay: completion binds the selected pair's channel and deletes the other allocations 3 s later",
@@ -1764,7 +1765,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
             }
         }
         IceRelayEvent event;
-        while (relay.next(event))
+        while (drain && relay.next(0U, event))
         {
             REQUIRE(!events.full());
             events.push_back(event);
@@ -1773,6 +1774,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     FixedArray<Datagram, 16> up;
     FixedArray<Datagram, 16> down;
     FixedArray<IceRelayEvent, 8> events;
+    bool drain = true; // user 0's events into `events`
     u32 peer_relay = 0U;
     Endpoint peer_to;
     u32 to_peer_count = 0U;
@@ -1805,6 +1807,8 @@ TEST_CASE("ICE relay: a relayed address identical to a host candidate is discard
     config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
     IceRelay relay(config, pump);
     REQUIRE(relay.ready());
+    IcePacer pacer;
+    REQUIRE(relay.join(0U, pacer, nullptr));
     for (const Endpoint& address : {relayed_at(0U), endpoint("10.0.0.1:5000")})
     {
         IceGathered host;
@@ -1820,7 +1824,7 @@ TEST_CASE("ICE relay: a relayed address identical to a host candidate is discard
     CHECK(server.allocations() == 2U);
     REQUIRE(pump.events.size() == 1U);
     CHECK(pump.events[0].candidate.address == relayed_at(1U));
-    CHECK(relay.done());
+    CHECK(relay.done(0U));
 }
 
 TEST_CASE("ICE relay: a dual allocation's relayed candidates, each relaying its own family",
@@ -1840,6 +1844,8 @@ TEST_CASE("ICE relay: a dual allocation's relayed candidates, each relaying its 
     config.allocator = crd::memory::default_allocator();
     config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
     IceRelay relay(config, pump);
+    IcePacer pacer;
+    REQUIRE(relay.join(0U, pacer, nullptr));
     IceGathered host;
     host.address = endpoint("10.0.0.1:5000");
     host.base = host.address;
@@ -1894,6 +1900,263 @@ TEST_CASE("ICE relay: a dual allocation's relayed candidates, each relaying its 
     CHECK(data.bytes.size() == sizeof(hello));
 }
 
+namespace
+{
+
+// A relay of `users` users over S85's server, with alice's credentials, and the pump between them.
+struct Shared
+{
+    explicit Shared(u32 users, u32 user_allocations = TurnServerConfig{}.user_allocations)
+    {
+        pump.drain = false;
+        server_config.auth = crd::net::testing::auth_config();
+        server_config.user_allocations = user_allocations;
+        server = std::make_unique<TurnServer>(*crd::memory::default_allocator(), server_config, relays, pump);
+        config.allocator = crd::memory::default_allocator();
+        config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
+        config.users = users;
+        relay = std::make_unique<IceRelay>(config, pump);
+        REQUIRE(relay->ready());
+        host.address = endpoint("10.0.0.1:5000");
+        host.base = host.address;
+    }
+
+    // `span` of polls every 10 ms, everything across after each.
+    void run(u64 span)
+    {
+        for (const u64 end = now + span; now < end; now += 10U * kMs)
+        {
+            relay->poll(now);
+            pump.exchange(*relay, *server, now);
+        }
+    }
+
+    // The next event of `user`, which must be one.
+    IceRelayEvent next(u32 user)
+    {
+        IceRelayEvent event;
+        REQUIRE(relay->next(user, event));
+        return event;
+    }
+
+    Pump pump;
+    TurnServerConfig server_config;
+    LabRelays relays;
+    std::unique_ptr<TurnServer> server;
+    TurnClientConfig turn = alice_at_turn();
+    IceRelayConfig config;
+    std::unique_ptr<IceRelay> relay;
+    IcePacer pacers[4];
+    IceGathered host;
+    u64 now = 0U;
+};
+
+} // namespace
+
+TEST_CASE("ICE relay: sessions on one socket share its allocation, each told its candidates and completing on it with "
+          "its own peer, and it is deleted once none holds it and made again for a session joining after",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // RFC 8656 section 7.2: one allocation per 5-tuple. Sessions of one host share its sockets, so a second Allocate
+    // from the socket would meet 437: they share the allocation instead.
+    Shared shared(3U);
+    IceRelay& relay = *shared.relay;
+    REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+    REQUIRE(relay.join(1U, shared.pacers[1], nullptr));
+    REQUIRE(relay.add_base(shared.host));
+    CHECK(!relay.done(0U));
+    CHECK(!relay.done(1U));
+    shared.run(kSecond);
+    CHECK(shared.server->allocations() == 1U);
+    CHECK(shared.server->counters().allocated == 1U);
+    CHECK(shared.server->counters().refused == 1U); // the challenge alone: no 437
+    // The first user's Ta paid for the Allocate and for the challenge's retry.
+    CHECK(shared.pacers[0].claims == 2U);
+    CHECK(shared.pacers[1].claims == 0U);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    const IceRelayEvent told = shared.next(1U);
+    CHECK(told.kind == IceRelayEventKind::Candidate);
+    CHECK(told.candidate.address == relayed);
+    CHECK(told.candidate.local_preference == 65535U);
+    CHECK(told.related == shared.host.address);
+    IceRelayEvent event;
+    CHECK(!relay.next(1U, event));
+    CHECK(relay.done(0U));
+    CHECK(relay.done(1U));
+
+    // A session joining once it is made is told at once, with no Allocate and no Ta.
+    const TurnClient& client = *relay.client(relayed);
+    const u64 requests = client.counters().requests;
+    REQUIRE(relay.join(2U, shared.pacers[2], nullptr));
+    CHECK(!relay.done(2U));
+    CHECK(shared.next(2U).candidate.address == relayed);
+    CHECK(relay.done(2U));
+    CHECK(shared.pacers[2].claims == 0U);
+    CHECK(client.counters().requests == requests);
+
+    // Each asks its own peer's permission (the union is held), and sessions 0 and 1 complete on the relayed base.
+    const Endpoint peers[3] = {endpoint("198.51.100.1:7000"), endpoint("198.51.100.2:7000"),
+                               endpoint("198.51.100.3:7000")};
+    for (const Endpoint& peer : peers)
+    {
+        REQUIRE(relay.ask(relayed, peer.address, shared.now));
+        shared.pump.exchange(relay, *shared.server, shared.now);
+        CHECK(relay.permission(relayed, peer.address) == IcePermission::Granted);
+    }
+    relay.complete(0U, relayed, peers[0], shared.now);
+    relay.complete(1U, relayed, peers[1], shared.now);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(client.channel(peers[0], shared.now) != 0U);
+    CHECK(client.channel(peers[1], shared.now) != 0U);
+    // Session 2 still checks: past release_ns every permission is kept for it.
+    shared.run(shared.config.release_ns + 10U * kMs);
+    for (const Endpoint& peer : peers)
+    {
+        CHECK(relay.permission(relayed, peer.address) == IcePermission::Granted);
+    }
+    // It completes on a host pair: once it settles, the allocation keeps its selecting sessions' remotes alone.
+    relay.complete(2U, shared.host.address, peers[2], shared.now);
+    shared.run(shared.config.release_ns + 10U * kMs);
+    CHECK(relay.permission(relayed, peers[0].address) == IcePermission::Granted);
+    CHECK(relay.permission(relayed, peers[1].address) == IcePermission::Granted);
+    CHECK(relay.permission(relayed, peers[2].address) == IcePermission::Absent);
+    CHECK(shared.server->allocations() == 1U);
+
+    // Session 0 leaves: its channel and permission go, session 1's stay refreshed past their 10 and 5 minutes.
+    relay.leave(0U, shared.now);
+    CHECK(!relay.next(0U, event));
+    CHECK(!relay.done(0U));
+    CHECK(relay.permission(relayed, peers[0].address) == IcePermission::Absent);
+    // The server holds that permission until it expires, but the relay sends nothing toward a peer no session asked
+    // for.
+    CHECK(client.permitted(peers[0].address, shared.now));
+    const u8 late[] = {1U, 2U, 3U};
+    CHECK(relay.send(relayed, peers[0], late, Ecn::NotEct, shared.now) == TurnSend::NoPermission);
+    CHECK(relay.send(relayed, peers[1], late, Ecn::NotEct, shared.now) == TurnSend::Sent);
+    shared.run(11U * 60U * kSecond);
+    CHECK(client.channel(peers[0], shared.now) == 0U);
+    CHECK(client.channel(peers[1], shared.now) != 0U);
+    CHECK(client.permitted(peers[1].address, shared.now));
+    CHECK(!client.permitted(peers[0].address, shared.now));
+
+    // The last session selecting it leaves: the allocation is deleted, and session 2 is told its candidate is lost.
+    relay.leave(1U, shared.now);
+    // A session joining while the delete is on the wire has it made again once the delete is answered, at its own
+    // Ta: a new relayed address, told to every session joined.
+    REQUIRE(relay.join(0U, shared.pacers[3], nullptr));
+    CHECK(!relay.done(0U));
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(shared.server->allocations() == 0U);
+    CHECK(shared.server->counters().ended == 1U);
+    shared.run(kSecond);
+    CHECK(shared.server->allocations() == 1U);
+    CHECK(shared.server->counters().allocated == 2U);
+    CHECK(shared.pacers[3].claims != 0U);
+    const IceRelayEvent again = shared.next(0U);
+    CHECK(again.kind == IceRelayEventKind::Candidate);
+    CHECK(!(again.candidate.address == relayed));
+    CHECK(relay.done(0U));
+    // Session 2 looks only now: the first allocation's candidate is told lost before the second's is told.
+    const IceRelayEvent lost = shared.next(2U);
+    CHECK(lost.kind == IceRelayEventKind::Lost);
+    CHECK(lost.candidate.address == relayed);
+    const IceRelayEvent found = shared.next(2U);
+    CHECK(found.kind == IceRelayEventKind::Candidate);
+    CHECK(found.candidate.address == again.candidate.address);
+    CHECK(!relay.next(2U, event));
+}
+
+TEST_CASE("ICE relay: a restart's next generation takes the allocation at once and both keep the shared channel "
+          "while either selects it; a session leaving hands the Allocate it paid for to the relay's own Ta",
+          "[net][ice][ice-relay][net-reach]")
+{
+    Shared shared(2U);
+    IceRelay& relay = *shared.relay;
+    REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+    REQUIRE(relay.add_base(shared.host));
+    shared.run(kSecond);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    const Endpoint peer = endpoint("198.51.100.1:7000");
+    REQUIRE(relay.ask(relayed, peer.address, shared.now));
+    relay.complete(0U, relayed, peer, shared.now);
+    shared.run(shared.config.release_ns + 10U * kMs);
+    const TurnClient& client = *relay.client(relayed);
+    const u16 channel = client.channel(peer, shared.now);
+    REQUIRE(channel != 0U);
+    // The next generation (RFC 8445 section 9) is told the allocation at once and selects the same pair.
+    REQUIRE(relay.join(1U, shared.pacers[1], nullptr));
+    CHECK(shared.next(1U).candidate.address == relayed);
+    CHECK(relay.done(1U));
+    relay.complete(1U, relayed, peer, shared.now);
+    // The previous generation leaves once its data moved: the channel stays, refreshed for the new one.
+    relay.leave(0U, shared.now);
+    shared.run(11U * 60U * kSecond);
+    CHECK(client.channel(peer, shared.now) == channel);
+    CHECK(relay.permission(relayed, peer.address) == IcePermission::Granted);
+    CHECK(shared.server->allocations() == 1U);
+    CHECK(shared.server->counters().allocated == 1U);
+    relay.release(shared.now);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(shared.server->allocations() == 0U);
+
+    // Two sessions wait for an allocation; the one whose Ta paid for the Allocate leaves while the challenge's retry
+    // waits for that Ta. The retry goes on the relay's own Ta at once, and the other session takes the candidate.
+    Shared orphan(2U);
+    IceRelay& second = *orphan.relay;
+    REQUIRE(second.join(0U, orphan.pacers[0], nullptr));
+    REQUIRE(second.join(1U, orphan.pacers[1], nullptr));
+    REQUIRE(second.add_base(orphan.host));
+    second.poll(0U);
+    orphan.pump.exchange(second, *orphan.server, 0U);
+    CHECK(orphan.pacers[0].claims == 1U);
+    CHECK(orphan.server->allocations() == 0U); // challenged, its retry held for user 0's Ta
+    second.leave(0U, 10U * kMs);
+    CHECK(second.pacer().claims == 1U);
+    orphan.now = 10U * kMs;
+    orphan.pump.exchange(second, *orphan.server, orphan.now);
+    CHECK(orphan.server->allocations() == 1U);
+    CHECK(orphan.pacers[0].claims == 1U);
+    CHECK(orphan.pacers[1].claims == 0U);
+    CHECK(orphan.next(1U).kind == IceRelayEventKind::Candidate);
+    CHECK(second.done(1U));
+
+    // A base lost while its Allocate is in flight: the session waits for it no more, and is told nothing.
+    Shared lost(1U);
+    REQUIRE(lost.relay->join(0U, lost.pacers[0], nullptr));
+    REQUIRE(lost.relay->add_base(lost.host));
+    lost.relay->poll(0U);
+    CHECK(!lost.relay->done(0U));
+    REQUIRE(lost.relay->lose_base(lost.host.address));
+    CHECK(lost.relay->done(0U));
+    lost.run(kSecond);
+    CHECK(lost.server->allocations() == 0U);
+    CHECK(lost.relay->done(0U));
+
+    // One allocation per user at the server: the second base's Allocate meets 486, whose minute's wait (section 7.4)
+    // the client keeps. A session joining within it has that allocation tried for it, refused at once by the wait,
+    // and waits for it no more: no second Allocate leaves.
+    Shared quota(2U, 1U);
+    REQUIRE(quota.relay->join(0U, quota.pacers[0], nullptr));
+    REQUIRE(quota.relay->add_base(quota.host));
+    IceGathered other = quota.host;
+    other.address = endpoint("10.0.0.2:5000");
+    other.base = other.address;
+    REQUIRE(quota.relay->add_base(other));
+    quota.run(kSecond);
+    CHECK(quota.server->allocations() == 1U);
+    CHECK(quota.relay->done(0U) == false); // its candidate not yet looked at
+    CHECK(quota.next(0U).kind == IceRelayEventKind::Candidate);
+    CHECK(quota.relay->done(0U));
+    const u64 refused = quota.server->counters().refused;
+    REQUIRE(quota.relay->join(1U, quota.pacers[1], nullptr));
+    CHECK(!quota.relay->done(1U));
+    quota.run(kSecond);
+    CHECK(quota.next(1U).kind == IceRelayEventKind::Candidate);
+    CHECK(quota.relay->done(1U));
+    CHECK(quota.server->counters().refused == refused);
+    CHECK(quota.pacers[1].claims == 1U); // the refused try's Ta
+}
+
 TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach]")
 {
     class Quiet final : public IceRelayOutput
@@ -1924,8 +2187,17 @@ TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach
     config.servers = ConstSpan<TurnClientConfig>(servers, kIceMaxServers + 1U);
     CHECK(!IceRelay(config, quiet).ready());
     config.servers = ConstSpan<TurnClientConfig>(servers, 1U);
+    config.users = 0U;
+    CHECK(!IceRelay(config, quiet).ready());
+    config.users = kIceMaxRelayUsers + 1U;
+    CHECK(!IceRelay(config, quiet).ready());
+    config.users = 2U;
     IceRelay relay(config, quiet);
     REQUIRE(relay.ready());
+    IcePacer pacer;
+    CHECK(!relay.join(2U, pacer, nullptr)); // out of range
+    REQUIRE(relay.join(0U, pacer, nullptr));
+    CHECK(!relay.join(0U, pacer, nullptr)); // joined
     IceGathered host;
     host.address = endpoint("10.0.0.1:5000");
     host.base = host.address;
@@ -1944,7 +2216,8 @@ TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach
     CHECK(relay.add_base(host));
     CHECK(!relay.add_base(host));
     CHECK(relay.relay_count() == 1U);
-    CHECK(!relay.done());
+    CHECK(!relay.done(0U));
+    CHECK(!relay.done(1U)); // not joined
     // Nothing is relayed before the Allocate's answer: no permission, no send, nothing taken from elsewhere.
     relay.poll(0U);
     CHECK(quiet.sent == 1U);
@@ -1959,17 +2232,20 @@ TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach
           IceRelayResult::Ignored);
     CHECK(relay.on_datagram(host.address, turn_server(), bytes, Ecn::NotEct, 0U, out) == IceRelayResult::Taken);
     IceRelayEvent event;
-    CHECK(!relay.next(event));
-    // The session ends before an answer: no allocation is made after it, and it is done.
+    CHECK(!relay.next(0U, event));
+    CHECK(!relay.next(1U, event));
+    // Every user leaves before an answer: the Allocate is deleted, nobody is told anything more.
     relay.release(0U);
-    CHECK(relay.done());
+    CHECK(!relay.done(0U));
+    CHECK(!relay.next(0U, event));
     CHECK(!relay.add_base(six));
     // ICE completes before an Allocate started: none starts, and no deadline waits for Ta (a busy loop until
     // release_ns, which libFuzzer found).
     IceRelay early(config, quiet);
+    REQUIRE(early.join(0U, pacer, nullptr));
     REQUIRE(early.add_base(host));
-    early.complete(host.address, peer, 0U);
-    CHECK(early.done());
+    early.complete(0U, host.address, peer, 0U);
+    CHECK(early.done(0U));
     CHECK(early.deadline_ns() == config.release_ns); // the release step alone
     const u32 sent = quiet.sent;
     early.poll(kSecond);

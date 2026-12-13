@@ -2,10 +2,12 @@
 
 // crd-net -- ICE's relayed candidates (NET-REACH; contract: docs/design/network-foundation.md#ice-relay; RFC 8445
 // sections 5.1.1.2, 7.2.1, 7.3.1.2 and 8.3, RFC 8656). One TURN allocation (S86's TurnClient) from each host candidate
-// to each TURN server of its family: its relayed addresses are relayed candidates, its mapped address a server-
-// reflexive one, the permissions IceAgent's checks from a relayed base need are asked in those checks' Ta slots, and
-// what an agent or a connection sends from a relayed base goes through it. Sans I/O like IceAgent and IceGatherer:
-// datagrams and times in, datagrams to the servers out through IceRelayOutput.
+// to each TURN server of its family, shared by every ICE session of the host that uses it (its users: RFC 8656
+// section 7.2 makes one allocation per 5-tuple, and the sessions share the host's sockets): its relayed addresses are
+// relayed candidates of each user, its mapped address a server-reflexive one, the permissions IceAgent's checks from a
+// relayed base need are asked in those checks' Ta slots, and what an agent or a connection sends from a relayed base
+// goes through it. Sans I/O like IceAgent and IceGatherer: datagrams and times in, datagrams to the servers out
+// through IceRelayOutput.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/containers/span.hpp>
@@ -23,23 +25,24 @@ class IAllocator;
 namespace crd::net
 {
 
-inline constexpr usize kIceMaxRelays = 8U; // allocations one session holds: host candidates x TURN servers
+inline constexpr usize kIceMaxRelays = 8U;    // allocations one relay holds: host candidates x TURN servers
+inline constexpr u32 kIceMaxRelayUsers = 64U; // sessions sharing them: every session of an IceHost
 // An answer held for a permission in flight (IceRelay::send): a Binding success with SOFTWARE fits.
 inline constexpr usize kIceMaxHeldBytes = 1200U;
 
 struct IceRelayConfig
 {
-    memory::IAllocator* allocator = nullptr; // each allocation's tables (TurnClient); required
+    memory::IAllocator* allocator = nullptr; // each allocation's tables (TurnClient) and the users'; required
     // The TURN servers, the most preferred first (at most kIceMaxServers): each one's address, long-term credentials
-    // and allocation options. Its spans outlive the relay.
+    // and allocation options, every user's (an allocation keeps the credentials it was made with: section 7.2). Its
+    // spans outlive the relay.
     cont::ConstSpan<TurnClientConfig> servers;
-    u64 ta_ns = 50'000'000U;         // section 14.2: an Allocate is a new transaction of the session's Ta
-    u64 release_ns = 3'000'000'000U; // section 8.3.1: allocations not selected are deleted this long after completion
-    IcePacer* pacer = nullptr;       // the session's Ta budget, shared with its IceAgent and IceGatherer; null: its own
-    // The session's gatherer: it reports each allocation's mapped address as a server-reflexive candidate under its
-    // preferences, and takes section 5.1.1.2's Binding request when a server lacks the resources for an allocation.
-    // Null: neither (relayed candidates only).
-    IceGatherer* gatherer = nullptr;
+    u32 users = kIceMaxRelayUsers;   // users at once, numbered from 0: 1 to kIceMaxRelayUsers
+    u64 ta_ns = 50'000'000U;         // section 14.2: an Allocate is a new transaction of a user's Ta
+    u64 release_ns = 3'000'000'000U; // section 8.3.1: what completion leaves unselected is deleted this long after
+    // The host's floor (section 14.2), which every transaction no user's Ta pays claims (refreshes, deletes, channels,
+    // and the retries of an allocation whose user left); null: none.
+    IceFloor* floor = nullptr;
 };
 
 class IceRelayOutput
@@ -86,7 +89,8 @@ enum class IceRelayResult : u8
 class IceRelay final : public IcePermits
 {
 public:
-    // The spans of `config` must outlive the relay. ready() is false without an allocator or with too many servers.
+    // The spans of `config` must outlive the relay. ready() is false without an allocator, with too many servers or
+    // users, or when the allocator refuses the users' table.
     IceRelay(const IceRelayConfig& config, IceRelayOutput& output) noexcept;
     ~IceRelay() override;
     IceRelay(const IceRelay&) = delete;
@@ -96,13 +100,23 @@ public:
 
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
 
-    // A host candidate bound to its socket: an allocation from it to each TURN server of its family, each Allocate a
-    // transaction of the session's Ta. False when it is not a host candidate with a port, it is known, the relay
-    // stopped, or the table is full.
+    // A host candidate bound to its socket: an allocation from it to each TURN server of its family, which every user
+    // still gathering (joined and not completed) waits for. False when it is not a host candidate with a port, it is
+    // known, or the table is full.
     bool add_base(const IceGathered& host) noexcept;
 
-    // Starts the next Allocate Ta allows, runs every allocation's retransmissions, refreshes and keepalives, and
-    // deletes the allocations completion left unselected; call again at deadline_ns(), and after on_datagram().
+    // Session `user` takes the relay's allocations (section 5.1.1.2), its Ta `pacer` (shared with its agent and
+    // gatherer) paying for each Allocate it waits for: those already made are its candidates at once (next()), any
+    // other is made again for it, a first Allocate a transaction of the Ta of a user waiting for it. Its `gatherer`
+    // takes each allocation's mapped address as a server-reflexive candidate under its preferences, and section
+    // 5.1.1.2's Binding request when a server lacks the resources for an allocation; null: neither. `pacer` and
+    // `gatherer` outlive the user's leave(). False when `user` is out of range or joined.
+    bool join(u32 user, IcePacer& pacer, IceGatherer* gatherer) noexcept;
+    // Session `user` ended: its channel is unbound unless another user selected the same, and it holds nothing more.
+    void leave(u32 user, u64 now_ns) noexcept;
+
+    // Starts the next Allocate each waiting user's Ta allows, runs every allocation's retransmissions, refreshes and
+    // keepalives, and deletes what completion left unselected; call again at deadline_ns(), and after on_datagram().
     void poll(u64 now_ns) noexcept;
     [[nodiscard]] u64 deadline_ns() const noexcept;
     // Changes with every call that may change what the relay sends, or what IcePermits reports (a permission answered
@@ -121,17 +135,19 @@ public:
     [[nodiscard]] TurnSend send(const Endpoint& relayed, const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn,
                                 u64 now_ns) noexcept;
 
-    // The next candidate found or lost since the last call; false when none is.
-    bool next(IceRelayEvent& out) noexcept;
-    // Every allocation's first Allocate has ended (allocated, refused or timed out) and next() has given every
-    // candidate found, so none is still to come: with IceGatherer::done(), the agent's end of local candidates.
-    [[nodiscard]] bool done() const noexcept;
+    // The next candidate of `user` found or lost since its last call; false when none is.
+    bool next(u32 user, IceRelayEvent& out) noexcept;
+    // Every allocation `user` waited for has ended its first Allocate (allocated, refused or timed out) and next() has
+    // given it every candidate found, so none is still to come: with IceGatherer::done(), the agent's end of local
+    // candidates. False for a user not joined.
+    [[nodiscard]] bool done(u32 user) const noexcept;
 
-    // ICE completed on (base, remote) (section 8.3.1). A relayed base binds a channel to the remote (RFC 8445 section
-    // 7.2.1 defers channels until completion); release_ns later every other allocation is deleted and the selected one
-    // keeps only the remote's permission.
-    void complete(const Endpoint& base, const Endpoint& remote, u64 now_ns) noexcept;
-    // The session ended: every allocation is deleted.
+    // ICE of `user` completed on (base, remote) (section 8.3.1): it waits for no allocation more. A relayed base binds
+    // a channel to the remote (RFC 8445 section 7.2.1 defers channels until completion). release_ns later the user is
+    // settled; once every joined user is, each allocation no settled user selected is deleted, and a selected one
+    // keeps the permissions of its users' remotes alone.
+    void complete(u32 user, const Endpoint& base, const Endpoint& remote, u64 now_ns) noexcept;
+    // Every user leaves and every allocation is deleted.
     void release(u64 now_ns) noexcept;
     // The host's address under `base` is gone (S84): its allocations end at once, nothing more leaves them, and their
     // relayed candidates are reported Lost. False when no allocation was made from it.
@@ -142,6 +158,9 @@ public:
     [[nodiscard]] bool ask(const Endpoint& relayed, const IpAddress& peer, u64 now_ns) noexcept override;
 
     [[nodiscard]] usize relay_count() const noexcept { return m_relays.size(); }
+    // The relay's own Ta budget on the host's floor: what its refreshes, deletes and channels claim, and the retries of
+    // an allocation whose user left.
+    [[nodiscard]] const IcePacer& pacer() const noexcept { return m_own_pacer; }
     // Answers send() held for a permission in flight and sent once it was granted.
     [[nodiscard]] u64 held_answers() const noexcept { return m_held_answers; }
     // The allocation behind relayed candidate `relayed`, for its counters and state; null when none is.
@@ -150,10 +169,10 @@ public:
 private:
     enum class Phase : u8
     {
-        Due,        // its Allocate waits for Ta
+        Due,        // its Allocate waits for the Ta of a user waiting for it
         Allocating, // in flight
         Allocated,
-        Ended, // refused, timed out, expired, lost, released, or its base gone
+        Ended, // none: refused, timed out, expired, lost, released or never wanted; made again for a user joining
     };
 
     struct Asked
@@ -180,9 +199,11 @@ private:
     {
         Endpoint base;
         u8 server = 0U; // index in IceRelayConfig::servers
-        Phase phase = Phase::Due;
-        bool first_ended = false;
+        Phase phase = Phase::Ended;
+        bool lost = false;     // its base is gone: never made again
         bool released = false; // deleted by this relay, never reported as lost by the server
+        u32 starter = 0U;      // the user whose Ta paid for its Allocate: its retries are that user's
+        u32 epoch = 0U;        // counts the times it was allocated: what each user was told of is of one of them
         Endpoint relayed[2];   // IPv4, IPv6 (port 0 for none), as reported
         u64 due_ns = kNeverNs; // the client's next timer
         TurnClient* client = nullptr;
@@ -191,22 +212,48 @@ private:
         usize held_size = 0U;
         Endpoint held_peer;
         Ecn held_ecn = Ecn::NotEct;
-        cont::FixedArray<Asked, kIceMaxRemote> asked;
+        Asked* asked = nullptr; // the server's TurnClientConfig::permissions of them
+        u32 asked_count = 0U;
+    };
+
+    struct User
+    {
+        IcePacer* pacer = nullptr; // null: not joined
+        IceGatherer* gatherer = nullptr;
+        u32 owed = 0U;          // bit i: it waits for relay i's first outcome
+        bool completed = false; // complete() was called
+        bool settled = false;   // and release_ns has passed since
+        u64 settle_ns = kNeverNs;
+        isize selected = -1;             // the relay complete() selected, -1 for none
+        Endpoint remote;                 // and its remote
+        u32 epoch[kIceMaxRelays] = {};   // the relay's epoch it was last told of
+        Endpoint told[kIceMaxRelays][2]; // the relayed candidates it was told of and not told lost
+        bool reflexive_due = false;      // a server-reflexive candidate waits for next()
+        IceGathered reflexive;
     };
 
     [[nodiscard]] isize find_relayed(const Endpoint& relayed) const noexcept;
-    void push(IceRelayEventKind kind, const IceGathered& candidate, const Endpoint& related) noexcept;
+    [[nodiscard]] bool joined(u32 user) const noexcept;
+    // Whether next() has something for `user`: a relayed candidate, lost or found, or a reflexive one.
+    [[nodiscard]] bool owes(const User& user) const noexcept;
+    // Makes relay `index` due again for the users joined since it ended, when its client is idle.
+    void revive(usize index) noexcept;
     void on_state(Relay& relay, TurnClientState state) noexcept;
     void on_allocated(Relay& relay) noexcept;
     void end(Relay& relay) noexcept;
+    void delete_allocation(Relay& relay, u64 now_ns) noexcept;
     void timers(Relay& relay, u64 now_ns) noexcept;
     void flush(Relay& relay, u64 now_ns) noexcept;
     void note(Relay& relay, const IpAddress& peer, IcePermission state) noexcept;
+    // Section 8.3.1 once no joined user still gathers or checks: deletes each allocation no settled user selected and
+    // forgets every permission but those of the selected ones' remotes.
+    void prune(u64 now_ns) noexcept;
+    // The pacer that pays for relay `index`'s retries: its starter's while joined, else the relay's own on the floor.
+    [[nodiscard]] IcePacer& retry_pacer(const Relay& relay) noexcept;
 
     IceRelayConfig m_config;
     IceRelayOutput& m_output;
     IcePacer m_own_pacer;
-    IcePacer* m_pacer = &m_own_pacer;
     bool m_ready = false;
     // A Ta slot already claimed for the request the next call into a client asks for: the first Allocate's, or the
     // check's whose permission IceAgent asks (section 7.2.1). Taken by that request's pace, else dropped after the
@@ -214,19 +261,14 @@ private:
     bool m_claimed = false;
     u64 m_revision = 0U;
     u64 m_held_answers = 0U;
-    bool m_completed = false;       // complete() was called: nothing more is allocated
-    u64 m_release_at_ns = kNeverNs; // complete()'s release_ns, then kNeverNs once done
-    isize m_selected = -1;          // the relay complete() selected, -1 for none
-    IpAddress m_selected_peer;
     // What a client's on_data reported during on_datagram: the peer and its bytes.
     bool m_data_seen = false;
     Endpoint m_data_peer;
     cont::ConstSpan<u8> m_data;
     Ecn m_data_ecn = Ecn::NotEct;
+    User* m_users = nullptr; // m_config.users of them
     cont::FixedArray<Relay, kIceMaxRelays> m_relays;
     cont::FixedArray<IceGathered, kIceMaxLocal> m_bases;
-    cont::FixedArray<IceRelayEvent, kIceMaxRelays * 5U> m_events; // an allocation: 2 relayed, 1 reflexive, 2 lost
-    usize m_event_next = 0U;
 };
 
 } // namespace crd::net

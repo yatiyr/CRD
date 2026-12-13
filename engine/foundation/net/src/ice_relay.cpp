@@ -4,13 +4,14 @@
 #include <crd/net/ice_relay.hpp>
 #include <crd/net/register_ids.hpp>
 
-#include <algorithm>
 #include <cstring>
 
 namespace crd::net
 {
 namespace
 {
+
+static_assert(kIceMaxRelays <= 32U, "a user's owed relays are a 32-bit mask");
 
 constexpr AddressFamily kFamilies[2] = {AddressFamily::V4, AddressFamily::V6}; // a relay's two relayed slots
 
@@ -23,6 +24,11 @@ constexpr AddressFamily kFamilies[2] = {AddressFamily::V4, AddressFamily::V6}; /
 [[nodiscard]] bool same_family(const Endpoint& a, const Endpoint& b) noexcept
 {
     return a.address.family == b.address.family;
+}
+
+[[nodiscard]] bool live(TurnClientState state) noexcept
+{
+    return state != TurnClientState::Idle;
 }
 
 } // namespace
@@ -53,18 +59,19 @@ void IceRelay::Output::on_permission(const IpAddress& peer, const TurnError& err
 {
     Relay& owner = relay->m_relays[index];
     const bool granted = error.code == 0U && error.outcome == StunOutcome::Answered;
-    for (Asked& asked : owner.asked)
+    for (u32 entry = 0U; entry < owner.asked_count; ++entry)
     {
-        if (asked.peer == peer)
+        if (owner.asked[entry].peer == peer)
         {
-            asked.state = granted ? IcePermission::Granted : IcePermission::Refused;
+            owner.asked[entry].state = granted ? IcePermission::Granted : IcePermission::Refused;
         }
     }
     ++relay->m_revision;
 }
 
-// Section 5.1.1.2: a request again after a recoverable error is a new transaction of the session's Ta; every other one
-// the client starts (a refresh, a delete, completion's ChannelBind) the host's floor alone (section 14.2), as consent.
+// Section 5.1.1.2: a request again after a recoverable error is a new transaction of the Ta of the user it gathers
+// for; every other one the client starts (a refresh, a delete, completion's ChannelBind) the host's floor alone
+// (section 14.2), as consent.
 bool IceRelay::Output::pace(TurnPace pace, u64 now_ns) noexcept
 {
     if (relay->m_claimed)
@@ -72,30 +79,52 @@ bool IceRelay::Output::pace(TurnPace pace, u64 now_ns) noexcept
         relay->m_claimed = false;
         return true;
     }
-    return (pace == TurnPace::Retry) ? relay->m_pacer->claim(now_ns, relay->m_config.ta_ns)
-                                     : relay->m_pacer->claim_floor(now_ns);
+    return (pace == TurnPace::Retry) ? relay->retry_pacer(relay->m_relays[index]).claim(now_ns, relay->m_config.ta_ns)
+                                     : relay->m_own_pacer.claim_floor(now_ns);
 }
 
 u64 IceRelay::Output::pace_at_ns(TurnPace pace) const noexcept
 {
-    return (pace == TurnPace::Retry) ? relay->m_pacer->at() : relay->m_pacer->floor_at();
+    return (pace == TurnPace::Retry) ? relay->retry_pacer(relay->m_relays[index]).at() : relay->m_own_pacer.floor_at();
 }
 
 // ---- The relay ----
 
 IceRelay::IceRelay(const IceRelayConfig& config, IceRelayOutput& output) noexcept : m_config(config), m_output(output)
 {
-    m_pacer = (config.pacer != nullptr) ? config.pacer : &m_own_pacer;
-    m_ready = config.allocator != nullptr && config.servers.size() <= kIceMaxServers;
+    m_own_pacer.floor = config.floor;
+    m_ready = config.allocator != nullptr && config.servers.size() <= kIceMaxServers && config.users != 0U &&
+              config.users <= kIceMaxRelayUsers;
+    if (m_ready)
+    {
+        m_users = memory::try_construct_array<User>(*config.allocator, config.users);
+        m_ready = m_users != nullptr;
+    }
 }
 
 IceRelay::~IceRelay()
 {
+    if (m_config.allocator == nullptr)
+    {
+        return;
+    }
     for (Relay& relay : m_relays)
     {
         memory::destroy(*m_config.allocator, relay.client);
         memory::deallocate_array(*m_config.allocator, relay.held);
+        memory::destroy_array(*m_config.allocator, relay.asked, m_config.servers[relay.server].permissions);
     }
+    memory::destroy_array(*m_config.allocator, m_users, m_config.users);
+}
+
+bool IceRelay::joined(u32 user) const noexcept
+{
+    return m_users != nullptr && user < m_config.users && m_users[user].pacer != nullptr;
+}
+
+IcePacer& IceRelay::retry_pacer(const Relay& relay) noexcept
+{
+    return joined(relay.starter) ? *m_users[relay.starter].pacer : m_own_pacer;
 }
 
 bool IceRelay::add_base(const IceGathered& host) noexcept
@@ -107,7 +136,7 @@ bool IceRelay::add_base(const IceGathered& host) noexcept
         known = known || base.address == host.address;
     }
     if (!m_ready || host.type != IceCandidateType::Host || host.address.port == 0U || !(host.address == host.base) ||
-        known || m_bases.full() || m_completed)
+        known || m_bases.full())
     {
         return false;
     }
@@ -120,26 +149,115 @@ bool IceRelay::add_base(const IceGathered& host) noexcept
         }
         m_relays.push_back(Relay{});
         Relay& relay = m_relays.back();
+        const usize index = m_relays.size() - 1U;
         relay.base = host.address;
         relay.server = static_cast<u8>(server);
         relay.output.relay = this;
-        relay.output.index = static_cast<u8>(m_relays.size() - 1U);
-        relay.client = memory::construct<TurnClient>(*m_config.allocator, *m_config.allocator, m_config.servers[server],
-                                                     relay.output);
+        relay.output.index = static_cast<u8>(index);
+        const TurnClientConfig& config = m_config.servers[server];
+        relay.client = memory::construct<TurnClient>(*m_config.allocator, *m_config.allocator, config, relay.output);
         relay.held = memory::try_allocate_array<u8>(*m_config.allocator, kIceMaxHeldBytes);
-        if (relay.client == nullptr || !relay.client->ready() || relay.held == nullptr)
+        relay.asked = memory::try_construct_array<Asked>(*m_config.allocator, config.permissions);
+        if (relay.client == nullptr || !relay.client->ready() || relay.held == nullptr || relay.asked == nullptr)
         {
-            relay.phase = Phase::Ended; // a configuration out of its bounds, or no storage: no candidate from it
-            relay.first_ended = true;
+            relay.lost = true; // a configuration out of its bounds, or no storage: never made
+            continue;
+        }
+        // Every user still gathering waits for it.
+        for (u32 user = 0U; user < m_config.users; ++user)
+        {
+            if (joined(user) && !m_users[user].completed)
+            {
+                m_users[user].owed |= 1U << index;
+            }
+        }
+        revive(index);
+    }
+    return true;
+}
+
+bool IceRelay::join(u32 user, IcePacer& pacer, IceGatherer* gatherer) noexcept
+{
+    ++m_revision;
+    if (!m_ready || user >= m_config.users || joined(user))
+    {
+        return false;
+    }
+    m_users[user] = User{};
+    m_users[user].pacer = &pacer;
+    m_users[user].gatherer = gatherer;
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        const Relay& relay = m_relays[index];
+        // An allocation made is its candidates at once (next()); any other it waits for, made again if it ended.
+        if (!relay.lost && relay.phase != Phase::Allocated)
+        {
+            m_users[user].owed |= 1U << index;
+            revive(index);
         }
     }
     return true;
 }
 
+// An allocation that ended is made again for the users waiting for it once its client is idle (a delete answered);
+// the credentials' refusal (403) clears with it, as a new session's gathering asks anew.
+void IceRelay::revive(usize index) noexcept
+{
+    Relay& relay = m_relays[index];
+    if (relay.lost || relay.phase != Phase::Ended || live(relay.client->state()))
+    {
+        return;
+    }
+    bool wanted = false;
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        wanted = wanted || (joined(user) && (m_users[user].owed & (1U << index)) != 0U);
+    }
+    if (wanted && relay.client->reset(m_config.servers[relay.server]))
+    {
+        relay.phase = Phase::Due;
+        relay.released = false;
+        relay.due_ns = kNeverNs;
+    }
+}
+
+void IceRelay::leave(u32 user, u64 now_ns) noexcept
+{
+    ++m_revision;
+    if (!joined(user))
+    {
+        return;
+    }
+    User& leaving = m_users[user];
+    if (leaving.selected >= 0)
+    {
+        bool shared = false;
+        for (u32 other = 0U; other < m_config.users; ++other)
+        {
+            shared = shared || (other != user && joined(other) && m_users[other].selected == leaving.selected &&
+                                m_users[other].remote == leaving.remote);
+        }
+        Relay& relay = m_relays[static_cast<usize>(leaving.selected)];
+        if (!shared && relay.phase == Phase::Allocated)
+        {
+            relay.client->unbind(leaving.remote);
+        }
+    }
+    leaving = User{};
+    for (Relay& relay : m_relays)
+    {
+        if (relay.starter == user && (relay.phase == Phase::Allocating || relay.phase == Phase::Allocated))
+        {
+            timers(relay, now_ns); // a retry its Ta held goes on the relay's own
+        }
+    }
+    prune(now_ns);
+}
+
 void IceRelay::timers(Relay& relay, u64 now_ns) noexcept
 {
     if (relay.phase == Phase::Allocating || relay.phase == Phase::Allocated ||
-        (relay.released && relay.client->state() != TurnClientState::Idle))
+        (relay.released && live(relay.client->state())))
     {
         relay.due_ns = relay.client->on_timers(now_ns);
     }
@@ -164,68 +282,69 @@ void IceRelay::poll(u64 now_ns) noexcept
         }
         flush(relay, now_ns);
     }
-    if (now_ns >= m_release_at_ns)
+    bool settled = false;
+    for (u32 user = 0U; user < m_config.users; ++user)
     {
-        // Section 8.3.1: every allocation completion left unselected is deleted; the selected one keeps the remote's
-        // permission (and its channel) alone.
-        m_release_at_ns = kNeverNs;
-        for (usize index = 0U; index < m_relays.size(); ++index)
+        User& each = m_users[user];
+        if (joined(user) && each.completed && !each.settled && now_ns >= each.settle_ns)
         {
-            Relay& relay = m_relays[index];
-            if (static_cast<isize>(index) != m_selected)
-            {
-                if (relay.phase == Phase::Allocating || relay.phase == Phase::Allocated)
-                {
-                    relay.released = true;
-                    relay.client->release(now_ns);
-                    end(relay);
-                    timers(relay, now_ns);
-                }
-                continue;
-            }
-            for (const Asked& asked : relay.asked)
-            {
-                if (!(asked.peer == m_selected_peer))
-                {
-                    relay.client->forget(asked.peer);
-                }
-            }
+            each.settled = true;
+            settled = true;
         }
     }
-    // Section 5.1.1.2: one new Allocate per Ta, sharing the session's budget with gathering and checks.
-    for (Relay& relay : m_relays)
+    if (settled)
     {
-        if (relay.phase != Phase::Due)
+        prune(now_ns);
+    }
+    // Section 5.1.1.2: one new Allocate per Ta of a user waiting for it, sharing that session's budget with its
+    // gathering and checks. One nobody waits for any more (each completed or left) stays due, unmade, until one does.
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        Relay& relay = m_relays[index];
+        for (u32 user = 0U; user < m_config.users && relay.phase == Phase::Due; ++user)
         {
-            continue;
-        }
-        if (!m_pacer->claim(now_ns, m_config.ta_ns))
-        {
-            break;
-        }
-        m_claimed = true;
-        const bool started = relay.client->allocate(0U, now_ns) == TurnStart::Started;
-        m_claimed = false;
-        if (started)
-        {
-            relay.phase = Phase::Allocating;
+            if (!joined(user) || (m_users[user].owed & (1U << index)) == 0U ||
+                !m_users[user].pacer->claim(now_ns, m_config.ta_ns))
+            {
+                continue;
+            }
+            relay.starter = user;
+            m_claimed = true;
+            const bool started = relay.client->allocate(0U, now_ns) == TurnStart::Started;
+            m_claimed = false;
+            relay.phase = started ? Phase::Allocating : Phase::Ended;
             timers(relay, now_ns);
+            for (u32 waiting = 0U; waiting < m_config.users && !started; ++waiting)
+            {
+                m_users[waiting].owed &= ~(1U << index); // its outcome, without a candidate
+            }
         }
-        else
-        {
-            relay.phase = Phase::Ended;
-            relay.first_ended = true;
-        }
-        break;
     }
 }
 
 u64 IceRelay::deadline_ns() const noexcept
 {
-    u64 deadline = m_release_at_ns;
-    for (const Relay& relay : m_relays)
+    u64 deadline = kNeverNs;
+    for (u32 user = 0U; m_ready && user < m_config.users; ++user)
     {
-        const u64 at = (relay.phase == Phase::Due) ? m_pacer->at() : relay.due_ns;
+        const User& each = m_users[user];
+        if (joined(user) && each.completed && !each.settled)
+        {
+            deadline = (each.settle_ns < deadline) ? each.settle_ns : deadline;
+        }
+    }
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        const Relay& relay = m_relays[index];
+        u64 at = relay.due_ns;
+        for (u32 user = 0U; relay.phase == Phase::Due && user < m_config.users; ++user)
+        {
+            if (joined(user) && (m_users[user].owed & (1U << index)) != 0U)
+            {
+                const u64 claim = m_users[user].pacer->at();
+                at = (claim < at) ? claim : at;
+            }
+        }
         deadline = (at < deadline) ? at : deadline;
     }
     return deadline;
@@ -279,9 +398,15 @@ TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::Con
     {
         return TurnSend::Family;
     }
+    // Only toward a peer some user asked for: one whose permission the users dropped (prune) may still be installed
+    // at the server until it expires, but the relay believes in none and sends nothing there.
+    const IcePermission permitted = permission(relayed, peer.address);
+    if (permitted == IcePermission::Absent)
+    {
+        return TurnSend::NoPermission;
+    }
     const TurnSend sent = relay.client->send(peer, data, ecn, false, now_ns);
-    if (sent == TurnSend::NoPermission && data.size() <= kIceMaxHeldBytes &&
-        permission(relayed, peer.address) == IcePermission::Asked)
+    if (sent == TurnSend::NoPermission && data.size() <= kIceMaxHeldBytes && permitted == IcePermission::Asked)
     {
         if (!data.empty())
         {
@@ -320,78 +445,207 @@ void IceRelay::flush(Relay& relay, u64 now_ns) noexcept
     relay.held_size = 0U;
 }
 
-bool IceRelay::next(IceRelayEvent& out) noexcept
+bool IceRelay::owes(const User& user) const noexcept
 {
-    if (m_event_next >= m_events.size())
+    if (user.reflexive_due)
     {
-        m_events.clear();
-        m_event_next = 0U;
+        return true;
+    }
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        const Relay& relay = m_relays[index];
+        const bool current = relay.phase == Phase::Allocated && user.epoch[index] == relay.epoch;
+        for (u32 slot = 0U; slot < 2U; ++slot)
+        {
+            const Endpoint now = current ? relay.relayed[slot] : Endpoint{};
+            if (!(user.told[index][slot] == now) || (relay.phase == Phase::Allocated && !current))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Level-triggered: what `user` was told of each allocation against what it holds now. An allocation lost is told
+// first (its candidates Lost), then a new one's candidates, the allocation's reflexive candidate after them.
+bool IceRelay::next(u32 user, IceRelayEvent& out) noexcept
+{
+    if (!joined(user))
+    {
         return false;
     }
-    out = m_events[m_event_next++];
-    return true;
-}
-
-bool IceRelay::done() const noexcept
-{
-    if (m_event_next < m_events.size())
+    User& each = m_users[user];
+    for (usize index = 0U; index < m_relays.size(); ++index)
     {
-        return false; // a candidate not yet taken is still to come for the agent
+        const Relay& relay = m_relays[index];
+        const bool current = relay.phase == Phase::Allocated && each.epoch[index] == relay.epoch;
+        for (u32 slot = 0U; slot < 2U; ++slot)
+        {
+            Endpoint& told = each.told[index][slot];
+            if (told.port == 0U || (current && told == relay.relayed[slot]))
+            {
+                continue;
+            }
+            out = IceRelayEvent{};
+            out.kind = IceRelayEventKind::Lost;
+            out.candidate.type = IceCandidateType::Relayed;
+            out.candidate.address = told;
+            out.candidate.base = told;
+            out.candidate.server = m_config.servers[relay.server].server;
+            told = Endpoint{};
+            return true;
+        }
+        if (relay.phase != Phase::Allocated)
+        {
+            continue;
+        }
+        if (!current)
+        {
+            each.epoch[index] = relay.epoch;
+            // The Allocate's XOR-MAPPED-ADDRESS is the base's server-reflexive address, under the gatherer's
+            // preferences: told after the allocation's relayed candidates.
+            each.reflexive_due = each.gatherer != nullptr &&
+                                 each.gatherer->on_observed_address(relay.base, m_config.servers[relay.server].server,
+                                                                    relay.client->mapped(), each.reflexive);
+        }
+        for (u32 slot = 0U; slot < 2U; ++slot)
+        {
+            Endpoint& told = each.told[index][slot];
+            if (relay.relayed[slot].port == 0U || told == relay.relayed[slot])
+            {
+                continue;
+            }
+            told = relay.relayed[slot];
+            out = IceRelayEvent{};
+            out.kind = IceRelayEventKind::Candidate;
+            out.candidate.type = IceCandidateType::Relayed;
+            out.candidate.address = told;
+            out.candidate.base = told;
+            out.candidate.server = m_config.servers[relay.server].server;
+            // Unique among relayed candidates: two per allocation, the more preferred server's and base's first.
+            out.candidate.local_preference = static_cast<u16>(65535U - index * 2U - slot);
+            out.related = relay.client->mapped();
+            return true;
+        }
+        if (each.reflexive_due)
+        {
+            each.reflexive_due = false;
+            out = IceRelayEvent{};
+            out.kind = IceRelayEventKind::Candidate;
+            out.candidate = each.reflexive;
+            out.related = each.reflexive.base;
+            return true;
+        }
     }
-    return std::ranges::all_of(m_relays, [](const Relay& relay) { return relay.first_ended; });
+    return false;
 }
 
-void IceRelay::complete(const Endpoint& base, const Endpoint& remote, u64 now_ns) noexcept
+bool IceRelay::done(u32 user) const noexcept
+{
+    return joined(user) && m_users[user].owed == 0U && !owes(m_users[user]);
+}
+
+void IceRelay::complete(u32 user, const Endpoint& base, const Endpoint& remote, u64 now_ns) noexcept
 {
     ++m_revision;
-    m_completed = true;
-    for (Relay& relay : m_relays)
+    if (!joined(user) || m_users[user].completed)
     {
-        if (relay.phase == Phase::Due)
+        return;
+    }
+    User& each = m_users[user];
+    each.completed = true;
+    each.owed = 0U; // nothing is allocated for it once ICE completed
+    each.settle_ns = now_ns + m_config.release_ns;
+    each.selected = find_relayed(base);
+    each.remote = remote;
+    if (each.selected < 0)
+    {
+        return;
+    }
+    Relay& relay = m_relays[static_cast<usize>(each.selected)];
+    // RFC 8445 section 7.2.1 defers channels until completion: the selected pair's data then goes as ChannelData. The
+    // channel asks for its peer's permission too, which permission() reports from here on.
+    if (relay.client->bind(remote, now_ns) != 0U && relay.client->permitted(remote.address, now_ns))
+    {
+        note(relay, remote.address, IcePermission::Granted);
+    }
+    else if (relay.phase == Phase::Allocated)
+    {
+        note(relay, remote.address, IcePermission::Asked);
+    }
+    timers(relay, now_ns);
+}
+
+void IceRelay::prune(u64 now_ns) noexcept
+{
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        if (joined(user) && !m_users[user].settled)
         {
-            relay.phase = Phase::Ended; // nothing is allocated once ICE completed: no deadline waits for Ta
-            relay.first_ended = true;
+            return; // a user still gathers or checks: every allocation and permission may serve it
         }
     }
-    m_selected = find_relayed(base);
-    m_selected_peer = remote.address;
-    m_release_at_ns = now_ns + m_config.release_ns;
-    if (m_selected >= 0)
+    for (usize index = 0U; index < m_relays.size(); ++index)
     {
-        Relay& relay = m_relays[static_cast<usize>(m_selected)];
-        // RFC 8445 section 7.2.1 defers channels until completion: the selected pair's data then goes as ChannelData.
-        // The channel asks for its peer's permission too, which permission() reports from here on.
-        if (relay.client->bind(remote, now_ns) != 0U && relay.client->permitted(remote.address, now_ns))
+        Relay& relay = m_relays[index];
+        if (relay.phase != Phase::Allocating && relay.phase != Phase::Allocated)
         {
-            note(relay, remote.address, IcePermission::Granted);
+            continue;
         }
-        else if (relay.phase == Phase::Allocated)
+        bool selected = false;
+        for (u32 user = 0U; user < m_config.users; ++user)
         {
-            note(relay, remote.address, IcePermission::Asked);
+            selected = selected || (joined(user) && m_users[user].selected == static_cast<isize>(index));
         }
-        timers(relay, now_ns);
+        if (!selected)
+        {
+            delete_allocation(relay, now_ns);
+            continue;
+        }
+        for (u32 entry = relay.asked_count; entry > 0U; --entry)
+        {
+            const IpAddress peer = relay.asked[entry - 1U].peer;
+            bool kept = false;
+            for (u32 user = 0U; user < m_config.users; ++user)
+            {
+                kept = kept || (joined(user) && m_users[user].selected == static_cast<isize>(index) &&
+                                m_users[user].remote.address == peer);
+            }
+            if (!kept)
+            {
+                relay.client->forget(peer);
+                relay.asked[entry - 1U] = relay.asked[relay.asked_count - 1U];
+                --relay.asked_count;
+            }
+        }
     }
+}
+
+void IceRelay::delete_allocation(Relay& relay, u64 now_ns) noexcept
+{
+    relay.released = true;
+    relay.client->release(now_ns);
+    end(relay);
+    timers(relay, now_ns);
 }
 
 void IceRelay::release(u64 now_ns) noexcept
 {
     ++m_revision;
-    m_completed = true;
-    m_selected = -1;
-    m_release_at_ns = kNeverNs;
+    for (u32 user = 0U; user < m_config.users && m_users != nullptr; ++user)
+    {
+        m_users[user] = User{};
+    }
     for (Relay& relay : m_relays)
     {
         if (relay.phase == Phase::Allocating || relay.phase == Phase::Allocated)
         {
-            relay.released = true;
-            relay.client->release(now_ns);
-            end(relay);
-            timers(relay, now_ns);
+            delete_allocation(relay, now_ns);
         }
         else if (relay.phase == Phase::Due)
         {
             relay.phase = Phase::Ended;
-            relay.first_ended = true;
         }
     }
 }
@@ -400,16 +654,22 @@ bool IceRelay::lose_base(const Endpoint& base) noexcept
 {
     ++m_revision;
     bool lost = false;
-    for (Relay& relay : m_relays)
+    for (usize index = 0U; index < m_relays.size(); ++index)
     {
+        Relay& relay = m_relays[index];
         if (!(relay.base == base))
         {
             continue;
         }
         lost = true;
+        relay.lost = true;
         relay.released = false; // nothing more leaves a gone address, a delete included
         end(relay);
         relay.due_ns = kNeverNs;
+        for (u32 user = 0U; user < m_config.users; ++user)
+        {
+            m_users[user].owed &= ~(1U << index);
+        }
     }
     return lost;
 }
@@ -421,11 +681,12 @@ IcePermission IceRelay::permission(const Endpoint& relayed, const IpAddress& pee
     {
         return IcePermission::Refused; // its allocation is gone: the pair fails
     }
-    for (const Asked& asked : m_relays[static_cast<usize>(index)].asked)
+    const Relay& relay = m_relays[static_cast<usize>(index)];
+    for (u32 entry = 0U; entry < relay.asked_count; ++entry)
     {
-        if (asked.peer == peer)
+        if (relay.asked[entry].peer == peer)
         {
-            return asked.state;
+            return relay.asked[entry].state;
         }
     }
     return IcePermission::Absent;
@@ -440,7 +701,7 @@ bool IceRelay::ask(const Endpoint& relayed, const IpAddress& peer, u64 now_ns) n
         return false;
     }
     Relay& relay = m_relays[static_cast<usize>(index)];
-    if (relay.phase != Phase::Allocated || relay.asked.full())
+    if (relay.phase != Phase::Allocated || relay.asked_count == m_config.servers[relay.server].permissions)
     {
         return false;
     }
@@ -459,17 +720,18 @@ bool IceRelay::ask(const Endpoint& relayed, const IpAddress& peer, u64 now_ns) n
 // Where the permission toward `peer` stands, once asked for: kept in place, or recorded while the table has room.
 void IceRelay::note(Relay& relay, const IpAddress& peer, IcePermission state) noexcept
 {
-    for (Asked& asked : relay.asked)
+    for (u32 entry = 0U; entry < relay.asked_count; ++entry)
     {
+        Asked& asked = relay.asked[entry];
         if (asked.peer == peer)
         {
             asked.state = (asked.state == IcePermission::Granted) ? asked.state : state;
             return;
         }
     }
-    if (!relay.asked.full())
+    if (relay.asked_count < m_config.servers[relay.server].permissions)
     {
-        relay.asked.push_back(Asked{peer, state});
+        relay.asked[relay.asked_count++] = Asked{peer, state};
     }
 }
 
@@ -495,21 +757,13 @@ isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept
     return -1;
 }
 
-void IceRelay::push(IceRelayEventKind kind, const IceGathered& candidate, const Endpoint& related) noexcept
-{
-    if (!m_events.full())
-    {
-        m_events.push_back(IceRelayEvent{kind, candidate, related});
-    }
-}
-
 void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
 {
     ++m_revision;
+    const usize index = static_cast<usize>(&relay - m_relays.data());
     if (state == TurnClientState::Allocated && relay.phase == Phase::Allocating)
     {
         relay.phase = Phase::Allocated;
-        relay.first_ended = true;
         on_allocated(relay);
         return;
     }
@@ -520,27 +774,45 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
     if (relay.phase == Phase::Allocating)
     {
         relay.phase = Phase::Ended;
-        relay.first_ended = true;
-        // Section 5.1.1.2: a server that lacks the resources asked for (486, 508) is asked for the base's mapping
-        // by a Binding request instead.
-        const u16 code = relay.client->error().code;
-        if ((code == iana::kStunErrorAllocationQuotaReached || code == iana::kStunErrorInsufficientCapacity) &&
-            m_config.gatherer != nullptr)
+        for (u32 user = 0U; user < m_config.users; ++user)
         {
-            static_cast<void>(m_config.gatherer->add_binding(relay.base, m_config.servers[relay.server].server));
+            m_users[user].owed &= ~(1U << index); // its outcome, without a candidate
+        }
+        // Section 5.1.1.2: a server that lacks the resources asked for (486, 508) is asked for the base's mapping
+        // by a Binding request instead, by each user that waited for it.
+        const u16 code = relay.client->error().code;
+        if (code == iana::kStunErrorAllocationQuotaReached || code == iana::kStunErrorInsufficientCapacity)
+        {
+            for (u32 user = 0U; user < m_config.users; ++user)
+            {
+                if (joined(user) && !m_users[user].completed && m_users[user].gatherer != nullptr)
+                {
+                    static_cast<void>(
+                        m_users[user].gatherer->add_binding(relay.base, m_config.servers[relay.server].server));
+                }
+            }
         }
         return;
     }
     if (relay.phase == Phase::Allocated)
     {
         end(relay); // expired, lost (437) or out of sync: its candidates are gone
+        return;
+    }
+    if (relay.released)
+    {
+        revive(index); // its delete answered: made again for a user that joined meanwhile
     }
 }
 
 void IceRelay::on_allocated(Relay& relay) noexcept
 {
-    const Endpoint& server = m_config.servers[relay.server].server;
-    const u16 index = static_cast<u16>(&relay - m_relays.data());
+    const usize index = static_cast<usize>(&relay - m_relays.data());
+    ++relay.epoch;
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        m_users[user].owed &= ~(1U << index);
+    }
     for (const AddressFamily family : kFamilies)
     {
         const Endpoint& relayed = relay.client->relayed(family);
@@ -550,47 +822,17 @@ void IceRelay::on_allocated(Relay& relay) noexcept
             host = host || base.address == relayed;
         }
         // Section 5.1.1.2: a relayed address identical to a host candidate is discarded.
-        if (relayed.port == 0U || host)
-        {
-            continue;
-        }
-        relay.relayed[family_slot(family)] = relayed;
-        IceGathered candidate;
-        candidate.type = IceCandidateType::Relayed;
-        candidate.address = relayed;
-        candidate.base = relayed;
-        candidate.server = server;
-        // Unique among relayed candidates: two per allocation, the more preferred server's and base's first.
-        candidate.local_preference = static_cast<u16>(65535U - index * 2U - family_slot(family));
-        push(IceRelayEventKind::Candidate, candidate, relay.client->mapped());
-    }
-    // The Allocate's XOR-MAPPED-ADDRESS is the base's server-reflexive address, under the gatherer's preferences.
-    IceGathered reflexive;
-    if (m_config.gatherer != nullptr &&
-        m_config.gatherer->on_observed_address(relay.base, server, relay.client->mapped(), reflexive))
-    {
-        push(IceRelayEventKind::Candidate, reflexive, reflexive.base);
+        relay.relayed[family_slot(family)] = (relayed.port == 0U || host) ? Endpoint{} : relayed;
     }
 }
 
 void IceRelay::end(Relay& relay) noexcept
 {
     ++m_revision;
-    const bool reported = relay.phase == Phase::Allocated;
     relay.phase = Phase::Ended;
-    relay.first_ended = true;
     for (Endpoint& relayed : relay.relayed)
     {
-        if (reported && relayed.port != 0U)
-        {
-            IceGathered lost;
-            lost.type = IceCandidateType::Relayed;
-            lost.address = relayed;
-            lost.base = relayed;
-            lost.server = m_config.servers[relay.server].server;
-            push(IceRelayEventKind::Lost, lost, Endpoint{});
-        }
-        relayed = Endpoint{};
+        relayed = Endpoint{}; // each user is told its candidates are lost at its next()
     }
 }
 
