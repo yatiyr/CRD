@@ -16,6 +16,8 @@
 //   - a peer's datagram comes out only on a reported relayed base, from a peer a permission was asked for, its bytes
 //     inside the datagram handed in;
 //   - a permission is Granted only to a peer asked for; a send is Sent only with it Granted or Asked (the held answer);
+//   - a relayed socket's channel to a peer is a route only while a joined user's completion selected that relayed
+//     address and peer (a leaver's channel, bound at the server until it expires, is none);
 //   - each new transaction (a request whose ID never went before) a host floor after the one before, and each Allocate
 //     (a first one or a challenge's retry) in a Ta a pacer claimed at that instant, a user's or (its user gone) the
 //     relay's own (RFC 8445 sections 5.1.1.2 and 14.2), none unpaid by a claim of a pacer (permissions are asked as
@@ -325,10 +327,11 @@ public:
         }
     }
 
-    // A user leaves: it is told nothing more.
+    // A user leaves: it is told nothing more, and selects nothing.
     void leave(u32 user)
     {
         joined[user] = false;
+        completed[user] = false;
         for (bool& each : told[user])
         {
             each = false;
@@ -345,6 +348,9 @@ public:
     usize known_count = 0U;
     bool told[kSessions][kKnown] = {}; // the live candidates each user was told of
     bool joined[kSessions] = {true, false};
+    bool completed[kSessions] = {}; // and the pair its completion selected
+    Endpoint selected_base[kSessions];
+    Endpoint selected_peer[kSessions];
     IcePacer pacers[kSessions];
     const IceRelay* relay = nullptr;
     u64 now = kMs;
@@ -504,7 +510,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     const Endpoint base = ((choice & 0x40U) != 0U) ? kBase[choice & 1U] : relayed_of(run, choice);
                     const usize peer = input.byte() % kPeers;
                     run.asked[peer] = run.asked[peer] || run.find(base) >= 0; // a channel holds its permission
-                    relay.complete((op >> 4U) & 1U, base, kPeer[peer], run.now);
+                    const u32 user = (op >> 4U) & 1U;
+                    relay.complete(user, base, kPeer[peer], run.now);
+                    if (run.joined[user] && !run.completed[user])
+                    {
+                        run.completed[user] = true;
+                        run.selected_base[user] = base;
+                        run.selected_peer[user] = kPeer[peer];
+                    }
                     break;
                 }
                 case 7U:
@@ -571,13 +584,27 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     break;
             }
             run.drain(relay);
-            // A peer's permission is Granted only when it was asked for.
+            // A peer's permission is Granted only when it was asked for, and its channel a route only while a joined
+            // user selected it.
             for (usize index = 0U; index < run.known_count; ++index)
             {
+                const crd::isize number = relay.relayed_socket(run.known[index]);
                 for (const Endpoint& peer : kPeer)
                 {
                     CRD_FUZZ_REQUIRE(relay.permission(run.known[index], peer.address) != IcePermission::Granted ||
                                      run.asked_for(peer.address));
+                    u64 until = 0U;
+                    if (number >= 0 && relay.channel(static_cast<u32>(number), peer, run.now, until) != 0U)
+                    {
+                        bool selected = false;
+                        for (u32 user = 0U; user < kSessions; ++user)
+                        {
+                            selected = selected ||
+                                       (run.joined[user] && run.completed[user] &&
+                                        run.selected_base[user] == run.known[index] && run.selected_peer[user] == peer);
+                        }
+                        CRD_FUZZ_REQUIRE(selected);
+                    }
                 }
             }
         }
@@ -687,6 +714,14 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
           0x40U, 0x00U, 0x1DU, 0x00U, 0x76U, 0x01U, 0x01U, 0x12U, 0x00U, 0x0DU, 0xFFU, 0x01U, 0x40U, 0xFFU,
           0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x13U, 0x00U, 0xFBU, 0x01U, 0x05U, 0x12U, 0x5DU, 0x13U},
          55U},
+        // Users 0 and 1 share the allocation; user 0 completes on peer 0 (its permission, then its channel bound),
+        // user 1 on peer 1, and user 0 leaves while user 1 has not settled: the channel stays bound at the server, and
+        // is no route.
+        {"leaver-channel-no-route",
+         {0x00U, 0x00U, 0x1DU, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U,
+          0x00U, 0x13U, 0x00U, 0x06U, 0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U,
+          0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x16U, 0x00U, 0x01U, 0x0EU},
+         34U},
         // A base lost while its challenged Allocate's retry waits for Ta: the retry never leaves it.
         {"lost-base-held-retry",
          {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x08U, 0x01U, 0x05U, 0x07U, 0x01U, 0x20U},

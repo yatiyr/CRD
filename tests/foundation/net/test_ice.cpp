@@ -1963,6 +1963,21 @@ TEST_CASE("ICE relay: a dual allocation's relayed candidates, each relaying its 
     CHECK(data.base == six.candidate.address);
     CHECK(data.source == peer);
     CHECK(data.bytes.size() == sizeof(hello));
+    // Completion on the IPv6 relayed address binds the peer's channel: a route from that relayed socket alone, never
+    // from its IPv4 sibling of the same allocation (a datagram there would leave the server from the other address).
+    relay.complete(0U, six.candidate.address, peer, now);
+    for (u64 end = now + kSecond; now < end; now += 10U * kMs)
+    {
+        relay.poll(now);
+        pump.exchange(relay, server, now);
+    }
+    const crd::isize v6 = relay.relayed_socket(six.candidate.address);
+    const crd::isize v4 = relay.relayed_socket(four.candidate.address);
+    REQUIRE(v6 >= 0);
+    REQUIRE(v4 == v6 - 1);
+    u64 until = 0U;
+    CHECK(relay.channel(static_cast<u32>(v6), peer, now, until) != 0U);
+    CHECK(relay.channel(static_cast<u32>(v4), peer, now, until) == 0U);
 }
 
 namespace
@@ -2088,10 +2103,19 @@ TEST_CASE("ICE relay: sessions on one socket share its allocation, each told its
     CHECK(shared.server->allocations() == 1U);
 
     // Session 0 leaves: its channel and permission go, session 1's stay refreshed past their 10 and 5 minutes.
+    const u64 routes = relay.routes();
+    const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+    u64 until = 0U;
+    CHECK(relay.channel(number, peers[0], shared.now, until) != 0U);
     relay.leave(0U, shared.now);
     CHECK(!relay.next(0U, event));
     CHECK(!relay.done(0U));
     CHECK(relay.permission(relayed, peers[0].address) == IcePermission::Absent);
+    // Its channel stays bound at the server until it expires, but is no route (a route found before it is not kept).
+    CHECK(relay.routes() != routes);
+    CHECK(client.channel(peers[0], shared.now) != 0U);
+    CHECK(relay.channel(number, peers[0], shared.now, until) == 0U);
+    CHECK(relay.channel(number, peers[1], shared.now, until) != 0U);
     // The server holds that permission until it expires, but the relay sends nothing toward a peer no session asked
     // for.
     CHECK(client.permitted(peers[0].address, shared.now));

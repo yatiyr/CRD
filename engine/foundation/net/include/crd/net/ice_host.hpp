@@ -281,7 +281,8 @@ public:
     [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept override;
 
     // The relayed sockets (S92), for QuicHost::relay_paths: ChannelData once the relayed pair's channel is bound, a
-    // Send indication through the relay before.
+    // Send indication through the relay before; only toward a pair of a session still using the relay (a removed or
+    // failed session's peer is never sent to, whether or not its server still holds the permission or channel).
     [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override;
     [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns,
                                  RelayHint& hint, RelayRoute& out) noexcept override;

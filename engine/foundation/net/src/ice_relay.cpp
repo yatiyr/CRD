@@ -237,6 +237,7 @@ void IceRelay::leave(u32 user, u64 now_ns) noexcept
     {
         return;
     }
+    ++m_routes; // the leaver's selected channel is a route no more (channel()), so no sender keeps it (RelayHint)
     User& leaving = m_users[user];
     if (leaving.selected >= 0)
     {
@@ -780,10 +781,21 @@ bool IceRelay::relayed_route(u32 number, IceRelayRoute& out) const noexcept
 u16 IceRelay::channel(u32 number, const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
 {
     const usize index = number / 2U;
-    return (index < m_relays.size() && m_relays[index].phase == Phase::Allocated &&
-            m_relays[index].relayed[number % 2U].port != 0U)
-               ? m_relays[index].client->channel(peer, now_ns, until_ns)
-               : u16{0U};
+    if (index >= m_relays.size() || m_relays[index].phase != Phase::Allocated ||
+        m_relays[index].relayed[number % 2U].port == 0U || family_slot(peer.address.family) != number % 2U)
+    {
+        return 0U;
+    }
+    // A channel a user that left selected stays bound at the server until it expires (section 12), but it is a route
+    // only while a joined user's selected pair runs over it: the relay sends to no peer no live session asked for.
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        if (joined(user) && m_users[user].selected == static_cast<isize>(index) && m_users[user].remote == peer)
+        {
+            return m_relays[index].client->channel(peer, now_ns, until_ns);
+        }
+    }
+    return 0U;
 }
 
 isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept

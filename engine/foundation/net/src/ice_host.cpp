@@ -309,8 +309,14 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
         return RelayWrap::Wrapped;
     }
     // Before the channel is bound (RFC 8656 section 11): a Send indication of the relay's, queued on the floor-free
-    // path of the host's own datagrams.
-    if (m_relay->send(relayed, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns) == TurnSend::Sent)
+    // path of the host's own datagrams, toward a pair a session still using the relay carries. The relay's own check
+    // is per address (a permission's), and it keeps a leaver's while another session checks (S89's prune).
+    const auto carried = [&](const Entry& entry)
+    {
+        return entry.relayed && entry.agent->carries(relayed, peer);
+    };
+    if (std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), carried) &&
+        m_relay->send(relayed, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns) == TurnSend::Sent)
     {
         ++m_counters.relayed_indicated;
         return RelayWrap::Sent;

@@ -185,10 +185,11 @@ public:
     [[nodiscard]] isize relayed_socket(const Endpoint& relayed) const noexcept;
     // Relayed socket `number`'s route; false when no allocation holds it now.
     [[nodiscard]] bool relayed_route(u32 number, IceRelayRoute& out) const noexcept;
-    // The channel bound from relayed socket `number` to `peer`, and until when in `until_ns`; 0 for none.
+    // The channel bound from relayed socket `number` to `peer`, and until when in `until_ns`; 0 for none, for a peer of
+    // the other family, and for one no joined user selected (a leaver's, still bound at the server until it expires).
     [[nodiscard]] u16 channel(u32 number, const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;
-    // Changes whenever an allocation is made or ends and whenever a channel is bound or fails: what a route found
-    // before (RelayHint) rests on, with its channel's expiry.
+    // Changes whenever an allocation is made or ends, a channel is bound or fails, and a user leaves: what a route
+    // found before (RelayHint) rests on, with its channel's expiry.
     [[nodiscard]] u64 routes() const noexcept { return m_routes; }
 
 private:
