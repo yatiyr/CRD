@@ -15,6 +15,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #if CRD_OS_LINUX
 #include "router_namespace_fixture.hpp"
@@ -643,6 +644,38 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     CHECK(one < crd::net::testing::fine_wait_bound(host, fine_ns));
     CHECK(two < crd::net::testing::fine_wait_bound(host, fine_ns));
 }
+
+#if CRD_ENABLE_ASSERTS
+TEST_CASE("a UDP socket's wait holds its time across a re-anchor of the clock it times itself on", "[net][udp]")
+{
+    // The map TickClock's re-anchor leaves when it found the clock 500 us ahead (its rate lowered so MonotonicClock
+    // catches up within a 1 ms period), then 100 ms with no read. The wait's first read re-anchors. Had the lowered
+    // rate run to that read, the map would lag 49.5 ms and the wait's next read step over it, ending the wait at once
+    // (2026-12-13); a ring socket's wait reads the clock before and after its sleeps, as a set's does.
+    const u64 ticks_before = crd::time::CycleCounter::now();
+    const auto steady_before = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const u64 ticks_after = crd::time::CycleCounter::now();
+    const auto steady_after = std::chrono::steady_clock::now();
+    const double slope = static_cast<double>(std::chrono::nanoseconds(steady_after - steady_before).count()) /
+                         static_cast<double>(ticks_after - ticks_before);
+    constexpr i64 lead_ns = 500'000;
+    const u64 period = static_cast<u64>(1'000'000.0 / slope);
+    UdpSocket socket = open_on(IpAddress::v4_loopback());
+    const u64 at = crd::time::CycleCounter::now();
+    const i64 ahead = crd::time::MonotonicClock::now().ns_since_epoch() + lead_ns;
+    crd::time::TickClock::test_force_map(at, ahead,
+                                         slope - (static_cast<double>(lead_ns) / static_cast<double>(period)), period);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto start = std::chrono::steady_clock::now();
+    const bool woken = socket.wait_readable(300'000U);
+    const auto spent = std::chrono::steady_clock::now() - start;
+    crd::time::TickClock::test_reset();
+    CHECK_FALSE(woken);
+    // The fine-wait case's floor: TickClock and steady_clock may differ by a few microseconds.
+    CHECK(spent >= std::chrono::microseconds(250));
+}
+#endif
 
 TEST_CASE("a closed or moved-from UDP socket refuses every call", "[net][udp]")
 {

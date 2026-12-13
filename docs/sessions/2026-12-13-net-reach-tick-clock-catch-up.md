@@ -19,6 +19,10 @@ client read 1036258 of 1048576 echoed bytes, then the crate's CONNECTION_CLOSE a
   on TickClock across the step (the ring wait, `wait_native`'s loop) ended early. Now the reader that finds the period
   over re-anchors and maps the time past the period at the slope measured since the calibration; a reader that loses
   the re-anchor reads the new map. The `test_force_map` seam takes a period.
+- A UDP socket's wait across that re-anchor (`test_udp.cpp`): a forced lowered-rate map and 100 ms with no read,
+  then a 300 us wait, held to the fine-wait case's 250 us floor on steady_clock. On the old rule the ring wait ended
+  after 10 us (its first read re-anchors, its second reads the stepped map), so a step of this kind is a cause of the
+  fine-wait case's early ends.
 - The fine-wait case (`test_udp.cpp`) prints the host timer's shortest wait and both waits' spans on steady_clock and
   on TickClock before its checks, so an early end names its clock.
 - QMux over WebSocket: a case where a stream's records and CONNECTION_CLOSE arrive in one flight; the server's
@@ -33,11 +37,18 @@ client read 1036258 of 1048576 echoed bytes, then the crate's CONNECTION_CLOSE a
   linux-gcc-debug and on win-debug, and all of crd-time-tests passes (75 cases).
 - linux-gcc-debug: `[websocket],[qmux-host]` 73 cases pass; the fine-wait case 20 of 20 alone; full `[net]` (1,264
   cases): all pass, the fine-wait case among them, but the five that need a network namespace, as in the last batch.
+- The wait case: 10 of 10 on linux-gcc-debug, 3 of 3 on win-debug; `[udp]` 21 of 22 runs clean on linux-gcc-debug,
+  the first after the rebuild failed one case whose output was not kept; win-debug `[websocket],[udp]` 71 pass, 10
+  skip. The `crd-check*`/`crd-no-*` guards pass but `crd-check-registers` (Sudan, above). crd-perf-tests pass. The
+  mapped read's fast path is unchanged: only the once-a-period branch moved, so no board was run.
 - LLVM 22 tidy clean on clocks.cpp, test_clocks.cpp, test_udp.cpp and test_websocket.cpp; Allman check passes.
 
 ## Next
 
 CI: run 49060150984 (dbbfec500) and the run for this push; the rest of 49041909402; hosted proof of f3056e59d on
-linux-gcc-asan. The fine-wait case closes when full runs show no early end. The register: S/RES/2841 once listed.
-Then relayed candidates from `TurnClient` into ICE (board before it lands), the lite implementation, the settle seam,
-the loop's watch handle on the board, and the rest of NET-REACH's Remaining in order.
+linux-gcc-asan. The fine-wait case closes when full runs show no early end; keep every `[udp]` run's log to name the
+case behind the one unkept failure. The QMux hold is unrun locally (the crate peer is built only on public-checks):
+audit the next hosted run, and register the crate's close once a no-hold run shows the bytes never reached Cerid.
+The register: S/RES/2841 once listed. Then relayed candidates from `TurnClient` into ICE (board before it lands),
+the lite implementation, the settle seam, the loop's watch handle on the board, and the rest of NET-REACH's Remaining
+in order.
