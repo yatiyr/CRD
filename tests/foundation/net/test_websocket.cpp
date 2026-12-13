@@ -549,17 +549,15 @@ struct Recorder final : QmuxHostEvents
 
     void on_service(QuicHandle, QmuxConnection& connection, u64) noexcept override
     {
-        if (connection.state() != QmuxState::Established || !connection.peer_parameters_known())
-        {
-            return;
-        }
-        if (client && !opened)
+        // Reads go on once the connection ends: what arrived with the peer's close is still the application's.
+        const bool running = connection.state() == QmuxState::Established && connection.peer_parameters_known();
+        if (running && client && !opened)
         {
             u64 id = 0U;
             opened = connection.streams().open(true, id) == QuicStreamError::None;
         }
         opened = opened || connection.streams().recv_state(0U) != QuicRecvState::None;
-        if (opened && written < transfer)
+        if (running && opened && written < transfer)
         {
             static_cast<void>(write_pattern(connection.streams(), 0U, written, transfer, client ? 3U : 5U));
         }
@@ -1839,4 +1837,65 @@ TEST_CASE("WebSocket: the host carries it with nothing added, a transfer and a c
     CHECK(server_events.info.error_code == 7U);
     CHECK(client_poller.resets == 0U);
     CHECK(server_poller.resets == 0U);
+}
+
+TEST_CASE("WebSocket: what arrived with the peer's close is still read", "[net][websocket]")
+{
+    // The QMux records of a stream's bytes, then CONNECTION_CLOSE, in one flight of the WebSocket carrier: the
+    // server's application reads every byte (the TLS-carried case is test_qmux_host.cpp's).
+    WsIdentity identity;
+    Policy policy;
+    CountingAllocator allocator;
+    TestClock clock;
+    PipeNetwork network;
+    const Endpoint address{IpAddress::v4_loopback(), 4433U};
+    PipePoller server_poller{network, address};
+    PipePoller client_poller{network, Endpoint{IpAddress::v4_loopback(), 50000U}};
+    HandshakeBuckets buckets(allocator, HandshakeRules{});
+    Recorder server_events;
+    Recorder client_events; // opens nothing itself: the case writes the stream
+    network.listener = &server_poller;
+    QmuxHostConfig server_config;
+    server_config.connection = qmux_config(identity.server, &policy.config);
+    server_config.connections = 4U;
+    QmuxHostConfig client_config;
+    client_config.connection = qmux_config(identity.client, &policy.config);
+    client_config.connection.tls = nullptr;
+    client_config.connections = 4U;
+    QmuxHost server(allocator, server_poller, clock, &buckets, server_events, server_config);
+    QmuxHost client(allocator, client_poller, clock, nullptr, client_events, client_config);
+    SocketError error = SocketError::None;
+    const QuicHandle handle = client.connect(QmuxConnect{address, &identity.client}, clock.now, error);
+    REQUIRE(handle.valid());
+    QmuxConnection* connection = nullptr;
+    for (usize turn = 0U; turn < 2000U && (connection == nullptr || !connection->peer_parameters_known()); ++turn)
+    {
+        static_cast<void>(server.poll(0U));
+        static_cast<void>(client.poll(0U));
+        clock.now += kMsNs;
+        connection = client.connection(handle);
+    }
+    REQUIRE(connection != nullptr);
+    REQUIRE(connection->state() == QmuxState::Established);
+    const u64 bytes = 4096U;
+    u64 id = 0U;
+    REQUIRE(connection->streams().open(true, id) == QuicStreamError::None);
+    u64 written = 0U;
+    REQUIRE(write_pattern(connection->streams(), id, written, bytes, 3U));
+    client.wake(handle);
+    static_cast<void>(client.poll(0U)); // the stream's records
+    connection->close(9U, ConstSpan<u8>(), clock.now);
+    client.wake(handle);
+    static_cast<void>(client.poll(0U)); // CONNECTION_CLOSE behind them, before the server reads any
+    for (usize turn = 0U; turn < 32U && !server_events.ended; ++turn)
+    {
+        static_cast<void>(server.poll(0U));
+        clock.now += kMsNs;
+    }
+    REQUIRE(server_events.ended);
+    CHECK(server_events.websocket);
+    CHECK(server_events.info.reason == QmuxCloseReason::Peer);
+    CHECK(server_events.info.error_code == 9U);
+    CHECK(server_events.finished);
+    CHECK(server_events.read == bytes);
 }

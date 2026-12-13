@@ -340,14 +340,17 @@ class Case:
 def websocket_cases(case, transport):
     """The application's cases over a WebSocket carrier, with the impaired paths it can take: the cutting and the silent
     TCP relay under TLS, HTTP/1.1 and HTTP/2 (inside TLS or not), a lossy and reordering UDP one under HTTP/3."""
+    # The crate's close abandons a write its WebSocket has not finished (`transmit_or_teardown`), so in every case where
+    # the closing end's last act before its close is a write (the server's echo, unidirectional streams, resets or
+    # stops) it holds a second after its streams are done. Without it: the Cerid client read 2 of the crate server's 4
+    # unidirectional streams (CI 45322193716), and 1036258 of the crate server's 1048576 echoed bytes before its close
+    # and a reset (CI 49041920488, job 150850203492). That Cerid reads what arrives with a close over WebSocket is
+    # test_websocket.cpp's case.
     yield case(transport=transport)
-    yield case(closer='server', code=0x2A, transport=transport)
+    yield case(closer='server', code=0x2A, hold_ms=1000, transport=transport)
     yield case(streams=1, size=16 << 20, transport=transport)
-    yield case(streams=8, size=4 << 20, closer='server', code=1, transport=transport)
+    yield case(streams=8, size=4 << 20, closer='server', code=1, hold_ms=1000, transport=transport)
     yield case(streams=64, size=32 << 10, max_streams=8, transport=transport)
-    # The crate's close abandons a write its WebSocket has not finished (`transmit_or_teardown`), so in every case with
-    # unidirectional streams, resets or stops the closing end holds a second after its streams are done (the mixed
-    # case without it: the Cerid client read 2 of the crate server's 4 unidirectional streams, CI 45322193716).
     yield case(streams=0, uni=8, uni_size=1 << 20, hold_ms=1000, transport=transport)
     yield case(streams=0, resets=4, hold_ms=1000, transport=transport)
     yield case(streams=0, stops=4, hold_ms=1000, transport=transport)
