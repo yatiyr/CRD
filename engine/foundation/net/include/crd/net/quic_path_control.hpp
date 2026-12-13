@@ -59,6 +59,33 @@ struct QuicPathControlConfig
     HandoverLearning handover_learning;
 };
 
+// The sizes a path starts with: what it is known to carry, the most it may carry and whether it searches between.
+struct QuicPathSizes
+{
+    u32 base_datagram_bytes = kQuicPmtuFloor;
+    u32 max_datagram_bytes = kQuicDefaultMaxDatagram;
+    bool path_mtu_discovery = true;
+};
+
+// What a path's socket allows of the sizes the connection would take on it (QuicHost: a relayed socket's datagrams
+// carry ChannelData's header to their TURN server and keep their base, S92), asked as each path starts, so a move
+// between a direct and a relayed socket takes the sizes of the socket it moves to. Called on the connection's thread.
+class QuicPathLimits
+{
+public:
+    virtual ~QuicPathLimits() = default;
+    // The sizes `path` starts with, from `own`, those the connection takes on a path of its peer's family: never
+    // larger, the base never above the most, the most never under kQuicMinInitialDatagram.
+    [[nodiscard]] virtual QuicPathSizes limit(const QuicPath& path, const QuicPathSizes& own) const noexcept = 0;
+
+protected:
+    QuicPathLimits() = default;
+    QuicPathLimits(const QuicPathLimits&) = default;
+    QuicPathLimits(QuicPathLimits&&) noexcept = default;
+    QuicPathLimits& operator=(const QuicPathLimits&) = default;
+    QuicPathLimits& operator=(QuicPathLimits&&) noexcept = default;
+};
+
 // What an event did that the connection counts (QuicConnectionCounters).
 struct QuicPathSignals
 {
@@ -109,9 +136,9 @@ public:
     // NAT rebinding (only the port changed, RFC 9000 section 9.4).
     [[nodiscard]] const QuicPath& path() const noexcept { return m_path; }
     void bind(const QuicPath& path) noexcept { m_path = path; }
-    // A validated move to another address: every part starts over (the search from `base_datagram_bytes`, the peer's
-    // ceiling kept), learning starts again and the schedule, which was the old link's, ends.
-    void restart(const QuicPath& path, u32 base_datagram_bytes, u64 entropy) noexcept;
+    // A validated move to another address: every part starts over (the search with `sizes`, the peer's ceiling
+    // kept), learning starts again and the schedule, which was the old link's, ends.
+    void restart(const QuicPath& path, const QuicPathSizes& sizes, u64 entropy) noexcept;
     // Recovery started over (a Retry, RFC 9002 section 6.3): congestion control, the sampler and the pacer too.
     void reset(u64 now_ns) noexcept;
 

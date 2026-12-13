@@ -402,6 +402,7 @@ public:
     usize sent_from[2] = {}; // datagrams each client socket sent
     usize sent_to[kMaxServers] = {}; // datagrams the client sent each server, before the path
     usize sent_by[kMaxServers] = {}; // datagrams each server sent the client, before the path
+    usize relayed_largest = 0U;      // the largest datagram the client sent its TURN server, ChannelData's header in
 
     CountingAllocator client_allocator;
     ConnectionIdTable client_routes;
@@ -464,6 +465,7 @@ private:
                 if (out.peer == kTurnAt && turn_read_channel_data(out.datagram.view(), relayed))
                 {
                     ++sent_to[0];
+                    relayed_largest = (out.datagram.size > relayed_largest) ? out.datagram.size : relayed_largest;
                     enqueue(0U, relayed.data, kRelayedAt); // the relay's server sends it on from the relayed address
                     continue;
                 }
@@ -1963,10 +1965,11 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     {
         return counted(!server_relays, field);
     };
-    // The relaying side's datagrams: Send indications until its channel was bound, then ChannelData written in place;
-    // its peer's came back through the relay to the connection.
+    // The relaying side's datagrams: Send indications until its channel was bound, then ChannelData written in place
+    // (a fast host's echo may end before the bind, which the floor paces: decision S92.5; the ping below is
+    // ChannelData); its peer's came back through the relay to the connection.
     const IceHostCounters& relayed = relaying_ice.counters();
-    CHECK(relayed.relayed_wrapped != 0U);
+    CHECK(relayed.relayed_wrapped + relayed.relayed_indicated != 0U);
     CHECK(relayed.relayed_dropped == 0U);
     CHECK(relayed.relayed_quic != 0U);
     CHECK(relayed.relayed_unrouted == 0U);
@@ -1984,6 +1987,8 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     CHECK((server_relays ? hosts.client_loop : hosts.server_loop).counters().stun_cut == 0U);
     CHECK((server_relays ? hosts.server_loop : hosts.client_loop).counters().relayed == relayed.relayed_quic);
     // A ping and its acknowledgement: the relaying side's datagram is ChannelData once its channel is bound.
+    // A second later its channel is bound (completion's ChannelBind waits one floor, then a server round trip).
+    REQUIRE_FALSE(serve_until([] { return false; }, 1U));
     const u64 indicated = relayed.relayed_indicated;
     u64 wrapped = relayed.relayed_wrapped;
     connection->ping();
@@ -2005,6 +2010,273 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     REQUIRE_FALSE(serve_until([] { return false; }, 1U));
     CHECK(relayed.relayed_wrapped == wrapped);
     CHECK(relayed.relayed_indicated == indicated);
+}
+
+TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair to a relayed one and back over real "
+          "UDP sockets through a TURN server, each path taking its socket's sizes",
+          "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic][client-migration]")
+{
+    // S85's server on the loopback, relaying to loopback peers; the client relays, the server is direct.
+    CountingAllocator turn_allocator;
+    HostClock clock;
+    const Endpoint any_port{IpAddress::v4_loopback(), 0U};
+    const IpPrefix loopback{IpAddress::v4(127U, 0U, 0U, 0U), 8U};
+    TurnHostConfig turn_config;
+    turn_config.server.auth = auth_config();
+    turn_config.server.peers.allow = ConstSpan<IpPrefix>(&loopback, 1U);
+    turn_config.listeners = ConstSpan<Endpoint>(&any_port, 1U);
+    turn_config.relay_v4 = IpAddress::v4_loopback();
+    turn_config.slot_bytes = 1500U;
+    TurnServerHost turn(turn_allocator, clock, turn_config);
+    REQUIRE(turn.ready());
+    TurnClientConfig server_entry;
+    server_entry.server = turn.listener(0U);
+    server_entry.stun.mechanism = StunMechanism::LongTerm;
+    server_entry.stun.username = text("alice");
+    server_entry.stun.password = text("wonderland");
+
+    IceGathered server_host;
+    server_host.address = any_port;
+    server_host.base = any_port;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    const SocketSet server_sockets(server_socket);
+    const SocketSet client_sockets(client_socket);
+    // Three generations' agents before the hosts (a host outlives its sessions), made once the client names its
+    // permits.
+    std::unique_ptr<IceAgent> client_agents[3];
+    std::unique_ptr<IceAgent> server_agents[3];
+    CountingAllocator ice_allocator;
+    SignalledIce server_events;
+    SignalledIce client_events;
+    IceHostConfig relaying;
+    relaying.relay.servers = ConstSpan<TurnClientConfig>(&server_entry, 1U);
+    relaying.clock = &clock;
+    IceHost server_ice(ice_allocator, server_sockets, server_events, IceHostConfig{});
+    IceHost client_ice(ice_allocator, client_sockets, client_events, relaying);
+    REQUIRE(server_ice.ready());
+    REQUIRE(client_ice.ready());
+    for (usize generation = 0U; generation < 3U; ++generation)
+    {
+        IceConfig controlling;
+        controlling.permits = client_ice.permits();
+        IceConfig controlled;
+        controlled.role = IceRole::Controlled;
+        controlled.permits = server_ice.permits();
+        client_agents[generation] = std::make_unique<IceAgent>(controlling);
+        server_agents[generation] = std::make_unique<IceAgent>(controlled);
+    }
+    RealHosts hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice);
+    hosts.client.guard_paths(client_ice);
+    hosts.server.guard_paths(server_ice);
+    hosts.client.relay_paths(client_ice);
+    hosts.server.relay_paths(server_ice);
+
+    // The generation under way: its candidates signalled as they come, the server's end at once, the client's once
+    // it gathered (its relayed candidate comes from the TURN server).
+    usize current = 0U;
+    usize client_told = 0U;
+    usize server_told = 0U;
+    usize gathered_before = 0U;
+    bool server_ended = false;
+    bool client_ended = false;
+    const auto serve_until = [&](auto done, u64 seconds)
+    {
+        IceAgent& client_agent = *client_agents[current];
+        IceAgent& server_agent = *server_agents[current];
+        const u64 deadline = clock.monotonic_ns() + (seconds * kNanosPerSecond);
+        while (!done())
+        {
+            if (clock.monotonic_ns() >= deadline)
+            {
+                return false;
+            }
+            for (; client_told < client_events.signalled.size(); ++client_told)
+            {
+                REQUIRE(server_agent.add_remote(client_events.signalled[client_told]));
+            }
+            for (; server_told < server_events.signalled.size(); ++server_told)
+            {
+                REQUIRE(client_agent.add_remote(server_events.signalled[server_told]));
+            }
+            if (!server_ended)
+            {
+                server_ended = true;
+                server_agent.end_of_local_candidates();
+                client_agent.end_of_remote_candidates();
+            }
+            if (!client_ended && client_events.gathered > gathered_before)
+            {
+                client_ended = true;
+                client_agent.end_of_local_candidates();
+                server_agent.end_of_remote_candidates();
+            }
+            static_cast<void>(turn.poll());
+            static_cast<void>(hosts.client_loop.poll());
+            static_cast<void>(hosts.server_loop.poll());
+            static_cast<void>(client_sockets.wait_readable(kMs / 4U));
+        }
+        return true;
+    };
+    // A generation: the client offering its host candidate or none (relay-only), the server its own; generation 0
+    // added, the next ones restarting the last (RFC 8445 section 9).
+    const ConstSpan<IceGathered> none;
+    u32 client_sessions[3] = {};
+    u32 server_sessions[3] = {};
+    const auto begin_generation = [&](usize generation, bool client_direct)
+    {
+        IceAgent& client_agent = *client_agents[generation];
+        IceAgent& server_agent = *server_agents[generation];
+        REQUIRE(client_agent.set_remote_credentials(server_agent.local_ufrag(), server_agent.local_password()));
+        REQUIRE(server_agent.set_remote_credentials(client_agent.local_ufrag(), client_agent.local_password()));
+        client_events.signalled.clear();
+        server_events.signalled.clear();
+        current = generation;
+        client_told = 0U;
+        server_told = 0U;
+        gathered_before = client_events.gathered;
+        server_ended = false;
+        client_ended = false;
+        const ConstSpan<IceGathered> client_offer = client_direct ? ConstSpan<IceGathered>(&client_host, 1U) : none;
+        const IceSession client_session{&client_agent, nullptr};
+        const IceSession server_session{&server_agent, nullptr};
+        const crd::isize client_index =
+            (generation == 0U) ? client_ice.add(client_session, client_offer)
+                               : client_ice.restart(client_sessions[generation - 1U], client_session, client_offer);
+        const crd::isize server_index = (generation == 0U)
+                                            ? server_ice.add(server_session, ConstSpan<IceGathered>(&server_host, 1U))
+                                            : server_ice.restart(server_sessions[generation - 1U], server_session,
+                                                                 ConstSpan<IceGathered>(&server_host, 1U));
+        REQUIRE(client_index >= 0);
+        REQUIRE(server_index >= 0);
+        client_sessions[generation] = static_cast<u32>(client_index);
+        server_sessions[generation] = static_cast<u32>(server_index);
+    };
+    const auto completed = [&](usize generation)
+    {
+        return client_agents[generation]->state() == IceState::Completed &&
+               server_agents[generation]->state() == IceState::Completed;
+    };
+    const Endpoint server_address = server_socket.local_endpoint();
+    // The selected pair's socket and base on the client, its remote the server's one address throughout (S83
+    // decision 6).
+    struct Selected
+    {
+        u32 socket = 0U;
+        Endpoint base;
+    };
+    const auto selected_socket = [&](usize generation)
+    {
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(client_agents[generation]->selected(base, remote));
+        CHECK(remote == server_address);
+        const crd::isize socket = client_ice.socket_of(base);
+        REQUIRE(socket >= 0);
+        return Selected{static_cast<u32>(socket), base};
+    };
+
+    begin_generation(0U, true);
+    REQUIRE(serve_until([&] { return completed(0U); }, 10U));
+    REQUIRE(selected_socket(0U).socket == 0U);
+    QuicClientConnect request;
+    request.server = server_address;
+    const QuicHandle handle = hosts.client.connect(request, clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    REQUIRE(serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    QuicConnection* const live = hosts.client.connection(handle);
+    REQUIRE(live != nullptr);
+    const QuicPmtuState direct_state = live->path_mtu().state();
+    const u32 direct_ceiling = live->path_mtu().ceiling();
+    CHECK(direct_ceiling > kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    const auto answered = [&]
+    {
+        const u64 before = live->counters().datagrams_received;
+        live->ping();
+        hosts.client.wake(handle);
+        return serve_until([&] { return live->counters().datagrams_received > before; }, 2U);
+    };
+    // A generation's move: the client migrates to its selected socket and retires the last generation once the path
+    // is validated, the server once its check of the path it left ended (S83 decision 6).
+    const auto move_to = [&](usize generation, bool client_direct)
+    {
+        begin_generation(generation, client_direct);
+        REQUIRE(serve_until([&] { return completed(generation); }, 10U));
+        const auto [socket, base] = selected_socket(generation);
+        CHECK(is_relayed_socket(socket) == !client_direct);
+        REQUIRE(hosts.client.migrate(handle, socket, clock.monotonic_ns()) == QuicMigration::Started);
+        REQUIRE(serve_until(
+            [&]
+            {
+                const QuicPaths& paths = live->paths();
+                return paths.path(paths.active()).socket == socket && paths.validated(paths.active());
+            },
+            5U));
+        client_ice.remove(client_sessions[generation - 1U]);
+        CHECK(answered());
+        QuicConnection* const served = hosts.server.connection(hosts.echo.last);
+        REQUIRE(served != nullptr);
+        REQUIRE(serve_until([&] { return served->path().peer == base; }, 5U));
+        const auto checking_left = [&]
+        {
+            const QuicPaths& paths = served->paths();
+            bool checking = false;
+            for (usize index = 0U; index < kQuicMaxPaths; ++index)
+            {
+                checking =
+                    checking || (paths.used(index) && !(paths.path(index).peer == base) && paths.validating(index));
+            }
+            return checking;
+        };
+        CHECK(serve_until([&] { return !checking_left(); }, 5U));
+        server_ice.remove(server_sessions[generation - 1U]);
+    };
+
+    // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
+    move_to(1U, false);
+    CHECK(live->path().socket == kFirstRelayedSocket);
+    CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
+    CHECK(live->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    const u64 probes = live->counters().path_probes;
+    // What left through the relay: ChannelData, or Send indications until the generation's channel is bound.
+    const auto through_relay = [&]
+    {
+        return client_ice.counters().relayed_wrapped + client_ice.counters().relayed_indicated;
+    };
+    const u64 relayed = through_relay();
+    for (usize ping = 0U; ping < 3U; ++ping)
+    {
+        CHECK(answered());
+    }
+    CHECK(live->counters().path_probes == probes);
+    CHECK(through_relay() > relayed);
+    CHECK(client_ice.counters().relayed_quic != 0U);
+
+    // Back to the direct pair: its sizes and its search as before.
+    move_to(2U, true);
+    CHECK(live->path().socket == 0U);
+    CHECK(live->path_mtu().state() == direct_state);
+    CHECK(live->path_mtu().ceiling() == direct_ceiling);
+    const u64 relayed_after = through_relay();
+    for (usize ping = 0U; ping < 3U; ++ping)
+    {
+        CHECK(answered());
+    }
+    CHECK(through_relay() == relayed_after);
+    CHECK_FALSE(hosts.app.state(handle).closed);
+    CHECK(hosts.client.counters().guarded == 1U);
+    CHECK(hosts.server.counters().guarded == 1U);
+    CHECK(hosts.client.counters().consent_refused == 0U);
+    CHECK(hosts.server.counters().consent_refused == 0U);
+    CHECK(hosts.client.counters().relay_dropped == 0U);
+    CHECK(hosts.client.counters().send_dropped == 0U);
+    CHECK(hosts.server.counters().send_dropped == 0U);
 }
 
 TEST_CASE("QUIC hosts: a guarded connection whose ICE base leaves the host sends nothing more from that instant, over "
@@ -2761,6 +3033,120 @@ TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up
     CHECK(relay.dropped == 0U);
     CHECK(network->sent_from[0] == 0U);
     CHECK(network->stray == 0U);
+    CHECK_FALSE(network->app.state(handle).closed);
+}
+
+TEST_CASE("QUIC client: a connection moves from a direct path to a relayed one and back, each path taking its "
+          "socket's sizes: the whole datagram searched directly, the header's room and no probe relayed",
+          "[net][net-reach][quic-client][relayed-quic][client-migration]")
+{
+    // A host with a relay writes every datagram behind ChannelData's room, so the move's path validation leaves on
+    // whichever path it names (decision S92.4), and each path starts with its socket's sizes (QuicPathLimits).
+    Identity identity;
+    TurnStandIn relay;
+    QuicClientConfig config = sharing(client_config(identity, QuicVersion::V1, {}), &relay);
+    config.send_slots = 2U; // a slot each: one datagram waiting holds a socket back
+    auto network = std::make_unique<Network>(identity, Setup{}, config, 1U, 2U, &relay);
+    network->client.relay_paths(relay);
+    network->client_socket.offers.dont_fragment = true;
+    network->moved_socket.offers.dont_fragment = true;
+    const QuicHandle handle = network->connect(0U, 9U);
+    REQUIRE(handle.valid());
+    const auto searched = [&]
+    {
+        const QuicConnection& connection = network->live(handle);
+        return connection.confirmed() && connection.path_mtu().state() == QuicPmtuState::SearchComplete;
+    };
+    // The direct path's search reaches the whole datagram: the header's room is beside it in the queue's slot.
+    REQUIRE(network->run_until(searched));
+    CHECK(network->live(handle).path_mtu().size() == kQuicDefaultMaxDatagram);
+    CHECK(network->client.counters().relayed == 0U);
+
+    // The relayed path probed first, its data staying direct (RFC 9000 section 9.1): the validation leaves on the
+    // relayed socket though the active path is direct. While the TURN server's 5-tuple's socket is held back the
+    // probe's resends wait for it, written into no other socket's room.
+    network->stuck[1] = true;
+    REQUIRE(network->run_until(
+        [&]
+        { return network->client.probe_path(handle, kFirstRelayedSocket, network->now) == QuicMigration::Started; }));
+    const u64 until = network->now + (1500U * kMs);
+    REQUIRE(network->run_until([&] { return network->now >= until; }));
+    CHECK(network->client.queued(1U) == 1U);
+    CHECK(network->client.counters().send_dropped == 0U);
+    network->stuck[1] = false;
+    // Both ends prove it: the client its relayed socket's path, the server the relayed address (its own challenge).
+    const auto proven = [](const QuicPaths& paths, auto match)
+    {
+        bool found = false;
+        for (usize index = 0U; index < kQuicMaxPaths; ++index)
+        {
+            found = found || (paths.used(index) && match(paths.path(index)) && paths.validated(index));
+        }
+        return found;
+    };
+    REQUIRE(network->run_until(
+        [&]
+        {
+            const QuicConnection& served = network->served(0U, network->server(0U).app.last);
+            return proven(network->live(handle).paths(),
+                          [](const QuicPath& path) { return path.socket == kFirstRelayedSocket; }) &&
+                   proven(served.paths(), [](const QuicPath& path) { return path.peer == kRelayedAt; });
+        }));
+    CHECK(network->live(handle).path().socket == 0U);
+    CHECK(network->relayed_largest != 0U);
+
+    // To the relayed socket: 4 bytes under the slot, at its base, never probed.
+    const auto moved_to = [&](u32 socket, const Endpoint& seen)
+    {
+        REQUIRE(network->run_until(
+            [&] { return network->client.migrate(handle, socket, network->now) == QuicMigration::Started; }));
+        network->live(handle).ping();
+        network->wake(handle);
+        return network->run_until(
+            [&]
+            {
+                const QuicPaths& paths = network->live(handle).paths();
+                const QuicConnection& served = network->served(0U, network->server(0U).app.last);
+                return paths.path(paths.active()).socket == socket && paths.validated(paths.active()) &&
+                       paths.fallback() == kQuicNoPath && served.path().peer == seen;
+            });
+    };
+    REQUIRE(moved_to(kFirstRelayedSocket, kRelayedAt));
+    const QuicPathMtu& relayed_mtu = network->live(handle).path_mtu();
+    CHECK(relayed_mtu.state() == QuicPmtuState::Disabled);
+    CHECK(relayed_mtu.ceiling() == kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    CHECK(relayed_mtu.size() == kQuicPmtuFloor);
+    const u64 probes = network->live(handle).counters().path_probes;
+    CHECK(probes != 0U);
+    REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
+    const auto answered = [&]
+    {
+        const u64 before = network->live(handle).counters().datagrams_received;
+        network->live(handle).ping();
+        network->wake(handle);
+        return network->run_until([&] { return network->live(handle).counters().datagrams_received > before; });
+    };
+    for (usize ping = 0U; ping < 3U; ++ping)
+    {
+        CHECK(answered());
+    }
+    CHECK(network->live(handle).counters().path_probes == probes);
+    CHECK(network->client.counters().relayed == relay.wrapped);
+    CHECK(relay.wrapped != 0U);
+    CHECK(network->relayed_largest != 0U);
+    CHECK(network->relayed_largest <= kQuicDefaultMaxDatagram);
+
+    // Back to the direct socket: its search, and the whole datagram, again.
+    REQUIRE(moved_to(0U, kClientAt));
+    REQUIRE(network->run_until(searched));
+    CHECK(network->live(handle).path_mtu().size() == kQuicDefaultMaxDatagram);
+    CHECK(network->live(handle).counters().path_probes > probes);
+    CHECK(answered());
+    CHECK(network->client.counters().relay_dropped == 0U);
+    CHECK(network->client.counters().send_dropped == 0U);
+    CHECK(relay.dropped == 0U);
+    CHECK(network->stray == 0U);
+    CHECK(network->live(handle).counters().path_failures == 0U);
     CHECK_FALSE(network->app.state(handle).closed);
 }
 

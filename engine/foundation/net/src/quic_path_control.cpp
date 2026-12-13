@@ -186,7 +186,7 @@ void QuicPathControl::build(u64 entropy) noexcept
     follow_ecn();
 }
 
-void QuicPathControl::restart(const QuicPath& path, u32 base_datagram_bytes, u64 entropy) noexcept
+void QuicPathControl::restart(const QuicPath& path, const QuicPathSizes& sizes, u64 entropy) noexcept
 {
     m_path = path;
     m_handover = HandoverSchedule{}; // the schedule was the old link's, and so was what the learner learned
@@ -195,8 +195,10 @@ void QuicPathControl::restart(const QuicPath& path, u32 base_datagram_bytes, u64
         m_learner->restart();
         m_learner_revision = m_learner->revision();
     }
+    m_config.max_datagram_bytes = sizes.max_datagram_bytes;
+    m_config.path_mtu_discovery = sizes.path_mtu_discovery;
     const u32 base =
-        (base_datagram_bytes < m_config.max_datagram_bytes) ? base_datagram_bytes : m_config.max_datagram_bytes;
+        (sizes.base_datagram_bytes < sizes.max_datagram_bytes) ? sizes.base_datagram_bytes : sizes.max_datagram_bytes;
     m_pmtu.start(base, m_config.max_datagram_bytes, m_config.path_mtu_discovery);
     if (m_ceiling != 0U)
     {

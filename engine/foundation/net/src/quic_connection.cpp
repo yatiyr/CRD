@@ -71,13 +71,21 @@ constexpr u64 kNoSequence = kQuicNoSequence; // a path with no peer connection I
 }
 
 // What the handshake's path starts from.
-[[nodiscard]] QuicPathControlConfig path_config(const QuicConnectionConfig& config) noexcept
+// The sizes `path` starts with: from `base` and the connection's own, as its socket allows (QuicPathLimits, S92).
+[[nodiscard]] QuicPathSizes path_sizes(const QuicConnectionConfig& config, const QuicPath& path, u32 base) noexcept
+{
+    const QuicPathSizes own{(base < config.max_datagram_bytes) ? base : config.max_datagram_bytes,
+                            config.max_datagram_bytes, config.path_mtu_discovery};
+    return (config.path_limits != nullptr) ? config.path_limits->limit(path, own) : own;
+}
+
+[[nodiscard]] QuicPathControlConfig path_config(const QuicConnectionConfig& config, const QuicPathSizes& sizes) noexcept
 {
     QuicPathControlConfig out;
     out.congestion = config.congestion;
-    out.base_datagram_bytes = config.base_datagram_bytes;
-    out.max_datagram_bytes = config.max_datagram_bytes;
-    out.path_mtu_discovery = config.path_mtu_discovery;
+    out.base_datagram_bytes = sizes.base_datagram_bytes;
+    out.max_datagram_bytes = sizes.max_datagram_bytes;
+    out.path_mtu_discovery = sizes.path_mtu_discovery;
     out.ecn = config.ecn;
     out.handover = config.handover;
     out.handover_learning = config.handover_learning;
@@ -340,7 +348,8 @@ QuicConnection::QuicConnection(memory::IAllocator& allocator, const QuicConnecti
     u8* const token = (token_bytes != 0U) ? memory::try_construct_array<u8>(allocator, token_bytes) : nullptr;
     // Every slot's controller storage for the policy, and a learner where the connection learns: opening a path
     // allocates nothing.
-    const QuicPathControlConfig control_config = path_config(config);
+    const QuicPathControlConfig control_config =
+        path_config(config, path_sizes(config, config.path, config.base_datagram_bytes));
     bool controlled = m_first_control.reserve(allocator, control_config.congestion, control_config.handover_learning);
     for (usize slot = 0U; slots != nullptr && slot < kFurtherSlots; ++slot)
     {
@@ -4806,7 +4815,7 @@ void QuicConnection::follow_congestion(usize slot, u64 now_ns) noexcept
         return;
     }
     // A path of another family is the only thing known of it: its floor, then the search (RFC 8899 section 5.2).
-    sending.restart(active, family_base(active, m_config.max_datagram_bytes), entropy());
+    sending.restart(active, path_sizes(m_config, active, family_base(active, m_config.max_datagram_bytes)), entropy());
     m_recovery->restart_path(now_ns, slot);
     follow_datagram_size();
 }
@@ -5272,11 +5281,11 @@ void QuicConnection::commit_path(usize slot, u64 now_ns) noexcept
     QuicPaths& paths = tuples(slot);
     const QuicPath& from = paths.path(paths.active());
     // The handshake link's handover schedule says nothing of this one; learning may still find its own.
-    QuicPathControlConfig config = path_config(m_config);
+    QuicPathControlConfig config =
+        path_config(m_config, path_sizes(m_config, from, family_base(from, m_config.max_datagram_bytes)));
     config.handover = HandoverSchedule{};
-    config.base_datagram_bytes = family_base(from, m_config.max_datagram_bytes);
-    // The policy and sizes were checked (config_valid, family_base); the controller is built in the slot's storage,
-    // reserved for the policy at construction and by set_congestion().
+    // The policy and sizes were checked (config_valid, family_base, QuicPathLimits); the controller is built in the
+    // slot's storage, reserved for the policy at construction and by set_congestion().
     static_cast<void>(control.start(config, from, entropy(), &m_coupling));
     // Free in the recovery (free_slot), with storage of its own.
     static_cast<void>(m_recovery->open_path(slot, recovery, cont::Span<QuicSentEntry>(store.entries, store.size)));

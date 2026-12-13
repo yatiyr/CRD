@@ -174,7 +174,7 @@ TEST_CASE("A path control's coupled controller is its coupling's member through 
         REQUIRE(second.set_congestion(config.congestion, 5U));
         CHECK(coupling.members() == 2U);
         CHECK(second.congestion().algorithm() == CongestionAlgorithm::NewReno);
-        second.restart(path_v4(9), kQuicPmtuFloor, 6U);
+        second.restart(path_v4(9), QuicPathSizes{}, 6U);
         first.reset(0U);
         CHECK(coupling.members() == 2U);
 
@@ -396,7 +396,7 @@ TEST_CASE("A path's burst past the initial window is at most half the flight tha
     CHECK(control.burst(rtt) == control.congestion().burst(rtt));
     CHECK(control.burst(rtt) > 8U * initial);
     control.on_app_limited(4U * initial);
-    control.restart(path_v4(2), kQuicPmtuFloor, 2U);
+    control.restart(path_v4(2), QuicPathSizes{}, 2U);
     QuicSentPacket moved = packet(0U, 40U * kMs);
     go(moved, 0U, 40U * kMs);
     sample(40U * kMs + 50000U);
@@ -472,7 +472,7 @@ TEST_CASE("A path's MTU search sets its own datagram size", "[path_control][mult
     two.b.limit(1300U);
     CHECK(two.b.path_mtu().ceiling() == 1300U);
     CHECK(two.a.path_mtu().ceiling() == kQuicDefaultMaxDatagram);
-    two.b.restart(path_v4(9), kQuicPmtuFloor, 3U);
+    two.b.restart(path_v4(9), QuicPathSizes{}, 3U);
     CHECK(two.b.path_mtu().ceiling() == 1300U);
 
     // A Packet Too Big quoting a packet of the path lowers no other path's search.
@@ -502,7 +502,7 @@ TEST_CASE("A rebinding keeps a path's state and a restart starts every part over
     CHECK(control.handover() == config.handover);
 
     control.arm_pace(500U * kMs);
-    control.restart(path_v6(), kQuicIpv6BaseDatagram, 2U); // another address: everything starts over
+    control.restart(path_v6(), QuicPathSizes{kQuicIpv6BaseDatagram}, 2U); // another address: everything starts over
     CHECK(control.path() == path_v6());
     CHECK(control.congestion().window() == initial);
     CHECK(control.datagram_bytes() == kQuicPmtuFloor);
@@ -511,6 +511,32 @@ TEST_CASE("A rebinding keeps a path's state and a restart starts every part over
     CHECK(control.handover().period_ns == 0U); // the schedule was the old link's
     CHECK(control.ecn().state() == QuicEcnState::Testing);
     CHECK(control.pace_timer_ns() == kNeverNs);
+}
+
+TEST_CASE("A restart takes the sizes of the path it moves to, a relayed one's without its search",
+          "[path_control][multipath][relayed-quic]")
+{
+    QuicPathControl control;
+    REQUIRE(begin(control, QuicPathControlConfig{}, path_v4(1), 1U));
+    REQUIRE(control.path_mtu().state() == QuicPmtuState::Searching); // from 1200 bytes, IPv4's base
+    REQUIRE(control.path_mtu().ceiling() == kQuicDefaultMaxDatagram);
+
+    // A relayed socket's sizes (S92): its most 4 bytes under the slot, its base kept, nothing searched.
+    const u32 relayed_most = kQuicDefaultMaxDatagram - 4U;
+    control.restart(path_v4(2), QuicPathSizes{kQuicPmtuFloor, relayed_most, false}, 2U);
+    CHECK(control.path_mtu().state() == QuicPmtuState::Disabled);
+    CHECK(control.path_mtu().ceiling() == relayed_most);
+    CHECK(control.datagram_bytes() == kQuicPmtuFloor);
+    // A base above the most is held to it.
+    control.restart(path_v4(3), QuicPathSizes{kQuicIpv6BaseDatagram, kQuicPmtuFloor + 8U, false}, 3U);
+    CHECK(control.datagram_bytes() == kQuicPmtuFloor + 8U);
+
+    // Back to a direct socket: the search and the whole slot return, under the peer's ceiling.
+    control.limit(1400U);
+    control.restart(path_v4(4), QuicPathSizes{}, 4U);
+    CHECK(control.path_mtu().state() == QuicPmtuState::Searching);
+    CHECK(control.path_mtu().ceiling() == 1400U);
+    CHECK(control.datagram_bytes() == kQuicPmtuFloor);
 }
 
 TEST_CASE("A path's policy swaps live and its ECN codepoint follows", "[path_control]")
@@ -534,7 +560,7 @@ TEST_CASE("A path's policy swaps live and its ECN codepoint follows", "[path_con
     CHECK(control.congestion().window() == window);
     CHECK(control.marking(120U * kMs, 300U * kMs) == Ecn::Ect1);
     // A move restarts on the swapped policy.
-    control.restart(path_v4(2), kQuicPmtuFloor, 3U);
+    control.restart(path_v4(2), QuicPathSizes{}, 3U);
     CHECK(control.congestion().algorithm() == CongestionAlgorithm::Prague);
 }
 

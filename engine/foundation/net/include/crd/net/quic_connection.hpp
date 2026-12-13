@@ -319,6 +319,9 @@ struct QuicConnectionConfig
     // Probe for larger datagrams (quic_pmtu.hpp); without it datagrams keep base_datagram_bytes. QuicHost clears it
     // on a socket that cannot forbid fragmentation, through which probes would prove nothing.
     bool path_mtu_discovery = true;
+    // What each path's socket allows of these three sizes as the path starts (QuicHost's relayed sockets, S92); none
+    // for every path taking them. Outlives the connection.
+    const QuicPathLimits* path_limits = nullptr;
     u32 padding_block = 0U; // packets pad to the next multiple of this (NET.3's padded_size()); 0 pads none
     u64 initial_rtt_ns = kQuicInitialRttNs;
     CongestionPolicy congestion; // the controller and pacing (congestion_policy_valid), swappable by set_congestion()

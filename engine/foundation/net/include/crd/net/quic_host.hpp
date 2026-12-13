@@ -108,10 +108,10 @@ struct QuicHostCounters
     u64 guarded = 0U;         // connections an ICE pair carried when their first datagram left (guard_paths)
     u64 consent_refused = 0U; // datagrams of a guarded connection dropped on a path without consent (guard_paths)
     u64 relayed = 0U;         // datagrams on relayed paths queued as ChannelData (relay_paths)
-    u64 relay_dropped = 0U;   // and those no relay took: none stands under the socket, or written without the room
+    u64 relay_dropped = 0U;   // and those no relay took: none stands under the socket
 };
 
-class QuicHost : public IngressHandler
+class QuicHost : public IngressHandler, private QuicPathLimits
 {
 public:
     ~QuicHost() override;
@@ -141,8 +141,11 @@ public:
     // The relayed sockets of the loop's IceHost (`relay` outlives the host; S92): a path on a relayed socket
     // (kFirstRelayedSocket on) is a TURN allocation's, its datagrams ChannelData to its server by the set's socket
     // under it, written behind kRelayHeaderBytes of room in place (a Send indication of the relay's own until the
-    // channel is bound). A connection built on one reads and writes 4 bytes less: its max_udp_payload_size and largest
-    // datagram are cut by the header, and its base size is what both legs carry.
+    // channel is bound). A path on one writes 4 bytes less (its largest datagram cut by the header), starts at what
+    // both legs carry and never probes (QuicPathLimits, decision S92.2), and a connection built on one advertises
+    // max_udp_payload_size cut by the header. Every datagram of a host with a relay is written behind that room (the
+    // queue's slots hold it beside the largest datagram, so a direct path keeps its whole size), so a connection moves
+    // between a direct and a relayed path with each path's sizes (an ICE restart's move, decision S92.4).
     void relay_paths(PathRelay& relay) noexcept { m_relay = &relay; }
 
     [[nodiscard]] u32 live() const noexcept { return m_live; }
@@ -242,10 +245,13 @@ private:
     void follow_path(u32 index) noexcept;
     // Whether the connection's datagrams are all queued (false: the host is busy and the queue full).
     [[nodiscard]] bool drain(Slot& slot, u64 now_ns) noexcept;
-    // Queues `written` bytes a connection wrote on relayed `path` into `room` after `headroom` of it as ChannelData
-    // (none of headroom: dropped); `hint` is the sender's.
-    void queue_relayed(cont::Span<u8> room, usize headroom, usize written, const QuicPath& path, Ecn ecn,
-                       RelayHint& hint, u64 now_ns) noexcept;
+    // Queues `written` bytes a connection wrote on relayed `path` into `room` after kRelayHeaderBytes of it as
+    // ChannelData; `hint` is the sender's.
+    void queue_relayed(cont::Span<u8> room, usize written, const QuicPath& path, Ecn ecn, RelayHint& hint,
+                       u64 now_ns) noexcept;
+    // The relayed sockets whose set's socket admission holds back in `held` (a relay stands).
+    [[nodiscard]] u32 relay_held(u32 held) const noexcept;
+    [[nodiscard]] QuicPathSizes limit(const QuicPath& path, const QuicPathSizes& own) const noexcept override;
     void flush() noexcept;
     void reclaim(u32 index, u64 now_ns) noexcept;
     // Slot `index`'s bound peer joins or leaves m_peer_paths (an unbound one, port 0, is in neither).
