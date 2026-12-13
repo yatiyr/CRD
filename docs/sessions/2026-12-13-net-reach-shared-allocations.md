@@ -34,7 +34,9 @@ ac8a2a67d. 49073880985 is still queued. Nothing from this track.
 - `crd-fuzz-net-ice-relay` runs two users (join, leave, complete), each user's events checked, and every Allocate paid
   by a Ta claimed at that instant. libFuzzer (600 s, 2 jobs) found a send toward a peer the users had dropped; it is
   fixed and kept as a seed beside a unit check (both fail without the fix). The rerun: 667,560 executions, no
-  finding. Three new seeds; the corpus replays clean.
+  finding. Three new seeds; the corpus replays clean. The restated Allocate oracle fails the corpus when the Due loop
+  allocates unclaimed, as the floor oracle does when a retry is granted unclaimed. linux-gcc-release (LTO) builds
+  `crd-net-tests` and the relay fuzz target with no warning.
 
 ## Next
 
