@@ -32,3 +32,32 @@ on leave (2 cases fail), the channel ignoring selection (2), no carried check (2
 rules reverted, 0e8350127's code, fails 3 cases. `crd-fuzz-net-ice-relay` gained the oracle "a channel is a route only
 while a joined user selected it" and the seed `leaver-channel-no-route`, which fails the oracle with the selection
 rule removed and passes with it.
+
+## 2. No delete beside an unanswered Allocate (client)
+
+0e8350127 taught the host fuzz oracle to excuse a 437 when A's delete overtook its own Allocate on the wire. The cause
+was the client: `TurnClient::release` abandoned an Allocate on the wire and sent the delete at once. Now the Allocate
+keeps its transaction and retransmissions; its success is deleted when it comes, and a challenge, another error or its
+timeout ends the release with nothing to delete (S91 decision 4 rewritten). The oracle's "overtaken" excuse is gone
+(the replayed one stays) and a new one fails any delete A sends from a socket whose latest Allocate has not had its
+success delivered. Kept seed 9c63d973: fails the new oracle on HEAD's client, and with that oracle off fails the 437
+oracle; passes with the fix. A first cut also refused the delete's own 438 retry; `test_turn` and `test_ice` caught it.
+Cases: `[turn-client]` success after the release (deleted at 40 ms, none before), a challenge (no retry, no delete),
+no answer (retransmitted, Busy to a new Allocate, ended at the timeout); 8 checks fail on HEAD's client.
+
+## 3. A relayed connection under back-pressure
+
+S92's surviving mutation (no hold of a relayed socket while the set's socket under it is held) is not equivalent with
+two set sockets: the connection then writes into the free socket's room and the push to the held one drops it. New
+case over the virtual network with a TURN stand-in (`TurnStandIn`, ChannelData both ways through socket 1): socket 1
+stuck under bulk data queues 6 and holds, nothing reaches socket 0, and the echo completes once it drains. The
+mutation fails it (8 then 12 datagrams dropped).
+
+## Evidence
+
+linux-gcc-debug: `[turn]`, `[relayed-quic]`, `[ice-relay]`, `[ice-host]`, `[ice]` and `[client-migration]` pass but
+the namespace cases that cannot configure here. The whole `[net]` run: 1,293 of 1,307 pass, 9 skip, and the 5 failures
+are the root-only namespace and netlink cases ("Operation not permitted"), none touched. linux-clang-fuzz:
+`crd-fuzz-net-ice-relay` 300 s at 2 jobs, 371,134 executions, no finding; the net fuzz corpora replay clean. LLVM 22
+tidy is clean on all 9 changed C++ files; the Allman check passes. No per-datagram path changed (wrap's hinted branch,
+the loop and the QUIC host's send are untouched), so no board run was owed.

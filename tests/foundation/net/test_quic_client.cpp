@@ -54,11 +54,56 @@ constexpr usize kMaxServers = 2U;
 const Endpoint kClientAt{IpAddress::v4(198, 51, 100, 7), 50000U};
 const Endpoint kClientMovedAt{IpAddress::v4(203, 0, 113, 40), 61000U}; // the host's second socket (another network)
 const Endpoint kStranger{IpAddress::v4(10, 0, 0, 9), 443U};
+const Endpoint kTurnAt{IpAddress::v4(203, 0, 113, 50), 3478U};     // a TURN server the second socket allocated on
+const Endpoint kRelayedAt{IpAddress::v4(203, 0, 113, 50), 49152U}; // and its relayed address
 
 Endpoint server_at(usize index)
 {
     return Endpoint{IpAddress::v4(10, 0, 0, static_cast<u8>(1U + index)), 443U};
 }
+
+// What IceHost is to a QUIC host for S92, without ICE: an allocation on the client's second socket at kTurnAt whose
+// channel is bound to server 0, the relayed socket kFirstRelayedSocket's route; ChannelData from kTurnAt is a peer's
+// QUIC from server 0 on that relayed socket.
+class TurnStandIn final : public MultiplexHandler, public PathRelay
+{
+public:
+    void on_stun(const ReceivedDatagram&, u64, RelayedDatagram&) noexcept override {}
+    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64, RelayedDatagram& relayed) noexcept override
+    {
+        TurnChannelData data;
+        if (!(datagram.peer == kTurnAt) || !turn_read_channel_data(datagram.storage.first(datagram.size), data))
+        {
+            return false;
+        }
+        relayed = RelayedDatagram{data.data, server_at(0U), kFirstRelayedSocket, datagram.ecn};
+        return true;
+    }
+    [[nodiscard]] PathRelay* path_relay() noexcept override { return this; }
+    [[nodiscard]] u32 channel_sockets() const noexcept override { return 1U << 1U; }
+    [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
+
+    [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override
+    {
+        out = RelayRoute{1U, kTurnAt};
+        return socket == kFirstRelayedSocket;
+    }
+    [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, Span<u8> datagram, Ecn, u64, RelayHint&,
+                                 RelayRoute& out) noexcept override
+    {
+        if (!relayed_route(socket, out) || !(peer == server_at(0U)) ||
+            !turn_wrap_channel_data(kTurnChannelFirst, datagram))
+        {
+            ++dropped;
+            return RelayWrap::Dropped;
+        }
+        ++wrapped;
+        return RelayWrap::Wrapped;
+    }
+
+    usize wrapped = 0U;
+    usize dropped = 0U;
+};
 
 // The client's application: per slot it opens four streams, writes a seeded size of pattern `stream` on each and
 // reads the server's echo (pattern stream + 1); what a restart threw away is written again.
@@ -187,13 +232,16 @@ public:
     static constexpr usize kToClient = ~usize{0};
     static constexpr usize kToMoved = kToClient - 1U;
 
+    // `relay`: the second socket holds a TURN allocation at kTurnAt (TurnStandIn), relaying server 0 to the client's
+    // relayed socket as ChannelData both ways.
     Network(const Identity& identity, const Setup& setup, const QuicClientConfig& config, usize servers = 1U,
-            usize sockets = 1U)
+            usize sockets = 1U, TurnStandIn* relay = nullptr)
         : client_routes(client_allocator, 128U, ConstSpan<u8>(kHostPrf)),
           client_ingress(client_ingress_config(), client_routes),
           client(client_allocator, client_sockets(sockets), client_ingress, client_routes, client_reset, app, config),
           client_loop(client_allocator, client_sockets(sockets), client_clock, client_ingress, client,
-                      IoLoopConfig{.slot_bytes = config.receive_bytes}),
+                      IoLoopConfig{.slot_bytes = config.receive_bytes, .multiplexed = (relay != nullptr) ? 2U : 0U},
+                      relay),
           m_servers(servers)
     {
         REQUIRE(client_reset.init(ConstSpan<u8>(kClientSecret)) == CryptoError::None);
@@ -412,6 +460,13 @@ private:
             for (usize index = 0U; index < socket.sent_count && !dead[from]; ++index)
             {
                 const VirtualSocket::Outbound& out = socket.sent[index];
+                TurnChannelData relayed;
+                if (out.peer == kTurnAt && turn_read_channel_data(out.datagram.view(), relayed))
+                {
+                    ++sent_to[0];
+                    enqueue(0U, relayed.data, kRelayedAt); // the relay's server sends it on from the relayed address
+                    continue;
+                }
                 usize to = m_servers;
                 for (usize target = 0U; target < m_servers; ++target)
                 {
@@ -441,6 +496,14 @@ private:
                 else if (out.peer == kClientMovedAt)
                 {
                     send_to_client(1U, out.datagram.view(), server_at(index));
+                }
+                else if (out.peer == kRelayedAt)
+                {
+                    Datagram wrapped;
+                    wrapped.size = turn_write_channel_data(kTurnChannelFirst, out.datagram.view(),
+                                                           Span<u8>(wrapped.bytes, sizeof(wrapped.bytes)));
+                    REQUIRE(wrapped.size != 0U);
+                    send_to_client(1U, wrapped.view(), kTurnAt);
                 }
                 else
                 {
@@ -2652,6 +2715,52 @@ TEST_CASE("QUIC client: a first socket that stalls fills only its part of the ho
     CHECK(network->live(handle).path().socket == 1U);
     CHECK(network->live(handle).counters().path_failures == 0U);
     CHECK(network->client.counters().send_dropped == 0U);
+    CHECK_FALSE(network->app.state(handle).closed);
+}
+
+TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up under bulk data waits for it, writing "
+          "into no other socket's room, and goes on once it drains",
+          "[net][net-reach][quic-client][relayed-quic]")
+{
+    // The relayed socket's datagrams leave by the second socket (its allocation's 5-tuple); the first is free. A
+    // connection written into the first socket's room while the second is held could only be dropped (S92).
+    Identity identity;
+    TurnStandIn relay;
+    QuicClientConfig config = sharing(client_config(identity, QuicVersion::V1, {}), &relay);
+    config.send_slots = 8U; // each socket's share is 2
+    auto network = std::make_unique<Network>(identity, Setup{}, config, 1U, 2U, &relay);
+    network->client.relay_paths(relay);
+    QuicClientConnect request;
+    request.server = server_at(0U);
+    request.socket = kFirstRelayedSocket;
+    const QuicHandle handle = network->client.connect(request, network->now);
+    REQUIRE(handle.valid());
+    network->app.begin(handle, 9U);
+    network->wake(handle);
+    REQUIRE(network->run_until([&] { return network->live(handle).confirmed(); }));
+    CHECK(network->live(handle).path().socket == kFirstRelayedSocket);
+    CHECK(relay.wrapped != 0U);
+
+    // The second socket takes nothing: the streams' datagrams wait for it until it has all but the first's share, and
+    // none is written into the first socket's room.
+    network->stuck[1] = true;
+    REQUIRE(network->run_until([&] { return network->client.queued(1U) == 6U; }));
+    const u64 until = network->now + (50U * kMs);
+    REQUIRE(network->run_until([&] { return network->now >= until; }));
+    CHECK(network->client.queued(1U) == 6U);
+    CHECK(network->client.queued() == 6U);
+    CHECK(network->client.counters().send_dropped == 0U);
+    CHECK(network->sent_from[0] == 0U);
+
+    // Drained, the transfer completes through the relay alone.
+    network->stuck[1] = false;
+    REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
+    CHECK(network->client.counters().send_dropped == 0U);
+    CHECK(network->client.counters().relay_dropped == 0U);
+    CHECK(network->client.counters().relayed == relay.wrapped);
+    CHECK(relay.dropped == 0U);
+    CHECK(network->sent_from[0] == 0U);
+    CHECK(network->stray == 0U);
     CHECK_FALSE(network->app.state(handle).closed);
 }
 

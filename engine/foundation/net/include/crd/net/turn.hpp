@@ -401,7 +401,7 @@ enum class TurnClientState : u8
     Idle,       // no allocation: allocate() may make one (error() and end() say why the last one failed or ended)
     Allocating, // the Allocate is in flight
     Allocated,
-    Deleting, // the delete is in flight; nothing is sent to peers
+    Deleting, // the delete is in flight, or the Allocate a release met on the wire; nothing is sent to peers
 };
 
 // Why an allocation ended.
@@ -542,7 +542,8 @@ public:
     // Idle or for a configuration that changes the server, the table sizes or leaves its bounds. Waits, 440's
     // families and 437's 5-tuples are the server's facts, kept.
     [[nodiscard]] bool reset(const TurnClientConfig& config) noexcept;
-    // Deletes the allocation (a Refresh with LIFETIME 0); every other request is abandoned.
+    // Deletes the allocation (a Refresh with LIFETIME 0); every other request is abandoned. An Allocate still on the
+    // wire is not: no delete goes before its answer, and only a success is then deleted (section 7.2).
     void release(u64 now_ns) noexcept;
     // Deletes one family of a dual allocation (section 8.1), its permissions and channels with it.
     void release_family(AddressFamily family, u64 now_ns) noexcept;
@@ -646,6 +647,7 @@ private:
     void keepalive(u64 now_ns) noexcept;
     void abandon(u32 slot) noexcept;
     void remove(TurnEnd end, u64 now_ns) noexcept;
+    void send_delete(u64 now_ns) noexcept;
     void ended(TurnEnd end) noexcept;
     void drop_family(u32 family, u64 now_ns) noexcept;
     void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;

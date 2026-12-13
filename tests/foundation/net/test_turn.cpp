@@ -2645,6 +2645,78 @@ TEST_CASE("TURN client: every new transaction waits for its pace, a retry for a 
     }
 }
 
+TEST_CASE("TURN client: a release while its Allocate is on the wire sends no delete before the answer; a success is "
+          "deleted then, a challenge or no answer ends it with nothing to delete (section 7.2)",
+          "[net][turn][turn-client][net-reach]")
+{
+    // The wire takes 10 ms each way: the first Allocate meets its 401 at 20 ms, the authenticated one its success at
+    // 40 ms. A delete sent before that answer could reach the server first and leave the allocation the Allocate then
+    // makes on the 5-tuple, which nothing deletes (S91 decision 4).
+    Wire wire;
+    Application app;
+    TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+    wire.attach(0U, client, app);
+    const auto deletes = [&app]
+    {
+        u32 count = 0U;
+        for (u32 index = 0U; index < app.start_count; ++index)
+        {
+            count += (app.starts[index].method == kStunMethodRefresh) ? 1U : 0U;
+        }
+        return count;
+    };
+    const u64 start = wire.now;
+    SECTION("a success after the release is deleted when it comes")
+    {
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 25U * kMs);
+        REQUIRE(client.counters().requests == 2U); // the authenticated Allocate is on the wire
+        client.release(wire.now);
+        CHECK(client.state() == TurnClientState::Deleting);
+        CHECK(deletes() == 0U);
+        wire.run(start + 35U * kMs);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(deletes() == 0U);
+        CHECK(client.state() == TurnClientState::Deleting);
+        wire.run(start + kSecond);
+        REQUIRE(deletes() == 1U);
+        CHECK(app.starts[app.start_count - 1U].at == start + 40U * kMs);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(wire.server->allocations() == 0U);
+        CHECK(client.relayed(AddressFamily::V4).port == 0U); // never Allocated
+    }
+    SECTION("a challenge to it ends the release: no retry and no delete")
+    {
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 5U * kMs);
+        client.release(wire.now);
+        CHECK(client.state() == TurnClientState::Deleting);
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(client.counters().requests == 1U);
+        CHECK(deletes() == 0U);
+        CHECK(wire.server->allocations() == 0U);
+    }
+    SECTION("no answer ends it when its transaction times out, retransmitted until then")
+    {
+        wire.drop_to_server = true;
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 5U * kMs);
+        client.release(wire.now);
+        wire.run(start + 10U * kSecond);
+        CHECK(client.state() == TurnClientState::Deleting);
+        CHECK(client.counters().retransmissions >= 4U);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Busy);
+        wire.run(start + 60U * kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(client.counters().requests - client.counters().retransmissions == 1U);
+        CHECK(deletes() == 0U);
+    }
+}
+
 TEST_CASE("TURN client: a retransmission is the request sent before, byte for byte, beside a retry under a new nonce",
           "[net][turn][turn-client][net-reach]")
 {

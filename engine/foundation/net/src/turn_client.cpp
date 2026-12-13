@@ -437,12 +437,21 @@ TurnStart TurnClient::allocate(u32 socket, u64 now_ns) noexcept
 void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
 {
     // An Allocate waiting for its pace was refused the last time it went (a challenge, or a 420): the server holds no
-    // allocation, so none is deleted.
+    // allocation, so none is deleted. One on the wire is kept: a delete sent beside it may reach the server first and
+    // leave the allocation the Allocate then makes on the 5-tuple, which no one deletes and which blocks it until it
+    // expires (section 7.2's one allocation per 5-tuple). Its success is deleted when it comes; an error or no answer
+    // made none.
     bool refused = false;
+    bool unanswered = false;
     for (u32 slot = 0U; slot < m_config.transactions; ++slot)
     {
-        refused = refused || (m_slots[slot].kind == Kind::Allocate && m_slots[slot].held);
-        abandon(slot);
+        const bool allocate = m_slots[slot].kind == Kind::Allocate;
+        refused = refused || (allocate && m_slots[slot].held);
+        unanswered = unanswered || (allocate && !m_slots[slot].held);
+        if (!allocate || m_slots[slot].held)
+        {
+            abandon(slot);
+        }
     }
     if (refused)
     {
@@ -451,6 +460,14 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     }
     m_end = end;
     m_state = TurnClientState::Deleting;
+    if (!unanswered)
+    {
+        send_delete(now_ns);
+    }
+}
+
+void TurnClient::send_delete(u64 now_ns) noexcept
+{
     // A delete answered or met by 437 ends it (section 8.3); one that cannot even be sent ends it now, the server's
     // copy expiring on its own.
     Pending request;
@@ -458,7 +475,7 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     request.deletes = true;
     if (open(request, TurnPace::New, now_ns) == kNone)
     {
-        ended(end);
+        ended(m_end);
     }
 }
 
@@ -922,8 +939,10 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             return;
         case StunReplyKind::Retry:
             // A challenge or a 5xx is sent again as a new transaction, paced as one; 508 never is (section 7.4,
-            // decision S85.7).
-            if (reply.error == iana::kStunErrorInsufficientCapacity || !launch(slot, TurnPace::Retry, now_ns))
+            // decision S85.7), nor an Allocate released while it went (it made no allocation).
+            if (reply.error == iana::kStunErrorInsufficientCapacity ||
+                (pending.kind == Kind::Allocate && m_state == TurnClientState::Deleting) ||
+                !launch(slot, TurnPace::Retry, now_ns))
             {
                 on_failed(slot, TurnError{reply.error, reply.failure, StunOutcome::Answered}, &message, now_ns);
             }
@@ -939,6 +958,11 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
     switch (done.kind)
     {
         case Kind::Allocate:
+            if (m_state == TurnClientState::Deleting)
+            {
+                send_delete(now_ns); // released while it went: the allocation it made goes at once
+                break;
+            }
             on_allocated(done, message, now_ns);
             break;
         case Kind::Refresh:
@@ -987,6 +1011,11 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
     switch (done.kind)
     {
         case Kind::Allocate:
+            if (m_state == TurnClientState::Deleting)
+            {
+                ended(m_end); // released while it went, and refused or unanswered: nothing was allocated
+                return;
+            }
             fail_allocate(done, error, message, now_ns);
             return;
         case Kind::Refresh:
