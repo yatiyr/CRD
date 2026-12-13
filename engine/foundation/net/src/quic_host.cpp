@@ -42,12 +42,17 @@ bool limits_valid(const QuicHostLimits& limits) noexcept
            limits.receive_bytes <= kMaxUdpPayloadV6 && limits.path_ids != 0U && limits.path_ids <= kQuicMaxPaths;
 }
 
-// A queue slot: the largest datagram, and the room a relayed one's ChannelData header takes before it (S92), so a
-// host with a relay writes every datagram behind that room and a direct path keeps its whole size.
+// The room a host with a relay leaves before every datagram it writes (S92): ChannelData's header at its end for a
+// relayed one. 16 bytes, not the header's 4, so each datagram starts where a slot does modulo 16, as without a relay
+// (the loopback board's fixed 64 KiB rows lost 2% with slots and datagrams moved 4 bytes apart).
+constexpr usize kRelayRoom = 16U;
+static_assert(kRelayRoom >= kRelayHeaderBytes, "the room holds ChannelData's header");
+
+// A queue slot: the room, then the largest datagram, a multiple of the room so every slot keeps the first's alignment;
+// a direct path keeps its whole size.
 [[nodiscard]] usize slot_bytes(usize datagram_bytes) noexcept
 {
-    return (datagram_bytes <= kMaxUdpPayloadV6 - kRelayHeaderBytes) ? datagram_bytes + kRelayHeaderBytes
-                                                                    : datagram_bytes;
+    return (datagram_bytes + (2U * kRelayRoom) - 1U) / kRelayRoom * kRelayRoom;
 }
 
 // The lowest socket whose bit `held` leaves clear.
@@ -466,8 +471,11 @@ QuicPathSizes QuicHost::limit(const QuicPath& path, const QuicPathSizes& own) co
     const u32 most = static_cast<u32>(m_limits.datagram_bytes - kRelayHeaderBytes);
     sizes.max_datagram_bytes = (most < own.max_datagram_bytes) ? most : own.max_datagram_bytes;
     const bool v6_peer = path.peer.address.unmapped().family == AddressFamily::V6;
-    const u32 server_leg = !v4_leg ? static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes)
-                                   : (v6_peer ? kQuicPmtuFloor : own.base_datagram_bytes);
+    u32 server_leg = static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes);
+    if (v4_leg)
+    {
+        server_leg = v6_peer ? kQuicPmtuFloor : own.base_datagram_bytes;
+    }
     const u32 base = (server_leg < own.base_datagram_bytes) ? server_leg : own.base_datagram_bytes;
     sizes.base_datagram_bytes = (base < sizes.max_datagram_bytes) ? base : sizes.max_datagram_bytes;
     sizes.path_mtu_discovery = false;
@@ -521,7 +529,8 @@ void QuicHost::push(usize bytes, const Endpoint& peer, u32 socket, u64 now_ns) n
     RelayRoute route;
     RelayHint hint;
     static_cast<void>(m_relay->relayed_route(socket, route));
-    queue_relayed(m_queue.room(route.socket), bytes, QuicPath{socket, peer}, Ecn::NotEct, hint, now_ns);
+    queue_relayed(m_queue.room(route.socket), kRelayHeaderBytes, bytes, QuicPath{socket, peer}, Ecn::NotEct, hint,
+                  now_ns);
 }
 
 // ---- Serving ----
@@ -577,7 +586,7 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
     const bool guarded = slot.guard == Guard::Consented;
     // On a host with a relay every datagram is written behind the room ChannelData's header takes, whichever path
     // the connection picks (S92): a direct one is queued from after it.
-    const usize headroom = (m_relay != nullptr) ? kRelayHeaderBytes : 0U;
+    const usize headroom = (m_relay != nullptr) ? kRelayRoom : 0U;
     bool flushed = false;
     for (;;)
     {
@@ -598,7 +607,7 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
             }
             if (is_relayed_socket(path.socket))
             {
-                queue_relayed(room, written, path, connection.marking(), slot.relay_hint, now_ns);
+                queue_relayed(room, headroom, written, path, connection.marking(), slot.relay_hint, now_ns);
             }
             else if (!m_queue.push(written, path.peer, connection.marking(), path.socket, headroom))
             {
@@ -619,19 +628,22 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
     }
 }
 
-void QuicHost::queue_relayed(cont::Span<u8> room, usize written, const QuicPath& path, Ecn ecn, RelayHint& hint,
-                             u64 now_ns) noexcept
+void QuicHost::queue_relayed(cont::Span<u8> room, usize at, usize written, const QuicPath& path, Ecn ecn,
+                             RelayHint& hint, u64 now_ns) noexcept
 {
+    // ChannelData's header goes in the room's last 4 bytes, just before the datagram.
+    const usize header = at - kRelayHeaderBytes;
     RelayRoute route;
     const RelayWrap wrapped =
-        (m_relay != nullptr)
-            ? m_relay->wrap(path.socket, path.peer, room.first(kRelayHeaderBytes + written), ecn, now_ns, hint, route)
-            : RelayWrap::Dropped;
+        (m_relay != nullptr) ? m_relay->wrap(path.socket, path.peer, room.subspan(header, kRelayHeaderBytes + written),
+                                             ecn, now_ns, hint, route)
+                             : RelayWrap::Dropped;
     if (wrapped == RelayWrap::Wrapped)
     {
         // The room was the queue's next free slot, which is the route's socket's while it admits it.
-        ++(m_queue.push(kRelayHeaderBytes + written, route.server, ecn, route.socket) ? m_counters.relayed
-                                                                                      : m_counters.send_dropped);
+        ++(m_queue.push(kRelayHeaderBytes + written, route.server, ecn, route.socket, header)
+               ? m_counters.relayed
+               : m_counters.send_dropped);
         return;
     }
     m_counters.relay_dropped += (wrapped == RelayWrap::Dropped) ? 1U : 0U;

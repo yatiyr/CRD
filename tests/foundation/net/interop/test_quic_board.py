@@ -462,6 +462,22 @@ class Crossed(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.arms_of('--free-slots', '4')
 
+    def test_relay_paths_on_the_guarded_arms_alone(self):
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--baseline', 'old', '--baseline-guarded',
+                            '--relay-paths')
+        for name, arm in arms.items():
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                    guarded = 'guarded' in name
+                    self.assertEqual('--relay-paths' in command, guarded)
+                    if guarded:
+                        self.assertEqual(command[command.index('--relay-paths') + 1], '1')
+        plain = self.arms_of('--workload', 'bytes', '--guarded', '2')['crd-net, guarded']
+        self.assertNotIn('--relay-paths', plain.command('client', 4433, 1, 1, 4096, 65536, False))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.arms_of('--workload', 'bytes', '--relay-paths')
+
     def test_open_sockets_on_every_cerid_arm_the_baseline_included(self):
         arms = self.arms_of('--workload', 'bytes', '--baseline', 'old', '--baseline-plain', '--open-sockets', '1',
                             '--free-slots', '2', '--msquic', 'ms', '--cross')

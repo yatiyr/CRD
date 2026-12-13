@@ -78,7 +78,7 @@ struct QuicHostLimits
 {
     u32 connections = 0U;      // live connections at most (1 to kQuicMaxHostConnections)
     u32 send_slots = 0U;       // datagrams waiting for the host at most
-    usize datagram_bytes = 0U; // the largest datagram a connection sends
+    usize datagram_bytes = 0U; // the largest datagram a connection sends, at most 65504 (16 bytes of room before it)
     // The largest datagram the loop reads whole (IoLoopConfig::slot_bytes), 1200 to 65527: every connection
     // advertises at most this as its max_udp_payload_size (RFC 9000 section 18.2), so no peer sends one the loop drops.
     u32 receive_bytes = 0U;
@@ -143,9 +143,10 @@ public:
     // under it, written behind kRelayHeaderBytes of room in place (a Send indication of the relay's own until the
     // channel is bound). A path on one writes 4 bytes less (its largest datagram cut by the header), starts at what
     // both legs carry and never probes (QuicPathLimits, decision S92.2), and a connection built on one advertises
-    // max_udp_payload_size cut by the header. Every datagram of a host with a relay is written behind that room (the
-    // queue's slots hold it beside the largest datagram, so a direct path keeps its whole size), so a connection moves
-    // between a direct and a relayed path with each path's sizes (an ICE restart's move, decision S92.4).
+    // max_udp_payload_size cut by the header. Every datagram of a host with a relay is written behind 16 bytes of
+    // room, the header in its last 4 (the queue's slots hold it beside the largest datagram, so a direct path keeps its
+    // whole size), so a connection moves between a direct and a relayed path with each path's sizes (an ICE restart's
+    // move, decision S92.4).
     void relay_paths(PathRelay& relay) noexcept { m_relay = &relay; }
 
     [[nodiscard]] u32 live() const noexcept { return m_live; }
@@ -245,9 +246,9 @@ private:
     void follow_path(u32 index) noexcept;
     // Whether the connection's datagrams are all queued (false: the host is busy and the queue full).
     [[nodiscard]] bool drain(Slot& slot, u64 now_ns) noexcept;
-    // Queues `written` bytes a connection wrote on relayed `path` into `room` after kRelayHeaderBytes of it as
-    // ChannelData; `hint` is the sender's.
-    void queue_relayed(cont::Span<u8> room, usize written, const QuicPath& path, Ecn ecn, RelayHint& hint,
+    // Queues `written` bytes a connection wrote on relayed `path` into `room` from `at` (at least kRelayHeaderBytes)
+    // as ChannelData, its header just before them; `hint` is the sender's.
+    void queue_relayed(cont::Span<u8> room, usize at, usize written, const QuicPath& path, Ecn ecn, RelayHint& hint,
                        u64 now_ns) noexcept;
     // The relayed sockets whose set's socket admission holds back in `held` (a relay stands).
     [[nodiscard]] u32 relay_held(u32 held) const noexcept;

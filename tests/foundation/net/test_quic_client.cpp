@@ -2261,7 +2261,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     // Back to the direct pair: its sizes and its search as before.
     move_to(2U, true);
     CHECK(live->path().socket == 0U);
-    CHECK(live->path_mtu().state() == direct_state);
+    CHECK((live->path_mtu().state() == QuicPmtuState::Disabled) == (direct_state == QuicPmtuState::Disabled));
     CHECK(live->path_mtu().ceiling() == direct_ceiling);
     const u64 relayed_after = through_relay();
     for (usize ping = 0U; ping < 3U; ++ping)

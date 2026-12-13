@@ -5,7 +5,7 @@
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
-//                       [--open-sockets N] [--free-slots N]
+//                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
@@ -44,6 +44,9 @@
 //   free-slots   N (0 to kMaxSetSockets - 1 - open-sockets): each end's socket set holds N closed sockets after its
 //                open ones, free slots (S84 decision 7) its loop looks at once a turn and its waits leave out, shared
 //                with STUN when guarded; 0, the default: none
+//   relay-paths  1 (guarded only): each QUIC host takes its IceHost as its relay (QuicHost::relay_paths, S92), which
+//                holds no TURN allocation, so the connection's direct datagrams take the room a relay's header would
+//                and a held socket asks for the relayed sockets under it; 0, the default: no relay
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -140,6 +143,7 @@ struct Options
     u64 guarded = 0U;                                     // ICE sessions on each end's shared socket; 0: none
     u64 open_sockets = 0U;                                // idle open sockets after the end's own in its set
     u64 free_slots = 0U;                                  // closed sockets after those
+    bool relay_paths = false;                             // the guarded hosts take their IceHost as their relay
 };
 
 // One live connection's place in the work, by its slot.
@@ -787,6 +791,10 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     if (reach)
     {
         server.guard_paths(reach->host());
+        if (options.relay_paths)
+        {
+            server.relay_paths(reach->host());
+        }
     }
     if (!server.ready() || !loop.ready() || (reach && !reach->ready()))
     {
@@ -846,6 +854,10 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     if (reach)
     {
         client.guard_paths(reach->host());
+        if (options.relay_paths)
+        {
+            client.relay_paths(reach->host());
+        }
         if (!connect_ice(clock, sockets, loop, *reach, request))
         {
             return 1;
@@ -891,7 +903,7 @@ int usage()
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
-               "[--open-sockets N] [--free-slots N]\n",
+               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1]\n",
                stderr);
     return 2;
 }
@@ -985,6 +997,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.free_slots = number;
         }
+        else if (std::strcmp(name, "--relay-paths") == 0)
+        {
+            options.relay_paths = number != 0U;
+        }
         else if (std::strcmp(name, "--gap") == 0)
         {
             options.gap_ns = number <= kMaxGapMs ? number * 1000000U : kRunNs;
@@ -1003,7 +1019,8 @@ bool parse(int argc, char** argv, Options& options)
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
            (options.guarded == 0U || (options.connections == 1U && options.open_sockets == 0U)) &&
-           options.open_sockets < kMaxSetSockets && options.free_slots < kMaxSetSockets - options.open_sockets &&
+           (!options.relay_paths || options.guarded != 0U) && options.open_sockets < kMaxSetSockets &&
+           options.free_slots < kMaxSetSockets - options.open_sockets &&
            options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
 } // namespace

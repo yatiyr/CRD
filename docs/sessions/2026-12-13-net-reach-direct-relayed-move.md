@@ -7,55 +7,45 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach); design: [S92 decision 4](../des
 
 ## CI
 
-- 49115212829 (fbf7c8802): 22 failed jobs. Every one fails the register's Sudan entry (`un.res-2830-2026.sudan-renewal`;
-  S/RES/2841 is still unpublished: ODS returns HTML for it). Two also fail `crd-net-udp-recvmmsg` on linux-gcc-release
-  and -relwithdebinfo: the relay-only QUIC case read `relayed_wrapped != 0` after the echo. A fast host's echo ended
-  before completion's ChannelBind, which waits one floor, so every datagram went as a Send indication, as decision
-  S92.5 allows. The check now asks that the datagrams went through the relay. The ChannelData claim moves to the ping,
-  after a second's wait for the bind. 49125466282's three finished reds are the register's only.
-- Job 151083954628 (public-checks, the board check's next hosted run) is still running.
+- 49115212829 (fbf7c8802): every failed job fails on the register's Sudan entry (S/RES/2841 is still unpublished: ODS
+  returns HTML). Two jobs also fail the relay-only case under `crd-net-udp-recvmmsg`, on linux-gcc-release and
+  -relwithdebinfo. Their echo ended before the ChannelBind, as S92.5 allows, so `relayed_wrapped != 0` failed.
+- The fix: the case now asks that the datagrams went through the relay, and its ping, a second later, carries the
+  ChannelData claim. 30 release runs of `[relayed-quic]` pass.
 
 ## What landed
 
-- `QuicPathLimits` (quic_path_control.hpp): each path takes its socket's sizes as it starts. That covers the first
-  path, a validated move's restart and a multipath path; `QuicPathControl::restart` takes `QuicPathSizes`.
-- `QuicHost` gives every connection it builds the limits. A relayed path writes at most the host's largest datagram
-  less 4 bytes and starts at what both legs carry. It never probes. With no route standing it takes the IPv6 leg's base.
-- On a host with a relay, every datagram is written behind the header's room. The queue's slots hold that room beside
-  the largest datagram, so a direct path keeps 1472 bytes. Each relayed socket is held while the socket under it is.
-- `socket_open` refuses a relayed socket where fewer than 1200 bytes fit behind the header.
+- `QuicPathLimits`: every path takes its socket's sizes as it starts. This covers the first path, a validated move
+  and a multipath path. A relayed path writes at most the host's largest datagram less 4 bytes and starts at what both
+  legs carry. It never probes.
+- On a host with a relay, each datagram is written behind 16 bytes of room, with the header in the last 4. The queue's
+  slots are a multiple of 16, so a direct path keeps 1472 bytes and its alignment. Each relayed socket is held with
+  the socket under it.
+- `crd-quic-board --relay-paths`: the guarded arms' QUIC hosts take their IceHost as their relay.
 
 ## Evidence
 
-- `test_quic_client.cpp`, real loopback sockets through S85's server: two ICE restarts move a guarded connection
-  direct, relayed, direct. On the relayed path there are no probes, the ceiling is at most 1468 and pings go through
-  the relay. Back on the direct path, its state and ceiling return. Each side retires its last generation, with
-  nothing refused or dropped. Passed 3 runs of 3.
-- Simulated network with the TURN stand-in and one slot per socket: the relayed path is probed while its TURN socket
-  is held back, and the probe waits, dropping nothing. Both ends validate it, then the connection moves there and
-  back. The direct search reaches 1472 bytes each time.
-- `test_quic_path_control.cpp`: a restart takes the sizes it is given.
-- Mutants:
-  - Five mutations each fail a case: room only while the active path is relayed, no relayed limits, no room in the
-    slot, a restart keeping the old sizes, the held mask only for the active path.
-  - The real-socket case kills the limits mutant. The room mutant survives it, because `migrate` moves at once, and
-    the simulated probe case kills it.
-- Test runs:
-  - win-debug: all 1524 cases of crd-net-tests pass, in six shards.
-  - linux-gcc-debug: the move's tags pass. The only reds were two `[.netns]` cases this host's user cannot run.
-  - GCC release builds with no warning.
-- Loopback board, linux-gcc-release: HEAD against 844497ba5, `--guarded 64 --baseline-guarded --workload bytes`,
-  best of five interleaved rounds. Run 2 swapped the programs. Every row is within 2%.
+- Real loopback sockets through S85's server: two ICE restarts move a guarded connection from direct to relayed and
+  back. The relayed path sends no probe and its ceiling is at most 1468. The direct path's search returns. Nothing is
+  refused or dropped.
+- Simulated network, one slot per socket: the relayed path's probe waits behind a backed-up TURN socket. Both ends
+  validate the path, the connection moves there and back, and the direct search reaches 1472 bytes.
+- Five mutations each fail a case: room only while the active path is relayed, no limits, no room in the slot, a
+  restart keeping the old sizes, and the held mask only for the active path.
+- The whole win-debug net suite passes (1525 cases, six shards), and `[relayed-quic]` passes 10 of 10 on
+  linux-gcc-release. No GCC warning; tidy is clean.
+- Loopback board, linux-gcc-release, HEAD against 844497ba5 with `--guarded 64 --baseline-guarded --relay-paths`,
+  best of five interleaved rounds. Run 2 swapped the programs.
+  - With 4 bytes of room and 1476-byte slots, the fixed 64 KiB rows cost 1.8% to 3.2% in both runs.
+  - With 16 bytes of room, every row is within 2%:
 
 | row | run 1 head / base | run 2 head / base |
 |---|---|---|
-| 1 MiB, unguarded | 862 / 863 | 854 / 858 |
-| 1 MiB, guarded by 64 sessions | 855 / 867 | 859 / 852 |
-| fixed 64 KiB, unguarded | 522 / 527 | 516 / 516 |
-| fixed 64 KiB, guarded | 509 / 515 | 508 / 513 |
+| 1 MiB, unguarded | 824 / 835 | 859 / 846 |
+| 1 MiB, guarded, relay attached | 849 / 826 | 857 / 824 |
+| fixed 64 KiB, unguarded | 495 / 499 | 505 / 505 |
+| fixed 64 KiB, guarded, relay attached | 489 / 494 | 498 / 495 |
 
 ## Next
 
-- A ChannelBind that failed is retried while its pair is selected.
-- The relayed rows go on the loopback board.
-- The public-checks job above is still to be read.
+A ChannelBind that failed is retried while its pair is selected. The relayed rows go on the board.
