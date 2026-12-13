@@ -36,6 +36,10 @@
 //             (MultiplexHandler::channel_sockets, read after each of its calls) is a datagram of that range offered
 //             to it first (on_channel), so a socket with no allocation pays nothing for the test. The loop refuses
 //             a multiplexed socket under a handler that greases the QUIC bit, which RFC 9443 forbids there.
+//   relaying  a peer's QUIC that a TURN server relayed (in channel data, or a Data indication before the channel is
+//             bound) is unwrapped by the handler in place (RelayedDatagram) and handed on as received on its
+//             relayed socket (kFirstRelayedSocket on) from the peer, never offered to the handler again; a stateless
+//             answer to it goes back through the relay (MultiplexHandler::path_relay), or is dropped when none stands.
 //   threads   a loop runs on one thread at a time; its ingress, table, socket and handler are its own (the server's
 //             HandshakeBuckets are shared, ingress.hpp).
 
@@ -121,23 +125,104 @@ enum class SlotTurn : u8
     Closed,  // closed in place: a free slot again
 };
 
+// Relayed sockets (contract: docs/design/network-foundation.md#relayed-quic, S92). A TURN allocation's relayed address
+// carries a connection's paths as a socket of its own, numbered after the set's from kFirstRelayedSocket, so a path
+// through a relay is never the path from the set's socket under it: its consent, its peer and its size are its own.
+inline constexpr u32 kFirstRelayedSocket = kMaxSetSockets;
+inline constexpr u32 kMaxRelayedSockets = 16U;
+// TURN ChannelData's header (RFC 8656 section 12.4): what a datagram on a relayed socket carries more to its server.
+inline constexpr usize kRelayHeaderBytes = 4U;
+static_assert(kFirstRelayedSocket + kMaxRelayedSockets <= 32U, "every socket a path names is a bit of a u32 mask");
+
+[[nodiscard]] constexpr bool is_relayed_socket(u32 socket) noexcept
+{
+    return socket >= kFirstRelayedSocket;
+}
+
+// A peer's datagram a TURN server relayed that is no STUN of the multiplex handler's: the loop hands it on as QUIC,
+// received on relayed socket `socket` from `peer`.
+struct RelayedDatagram
+{
+    cont::ConstSpan<u8> bytes; // inside the datagram the handler was given; empty for none
+    Endpoint peer;
+    u32 socket = 0U;
+    Ecn ecn = Ecn::NotEct;
+};
+
+// The set's socket of a relayed socket's allocation (its 5-tuple's), that allocation's TURN server, and whether the
+// server sets DF on the peer's leg as the client's datagram asks (it took DONT-FRAGMENT): a path MTU probe through it
+// then proves its size, else it may be fragmented beyond the server and proves nothing (RFC 8656 section 13, RFC 8899
+// section 3).
+struct RelayRoute
+{
+    u32 socket = 0U;
+    Endpoint server;
+    bool dont_fragment = false;
+};
+
+// What a PathRelay remembers between one sender's datagrams (one per connection, value-initialised at first): the
+// route and channel it found, kept while the relay's routes stand and the channel lives, so a datagram costs no search.
+struct RelayHint
+{
+    u64 routes = 0U;   // the relay's routes revision it was found at; 0: none
+    u64 until_ns = 0U; // the channel's expiry
+    u32 socket = 0U;
+    Endpoint peer;
+    u16 channel = 0U;
+    RelayRoute route;
+};
+
+enum class RelayWrap : u8
+{
+    Wrapped, // ChannelData: the header written, the whole to leave by RelayRoute::socket toward RelayRoute::server
+    Sent,    // no channel bound to the peer yet: the relay sent it as a Send indication of its own
+    Dropped, // neither: no allocation stands under the socket, or the relay refused it (counted by the relay)
+};
+
+// The reachability layer's relayed sockets (IceHost), which a QUIC host and its loop send on: called on the loop's
+// thread.
+class PathRelay
+{
+public:
+    virtual ~PathRelay() = default;
+    // The set's socket and the server under relayed socket `socket`; false when no allocation stands there now.
+    [[nodiscard]] virtual bool relayed_route(u32 socket, RelayRoute& out) const noexcept = 0;
+    // A datagram on relayed socket `socket` to `peer`: `datagram` is kRelayHeaderBytes of room, then its bytes. Wrapped
+    // writes ChannelData's header into that room and names the route in `out`; Sent and Dropped leave nothing to send.
+    // `hint` is the sender's own (RelayHint).
+    [[nodiscard]] virtual RelayWrap wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns,
+                                         RelayHint& hint, RelayRoute& out) noexcept = 0;
+
+protected:
+    PathRelay() = default;
+    PathRelay(const PathRelay&) = default;
+    PathRelay(PathRelay&&) noexcept = default;
+    PathRelay& operator=(const PathRelay&) = default;
+    PathRelay& operator=(PathRelay&&) noexcept = default;
+};
+
 // What a socket shared with STUN hands on besides QUIC: the reachability layer (IceHost, ice_host.hpp).
 class MultiplexHandler
 {
 public:
     virtual ~MultiplexHandler() = default;
     // A whole STUN datagram (first byte 0 to 3) on a socket of IoLoopConfig::multiplexed; its bytes are valid for the
-    // call.
-    virtual void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept = 0;
+    // call. A TURN server's Data indication carrying a peer's QUIC fills `relayed`, which the loop then hands on.
+    virtual void on_stun(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept = 0;
     // A whole datagram whose first byte is 64 to 79 on a socket of channel_sockets(): true when it was TURN channel
     // data from a TURN server the socket allocated on (taken; RFC 9443 section 3), false for QUIC, which the loop
-    // then hands on. Its bytes are valid for the call.
-    [[nodiscard]] virtual bool on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+    // then hands on. Its bytes are valid for the call. Taken channel data carrying a peer's QUIC fills `relayed`.
+    [[nodiscard]] virtual bool on_channel(const ReceivedDatagram& datagram, u64 now_ns,
+                                          RelayedDatagram& relayed) noexcept
     {
         static_cast<void>(datagram);
         static_cast<void>(now_ns);
+        static_cast<void>(relayed);
         return false;
     }
+    // The handler's relayed sockets, through which the loop's stateless answers to a relayed datagram go; null for
+    // none.
+    [[nodiscard]] virtual PathRelay* path_relay() noexcept { return nullptr; }
     // The sockets on which TURN channel data may arrive now (bit i, socket i): those with a TURN allocation. Read by
     // the loop after each call into the handler; a socket left out loses its channel data to QUIC, which drops it.
     [[nodiscard]] virtual u32 channel_sockets() const noexcept { return 0U; }
@@ -242,9 +327,11 @@ public:
     [[nodiscard]] cont::Span<u8> room(u32 socket) noexcept;
     // The sockets admission holds back now, bit i for socket i: all of them exactly when the queue is full.
     [[nodiscard]] u32 held() const noexcept;
-    // Queues the first `bytes` of room(socket) for `peer` through the set's socket `socket`, its IP header marked
-    // `ecn` (stateless answers go Not-ECT); false, queuing nothing, when room(socket) is empty or shorter.
-    [[nodiscard]] bool push(usize bytes, const Endpoint& peer, Ecn ecn = Ecn::NotEct, u32 socket = 0U) noexcept;
+    // Queues `bytes` of room(socket) from `offset` on for `peer` through the set's socket `socket`, its IP header
+    // marked `ecn` (stateless answers go Not-ECT); false, queuing nothing, when room(socket) is empty or shorter. An
+    // offset is room a relayed datagram's header would have taken (kRelayHeaderBytes) that a direct one leaves.
+    [[nodiscard]] bool push(usize bytes, const Endpoint& peer, Ecn ecn = Ecn::NotEct, u32 socket = 0U,
+                            usize offset = 0U) noexcept;
     // Hands each socket of `sockets` its queued datagrams until it is Busy or none of its own is left, and frees the
     // lent slots their sockets released.
     [[nodiscard]] SendFlush flush(const SocketSet& sockets) noexcept;
@@ -327,8 +414,10 @@ struct IoLoopCounters
     u64 answers_sent = 0U;
     u64 answers_dropped = 0U; // the queue was full, or the host refused one for good
     u64 multiplexed = 0U;     // STUN datagrams handed to the MultiplexHandler
-    u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC, or STUN cut short: dropped
+    u64 foreign = 0U;         // datagrams on a multiplexed socket neither STUN nor QUIC: dropped
+    u64 stun_cut = 0U;        // STUN longer than slot_bytes, read cut short: dropped
     u64 channel_data = 0U;    // TURN channel data the MultiplexHandler took (on_channel)
+    u64 relayed = 0U;         // peers' QUIC the MultiplexHandler took from a TURN server, handed on (RelayedDatagram)
     u64 sockets_opened = 0U;  // free slots taken up once they opened
     u64 sockets_refused = 0U; // opened slots the loop holds no storage for (trains, lent or plain), or receive_bytes
 };
@@ -372,11 +461,18 @@ private:
     // One receive from `socket`; true when it filled every slot, so the host may hold more.
     [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
-    // A datagram on a multiplexed socket: true when it was not QUIC (handed to the MultiplexHandler, or dropped).
-    [[nodiscard]] bool demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept;
+    // S1 to S3 and the handler: a datagram that is QUIC.
+    void admit(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
+    // A datagram on a multiplexed socket: true when it was not QUIC for the ingress as it came (handed to the
+    // MultiplexHandler, dropped, or a peer's QUIC a TURN server relayed, admitted from its relayed socket).
+    [[nodiscard]] bool demultiplex(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
+    // A peer's QUIC inside `datagram` the multiplex handler unwrapped, admitted as received on its relayed socket.
+    void admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagram& relayed, u64 now_ns,
+                       u64 unix_seconds) noexcept;
     // Reads the multiplex handler's relaying sockets after a call into it.
     void read_channels() noexcept;
-    void queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 unix_seconds) noexcept;
+    void queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns,
+                      u64 unix_seconds) noexcept;
     void flush_answers() noexcept;
 
     memory::IAllocator& m_allocator;
@@ -399,7 +495,7 @@ private:
     u32 m_closed = 0U;   // bit i: socket i was closed when last looked at, and is not read
     u32 m_refused = 0U;  // bit i: socket i opened with features the storage cannot serve, and is not read until closed
     u32 m_channels = 0U; // bit i: multiplexed socket i may carry TURN channel data (channel_sockets)
-    SendQueue m_answers; // `queued_answers` slots of kQuicMaxStatelessAnswerBytes
+    SendQueue m_answers; // `queued_answers` slots of kQuicMaxStatelessAnswerBytes after a relayed one's header
     IoLoopCounters m_counters;
 };
 

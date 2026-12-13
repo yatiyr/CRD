@@ -12,6 +12,7 @@
 #include <crd/net/io_loop.hpp>
 #include <crd/net/quic_client.hpp>
 #include <crd/net/quic_server.hpp>
+#include <crd/net/turn.hpp>
 #include <crd/net/udp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -140,12 +141,70 @@ private:
     ConnectionIdTable& m_table;
 };
 
+// A reachability layer's relayed sockets: kFirstRelayedSocket stands over socket 0 toward `server`, its channel
+// 0x4000 bound unless `indicate` (then the relay sends a Send indication of its own) or `refuse`.
+class TestPathRelay final : public PathRelay
+{
+public:
+    [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override
+    {
+        if (socket != kFirstRelayedSocket || !stands)
+        {
+            return false;
+        }
+        out = RelayRoute{0U, server, false};
+        return true;
+    }
+
+    [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, Span<u8> datagram, Ecn, u64, RelayHint&,
+                                 RelayRoute& out) noexcept override
+    {
+        ++wraps;
+        last_peer = peer;
+        if (refuse || !relayed_route(socket, out))
+        {
+            return RelayWrap::Dropped;
+        }
+        if (indicate)
+        {
+            return RelayWrap::Sent;
+        }
+        REQUIRE(turn_wrap_channel_data(0x4000U, datagram));
+        return RelayWrap::Wrapped;
+    }
+
+    Endpoint server{IpAddress::v4(192, 0, 2, 20), 3478U};
+    Endpoint last_peer;
+    usize wraps = 0U;
+    bool stands = true;
+    bool indicate = false;
+    bool refuse = false;
+};
+
 // What a multiplexed socket hands on: each STUN datagram's first byte, size and socket.
 class RecordingMultiplex final : public MultiplexHandler
 {
 public:
-    void on_stun(const ReceivedDatagram& datagram, u64) noexcept override
+    // As a TURN server's relay would: the bytes from `relay_skip` on of each datagram it takes, a peer's QUIC from
+    // `relay_peer` on relayed socket `relay_socket` (none while relay_skip is 0), or `relay_bytes` when set.
+    void relay_out(const ReceivedDatagram& datagram, RelayedDatagram& relayed) const
     {
+        if (relay_skip == 0U || datagram.size <= relay_skip)
+        {
+            return;
+        }
+        relayed.bytes =
+            relay_bytes.empty() ? datagram.storage.subspan(relay_skip, datagram.size - relay_skip) : relay_bytes;
+        relayed.peer = relay_peer;
+        relayed.socket = relay_socket;
+        relayed.ecn = Ecn::Ect0;
+    }
+
+    [[nodiscard]] PathRelay* path_relay() noexcept override { return relay; }
+
+    void on_stun(const ReceivedDatagram& datagram, u64, RelayedDatagram& relayed) noexcept override
+    {
+        relay_out(datagram, relayed);
         channels = (stun_names != ~0U) ? stun_names : channels;
         if (stuns < kKept)
         {
@@ -163,8 +222,9 @@ public:
     }
 
     // Channel data on a socket of `channels`: an even first byte is taken, an odd one left to QUIC.
-    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64) noexcept override
+    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64, RelayedDatagram& relayed) noexcept override
     {
+        relay_out(datagram, relayed);
         ++channel_calls;
         channel_socket = datagram.socket;
         channels = (channel_names != ~0U) ? channel_names : channels;
@@ -201,6 +261,11 @@ public:
     u32 channel_names = ~0U; // and channel data
     usize channel_calls = 0U;
     u32 channel_socket = ~0U;
+    usize relay_skip = 0U;
+    Endpoint relay_peer;
+    u32 relay_socket = kFirstRelayedSocket;
+    ConstSpan<u8> relay_bytes;
+    TestPathRelay* relay = nullptr;
 };
 
 // A loop over `socket`, or over `socket` and `second` with `sockets` 2.
@@ -1256,6 +1321,33 @@ TEST_CASE("A send queue lays its slots end to end, so a train of full datagrams 
     }
 }
 
+TEST_CASE("A send queue sends a datagram from an offset into its slot, the room a relayed one's header would take, "
+          "and refuses one past the slot",
+          "[net][io-loop][relayed-quic]")
+{
+    CountingAllocator allocator;
+    SendQueue queue(allocator, 4U, 64U);
+    REQUIRE(queue.ready());
+    VirtualSocket socket;
+    DatagramSocket* const one[] = {&socket};
+    const SocketSet set{ConstSpan<DatagramSocket*>(one)};
+    Span<u8> room = queue.room(0U);
+    REQUIRE(room.size() == 64U);
+    for (usize index = 0U; index < room.size(); ++index)
+    {
+        room[index] = static_cast<u8>(index);
+    }
+    REQUIRE(queue.push(60U, kClient, Ecn::NotEct, 0U, kRelayHeaderBytes));
+    CHECK_FALSE(queue.push(61U, kClient, Ecn::NotEct, 0U, kRelayHeaderBytes)); // 4 + 61 bytes: past its slot
+    CHECK_FALSE(queue.push(1U, kClient, Ecn::NotEct, 0U, 65U));
+    CHECK(queue.queued() == 1U);
+    REQUIRE(queue.flush(set).sent == 1U);
+    REQUIRE(socket.sent_count == 1U);
+    CHECK(socket.sent[0].datagram.size == 60U);
+    CHECK(socket.sent[0].datagram.bytes[0] == kRelayHeaderBytes);
+    CHECK(socket.sent[0].datagram.bytes[59] == 63U);
+}
+
 TEST_CASE("A send queue keeps every socket's order and accounts for every datagram under random busy, refusing "
           "and lending sockets",
           "[net][io-loop][net-path]")
@@ -2085,6 +2177,112 @@ TEST_CASE("Channel data is offered to the multiplex handler only on a socket it 
     CHECK(rig.loop.counters().channel_data == 9U);
 }
 
+// A peer's QUIC inside a TURN server's datagram: `prefix` bytes of channel data or STUN (first byte `first`) before it.
+Datagram wrapped_in(const Datagram& inner, u8 first, usize prefix)
+{
+    Datagram out;
+    REQUIRE(inner.size + prefix <= sizeof(out.bytes));
+    out.bytes[0] = first;
+    std::memcpy(out.bytes + prefix, inner.bytes, inner.size);
+    out.size = inner.size + prefix;
+    return out;
+}
+
+TEST_CASE("A peer's QUIC a TURN server relayed is handed on in place from its relayed socket, from channel data and a "
+          "Data indication alike, and an answer to it goes back through the relay or nowhere",
+          "[net][io-loop][ice-host][net-reach][relayed-quic]")
+{
+    HandshakeRules rules;
+    rules.always_retry = false;
+    RecordingMultiplex multiplex;
+    TestPathRelay relay;
+    multiplex.relay = &relay;
+    multiplex.channels = 1U;
+    IoLoopConfig config;
+    config.multiplexed = 1U;
+    Rig rig(config, rules, nullptr, 1U, &multiplex);
+    static_cast<void>(rig.loop.poll()); // the handler's names read: socket 0 relays
+    const Endpoint server = relay.server;
+    const Endpoint peer{IpAddress::v4(198, 51, 100, 7), 6000U};
+    multiplex.relay_peer = peer;
+
+    // Channel data carrying a peer's Initial: admitted from the peer on the relayed socket, the header's 4 bytes off.
+    multiplex.relay_skip = kTurnChannelHeaderBytes;
+    rig.socket.deliver(wrapped_in(initial(kV1, view_of(kDcid, 8U), view_of(kScid, 4U)), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.handler.admits == 1U);
+    CHECK(rig.handler.last_peer == peer);
+    CHECK(rig.loop.counters().channel_data == 1U);
+    CHECK(rig.loop.counters().relayed == 1U);
+    // A routed connection's packet reaches it from the relayed socket, its QUIC bytes alone where the loop holds them.
+    const u8 routed[16] = {0x2A, 0x2B, 0x2C};
+    REQUIRE(rig.routes.insert(view_of(routed, 16U), 7U) == RouteError::None);
+    rig.socket.deliver(wrapped_in(short_packet(view_of(routed, 16U), 64U), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    REQUIRE(rig.handler.routes == 1U);
+    CHECK(rig.handler.last_socket == kFirstRelayedSocket);
+    CHECK(rig.handler.route_bytes[0].size() == 64U);
+    CHECK(rig.handler.route_ecn[0] == Ecn::Ect0);
+    // A Data indication's (before the channel is bound) the same way, from STUN the handler unwraps.
+    multiplex.relay_skip = 36U;
+    rig.socket.deliver(wrapped_in(short_packet(view_of(routed, 16U), 64U), 0x00U, 36U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.handler.routes == 2U);
+    CHECK(rig.handler.last_socket == kFirstRelayedSocket);
+    CHECK(multiplex.stuns == 1U);
+    CHECK(rig.loop.counters().relayed == 3U);
+
+    // An unknown version's answer goes back through the relay: ChannelData to the server from socket 0, never to the
+    // peer from the set's socket around the relay.
+    multiplex.relay_skip = kTurnChannelHeaderBytes;
+    rig.socket.deliver(wrapped_in(unsupported_version(), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    REQUIRE(rig.socket.sent_count == 1U);
+    CHECK(rig.socket.sent[0].peer == server);
+    CHECK(relay.last_peer == peer);
+    TurnChannelData channel;
+    REQUIRE(turn_read_channel_data(rig.socket.sent[0].datagram.view(), channel));
+    CHECK(channel.channel == 0x4000U);
+    QuicHeader read;
+    REQUIRE(parse_quic_header(channel.data, 16U, read) == QuicHeaderError::None);
+    CHECK(read.type == QuicPacketType::VersionNegotiation);
+    CHECK(rig.loop.counters().answers_sent == 1U);
+    // Before the channel is bound the relay sends it itself; with no allocation standing, or refused, it is dropped.
+    relay.indicate = true;
+    rig.socket.deliver(wrapped_in(unsupported_version(), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.socket.sent_count == 1U);
+    CHECK(rig.loop.counters().answers_dropped == 0U);
+    relay.indicate = false;
+    relay.refuse = true;
+    rig.socket.deliver(wrapped_in(unsupported_version(), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.loop.counters().answers_dropped == 1U);
+    relay.refuse = false;
+    relay.stands = false;
+    rig.socket.deliver(wrapped_in(unsupported_version(), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.loop.counters().answers_dropped == 2U);
+    CHECK(relay.wraps == 3U); // never asked once no allocation stands
+    CHECK(rig.socket.sent_count == 1U);
+
+    // A handler naming bytes outside the datagram, or a socket that is no relayed one, hands nothing on.
+    static constexpr u8 kElsewhere[64] = {0x41U};
+    multiplex.relay_bytes = ConstSpan<u8>(kElsewhere);
+    rig.socket.deliver(wrapped_in(short_packet(view_of(routed, 16U), 64U), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    multiplex.relay_bytes = {};
+    multiplex.relay_socket = 0U;
+    rig.socket.deliver(wrapped_in(short_packet(view_of(routed, 16U), 64U), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    multiplex.relay_socket = kFirstRelayedSocket + kMaxRelayedSockets;
+    rig.socket.deliver(wrapped_in(short_packet(view_of(routed, 16U), 64U), 0x40U, 4U), server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.loop.counters().foreign == 3U);
+    CHECK(rig.handler.routes == 2U);
+    CHECK(rig.loop.counters().relayed == 7U); // the seven admitted, routed or answered above, none of these three
+}
+
 TEST_CASE("A multiplexed socket drops STUN cut short, splits a train into whole STUN datagrams, and a turn waits for "
           "the earlier of both handlers' timers",
           "[net][io-loop][ice-host][net-reach]")
@@ -2099,7 +2297,8 @@ TEST_CASE("A multiplexed socket drops STUN cut short, splits a train into whole 
     rig.socket.deliver(cut, kClient);
     static_cast<void>(rig.loop.poll());
     CHECK(multiplex.stuns == 0U);
-    CHECK(rig.loop.counters().foreign == 1U);
+    CHECK(rig.loop.counters().stun_cut == 1U);
+    CHECK(rig.loop.counters().foreign == 0U);
 
     rig.handler.next_timer = 9U * kMs;
     multiplex.next_timer = 7U * kMs;

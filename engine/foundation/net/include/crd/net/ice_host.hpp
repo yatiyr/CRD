@@ -36,8 +36,11 @@
 //              removal leaves. A non-Binding STUN datagram (TURN's answers and Data indications) goes to the relay,
 //              and so does channel data from a server on a socket with an allocation (on_channel; the loop asks only
 //              on those, channel_sockets); a peer's STUN the server relayed reaches the session as if it arrived on
-//              the relayed base, and what a session sends from a relayed base leaves through the relay (decision
-//              S91.1). Once no session uses an allocation it is deleted on the wire (section 8.3.1), so an application
+//              the relayed base, and what a session sends from a relayed base leaves through the relay. A peer's QUIC
+//              the server relayed goes back to the loop as received on the relayed base's socket (S92: a relayed
+//              socket, kFirstRelayedSocket on, socket_of() of a relayed base), whose datagrams the host wraps as
+//              ChannelData for the QUIC host (PathRelay; QuicHost::relay_paths) and whose consent is the relayed
+//              pair's. Once no session uses an allocation it is deleted on the wire (section 8.3.1), so an application
 //              ending the host removes its sessions and turns the loop until channel_sockets() is 0; a host destroyed
 //              with allocations leaves them to expire at their servers. What leaving sends, from remove() between
 //              turns too, claims the floor at the loop clock's time and is sent at once (IceHostConfig::clock).
@@ -67,6 +70,9 @@ struct HostAddress;
 inline constexpr u32 kIceMaxSessions = 64U;
 // The longest STUN datagram the host sends: IPv6's minimum MTU less its headers, so a check is never fragmented.
 inline constexpr usize kIceHostDatagram = 1232U;
+// A slot of the host's queue: a check, or the Send indication a relayed QUIC datagram of up to 1472 bytes (QUIC's
+// default largest) takes before its channel is bound, with 64 bytes of STUN around it.
+inline constexpr usize kIceHostSlotBytes = 1536U;
 
 // Binds a UDP socket to each host candidate of `candidates` (ice_host_candidates' order: best first), from `options`
 // (its bind and dual stack replaced), until `sockets` (at most kMaxSetSockets of them) are all bound. Each bound
@@ -188,11 +194,15 @@ struct IceHostCounters
     u64 turn_received = 0U;       // datagrams of the host's TURN servers the relay took, channel data among them
     u64 relayed_received = 0U;    // of those, a peer's STUN relayed to a session
     u64 relayed_unrouted = 0U;    // a peer's datagram relayed that no session takes (not STUN, or STUN none awaits)
+    u64 relayed_quic = 0U;        // a peer's QUIC relayed, handed back to the loop on its relayed socket (S92)
     u64 relayed_sent = 0U;        // datagrams a session sent from a relayed base through the relay
+    u64 relayed_wrapped = 0U;     // QUIC datagrams on a relayed socket wrapped as ChannelData in place (PathRelay)
+    u64 relayed_indicated = 0U;   // and those sent as Send indications, before their channel was bound
+    u64 relayed_dropped = 0U;     // and those neither took: no allocation stands, or the relay refused them
     u64 relay_bases_refused = 0U; // bases the relay could not take (its table of allocations full)
 };
 
-class IceHost final : public MultiplexHandler, public PathConsent
+class IceHost final : public MultiplexHandler, public PathConsent, public PathRelay
 {
 public:
     // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
@@ -244,7 +254,8 @@ public:
     // from 65535 down in steps of kIceHostPreferenceStride: what add() and restart() take. The count written.
     [[nodiscard]] usize host_candidates(cont::Span<IceGathered> out) const noexcept;
     // The socket of the set whose address is `base` (the base of a selected pair: the socket a QUIC connection over it
-    // opens on, QuicClientConnect::socket); -1 for none.
+    // opens on, QuicClientConnect::socket), or the relayed socket of a relayed base where its allocation stands (S92);
+    // -1 for none.
     [[nodiscard]] isize socket_of(const Endpoint& base) const noexcept;
     // Whether the base of `socket` is lost (on_addresses).
     [[nodiscard]] bool base_lost(u32 socket) const noexcept
@@ -263,15 +274,23 @@ public:
     [[nodiscard]] IcePermits* permits() noexcept { return m_relay; }
     [[nodiscard]] const IceRelay* relay() const noexcept { return m_relay; }
 
-    // RFC 7675 section 5.1 enforced by the QUIC host beside this one (QuicHost::guard_paths), from the socket's base:
-    // a path some session's pair carries (IceAgent::carries), granted while some session's agent consents to it
-    // (IceAgent::consent). A removed session carries and grants nothing.
+    // RFC 7675 section 5.1 enforced by the QUIC host beside this one (QuicHost::guard_paths), from the socket's base
+    // (a relayed socket's, its relayed address): a path some session's pair carries (IceAgent::carries), granted while
+    // some session's agent consents to it (IceAgent::consent). A removed session carries and grants nothing.
     [[nodiscard]] bool carries(u32 socket, const Endpoint& peer) const noexcept override;
     [[nodiscard]] bool granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept override;
 
-    void on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    // The relayed sockets (S92), for QuicHost::relay_paths: ChannelData once the relayed pair's channel is bound, a
+    // Send indication through the relay before.
+    [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override;
+    [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns,
+                                 RelayHint& hint, RelayRoute& out) noexcept override;
+    [[nodiscard]] PathRelay* path_relay() noexcept override { return (m_relay != nullptr) ? this : nullptr; }
+
+    void on_stun(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept override;
     // Channel data from a TURN server the socket's base allocated on, taken by the relay; false for anything else.
-    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept override;
+    [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64 now_ns,
+                                  RelayedDatagram& relayed) noexcept override;
     // The sockets whose base holds an allocation, kept as the relay changes.
     [[nodiscard]] u32 channel_sockets() const noexcept override { return m_channels; }
     // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
@@ -308,6 +327,8 @@ private:
 
     // Whether `socket` is a base of the set that is neither lost nor a free slot.
     [[nodiscard]] bool serves(u32 socket) const noexcept;
+    // The base of `socket`: a served socket of the set's, or a relayed socket's relayed address; false for neither.
+    [[nodiscard]] bool base_of(u32 socket, Endpoint& out) const noexcept;
     // Every session's agent and gatherer lose the base of `socket`, and nothing more leaves by it.
     void lose(u32 socket, u64 now_ns) noexcept;
     // Opens free slots for the wanted addresses, best first, reclaiming a socket whose address is gone if none is free.
@@ -330,8 +351,9 @@ private:
     // or whose gatherer or agent awaits it. False when none takes it.
     bool take_stun(const Endpoint& base, const Endpoint& peer, cont::ConstSpan<u8> bytes, const StunMessage& message,
                    u64 now_ns) noexcept;
-    // What the relay made of a TURN server's datagram: a peer's datagram it relayed goes to take_stun.
-    void take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns) noexcept;
+    // What the relay made of a TURN server's datagram: a peer's STUN it relayed goes to take_stun, a peer's QUIC on a
+    // relayed socket into `quic` for the loop.
+    void take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns, RelayedDatagram& quic) noexcept;
     // Keeps channel_sockets() to the relay's allocations.
     void read_allocations() noexcept;
     // The base of `socket` joins the relay, which makes its allocations for the sessions still gathering.

@@ -17,12 +17,14 @@
 #include "quic_connection_fixture.hpp"
 #include "quic_host_fixture.hpp"
 #include "quic_stream_fixture.hpp"
+#include "turn_fixture.hpp"
 
 #include <crd/net/host_addresses.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quic_client.hpp>
 #include <crd/net/quic_server.hpp>
+#include <crd/net/turn_host.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -1583,10 +1585,11 @@ public:
     {
         REQUIRE(signalled.try_push_back(candidate));
     }
-    void on_gathered(u32) noexcept override {}
+    void on_gathered(u32) noexcept override { ++gathered; }
     void on_state(u32, IceState state) noexcept override { last = state; }
 
     crd::containers::FixedArray<IceCandidate, 8> signalled;
+    usize gathered = 0U;
     IceState last = IceState::Running;
 };
 
@@ -1723,6 +1726,223 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK_FALSE(IoLoop(hosts.allocator, server_sockets, hosts.clock, hosts.client_ingress, greasing, shared,
                        &server_ice)
                     .ready());
+}
+
+TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on the loopback, and QUIC runs on the "
+          "relayed pair as ChannelData both ways, guarded by its consent, over real UDP sockets",
+          "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic]")
+{
+    // 0: the client relays alone; 1: the server; 2: the client, asking its server for DONT-FRAGMENT.
+    const u32 mode = GENERATE(0U, 1U, 2U);
+    const bool server_relays = mode == 1U;
+    INFO("mode " << mode);
+    // S85's server on the loopback, relaying to loopback peers.
+    CountingAllocator turn_allocator;
+    HostClock clock;
+    const Endpoint any_port{IpAddress::v4_loopback(), 0U};
+    const IpPrefix loopback{IpAddress::v4(127U, 0U, 0U, 0U), 8U};
+    TurnHostConfig turn_config;
+    turn_config.server.auth = auth_config();
+    turn_config.server.peers.allow = ConstSpan<IpPrefix>(&loopback, 1U);
+    turn_config.listeners = ConstSpan<Endpoint>(&any_port, 1U);
+    turn_config.relay_v4 = IpAddress::v4_loopback();
+    turn_config.slot_bytes = 1500U;
+    TurnServerHost turn(turn_allocator, clock, turn_config);
+    REQUIRE(turn.ready());
+    TurnClientConfig server_entry;
+    server_entry.server = turn.listener(0U);
+    server_entry.stun.mechanism = StunMechanism::LongTerm;
+    server_entry.stun.username = text("alice");
+    server_entry.stun.password = text("wonderland");
+    server_entry.dont_fragment = mode == 2U;
+
+    IceGathered server_host;
+    server_host.address = any_port;
+    server_host.base = any_port;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    const SocketSet server_sockets(server_socket);
+    const SocketSet client_sockets(client_socket);
+    // The agents before the hosts (a host outlives its sessions), made once the relaying host names its permits.
+    std::unique_ptr<IceAgent> client_agent;
+    std::unique_ptr<IceAgent> server_agent;
+    CountingAllocator ice_allocator;
+    SignalledIce server_events;
+    SignalledIce client_events;
+    IceHostConfig relaying;
+    relaying.relay.servers = ConstSpan<TurnClientConfig>(&server_entry, 1U);
+    relaying.clock = &clock;
+    IceHost server_ice(ice_allocator, server_sockets, server_events, server_relays ? relaying : IceHostConfig{});
+    IceHost client_ice(ice_allocator, client_sockets, client_events, server_relays ? IceHostConfig{} : relaying);
+    REQUIRE(server_ice.ready());
+    REQUIRE(client_ice.ready());
+    IceConfig controlling;
+    controlling.permits = client_ice.permits();
+    IceConfig controlled;
+    controlled.role = IceRole::Controlled;
+    controlled.permits = server_ice.permits();
+    client_agent = std::make_unique<IceAgent>(controlling);
+    server_agent = std::make_unique<IceAgent>(controlled);
+    RealHosts hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice);
+    hosts.client.guard_paths(client_ice);
+    hosts.server.guard_paths(server_ice);
+    hosts.client.relay_paths(client_ice);
+    hosts.server.relay_paths(server_ice);
+
+    // The relaying side signals its relayed candidate alone (a relay-only policy), the other its host candidate.
+    REQUIRE(client_agent->set_remote_credentials(server_agent->local_ufrag(), server_agent->local_password()));
+    REQUIRE(server_agent->set_remote_credentials(client_agent->local_ufrag(), client_agent->local_password()));
+    const ConstSpan<IceGathered> none;
+    REQUIRE(server_ice.add(IceSession{server_agent.get(), nullptr},
+                           server_relays ? none : ConstSpan<IceGathered>(&server_host, 1U)) == 0);
+    REQUIRE(client_ice.add(IceSession{client_agent.get(), nullptr},
+                           server_relays ? ConstSpan<IceGathered>(&client_host, 1U) : none) == 0);
+    IceAgent& relaying_agent = server_relays ? *server_agent : *client_agent;
+    IceAgent& direct_agent = server_relays ? *client_agent : *server_agent;
+    SignalledIce& relaying_events = server_relays ? server_events : client_events;
+    usize client_told = 0U;
+    usize server_told = 0U;
+    bool ended = false;
+    bool direct_ended = false;
+    const auto serve_until = [&](auto done, u64 seconds)
+    {
+        const u64 deadline = clock.monotonic_ns() + (seconds * kNanosPerSecond);
+        while (!done())
+        {
+            if (clock.monotonic_ns() >= deadline)
+            {
+                return false;
+            }
+            // The application's signalling: candidates as they come, and the relaying side's end once gathered.
+            for (; client_told < client_events.signalled.size(); ++client_told)
+            {
+                REQUIRE(server_agent->add_remote(client_events.signalled[client_told]));
+            }
+            for (; server_told < server_events.signalled.size(); ++server_told)
+            {
+                REQUIRE(client_agent->add_remote(server_events.signalled[server_told]));
+            }
+            if (!direct_ended)
+            {
+                direct_ended = true;
+                direct_agent.end_of_local_candidates(); // its host candidate, signalled at once
+                relaying_agent.end_of_remote_candidates();
+            }
+            if (!ended && relaying_events.gathered != 0U)
+            {
+                ended = true;
+                relaying_agent.end_of_local_candidates();
+                direct_agent.end_of_remote_candidates();
+            }
+            static_cast<void>(turn.poll());
+            static_cast<void>(hosts.client_loop.poll());
+            static_cast<void>(hosts.server_loop.poll());
+            static_cast<void>(client_sockets.wait_readable(kMs / 4U));
+        }
+        return true;
+    };
+    REQUIRE(serve_until(
+        [&] { return client_events.last != IceState::Running && server_events.last != IceState::Running; }, 10U));
+    REQUIRE(client_agent->state() == IceState::Completed);
+    REQUIRE(server_agent->state() == IceState::Completed);
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(client_agent->selected(base, remote));
+    const crd::isize socket = client_ice.socket_of(base);
+    REQUIRE(socket >= 0);
+    // The relaying side's pair is from its relayed socket: never the set's socket under it.
+    CHECK(is_relayed_socket(static_cast<u32>(socket)) == !server_relays);
+    Endpoint relaying_base;
+    Endpoint relaying_remote;
+    REQUIRE(relaying_agent.selected(relaying_base, relaying_remote));
+    const IceHost& relaying_ice = server_relays ? server_ice : client_ice;
+    CHECK(relaying_ice.socket_of(relaying_base) == static_cast<crd::isize>(kFirstRelayedSocket));
+
+    QuicClientConnect request;
+    request.server = remote;
+    request.socket = static_cast<u32>(socket);
+    const QuicHandle handle = hosts.client.connect(request, clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    CHECK(serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    QuicConnection* const connection = hosts.client.connection(handle);
+    REQUIRE(connection != nullptr);
+    CHECK(connection->confirmed());
+    CHECK(connection->path().socket == static_cast<u32>(socket));
+    if (server_relays)
+    {
+        // What the relayed server reads whole holds the header too.
+        CHECK(connection->peer_parameters().max_udp_payload_size == 1500U - kRelayHeaderBytes);
+    }
+    else
+    {
+        // A server that did not take DONT-FRAGMENT may fragment beyond it (RFC 8656 section 13): no probe through it
+        // would prove a size, so the relayed client sends none; one that took it (where the host can switch DF) is
+        // probed, never past the queue's slot less the header.
+        const bool probes = mode == 2U && turn.switches_df();
+        CHECK((connection->counters().path_probes != 0U) == probes);
+        CHECK(connection->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    }
+    // QuicClient and QuicServer give their counters by value: a field of the server's or the client's, read afresh.
+    const auto counted = [&](bool server, u64 QuicHostCounters::* field)
+    {
+        return server ? hosts.server.counters().*field : hosts.client.counters().*field;
+    };
+    const auto relaying_quic = [&](u64 QuicHostCounters::* field)
+    {
+        return counted(server_relays, field);
+    };
+    const auto direct_quic = [&](u64 QuicHostCounters::* field)
+    {
+        return counted(!server_relays, field);
+    };
+    // The relaying side's datagrams: Send indications until its channel was bound, then ChannelData written in place;
+    // its peer's came back through the relay to the connection.
+    const IceHostCounters& relayed = relaying_ice.counters();
+    CHECK(relayed.relayed_wrapped != 0U);
+    CHECK(relayed.relayed_dropped == 0U);
+    CHECK(relayed.relayed_quic != 0U);
+    CHECK(relayed.relayed_unrouted == 0U);
+    CHECK(relaying_quic(&QuicHostCounters::relayed) == relayed.relayed_wrapped);
+    CHECK(relaying_quic(&QuicHostCounters::relay_dropped) == 0U);
+    CHECK(direct_quic(&QuicHostCounters::relayed) == 0U);
+    // Both connections guarded by their pair's consent: the relayed pair's on the relaying side.
+    CHECK(relaying_quic(&QuicHostCounters::guarded) == 1U);
+    CHECK(direct_quic(&QuicHostCounters::guarded) == 1U);
+    CHECK(relaying_quic(&QuicHostCounters::consent_refused) == 0U);
+    CHECK(direct_quic(&QuicHostCounters::consent_refused) == 0U);
+    CHECK(hosts.client_loop.counters().foreign == 0U);
+    CHECK(hosts.server_loop.counters().foreign == 0U);
+    // Only the relaying side may cut a Data indication its slot cannot hold (S92 decision 5).
+    CHECK((server_relays ? hosts.client_loop : hosts.server_loop).counters().stun_cut == 0U);
+    CHECK((server_relays ? hosts.server_loop : hosts.client_loop).counters().relayed == relayed.relayed_quic);
+    // A ping and its acknowledgement: the relaying side's datagram is ChannelData once its channel is bound.
+    const u64 indicated = relayed.relayed_indicated;
+    u64 wrapped = relayed.relayed_wrapped;
+    connection->ping();
+    hosts.client.wake(handle);
+    CHECK(serve_until([&] { return relayed.relayed_wrapped > wrapped; }, 2U));
+    CHECK(relayed.relayed_indicated == indicated);
+
+    // The relaying side ends its session: its relayed pair's consent goes at once and its allocation is deleted, so
+    // nothing more of its connection leaves through the relay (a relaying client's ping is refused at once).
+    (server_relays ? server_ice : client_ice).remove(0U);
+    wrapped = relayed.relayed_wrapped;
+    connection->ping();
+    hosts.client.wake(handle);
+    if (!server_relays)
+    {
+        CHECK(serve_until([&] { return relaying_quic(&QuicHostCounters::consent_refused) != 0U; }, 2U));
+    }
+    CHECK(serve_until([&] { return relaying_ice.channel_sockets() == 0U; }, 2U));
+    REQUIRE_FALSE(serve_until([] { return false; }, 1U));
+    CHECK(relayed.relayed_wrapped == wrapped);
+    CHECK(relayed.relayed_indicated == indicated);
 }
 
 TEST_CASE("QUIC hosts: a guarded connection whose ICE base leaves the host sends nothing more from that instant, over "

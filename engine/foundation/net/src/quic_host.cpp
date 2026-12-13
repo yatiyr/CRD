@@ -134,10 +134,24 @@ QuicConnection* QuicHost::build(u32 index, QuicConnectionConfig config, const Qu
     const Endpoint& peer = path.peer;
     config.ids = &m_ids[index];
     config.path = path;
-    if (config.parameters.max_udp_payload_size > m_limits.receive_bytes)
+    // A relayed path's datagrams carry ChannelData's header on the server's leg both ways (S92): what the loop reads
+    // whole and what the queue holds are 4 bytes less for the connection's own.
+    RelayRoute route;
+    const bool relayed = is_relayed_socket(path.socket);
+    if (relayed && (m_relay == nullptr || !m_relay->relayed_route(path.socket, route)))
     {
-        config.parameters.max_udp_payload_size = m_limits.receive_bytes; // what the loop reads whole
+        return nullptr;
     }
+    const usize headroom = relayed ? kRelayHeaderBytes : 0U;
+    if (config.parameters.max_udp_payload_size > m_limits.receive_bytes - headroom)
+    {
+        config.parameters.max_udp_payload_size = m_limits.receive_bytes - headroom; // what the loop reads whole
+    }
+    if (config.max_datagram_bytes > m_limits.datagram_bytes - headroom)
+    {
+        config.max_datagram_bytes = static_cast<u32>(m_limits.datagram_bytes - headroom);
+    }
+    const u32 configured_base = config.base_datagram_bytes;
     if (config.parameters.initial_max_path_id >= m_limits.path_ids)
     {
         config.parameters.initial_max_path_id = m_limits.path_ids - 1U; // the path IDs whose tokens the host watches
@@ -147,12 +161,24 @@ QuicConnection* QuicHost::build(u32 index, QuicConnectionConfig config, const Qu
     {
         config.ecn = false; // marks the socket would drop would only fail the path's validation
     }
-    // Probes the host may fragment prove nothing (RFC 8899 section 3); an IPv6 path carries its 1280-byte floor.
-    config.path_mtu_discovery = config.path_mtu_discovery && features.dont_fragment;
+    // Probes the host may fragment prove nothing (RFC 8899 section 3), nor those a relay may fragment beyond its server
+    // (RFC 8656 section 13: one that did not take DONT-FRAGMENT may drop DF); an IPv6 path carries its 1280-byte floor.
+    config.path_mtu_discovery =
+        config.path_mtu_discovery && features.dont_fragment && (!relayed || route.dont_fragment);
     if (peer.address.unmapped().family == AddressFamily::V6 && config.base_datagram_bytes < kQuicIpv6BaseDatagram)
     {
         config.base_datagram_bytes =
             (config.max_datagram_bytes < kQuicIpv6BaseDatagram) ? config.max_datagram_bytes : kQuicIpv6BaseDatagram;
+    }
+    if (relayed)
+    {
+        // The base both legs carry: the peer's above, and the server's with the header (an IPv6 server leg's 1280
+        // bytes, an IPv4 one's the configured base, as QUIC takes 1200 bytes for any IPv4 path).
+        const u32 server_leg = (route.server.address.unmapped().family == AddressFamily::V6)
+                                   ? static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes)
+                                   : configured_base;
+        config.base_datagram_bytes =
+            (server_leg < config.base_datagram_bytes) ? server_leg : config.base_datagram_bytes;
     }
     if (config.entropy_seed.size() == sizeof(seed))
     {
@@ -418,20 +444,48 @@ const Endpoint& QuicHost::peer_of(u32 index) const noexcept
     return m_slots[index].peer;
 }
 
+bool QuicHost::socket_open(u32 socket) const noexcept
+{
+    RelayRoute route;
+    return is_relayed_socket(socket) ? m_relay != nullptr && m_relay->relayed_route(socket, route)
+                                     : socket < m_sockets.size() && m_sockets[socket].is_open();
+}
+
 cont::Span<u8> QuicHost::room(u32 socket) noexcept
 {
-    cont::Span<u8> room = m_queue.room(socket);
+    RelayRoute route;
+    const bool relayed = is_relayed_socket(socket);
+    if (relayed && (m_relay == nullptr || !m_relay->relayed_route(socket, route)))
+    {
+        return {};
+    }
+    const u32 under = relayed ? route.socket : socket;
+    cont::Span<u8> room = m_queue.room(under);
     if (room.empty())
     {
         flush();
-        room = m_queue.room(socket);
+        room = m_queue.room(under);
     }
-    return room;
+    return (relayed && !room.empty()) ? room.subspan(kRelayHeaderBytes) : room;
 }
 
-void QuicHost::push(usize bytes, const Endpoint& peer, u32 socket) noexcept
+void QuicHost::push(usize bytes, const Endpoint& peer, u32 socket, u64 now_ns) noexcept
 {
-    static_cast<void>(m_queue.push(bytes, peer, Ecn::NotEct, socket)); // from room(socket); 0 bytes queue nothing
+    if (bytes == 0U)
+    {
+        return; // nothing written
+    }
+    if (!is_relayed_socket(socket))
+    {
+        static_cast<void>(m_queue.push(bytes, peer, Ecn::NotEct, socket)); // from room(socket)
+        return;
+    }
+    // room(socket) found a route, so a relay stands and the slot it gave follows the header's room.
+    RelayRoute route;
+    RelayHint hint;
+    static_cast<void>(m_relay->relayed_route(socket, route));
+    queue_relayed(m_queue.room(route.socket), kRelayHeaderBytes, bytes, QuicPath{socket, peer}, Ecn::NotEct, hint,
+                  now_ns);
 }
 
 // ---- Serving ----
@@ -485,13 +539,22 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         m_counters.guarded += (slot.guard == Guard::Consented) ? 1U : 0U;
     }
     const bool guarded = slot.guard == Guard::Consented;
+    // A connection whose active path is relayed writes behind the room ChannelData's header takes (S92).
+    const usize headroom = (m_relay != nullptr && is_relayed_socket(slot.socket)) ? kRelayHeaderBytes : 0U;
     bool flushed = false;
     for (;;)
     {
-        // The connection writes only for a socket the queue admits now (S33), so what it writes is always queued.
+        // The connection writes only for a socket the queue admits now (S33), so what it writes is always queued; a
+        // relayed socket is held with the set's socket under it.
         const u32 held = m_queue.held();
         const u32 every = (1U << m_sockets.size()) - 1U;
-        const usize written = (held == every) ? 0U : connection.send(m_queue.room(lowest_clear(held)), now_ns, held);
+        RelayRoute route;
+        const u32 relay_held = (held != 0U && headroom != 0U && m_relay->relayed_route(slot.socket, route) &&
+                                ((held >> route.socket) & 1U) != 0U)
+                                   ? (1U << slot.socket)
+                                   : 0U;
+        const cont::Span<u8> room = (held == every) ? cont::Span<u8>() : m_queue.room(lowest_clear(held));
+        const usize written = room.empty() ? 0U : connection.send(room.subspan(headroom), now_ns, held | relay_held);
         if (written != 0U)
         {
             const QuicPath& path = connection.sent_path();
@@ -500,7 +563,11 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
                 ++m_counters.consent_refused; // written, never queued: lost on the path as the peer asked
                 continue;
             }
-            if (!m_queue.push(written, path.peer, connection.marking(), path.socket))
+            if (is_relayed_socket(path.socket))
+            {
+                queue_relayed(room, headroom, written, path, connection.marking(), slot.relay_hint, now_ns);
+            }
+            else if (!m_queue.push(written, path.peer, connection.marking(), path.socket, headroom))
             {
                 ++m_counters.send_dropped; // a path on a socket the set lacks
             }
@@ -517,6 +584,27 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
         flush(); // once: the sockets may take what waits, freeing room
         flushed = true;
     }
+}
+
+void QuicHost::queue_relayed(cont::Span<u8> room, usize headroom, usize written, const QuicPath& path, Ecn ecn,
+                             RelayHint& hint, u64 now_ns) noexcept
+{
+    // A connection writes behind the header's room only while its active path is relayed: one on a direct path
+    // writing for a relayed one (a move onto a relayed pair, which waits for an ICE restart to select one: decision
+    // S92.4) is dropped.
+    RelayRoute route;
+    const RelayWrap wrapped =
+        (m_relay != nullptr && headroom != 0U)
+            ? m_relay->wrap(path.socket, path.peer, room.first(kRelayHeaderBytes + written), ecn, now_ns, hint, route)
+            : RelayWrap::Dropped;
+    if (wrapped == RelayWrap::Wrapped)
+    {
+        // The room was the queue's next free slot, which is the route's socket's while it admits it.
+        ++(m_queue.push(kRelayHeaderBytes + written, route.server, ecn, route.socket) ? m_counters.relayed
+                                                                                      : m_counters.send_dropped);
+        return;
+    }
+    m_counters.relay_dropped += (wrapped == RelayWrap::Dropped) ? 1U : 0U;
 }
 
 void QuicHost::flush() noexcept

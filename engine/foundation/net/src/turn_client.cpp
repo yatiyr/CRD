@@ -693,9 +693,19 @@ bool TurnClient::permitted(const IpAddress& peer, u64 now_ns) const noexcept
 
 u16 TurnClient::channel(const Endpoint& peer, u64 now_ns) const noexcept
 {
+    u64 until = 0U;
+    return channel(peer, now_ns, until);
+}
+
+u16 TurnClient::channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
+{
     const u32 index = m_ready ? find_channel(peer) : kNone;
-    return (index != kNone && m_channels[index].expiry_ns > now_ns) ? static_cast<u16>(kTurnChannelFirst + index)
-                                                                    : u16{0U};
+    if (index == kNone || m_channels[index].expiry_ns <= now_ns)
+    {
+        return 0U;
+    }
+    until_ns = m_channels[index].expiry_ns;
+    return static_cast<u16>(kTurnChannelFirst + index);
 }
 
 // Whether data from `address` is taken: a permission the client believes live, or one being asked for (the server

@@ -23,6 +23,8 @@ constexpr u64 kSlotRetryNs = 1'000'000'000U;
 constexpr u64 kSlotRetryMaxNs = 32'000'000'000U;
 
 static_assert(kIceMaxSessions <= kIceMaxRelayUsers, "every session of a host is a user of its relay");
+static_assert(kIceRelayedSockets <= kMaxRelayedSockets, "every relayed address of the relay is a relayed socket");
+static_assert(kRelayHeaderBytes == kTurnChannelHeaderBytes, "a relayed socket's datagrams are ChannelData");
 
 // Binds `out`, closed, to `bind` from `options`: a socket bound to one IPv6 address carries no IPv4.
 bool bind_host(UdpOptions options, const Endpoint& bind, UdpSocket& out) noexcept
@@ -128,7 +130,7 @@ void UdpSlotOpener::close(u32 socket) noexcept
 IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
                  const IceHostConfig& config) noexcept
     : m_allocator(allocator), m_sockets(sockets), m_events(events),
-      m_queue(allocator, config.queued, kIceHostDatagram, sockets.size()), m_own_floor(config.floor_ns),
+      m_queue(allocator, config.queued, kIceHostSlotBytes, sockets.size()), m_own_floor(config.floor_ns),
       m_floor((config.floor != nullptr) ? config.floor : &m_own_floor), m_watch(config.watch), m_slots(config.slots),
       m_ipv6_only(config.ipv6_only), m_conceal_gained(config.conceal_gained), m_clock(config.clock)
 {
@@ -186,6 +188,22 @@ bool IceHost::serves(u32 socket) const noexcept
     return socket < m_sockets.size() && (((m_lost | m_free | m_opening | m_closing) >> socket) & 1U) == 0U;
 }
 
+bool IceHost::base_of(u32 socket, Endpoint& out) const noexcept
+{
+    if (!is_relayed_socket(socket))
+    {
+        out = serves(socket) ? m_bases[socket] : out;
+        return serves(socket);
+    }
+    IceRelayRoute route;
+    if (m_relay == nullptr || !m_relay->relayed_route(socket - kFirstRelayedSocket, route))
+    {
+        return false;
+    }
+    out = route.relayed;
+    return true;
+}
+
 IceHost::~IceHost()
 {
     // The sessions leave the floor; the relay goes with the host, its allocations left to expire at their servers.
@@ -239,7 +257,66 @@ isize IceHost::socket_of(const Endpoint& base) const noexcept
             return static_cast<isize>(socket);
         }
     }
-    return -1;
+    const isize relayed = (m_relay != nullptr) ? m_relay->relayed_socket(base) : isize{-1};
+    return (relayed < 0) ? isize{-1} : static_cast<isize>(kFirstRelayedSocket) + relayed;
+}
+
+bool IceHost::relayed_route(u32 socket, RelayRoute& out) const noexcept
+{
+    IceRelayRoute route;
+    if (m_relay == nullptr || !is_relayed_socket(socket) ||
+        !m_relay->relayed_route(socket - kFirstRelayedSocket, route))
+    {
+        return false;
+    }
+    // The set's socket of its 5-tuple: a base the relay holds an allocation on is served (a lost one's ended).
+    const isize under = socket_of(route.base);
+    if (under < 0 || is_relayed_socket(static_cast<u32>(under)))
+    {
+        return false;
+    }
+    out = RelayRoute{static_cast<u32>(under), route.server, route.dont_fragment};
+    return true;
+}
+
+RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns, RelayHint& hint,
+                        RelayRoute& out) noexcept
+{
+    // The route and channel found for this sender's last datagram, while the relay's routes and the binding stand: a
+    // datagram costs no search (S92).
+    if (m_relay != nullptr && hint.routes == m_relay->routes() && hint.socket == socket && now_ns < hint.until_ns &&
+        hint.peer == peer && turn_wrap_channel_data(hint.channel, datagram))
+    {
+        out = hint.route;
+        ++m_counters.relayed_wrapped;
+        return RelayWrap::Wrapped;
+    }
+    hint = RelayHint{};
+    Endpoint relayed;
+    RelayRoute route;
+    u64 until = 0U;
+    if (datagram.size() < kRelayHeaderBytes || !relayed_route(socket, route) || !base_of(socket, relayed))
+    {
+        ++m_counters.relayed_dropped;
+        return RelayWrap::Dropped;
+    }
+    const u16 channel = m_relay->channel(socket - kFirstRelayedSocket, peer, now_ns, until);
+    if (channel != 0U && turn_wrap_channel_data(channel, datagram))
+    {
+        hint = RelayHint{m_relay->routes(), until, socket, peer, channel, route};
+        out = route;
+        ++m_counters.relayed_wrapped;
+        return RelayWrap::Wrapped;
+    }
+    // Before the channel is bound (RFC 8656 section 11): a Send indication of the relay's, queued on the floor-free
+    // path of the host's own datagrams.
+    if (m_relay->send(relayed, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns) == TurnSend::Sent)
+    {
+        ++m_counters.relayed_indicated;
+        return RelayWrap::Sent;
+    }
+    ++m_counters.relayed_dropped;
+    return RelayWrap::Dropped;
 }
 
 void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept
@@ -490,22 +567,25 @@ void IceHost::on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
 
 bool IceHost::carries(u32 socket, const Endpoint& peer) const noexcept
 {
-    return serves(socket) &&
-           std::ranges::any_of(
-               cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
-               { return entry.agent != nullptr && entry.agent->carries(m_bases[socket], peer); });
+    Endpoint base;
+    return base_of(socket, base) &&
+           std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), [&](const Entry& entry)
+                               { return entry.agent != nullptr && entry.agent->carries(base, peer); });
 }
 
 bool IceHost::granted(u32 socket, const Endpoint& peer, u64 now_ns, u32& hint) const noexcept
 {
-    if (!serves(socket))
+    Endpoint relayed;
+    const bool relaying = is_relayed_socket(socket);
+    if (relaying ? !base_of(socket, relayed) : !serves(socket))
     {
         return false;
     }
+    const Endpoint& base = relaying ? relayed : m_bases[socket];
     const auto consents = [&](u32 session)
     {
         const IceAgent* const agent = m_sessions[session].agent;
-        return agent != nullptr && agent->consent(m_bases[socket], peer, now_ns);
+        return agent != nullptr && agent->consent(base, peer, now_ns);
     };
     // The session that granted the caller's last question first: a guarded connection's paths are one session's
     // pairs, so a datagram asks one agent, not every session's (2026-12-07: 64 sessions cost the board's guarded
@@ -772,7 +852,7 @@ void IceHost::send(const IceTransmit& transmit, u64 now_ns) noexcept
     queue(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct);
 }
 
-void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept
 {
     ++m_counters.received;
     const cont::ConstSpan<u8> bytes = datagram.storage.first(datagram.size);
@@ -790,9 +870,9 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
         m_counters.unmatched += take_stun(base, datagram.peer, bytes, message, now_ns) ? 0U : 1U;
         return;
     }
-    IceRelayed relayed;
+    IceRelayed inner;
     const IceRelayResult result = (m_relay != nullptr)
-                                      ? m_relay->on_datagram(base, datagram.peer, bytes, datagram.ecn, now_ns, relayed)
+                                      ? m_relay->on_datagram(base, datagram.peer, bytes, datagram.ecn, now_ns, inner)
                                       : IceRelayResult::Ignored;
     if (result == IceRelayResult::Ignored)
     {
@@ -801,37 +881,46 @@ void IceHost::on_stun(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     }
     read_allocations(); // an Allocate answered, or an allocation ended
     m_relay_due = true; // what it found or lost reaches the sessions at this turn's timers
-    take_turn(result, relayed, now_ns);
+    take_turn(result, inner, now_ns, relayed);
 }
 
-bool IceHost::on_channel(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+bool IceHost::on_channel(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept
 {
     if (m_relay == nullptr || !serves(datagram.socket))
     {
         return false;
     }
-    IceRelayed relayed;
+    IceRelayed inner;
     const IceRelayResult result = m_relay->on_datagram(
-        m_bases[datagram.socket], datagram.peer, datagram.storage.first(datagram.size), datagram.ecn, now_ns, relayed);
+        m_bases[datagram.socket], datagram.peer, datagram.storage.first(datagram.size), datagram.ecn, now_ns, inner);
     if (result == IceRelayResult::Ignored)
     {
         return false; // QUIC's: not from a server the base allocated on
     }
-    take_turn(result, relayed, now_ns); // a peer's datagram, or channel data the relay drops: nothing for the sessions
+    take_turn(result, inner, now_ns, relayed); // a peer's datagram, or channel data the relay drops
     return true;
 }
 
-void IceHost::take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns) noexcept
+void IceHost::take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns, RelayedDatagram& quic) noexcept
 {
     ++m_counters.turn_received;
-    if (result != IceRelayResult::Data)
+    if (result != IceRelayResult::Data || relayed.bytes.empty())
     {
+        m_counters.relayed_unrouted += (result == IceRelayResult::Data) ? 1U : 0U;
         return;
     }
-    // A peer's datagram relayed: STUN reaches the session as on the relayed base; QUIC on a relayed pair is not
-    // carried yet (decision S91.1).
+    // A peer's datagram relayed (RFC 9443 section 3 within): STUN reaches the session as on the relayed base, QUIC
+    // the loop as received on the relayed base's socket (S92), anything else is dropped.
+    const IceDatagram kind = ice_demultiplex(relayed.bytes[0], false);
+    const isize socket = (kind == IceDatagram::Quic) ? socket_of(relayed.base) : isize{-1};
+    if (socket >= 0 && is_relayed_socket(static_cast<u32>(socket)))
+    {
+        quic = RelayedDatagram{relayed.bytes, relayed.source, static_cast<u32>(socket), relayed.ecn};
+        ++m_counters.relayed_quic;
+        return;
+    }
     StunMessage message;
-    if (relayed.bytes.empty() || relayed.bytes[0] > 3U || message.parse(relayed.bytes) != StunRefusal::None ||
+    if (kind != IceDatagram::Stun || message.parse(relayed.bytes) != StunRefusal::None ||
         message.method() != iana::kStunMethodBinding ||
         !take_stun(relayed.base, relayed.source, relayed.bytes, message, now_ns))
     {

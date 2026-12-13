@@ -51,6 +51,14 @@ void IceRelay::Output::on_data(const Endpoint& peer, cont::ConstSpan<u8> data, E
     relay->m_data_ecn = ecn;
 }
 
+void IceRelay::Output::on_channel(const Endpoint& peer, u16 channel, const TurnError& error) noexcept
+{
+    static_cast<void>(peer);
+    static_cast<void>(channel);
+    static_cast<void>(error);
+    ++relay->m_routes; // bound, or no longer: a route a sender found before is found again
+}
+
 void IceRelay::Output::on_state(TurnClientState state) noexcept
 {
     relay->on_state(relay->m_relays[index], state);
@@ -748,6 +756,37 @@ bool IceRelay::allocated_on(const Endpoint& base) const noexcept
                                { return relay.base == base && relay.phase == Phase::Allocated; });
 }
 
+isize IceRelay::relayed_socket(const Endpoint& relayed) const noexcept
+{
+    const isize index = find_relayed(relayed);
+    return (index < 0 || m_relays[static_cast<usize>(index)].phase != Phase::Allocated)
+               ? isize{-1}
+               : (2 * index) + static_cast<isize>(family_slot(relayed.address.family));
+}
+
+bool IceRelay::relayed_route(u32 number, IceRelayRoute& out) const noexcept
+{
+    const usize index = number / 2U;
+    if (index >= m_relays.size() || m_relays[index].phase != Phase::Allocated ||
+        m_relays[index].relayed[number % 2U].port == 0U)
+    {
+        return false;
+    }
+    const Relay& relay = m_relays[index];
+    out = IceRelayRoute{relay.relayed[number % 2U], relay.base, m_config.servers[relay.server].server,
+                        relay.client->dont_fragment()};
+    return true;
+}
+
+u16 IceRelay::channel(u32 number, const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
+{
+    const usize index = number / 2U;
+    return (index < m_relays.size() && m_relays[index].phase == Phase::Allocated &&
+            m_relays[index].relayed[number % 2U].port != 0U)
+               ? m_relays[index].client->channel(peer, now_ns, until_ns)
+               : u16{0U};
+}
+
 isize IceRelay::find_relayed(const Endpoint& relayed) const noexcept
 {
     if (relayed.port == 0U)
@@ -816,6 +855,7 @@ void IceRelay::on_allocated(Relay& relay) noexcept
 {
     const usize index = static_cast<usize>(&relay - m_relays.data());
     ++relay.epoch;
+    ++m_routes;
     for (u32 user = 0U; user < m_config.users; ++user)
     {
         m_users[user].owed &= ~(1U << index);
@@ -836,6 +876,7 @@ void IceRelay::on_allocated(Relay& relay) noexcept
 void IceRelay::end(Relay& relay) noexcept
 {
     ++m_revision;
+    ++m_routes;
     relay.phase = Phase::Ended;
     for (Endpoint& relayed : relay.relayed)
     {

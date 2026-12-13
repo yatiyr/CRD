@@ -295,7 +295,8 @@ void QuicServer::refuse(const IngressDecision& decision, const ReceivedDatagram&
     const cont::Span<u8> out = room(datagram.socket);
     if (!out.empty())
     {
-        push(m_ingress.refuse(decision, now_ns, out), datagram.peer, datagram.socket); // by the socket it reached
+        // By the socket it reached, a relayed one through its relay.
+        push(m_ingress.refuse(decision, now_ns, out), datagram.peer, datagram.socket, now_ns);
     }
 }
 

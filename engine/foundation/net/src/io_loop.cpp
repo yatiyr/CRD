@@ -7,6 +7,7 @@
 #include <crd/time/clocks.hpp>
 
 #include <algorithm>
+#include <cstdint>
 
 namespace crd::net
 {
@@ -127,10 +128,10 @@ u32 SendQueue::held() const noexcept
     return held;
 }
 
-bool SendQueue::push(usize bytes, const Endpoint& peer, Ecn ecn, u32 socket) noexcept
+bool SendQueue::push(usize bytes, const Endpoint& peer, Ecn ecn, u32 socket, usize offset) noexcept
 {
     const cont::Span<u8> slot = room(socket);
-    if (slot.empty() || bytes == 0U || bytes > slot.size())
+    if (slot.empty() || bytes == 0U || offset > slot.size() || bytes > slot.size() - offset)
     {
         return false;
     }
@@ -138,7 +139,7 @@ bool SendQueue::push(usize bytes, const Endpoint& peer, Ecn ecn, u32 socket) noe
     const u32 free = m_order[m_queued + m_lent];
     m_order[m_queued + m_lent] = m_order[m_queued];
     m_order[m_queued] = free;
-    m_entries[free] = Entry{OutgoingDatagram{slot.first(bytes), peer, ecn}, socket};
+    m_entries[free] = Entry{OutgoingDatagram{slot.subspan(offset, bytes), peer, ecn}, socket};
     ++m_queued;
     ++m_per_socket[socket];
     return true;
@@ -306,7 +307,7 @@ IoLoop::IoLoop(memory::IAllocator& allocator, const SocketSet& sockets, const Tr
                IngressHandler& handler, const IoLoopConfig& config, MultiplexHandler* multiplex) noexcept
     : m_allocator(allocator), m_sockets(sockets), m_clock(clock), m_ingress(ingress), m_handler(handler),
       m_multiplex(multiplex), m_config(config),
-      m_answers(allocator, config.queued_answers, kQuicMaxStatelessAnswerBytes, sockets.size())
+      m_answers(allocator, config.queued_answers, kRelayHeaderBytes + kQuicMaxStatelessAnswerBytes, sockets.size())
 {
     if (!sockets.ready() || !ingress.ready() || !m_answers.ready() || config.batch == 0U || config.batch > kMaxBatch ||
         config.slot_bytes < kQuicMinInitialDatagram || config.slot_bytes > kMaxUdpPayloadV6 ||
@@ -597,10 +598,15 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
         m_handler.on_too_big(datagram, now_ns);
         return;
     }
-    if ((m_config.multiplexed & (1U << datagram.socket)) != 0U && demultiplex(datagram, now_ns))
+    if ((m_config.multiplexed & (1U << datagram.socket)) != 0U && demultiplex(datagram, now_ns, unix_seconds))
     {
         return;
     }
+    admit(datagram, now_ns, unix_seconds);
+}
+
+void IoLoop::admit(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept
+{
     const IngressDecision decision = m_ingress.classify(datagram.storage.first(datagram.size), datagram.truncated,
                                                         datagram.peer, now_ns, unix_seconds);
     switch (decision.action)
@@ -617,13 +623,13 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
     case IngressAction::StatelessReset:
         if (!m_handler.on_unrouted(decision, datagram, now_ns))
         {
-            queue_answer(decision, datagram, unix_seconds);
+            queue_answer(decision, datagram, now_ns, unix_seconds);
         }
         break;
     case IngressAction::Retry:
     case IngressAction::NegotiateVersion:
     case IngressAction::InvalidToken:
-        queue_answer(decision, datagram, unix_seconds);
+        queue_answer(decision, datagram, now_ns, unix_seconds);
         break;
     case IngressAction::Drop:
         // A stateless reset can be shorter than any packet this side would open (RFC 9000 section 10.3.1).
@@ -636,7 +642,7 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
     }
 }
 
-bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
+bool IoLoop::demultiplex(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept
 {
     // An empty datagram is not STUN: the ingress drops it as it drops any too short to be a packet.
     if (datagram.size == 0U)
@@ -645,24 +651,32 @@ bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     }
     const u8 first = datagram.storage[0];
     const IceDatagram kind = ice_demultiplex(first, false);
+    RelayedDatagram relayed;
     if (kind == IceDatagram::Quic)
     {
         // RFC 9443 section 3: 64 to 79 from a TURN server the socket allocated on is channel data, which only the
         // handler can tell by its source, and only on a socket it names; anyone else's is QUIC's.
         if (((m_channels >> datagram.socket) & 1U) == 0U || first > 79U || datagram.truncated ||
-            !m_multiplex->on_channel(datagram, now_ns))
+            !m_multiplex->on_channel(datagram, now_ns, relayed))
         {
             return false;
         }
         ++m_counters.channel_data;
         read_channels();
+        admit_relayed(datagram, relayed, now_ns, unix_seconds);
         return true;
     }
-    if (kind == IceDatagram::Stun && !datagram.truncated)
+    if (kind == IceDatagram::Stun && datagram.truncated)
+    {
+        ++m_counters.stun_cut; // never handed on: a TURN server's Data indication of a large datagram, say (S92.5)
+        return true;
+    }
+    if (kind == IceDatagram::Stun)
     {
         ++m_counters.multiplexed;
-        m_multiplex->on_stun(datagram, now_ns);
+        m_multiplex->on_stun(datagram, now_ns, relayed);
         read_channels();
+        admit_relayed(datagram, relayed, now_ns, unix_seconds);
         return true;
     }
     // ZRTP, DTLS and RTP never ride a Cerid shared socket.
@@ -670,18 +684,73 @@ bool IoLoop::demultiplex(const ReceivedDatagram& datagram, u64 now_ns) noexcept
     return true;
 }
 
-void IoLoop::queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram,
+void IoLoop::admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagram& relayed, u64 now_ns,
+                           u64 unix_seconds) noexcept
+{
+    if (relayed.bytes.empty())
+    {
+        return;
+    }
+    // Only bytes of the datagram itself (the loop's, which a connection may decrypt in place) on a relayed socket: what
+    // else a handler named is dropped as foreign.
+    const auto start = reinterpret_cast<std::uintptr_t>(datagram.storage.data());
+    const auto inner = reinterpret_cast<std::uintptr_t>(relayed.bytes.data());
+    if (!is_relayed_socket(relayed.socket) || relayed.socket >= kFirstRelayedSocket + kMaxRelayedSockets ||
+        inner < start || relayed.bytes.size() > datagram.size || inner - start > datagram.size - relayed.bytes.size())
+    {
+        ++m_counters.foreign;
+        return;
+    }
+    ReceivedDatagram unwrapped;
+    unwrapped.storage = datagram.storage.subspan(static_cast<usize>(inner - start), relayed.bytes.size());
+    unwrapped.size = relayed.bytes.size();
+    unwrapped.ecn = relayed.ecn;
+    unwrapped.peer = relayed.peer;
+    unwrapped.socket = relayed.socket;
+    ++m_counters.relayed;
+    admit(unwrapped, now_ns, unix_seconds);
+}
+
+void IoLoop::queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns,
                           u64 unix_seconds) noexcept
 {
-    const cont::Span<u8> out = m_answers.room(datagram.socket);
+    if (!is_relayed_socket(datagram.socket))
+    {
+        const cont::Span<u8> out = m_answers.room(datagram.socket);
+        if (out.empty())
+        {
+            ++m_counters.answers_dropped;
+            return;
+        }
+        const usize bytes = m_ingress.answer(decision, datagram.peer, unix_seconds, out);
+        // Admitted just now, so it queues; an answer not built (0 bytes) queues nothing and is the ingress's to count.
+        static_cast<void>(m_answers.push(bytes, datagram.peer, Ecn::NotEct, datagram.socket));
+        return;
+    }
+    // A relayed datagram's answer goes back through the relay it came by, never from the set's socket around it.
+    PathRelay* const relay = m_multiplex->path_relay();
+    RelayRoute route;
+    const cont::Span<u8> out = (relay != nullptr && relay->relayed_route(datagram.socket, route))
+                                   ? m_answers.room(route.socket)
+                                   : cont::Span<u8>();
     if (out.empty())
     {
         ++m_counters.answers_dropped;
         return;
     }
-    const usize bytes = m_ingress.answer(decision, datagram.peer, unix_seconds, out);
-    // Admitted just now, so it queues; an answer not built (0 bytes) queues nothing and is the ingress's to count.
-    static_cast<void>(m_answers.push(bytes, datagram.peer, Ecn::NotEct, datagram.socket));
+    const usize bytes = m_ingress.answer(decision, datagram.peer, unix_seconds, out.subspan(kRelayHeaderBytes));
+    if (bytes == 0U)
+    {
+        return;
+    }
+    RelayHint hint;
+    const RelayWrap wrapped = relay->wrap(datagram.socket, datagram.peer, out.first(kRelayHeaderBytes + bytes),
+                                          Ecn::NotEct, now_ns, hint, route);
+    if (wrapped == RelayWrap::Wrapped)
+    {
+        static_cast<void>(m_answers.push(kRelayHeaderBytes + bytes, route.server, Ecn::NotEct, route.socket));
+    }
+    m_counters.answers_dropped += (wrapped == RelayWrap::Dropped) ? 1U : 0U;
 }
 
 void IoLoop::flush_answers() noexcept

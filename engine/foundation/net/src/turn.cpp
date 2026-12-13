@@ -168,13 +168,23 @@ usize turn_write_channel_data(u16 channel, cont::ConstSpan<u8> data, cont::Span<
     {
         return 0U;
     }
-    wire_store<u16>(out, 0U, channel);
-    wire_store<u16>(out, 2U, static_cast<u16>(data.size()));
     if (!data.empty())
     {
         std::memcpy(out.data() + kTurnChannelHeaderBytes, data.data(), data.size());
     }
-    return size;
+    return turn_wrap_channel_data(channel, out.first(size)) ? size : 0U;
+}
+
+bool turn_wrap_channel_data(u16 channel, cont::Span<u8> message) noexcept
+{
+    if (channel < kTurnChannelFirst || channel > kTurnChannelLast || message.size() < kTurnChannelHeaderBytes ||
+        message.size() - kTurnChannelHeaderBytes > 0xFFFFU)
+    {
+        return false;
+    }
+    wire_store<u16>(message, 0U, channel);
+    wire_store<u16>(message, 2U, static_cast<u16>(message.size() - kTurnChannelHeaderBytes));
+    return true;
 }
 
 bool turn_read_lifetime(const StunAttribute& attribute, u32& seconds) noexcept

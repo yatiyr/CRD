@@ -349,6 +349,21 @@ TEST_CASE("TURN: ChannelData and the typed attributes keep their forms", "[net][
     CHECK(!turn_read_channel_data(reserved, read));
     const u8 low[4] = {0x3FU, 0xFFU, 0x00U, 0x00U};
     CHECK(!turn_read_channel_data(low, read));
+    // Wrapped in place (S92): the data already behind the header's room, the header written over that room alone.
+    u8 wrapped[4U + sizeof(data)] = {0xEEU, 0xEEU, 0xEEU, 0xEEU, 1U, 2U, 3U, 4U, 5U};
+    REQUIRE(turn_wrap_channel_data(0x4ABCU, wrapped));
+    CHECK((turn_read_channel_data(wrapped, read) && read.channel == 0x4ABCU && same(read.data, data)));
+    REQUIRE(turn_wrap_channel_data(0x4000U, Span<u8>(wrapped, 4U)));
+    CHECK((turn_read_channel_data(ConstSpan<u8>(wrapped, 4U), read) && read.data.empty()));
+    u8 untouched[4U + sizeof(data)] = {0xEEU, 0xEEU, 0xEEU, 0xEEU};
+    CHECK(!turn_wrap_channel_data(0x3FFFU, untouched));
+    CHECK(!turn_wrap_channel_data(0x5000U, untouched));
+    CHECK(!turn_wrap_channel_data(0x4000U, Span<u8>(untouched, 3U)));
+    CHECK((untouched[0] == 0xEEU && untouched[1] == 0xEEU && untouched[2] == 0xEEU && untouched[3] == 0xEEU));
+    static u8 longest[4U + 0x10000U];
+    CHECK(turn_wrap_channel_data(0x4000U, Span<u8>(longest, 4U + 0xFFFFU)));
+    CHECK((longest[2] == 0xFFU && longest[3] == 0xFFU));
+    CHECK(!turn_wrap_channel_data(0x4000U, Span<u8>(longest)));
 
     // Every typed attribute through a writer and back.
     StunId id;

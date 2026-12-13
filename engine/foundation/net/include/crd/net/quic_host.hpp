@@ -107,6 +107,8 @@ struct QuicHostCounters
     u64 send_dropped = 0U;    // datagrams the host refused for good
     u64 guarded = 0U;         // connections an ICE pair carried when their first datagram left (guard_paths)
     u64 consent_refused = 0U; // datagrams of a guarded connection dropped on a path without consent (guard_paths)
+    u64 relayed = 0U;         // datagrams on relayed paths queued as ChannelData (relay_paths)
+    u64 relay_dropped = 0U;   // and those no relay took: none stands under the socket, or written without the room
 };
 
 class QuicHost : public IngressHandler
@@ -136,15 +138,18 @@ public:
     // rules. The loop's stateless answers (resets, Version Negotiation, Retry) and a server's refusals
     // stay outside: each answers its address's own datagram and is never larger (RFC 9000 sections 8.1 and 10.3).
     void guard_paths(const PathConsent& consent) noexcept { m_consent = &consent; }
+    // The relayed sockets of the loop's IceHost (`relay` outlives the host; S92): a path on a relayed socket
+    // (kFirstRelayedSocket on) is a TURN allocation's, its datagrams ChannelData to its server by the set's socket
+    // under it, written behind kRelayHeaderBytes of room in place (a Send indication of the relay's own until the
+    // channel is bound). A connection built on one reads and writes 4 bytes less: its max_udp_payload_size and largest
+    // datagram are cut by the header, and its base size is what both legs carry.
+    void relay_paths(PathRelay& relay) noexcept { m_relay = &relay; }
 
     [[nodiscard]] u32 live() const noexcept { return m_live; }
     // The sockets of the host's set: a connection's paths name sockets 0 to sockets() - 1, each open (a free slot
-    // carries no path until it opens: S84 decision 7).
+    // carries no path until it opens: S84 decision 7), or a relayed socket where an allocation stands (relay_paths).
     [[nodiscard]] u32 sockets() const noexcept { return m_sockets.size(); }
-    [[nodiscard]] bool socket_open(u32 socket) const noexcept
-    {
-        return socket < m_sockets.size() && m_sockets[socket].is_open();
-    }
+    [[nodiscard]] bool socket_open(u32 socket) const noexcept;
     // The datagrams waiting in the host's queue, all of them or socket `socket`'s.
     [[nodiscard]] u32 queued() const noexcept { return m_queue.queued(); }
     [[nodiscard]] u32 queued(u32 socket) const noexcept { return m_queue.queued(socket); }
@@ -192,10 +197,10 @@ protected:
     // The live connection in `index`; null for none.
     [[nodiscard]] QuicConnection* live_connection(u32 index) noexcept;
     void schedule(u32 index, u64 due_ns) noexcept;
-    // Queues one datagram the host writes itself (a server's refusal) through socket `socket`: room() flushes once
-    // when the queue holds that socket back.
+    // Queues one datagram the host writes itself (a server's refusal) through socket `socket`, a relayed one through
+    // its relay: room() flushes once when the queue holds that socket back.
     [[nodiscard]] cont::Span<u8> room(u32 socket) noexcept;
-    void push(usize bytes, const Endpoint& peer, u32 socket) noexcept;
+    void push(usize bytes, const Endpoint& peer, u32 socket, u64 now_ns) noexcept;
     [[nodiscard]] const QuicHostCounters& host_counters() const noexcept { return m_counters; }
     [[nodiscard]] QuicHostEvents& events() noexcept { return m_events; }
 
@@ -219,6 +224,7 @@ private:
         u32 same_peer = kNoConnection; // the next live slot whose bound peer is this one's (m_peer_paths)
         Guard guard = Guard::Untried;
         u32 consent_hint = 0U; // the PathConsent's hint for the connection's datagrams
+        RelayHint relay_hint;  // the PathRelay's for its relayed datagrams
     };
 
     // Serves the connection of slot `index` before its datagrams are sent: the application's turn and what the host
@@ -236,6 +242,10 @@ private:
     void follow_path(u32 index) noexcept;
     // Whether the connection's datagrams are all queued (false: the host is busy and the queue full).
     [[nodiscard]] bool drain(Slot& slot, u64 now_ns) noexcept;
+    // Queues `written` bytes a connection wrote on relayed `path` into `room` after `headroom` of it as ChannelData
+    // (none of headroom: dropped); `hint` is the sender's.
+    void queue_relayed(cont::Span<u8> room, usize headroom, usize written, const QuicPath& path, Ecn ecn,
+                       RelayHint& hint, u64 now_ns) noexcept;
     void flush() noexcept;
     void reclaim(u32 index, u64 now_ns) noexcept;
     // Slot `index`'s bound peer joins or leaves m_peer_paths (an unbound one, port 0, is in neither).
@@ -249,6 +259,7 @@ private:
     QuicHostEvents& m_events;
     QuicHostLimits m_limits;
     const PathConsent* m_consent = nullptr;
+    PathRelay* m_relay = nullptr;
     ConnectionIdTable m_peer_tokens; // every connection's live stateless reset tokens to its slot
     ConnectionIdTable m_peer_paths;  // each bound peer address to the first of its slots (Slot::same_peer)
     SendQueue m_queue;

@@ -26,6 +26,7 @@ namespace crd::net
 {
 
 inline constexpr usize kIceMaxRelays = 8U;    // allocations one relay holds: host candidates x TURN servers
+inline constexpr u32 kIceRelayedSockets = 2U * kIceMaxRelays; // relayed addresses: an IPv4 and an IPv6 one each
 inline constexpr u32 kIceMaxRelayUsers = 64U; // sessions sharing them: every session of an IceHost
 // An answer held for a permission in flight (IceRelay::send): a Binding success with SOFTWARE fits.
 inline constexpr usize kIceMaxHeldBytes = 1200U;
@@ -77,6 +78,17 @@ struct IceRelayed
     Endpoint source;           // the peer
     cont::ConstSpan<u8> bytes; // points into the datagram given to on_datagram
     Ecn ecn = Ecn::NotEct;
+};
+
+// A relayed socket's (IceRelay::relayed_socket) address, the host candidate its allocation is made from, its TURN
+// server, and whether that server took DONT-FRAGMENT: it then sets DF on the peer's leg as the client's datagram asks
+// (RFC 8656 sections 7.2 and 13), so a path MTU probe through it proves its size.
+struct IceRelayRoute
+{
+    Endpoint relayed;
+    Endpoint base;
+    Endpoint server;
+    bool dont_fragment = false;
 };
 
 enum class IceRelayResult : u8
@@ -169,6 +181,18 @@ public:
     // section 3, MultiplexHandler::channel_sockets).
     [[nodiscard]] bool allocated_on(const Endpoint& base) const noexcept;
 
+    // Relayed sockets (S92): each relayed address a standing allocation holds is numbered 2 x its index + its family's
+    // (IPv4 0, IPv6 1), below kIceRelayedSockets, the number kept while the relay lives.
+    // The number of relayed address `relayed`; -1 when no allocation holds it now.
+    [[nodiscard]] isize relayed_socket(const Endpoint& relayed) const noexcept;
+    // Relayed socket `number`'s route; false when no allocation holds it now.
+    [[nodiscard]] bool relayed_route(u32 number, IceRelayRoute& out) const noexcept;
+    // The channel bound from relayed socket `number` to `peer`, and until when in `until_ns`; 0 for none.
+    [[nodiscard]] u16 channel(u32 number, const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;
+    // Changes whenever an allocation is made or ends and whenever a channel is bound or fails: what a route found
+    // before (RelayHint) rests on, with its channel's expiry.
+    [[nodiscard]] u64 routes() const noexcept { return m_routes; }
+
 private:
     enum class Phase : u8
     {
@@ -191,6 +215,7 @@ private:
         void on_data(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn) noexcept override;
         void on_state(TurnClientState state) noexcept override;
         void on_permission(const IpAddress& peer, const TurnError& error) noexcept override;
+        void on_channel(const Endpoint& peer, u16 channel, const TurnError& error) noexcept override;
         [[nodiscard]] bool pace(TurnPace pace, u64 now_ns) noexcept override;
         [[nodiscard]] u64 pace_at_ns(TurnPace pace) const noexcept override;
 
@@ -263,6 +288,7 @@ private:
     // call.
     bool m_claimed = false;
     u64 m_revision = 0U;
+    u64 m_routes = 1U; // never 0, which a RelayHint holds for none
     u64 m_held_answers = 0U;
     // What a client's on_data reported during on_datagram: the peer and its bytes.
     bool m_data_seen = false;

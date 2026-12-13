@@ -83,21 +83,32 @@ Endpoint server_of(usize session)
     return at(192, 0, 2, static_cast<u8>(10U + session), 3478U);
 }
 
-// What reaches QUIC on a shared socket: nothing in these runs, as no QUIC is sent.
+// What reaches QUIC on a shared socket (no QUIC is sent in these runs but what a case injects), and from where.
 class QuicCount final : public IngressHandler
 {
 public:
-    void on_route(const IngressDecision&, const ReceivedDatagram&, u64) noexcept override { ++seen; }
-    void on_admit(const IngressDecision&, const ReceivedDatagram&, u64) noexcept override { ++seen; }
-    void on_early(const IngressDecision&, const ReceivedDatagram&, u64) noexcept override { ++seen; }
-    [[nodiscard]] bool on_unrouted(const IngressDecision&, const ReceivedDatagram&, u64) noexcept override
+    void on_route(const IngressDecision&, const ReceivedDatagram& datagram, u64) noexcept override { see(datagram); }
+    void on_admit(const IngressDecision&, const ReceivedDatagram& datagram, u64) noexcept override { see(datagram); }
+    void on_early(const IngressDecision&, const ReceivedDatagram& datagram, u64) noexcept override { see(datagram); }
+    [[nodiscard]] bool on_unrouted(const IngressDecision&, const ReceivedDatagram& datagram, u64) noexcept override
     {
-        ++seen;
+        see(datagram);
         return true;
     }
     [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
 
+    void see(const ReceivedDatagram& datagram) noexcept
+    {
+        ++seen;
+        last_socket = datagram.socket;
+        last_peer = datagram.peer;
+        last_size = datagram.size;
+    }
+
     usize seen = 0U;
+    u32 last_socket = ~0U;
+    Endpoint last_peer;
+    usize last_size = 0U;
 };
 
 class Events final : public IceHostEvents
@@ -1160,7 +1171,9 @@ TEST_CASE("ICE host: a closed socket of the set is a free slot, no base: never n
     stray.size = sizeof(bytes);
     stray.socket = 1U;
     stray.peer = wire->b_locals[0];
-    host.on_stun(stray, wire->clock.now);
+    RelayedDatagram relayed;
+    host.on_stun(stray, wire->clock.now, relayed);
+    CHECK(relayed.bytes.empty());
     CHECK(host.counters().unmatched == 1U);
     // A complete read of no address loses the open socket's base alone.
     host.on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
@@ -1971,9 +1984,15 @@ struct RelayWire
             CHECK(false); // a client none of A's sockets is
         }
 
+        // To B's socket; to another port of B's address (no socket there: a case's stray), counted alone.
         void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool) noexcept override
         {
-            CHECK(peer == wire->b_locals[0]);
+            CHECK(peer.address == wire->b_locals[0].address);
+            if (!(peer == wire->b_locals[0]))
+            {
+                ++wire->to_other_port;
+                return;
+            }
             wire->b.sockets[0].deliver(datagram_of(bytes), relay_at(relay));
         }
 
@@ -2269,6 +2288,7 @@ struct RelayWire
     u64 ended_ns[2] = {}; // when A's gathering end was signalled
     Endpoint related[2];
     usize channel_from_a = 0U; // ChannelData A sent its server
+    usize to_other_port = 0U;  // datagrams the server relayed to B's address on a port B has no socket on
     usize blocked = 0U;        // datagrams the firewall dropped
     usize stray = 0U;
 };
@@ -2480,6 +2500,100 @@ TEST_CASE("ICE host: a base lost under its allocation fails at the next turn the
     CHECK(wire->a_ice->counters().bases_lost == 1U);
     wire->tick();
     CHECK_FALSE(wire->a_ice->relay()->done(0U)); // no longer a user from the next turn
+}
+
+TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, whose route, consent and wrap follow its "
+          "allocation and channel, and whose peer's QUIC goes to the loop from it",
+          "[net][ice-host][net-reach][ice-relay][relayed-quic]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const Endpoint peer = wire->b_locals[0];
+    // The relayed base names a relayed socket over socket 0, never socket 0 itself (S92), and its pair's consent is
+    // asked of that socket alone.
+    const crd::isize socket = ice.socket_of(relay_at(0U));
+    REQUIRE(socket == static_cast<crd::isize>(kFirstRelayedSocket));
+    const u32 relayed = static_cast<u32>(socket);
+    RelayRoute route;
+    REQUIRE(ice.relayed_route(relayed, route));
+    CHECK(route.socket == 0U);
+    CHECK(route.server == turn_at());
+    CHECK_FALSE(ice.relayed_route(relayed + 1U, route)); // no IPv6 relayed address
+    CHECK_FALSE(ice.relayed_route(0U, route));
+    u32 hint = 0U;
+    CHECK(ice.carries(relayed, peer));
+    CHECK(ice.granted(relayed, peer, wire->clock.now, hint));
+    CHECK_FALSE(ice.carries(0U, peer)); // the set's socket under it carries no pair to B
+    CHECK_FALSE(ice.granted(0U, peer, wire->clock.now, hint));
+
+    // Once the channel is bound (which the routes revision tells, so no hint found before it stands), a datagram is
+    // ChannelData written in place on its route, and a hint found once serves the next.
+    u64 unbound_until = 0U;
+    REQUIRE(ice.relay()->channel(0U, peer, wire->clock.now, unbound_until) == 0U); // ChannelBind not yet answered
+    const u64 routes_unbound = ice.relay()->routes();
+    REQUIRE(wire->run(1U * kSecond,
+                      [&]
+                      {
+                          u64 until = 0U;
+                          return ice.relay()->channel(0U, peer, wire->clock.now, until) != 0U;
+                      }));
+    u8 bytes[kRelayHeaderBytes + 64U] = {};
+    bytes[kRelayHeaderBytes] = 0x41U;
+    RelayHint relay_hint;
+    RelayRoute out;
+    REQUIRE(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, relay_hint, out) ==
+            RelayWrap::Wrapped);
+    CHECK(out.socket == 0U);
+    CHECK(out.server == turn_at());
+    TurnChannelData channel;
+    REQUIRE(turn_read_channel_data(ConstSpan<u8>(bytes), channel));
+    CHECK(channel.data.size() == 64U);
+    CHECK(channel.data[0] == 0x41U);
+    CHECK(relay_hint.routes == ice.relay()->routes());
+    CHECK(relay_hint.routes != routes_unbound);
+    CHECK(relay_hint.channel == channel.channel);
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, relay_hint, out) ==
+          RelayWrap::Wrapped);
+    CHECK(ice.counters().relayed_wrapped == 2U);
+    // To a peer with no channel: a Send indication of the relay's (its permission is B's address alone).
+    const Endpoint other{peer.address, static_cast<crd::u16>(peer.port + 1U)};
+    RelayHint other_hint;
+    CHECK(ice.wrap(relayed, other, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, other_hint, out) == RelayWrap::Sent);
+    CHECK(ice.counters().relayed_indicated == 1U);
+    wire->tick(); // queued on socket 0 at this turn, the server reads it at the next
+    wire->tick();
+    CHECK(wire->to_other_port == 1U); // relayed by the server under B's address's permission
+
+    // B's QUIC relayed to A goes to the loop as received on the relayed socket from B, whole and in place.
+    u8 quic[64] = {0x41U};
+    const usize seen = wire->quic.seen;
+    wire->server.on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
+    wire->tick();
+    CHECK(wire->quic.seen == seen + 1U);
+    CHECK(wire->quic.last_socket == relayed);
+    CHECK(wire->quic.last_peer == peer);
+    CHECK(wire->quic.last_size == sizeof(quic));
+    CHECK(ice.counters().relayed_quic == 1U);
+    CHECK(wire->a_loop->counters().relayed == 1U);
+    // Neither STUN nor QUIC (RFC 9443 section 3's other ranges) is dropped as unrouted.
+    quic[0] = 0x80U;
+    wire->server.on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
+    wire->tick();
+    CHECK(wire->quic.seen == seen + 1U);
+    CHECK(ice.counters().relayed_unrouted == 1U);
+
+    // The allocation ends with its base: the hint found before no longer wraps, and the socket names nothing.
+    ice.on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
+    CHECK(relay_hint.routes != ice.relay()->routes());
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, relay_hint, out) ==
+          RelayWrap::Dropped);
+    CHECK(ice.counters().relayed_dropped == 1U);
+    CHECK_FALSE(ice.relayed_route(relayed, route));
+    CHECK(ice.socket_of(relay_at(0U)) == -1);
+    CHECK_FALSE(ice.carries(relayed, peer));
+    CHECK_FALSE(ice.granted(relayed, peer, wire->clock.now, hint));
 }
 
 TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite or failed one is "

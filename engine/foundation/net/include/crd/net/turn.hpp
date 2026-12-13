@@ -69,6 +69,10 @@ struct TurnChannelData
 [[nodiscard]] bool turn_read_channel_data(cont::ConstSpan<u8> datagram, TurnChannelData& out) noexcept;
 // Writes a ChannelData message, unpadded (UDP); its size, or 0 when `out` cannot hold it or the channel is not one.
 [[nodiscard]] usize turn_write_channel_data(u16 channel, cont::ConstSpan<u8> data, cont::Span<u8> out) noexcept;
+// Wraps the data already in `message` after its first kTurnChannelHeaderBytes, in place: the header written there.
+// False, writing nothing, when `message` is shorter than the header, its data longer than a message carries, or the
+// channel is not one.
+[[nodiscard]] bool turn_wrap_channel_data(u16 channel, cont::Span<u8> message) noexcept;
 
 struct TurnIcmp
 {
@@ -579,6 +583,8 @@ public:
     [[nodiscard]] bool permitted(const IpAddress& peer, u64 now_ns) const noexcept;
     // The channel bound to `peer` (a success answered and not expired); 0 for none.
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns) const noexcept;
+    // The same, with when that binding expires unless refreshed in `until_ns` (left alone for none).
+    [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;
     [[nodiscard]] const TurnClientCounters& counters() const noexcept { return m_counters; }
 
 private:
