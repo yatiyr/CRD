@@ -2500,9 +2500,8 @@ TEST_CASE("ICE relay: a refused channel waits as its refusal says and is asked a
         CHECK(shared.pump.binds == 1U);
         // A restarted server holds no allocation: the next request meets 437 and the allocation ends.
         shared.server.reset();
-        shared.server =
-            std::make_unique<TurnServer>(*crd::memory::default_allocator(), shared.server_config, shared.relays,
-                                         shared.pump);
+        shared.server = std::make_unique<TurnServer>(*crd::memory::default_allocator(), shared.server_config,
+                                                     shared.relays, shared.pump);
         REQUIRE(relay.join(1U, shared.pacers[1], nullptr));
         CHECK(shared.next(1U).candidate.address == relayed);
         REQUIRE(relay.ask(relayed, peers[1].address, shared.now));
