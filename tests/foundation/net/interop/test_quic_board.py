@@ -352,6 +352,19 @@ class Crossed(unittest.TestCase):
         self.assertFalse(arms['crd-net baseline'].trims)
         self.assertNotIn('crd-net baseline', self.arms_of())
 
+    def test_baseline_plain_arm_follows_the_programs_own(self):
+        # The baseline build's arm without offloads sits beside crd-net's, so a round runs the two in turn.
+        arms = self.arms_of('--baseline', 'old', '--baseline-plain')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net baseline', 'crd-net, no offload',
+                                      'crd-net baseline, no offload'])
+        plain = arms['crd-net baseline, no offload']
+        self.assertEqual(plain.program, 'old')
+        self.assertFalse(plain.offload)
+        self.assertFalse(plain.trims)
+        self.assertNotIn('crd-net baseline, no offload', self.arms_of('--baseline', 'old'))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.arms_of('--baseline-plain')
+
     def test_guarded_arm_only_on_its_own_ends(self):
         # The guarded arm passes its sessions to both ends; no other arm does, a baseline build least of all (an
         # older program refuses the switch).

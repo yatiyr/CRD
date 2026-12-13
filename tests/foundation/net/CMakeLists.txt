@@ -163,6 +163,16 @@ endif()
 # The negotiation decoder and handshake under the bounded fuzz harness, with its committed corpus.
 add_subdirectory(fuzz)
 
+# The stream host board (NET-REACH, S87): TcpPoller and QmuxHost connections echoing small messages on the loopback, in
+# one process whose CPU is both ends'; scripts/ab-board.py interleaves builds of it. The check runs each host short.
+add_executable(crd-stream-board interop/cerid_stream_board.cpp)
+target_link_libraries(crd-stream-board PRIVATE crd-core crd-containers crd-crypto crd-memory crd-net)
+foreach(_crd_host poller qmux)
+    add_test(NAME crd-net-stream-board-${_crd_host}
+             COMMAND crd-stream-board --host ${_crd_host} --connections 16 --exchanges 50 --bytes 512)
+    set_tests_properties(crd-net-stream-board-${_crd_host} PROPERTIES TIMEOUT 120 LABELS "net")
+endforeach()
+
 # crd-net's end of the QUIC and HTTP/3 interoperability tests, whichever peers this configuration builds.
 if(CRD_BUILD_QUIC_VS_NGTCP2 OR CRD_BUILD_QUIC_VS_PICOQUIC OR CRD_BUILD_QUIC_VS_MSQUIC OR CRD_BUILD_HTTP3_VS_QUICHE OR
    CRD_BUILD_WEBTRANSPORT_VS_QUINN OR CRD_BUILD_QMUX_VS_CRATE)

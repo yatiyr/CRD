@@ -691,6 +691,9 @@ def parser():
     parser.add_argument('--baseline-guarded', action='store_true',
                         help="with --guarded and --baseline: the baseline build's own guarded arm, interleaved with "
                         "the guarded arm (the baseline must have --guarded)")
+    parser.add_argument('--baseline-plain', action='store_true',
+                        help="with --baseline: the baseline build's own arm without offloads (on Linux the io_uring "
+                        "receive), interleaved with crd-net's")
     parser.add_argument('--free-slots', type=int, default=0, choices=range(4),
                         help="closed sockets after each end's own in its set, on every arm of --cerid's program (no "
                         "baseline arm): free slots its loop looks at once a turn")
@@ -714,6 +717,8 @@ def main():
         options.error('--guarded runs one connection: give --workload bytes or bursts')
     if arguments.baseline_guarded and not (arguments.guarded and arguments.baseline):
         options.error("--baseline-guarded pairs two builds' guarded arms: give --guarded and --baseline")
+    if arguments.baseline_plain and not arguments.baseline:
+        options.error("--baseline-plain pairs two builds' arms without offloads: give --baseline")
     if arguments.netem and os.environ.get(NETNS) != '1':
         # Root of a new user namespace, which owns a new network namespace: its loopback is the board's link.
         environment = dict(os.environ, **{NETNS: '1'})
@@ -747,6 +752,10 @@ def main():
         arms.insert(2, Arm('crd-net baseline, guarded', arguments.baseline, offload=True, trims=False,
                            sent_packets=sent, fixed=fixed, version=arguments.baseline_version,
                            guarded=arguments.guarded))
+    if arguments.baseline_plain:
+        plain = next(index for index, arm in enumerate(arms) if arm.name == 'crd-net, no offload')
+        arms.insert(plain + 1, Arm('crd-net baseline, no offload', arguments.baseline, offload=False, trims=False,
+                                   sent_packets=sent, fixed=fixed, version=arguments.baseline_version))
     for arm in arms:
         arm.free_slots = 0 if 'baseline' in arm.name else arguments.free_slots
     if arguments.msquic:
