@@ -841,13 +841,20 @@ void IceAgent::on_lite_request(usize local, const Endpoint& source, const StunBi
 {
     if (m_state == IceState::Completed)
     {
-        // Decision S90.3: the peer's requests on the selected pair (its consent checks) keep this agent's consent.
-        // A nomination of another pair changes nothing (decision S90.2).
+        // Decision S90.3: the peer's requests on the selected pair (its consent checks) keep this agent's consent,
+        // and one after the expiry restores nothing (RFC 7675 section 5.1). A nomination of another pair changes
+        // nothing (decision S90.2).
         Valid& valid = m_valid[static_cast<usize>(m_selected)];
-        if (valid.local == local && m_remote[valid.remote].candidate.address == source)
+        if (valid.local != local || !(m_remote[valid.remote].candidate.address == source))
         {
-            valid.answered_ns = now_ns;
+            return;
         }
+        if (now_ns >= valid.answered_ns + m_config.timers.consent_expiry_ns)
+        {
+            fail(IceFailure::ConsentExpired);
+            return;
+        }
+        valid.answered_ns = now_ns;
         return;
     }
     // Section 7.3.2: an accepted request with USE-CANDIDATE, which only a controlling peer sends (section 7.1.2).

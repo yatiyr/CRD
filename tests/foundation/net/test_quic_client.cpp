@@ -1609,10 +1609,15 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     const SocketSet server_sockets(server_socket);
     const SocketSet client_sockets_set{ConstSpan<DatagramSocket*>(client_set)};
 
-    // The agents before the hosts: a host outlives none of its sessions.
+    // The agents before the hosts: a host outlives none of its sessions. The server's is full or lite (S90): a lite
+    // server sends no check, and the client's consent checks keep both sides' grants.
+    const bool lite = GENERATE(false, true);
+    INFO("lite server " << lite);
     IceConfig controlling;
+    controlling.peer_lite = lite;
     IceConfig controlled;
     controlled.role = IceRole::Controlled;
+    controlled.lite = lite;
     IceAgent client_agent(controlling);
     IceAgent server_agent(controlled);
     CountingAllocator ice_allocator;
@@ -1682,6 +1687,7 @@ TEST_CASE("QUIC hosts: ICE finds the path over the hosts' real UDP sockets, and 
     CHECK(hosts.server.counters().guarded == 1U);
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(hosts.server.counters().consent_refused == 0U);
+    CHECK((server_agent.pacer().claims == 0U) == lite);
 
     // The server ends its session: its connection's datagrams stop at once, though the client's pings still arrive.
     // QUIC datagrams are counted (STUN answers already on their way may land), after what was in flight settled.

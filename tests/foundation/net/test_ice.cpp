@@ -3303,6 +3303,15 @@ TEST_CASE("ICE lite: the first nomination of a controlling peer selects its pair
     CHECK_FALSE(lite.agent->consent(base, peer, 40U * kSecond));
     CHECK(lite.agent->deadline_ns() == kNeverNs);
     CHECK(lite.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 41U * kSecond).bytes.empty());
+
+    // A request on the selected pair at the expiry, with no poll between, restores nothing (RFC 7675 section 5.1).
+    Lite late(187U, "203.0.113.10:5000");
+    REQUIRE(class_of(late.check("198.51.100.7:7000", "203.0.113.10:5000", true, true, 0U)) == StunClass::Success);
+    REQUIRE(late.agent->state() == IceState::Completed);
+    static_cast<void>(late.check("198.51.100.7:7000", "203.0.113.10:5000", false, true, 30U * kSecond));
+    CHECK(late.agent->state() == IceState::Failed);
+    CHECK(late.agent->failure() == IceFailure::ConsentExpired);
+    CHECK_FALSE(late.agent->consent(endpoint("203.0.113.10:5000"), peer, 30U * kSecond));
 }
 
 TEST_CASE("ICE lite: a nomination before the peer's credentials, and bases that leave the host",
