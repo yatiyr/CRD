@@ -17,8 +17,9 @@ hosted proof of ac8a2a67d, so that item is closed. Complete run 49102671745 was 
   admitted from the relayed socket after a bounds check; stateless answers go back through the relay, or are dropped.
 - Sending: a relayed connection writes behind 4 bytes of room and `PathRelay::wrap` writes ChannelData's header
   there; a Send indication of the relay's until the channel is bound; `RelayHint` caches the route per connection.
-- Sizes: `max_udp_payload_size` and the largest datagram 4 bytes lower, both legs' base, PMTU probes only through a
-  server that took DONT-FRAGMENT (RFC 8656 section 13 read). `turn_wrap_channel_data` wraps in place.
+- Sizes: `max_udp_payload_size` and the largest datagram 4 bytes lower, both legs' base and no PMTU probe: ChannelData
+  carries no DF, so a server may fragment it past itself (RFC 8656 section 13 read; a review found the first gate on
+  DONT-FRAGMENT wrong and it was removed). `turn_wrap_channel_data` wraps in place.
 - `IoLoopCounters::stun_cut` counts STUN cut short apart from foreign protocols: before the bind a peer's probe near
   the advertised size arrives as a Data indication too long for the slot (S92 decision 5; Linux's run caught it).
 
@@ -29,7 +30,7 @@ hosted proof of ac8a2a67d, so that item is closed. Complete run 49102671745 was 
   their namespace here ("ip link: Operation not permitted"), none touched. linux-gcc-release (LTO) builds the net
   tests, the board and six fuzz targets with no warning. LLVM 22 tidy is clean on every changed source.
 - New cases: over real loopback sockets through `TurnServerHost`, a relay-only client, a relay-only server and a
-  client asking for DONT-FRAGMENT echo QUIC guarded by consent both ways; the IceHost relayed socket (route, consent,
+  client whose server took DONT-FRAGMENT echo QUIC guarded by consent both ways; the IceHost relayed socket (route, consent,
   wrap, hint, routes bump at the bind, all gone with the allocation); loop admission and answers through the relay;
   the SendQueue offset; ChannelData wrapped in place.
 - Mutations: 17, one per rule; 16 fail a case. The survivor is the relayed socket held with its set socket (Remaining).

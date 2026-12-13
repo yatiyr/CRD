@@ -1732,7 +1732,7 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
           "relayed pair as ChannelData both ways, guarded by its consent, over real UDP sockets",
           "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic]")
 {
-    // 0: the client relays alone; 1: the server; 2: the client, asking its server for DONT-FRAGMENT.
+    // 0: the client relays alone; 1: the server; 2: the client, its server taking DONT-FRAGMENT where the host can.
     const u32 mode = GENERATE(0U, 1U, 2U);
     const bool server_relays = mode == 1U;
     INFO("mode " << mode);
@@ -1881,11 +1881,10 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     }
     else
     {
-        // A server that did not take DONT-FRAGMENT may fragment beyond it (RFC 8656 section 13): no probe through it
-        // would prove a size, so the relayed client sends none; one that took it (where the host can switch DF) is
-        // probed, never past the queue's slot less the header.
-        const bool probes = mode == 2U && turn.switches_df();
-        CHECK((connection->counters().path_probes != 0U) == probes);
+        // ChannelData carries no DF, so its server may fragment it on the peer's leg whatever DONT-FRAGMENT it took
+        // (RFC 8656 section 13): no probe through it would prove a size, so the relayed client sends none, and its
+        // largest datagram is the queue's slot less the header.
+        CHECK(connection->counters().path_probes == 0U);
         CHECK(connection->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
     }
     // QuicClient and QuicServer give their counters by value: a field of the server's or the client's, read afresh.

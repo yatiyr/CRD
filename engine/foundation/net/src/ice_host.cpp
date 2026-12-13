@@ -275,7 +275,7 @@ bool IceHost::relayed_route(u32 socket, RelayRoute& out) const noexcept
     {
         return false;
     }
-    out = RelayRoute{static_cast<u32>(under), route.server, route.dont_fragment};
+    out = RelayRoute{static_cast<u32>(under), route.server};
     return true;
 }
 

@@ -152,7 +152,7 @@ public:
         {
             return false;
         }
-        out = RelayRoute{0U, server, false};
+        out = RelayRoute{0U, server};
         return true;
     }
 

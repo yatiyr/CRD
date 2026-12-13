@@ -773,8 +773,7 @@ bool IceRelay::relayed_route(u32 number, IceRelayRoute& out) const noexcept
         return false;
     }
     const Relay& relay = m_relays[index];
-    out = IceRelayRoute{relay.relayed[number % 2U], relay.base, m_config.servers[relay.server].server,
-                        relay.client->dont_fragment()};
+    out = IceRelayRoute{relay.relayed[number % 2U], relay.base, m_config.servers[relay.server].server};
     return true;
 }
 

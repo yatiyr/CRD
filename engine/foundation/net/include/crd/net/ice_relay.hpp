@@ -80,15 +80,13 @@ struct IceRelayed
     Ecn ecn = Ecn::NotEct;
 };
 
-// A relayed socket's (IceRelay::relayed_socket) address, the host candidate its allocation is made from, its TURN
-// server, and whether that server took DONT-FRAGMENT: it then sets DF on the peer's leg as the client's datagram asks
-// (RFC 8656 sections 7.2 and 13), so a path MTU probe through it proves its size.
+// A relayed socket's (IceRelay::relayed_socket) address, the host candidate its allocation is made from and its TURN
+// server.
 struct IceRelayRoute
 {
     Endpoint relayed;
     Endpoint base;
     Endpoint server;
-    bool dont_fragment = false;
 };
 
 enum class IceRelayResult : u8

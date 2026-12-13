@@ -149,15 +149,11 @@ struct RelayedDatagram
     Ecn ecn = Ecn::NotEct;
 };
 
-// The set's socket of a relayed socket's allocation (its 5-tuple's), that allocation's TURN server, and whether the
-// server sets DF on the peer's leg as the client's datagram asks (it took DONT-FRAGMENT): a path MTU probe through it
-// then proves its size, else it may be fragmented beyond the server and proves nothing (RFC 8656 section 13, RFC 8899
-// section 3).
+// The set's socket of a relayed socket's allocation (its 5-tuple's) and that allocation's TURN server.
 struct RelayRoute
 {
     u32 socket = 0U;
     Endpoint server;
-    bool dont_fragment = false;
 };
 
 // What a PathRelay remembers between one sender's datagrams (one per connection, value-initialised at first): the
