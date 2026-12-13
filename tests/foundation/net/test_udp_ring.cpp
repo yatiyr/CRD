@@ -853,6 +853,45 @@ TEST_CASE("a ring socket moves, and closes from another thread while the thread 
 }
 
 #if CRD_OS_LINUX
+TEST_CASE("a report stays signalled on a ring socket between two waits when a send took the socket's error",
+          "[.netns]")
+{
+    // The router's Packet Too Big queues a report and sets the socket's error. This thread spins in user mode, with no
+    // call, while it arrives, so the host runs none of the ring's work; the next send then takes the error before the
+    // receive can end on it, and only the watch tells of the report. A wait that reads the watch's completion leaves
+    // the report signalled for the next wait until a receive takes it.
+    using crd::net::testing::RouterPath;
+    RouterPath& path = RouterPath::get();
+    UdpSocket near = path.open(RouterPath::Near, false);
+    UdpSocket far = path.open(RouterPath::Far, false);
+    if (!near.features().lent_receive)
+    {
+        SKIP("the host runs no io_uring receive");
+    }
+    static u8 payload[1400];
+    pattern(Span<u8>(payload, sizeof(payload)), 11U);
+    const OutgoingDatagram large[] = {{ConstSpan<u8>(payload, sizeof(payload)), far.local_endpoint()}};
+    const OutgoingDatagram small[] = {{ConstSpan<u8>(payload, 64U), far.local_endpoint()}};
+    REQUIRE(near.send(large).count == 1U);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        // No call: the clock is read in user mode.
+    }
+    REQUIRE(near.send(small).count == 1U);
+    CHECK(near.wait_readable(kPatience));
+    CHECK(near.wait_readable(0U));
+    ReceivedDatagram slot;
+    usize got = 0U;
+    while (got == 0U && near.wait_readable(kPatience))
+    {
+        got = near.receive(Span<ReceivedDatagram>(&slot, 1U)).count;
+    }
+    REQUIRE(got == 1U);
+    CHECK(slot.too_big == RouterPath::kHopMtu - 28U);
+    CHECK_FALSE(near.wait_readable(100'000'000U));
+}
+
 TEST_CASE("a lent slot takes a router's Packet Too Big report in a buffer of the socket's own", "[.netns]")
 {
     using crd::net::testing::RouterPath;

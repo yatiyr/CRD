@@ -1461,16 +1461,20 @@ bool UdpSocket::settle() noexcept
         return false;
     }
     // The watch's report, or a report's error ending the receive in place of a datagram, says the error queue holds a
-    // report, which the next receive() reads. A later wait still wakes for it: the error that queued it also ended
-    // the receive, so that wait arms the receive and the watch again (wait_ring), whose watch completes at once, or
-    // waits on the socket's own descriptor, whose POLLERR it wakes for (a set's).
+    // report, which the next receive() reads. The watch is armed again, after the reading, so a later wait still
+    // wakes for it: a send may have taken the socket's error first, leaving the receive armed and the watch the only
+    // signal, and its new completion comes at once while the queue holds a report.
     bool report = false;
     RingCompletion end;
     while (ring_next(*m_ring, end, &stale_report))
     {
         report = report || end.report || stale_report(end.error);
     }
-    m_reports_waiting = m_reports_waiting || report;
+    if (report)
+    {
+        m_reports_waiting = true;
+        static_cast<void>(ring_arm(*m_ring, true));
+    }
     return report || ring_pending(*m_ring); // or a datagram or an error heads what is left, for receive()
 #else
     return false;
