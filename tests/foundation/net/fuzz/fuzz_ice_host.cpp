@@ -29,15 +29,16 @@
 // the allocation it makes); a candidate names a related address exactly when it is not a host one; the relaying sockets
 // are served bases. A turn never asks to run again at the time it ran. Each host grants a QUIC path (PathConsent, RFC
 // 7675 section 5.1), a relayed socket's too, exactly when a live session's agent consents to it, and only a path a live
-// session's pair carries. A wrap moves exactly its result's counter: ChannelData only toward the peer a live, completed
-// session of A selected from that relayed address, under the channel the relay names for it now, leaving by a served
-// base toward the server; a Send indication only toward a pair a live session of A that has not failed carries; nothing
-// where no allocation stands (S92 decision 6: the relay sends to no peer no live session asked for). A restart is
-// refused exactly when the session is gone or A's base for it is lost, and leaves its previous generation live exactly
-// when that had completed. A read loses a base lost exactly while its address is absent; a socket that is no base
-// (lost, a free slot, opening or closing for a gained address) is never granted and sends nothing; a slot is a base
-// exactly when the loop took it up, the loop's count of slots taken up the host's; host_candidates() lists served bases
-// only, under unique descending preferences.
+// session's pair carries, at every turn; under every hint again at each turn the sessions' answers changed. A wrap
+// moves exactly its result's counter: ChannelData only toward the peer a live, completed session of A selected from
+// that relayed address, under the channel the relay names for it now, leaving by a served base toward the server; a
+// Send indication only toward a pair a live session of A that has not failed carries; nothing where no allocation
+// stands (S92 decision 6: the relay sends to no peer no live session asked for). A restart is refused exactly when the
+// session is gone or A's base for it is lost, and leaves its previous generation live exactly when that had completed.
+// A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
+// closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
+// the loop's count of slots taken up the host's; host_candidates() lists served bases only, under unique descending
+// preferences.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/fuzz/harness.hpp>
@@ -109,7 +110,8 @@ constexpr u32 kRelayNumbers = 8U;
 constexpr usize kWrapPeerCount = 4U;
 constexpr Endpoint kWrapPeers[kWrapPeerCount] = {kB[0], kB[1], at(10, 0, 1, 1, 6001), kEndpoints[3]};
 // Every address a host's consent is asked about: the wrap's peers, A's sockets and A's first relayed addresses.
-constexpr Endpoint kPeers[] = {kB[0],
+constexpr usize kPeerCount = 9U;
+constexpr Endpoint kPeers[kPeerCount] = {kB[0],
                                kB[1],
                                kWrapPeers[2],
                                kEndpoints[3],
@@ -276,6 +278,22 @@ private:
     }
 };
 
+// The sockets a host's consent is asked about: its own (three at most), then A's relayed sockets.
+constexpr usize kViewSockets = 3U + kRelayNumbers;
+
+// What a host's consent answers are a function of, by the world's own account: each socket's base and whether it is
+// served, the live sessions, and which of them consents to each peer from each base (bit i: session i).
+struct ConsentView
+{
+    Endpoint bases[kViewSockets];
+    bool serving[kViewSockets] = {};
+    const IceAgent* live[kMaxAgents] = {};
+    u8 consents[kViewSockets][kPeerCount] = {};
+
+    friend bool operator==(const ConsentView&, const ConsentView&) noexcept = default;
+};
+static_assert(kMaxAgents <= 8U, "a session's consent is a bit of a u8");
+
 class Signals final : public IceHostEvents
 {
 public:
@@ -404,6 +422,8 @@ struct Host
     IoLoop loop;
     FixedArray<StunId, 256> started; // new transactions seen
     u64 last_started = kNeverNs;
+    ConsentView view; // at the last turn's consent check
+    bool viewed = false;
 };
 
 class Clock final : public TransportClock
@@ -550,36 +570,83 @@ void ServerLink::to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, E
     }
 }
 
-// RFC 7675 in the host: socket `socket` of `host` (based at `base`, served or not) grants each address exactly when a
-// live session's agent of `side` consents there, and carries every address it grants.
-void check_consent(const World& world, const Host& host, usize side, u32 socket, const Endpoint& base, bool serving)
+// RFC 7675 in the host: each socket of `host` (and A's relayed sockets, based at their relayed addresses while their
+// allocations stand, S92) grants each peer exactly when a live session's agent of `side` consents there, and carries
+// every peer it grants; a socket that is no base grants and carries nothing. Whatever the caller's hint, stale or out
+// of range: one answer, the hint moved only to a grantor. The answers are a function of the host's ConsentView, so
+// every hint is asked again whenever the view changed since the last check (an incremental check), the hintless
+// question at every check; sockets of one base share their sessions' answers.
+void check_consent(const World& world, Host& host, usize side)
 {
-    for (const Endpoint& peer : kPeers)
+    ConsentView view;
+    u32 sockets[kViewSockets] = {};
+    usize count = 0U;
+    for (u32 socket = 0U; socket < host.count; ++socket)
     {
-        bool consented = false;
-        for (const IceAgent* agent : world.live[side])
-        {
-            consented = consented || (agent != nullptr && agent->consent(base, peer, world.clock.now));
-        }
-        CRD_FUZZ_REQUIRE(!consented || !host.ice.base_lost(socket));
-        // Whatever the caller's hint, stale or out of range: one answer, the hint moved only to a grantor.
-        u32 hint = ~0U; // out of every range
-        const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
-        CRD_FUZZ_REQUIRE(granted == consented);
-        const auto live = [&](u32 index)
-        {
-            return index < kMaxAgents && world.live[side][index] != nullptr;
-        };
-        CRD_FUZZ_REQUIRE(granted == live(hint));
-        for (u32 start = 0U; start <= kMaxAgents; ++start)
-        {
-            u32 other = start;
-            CRD_FUZZ_REQUIRE(host.ice.granted(socket, peer, world.clock.now, other) == granted);
-            CRD_FUZZ_REQUIRE(granted ? live(other) : other == start);
-        }
-        CRD_FUZZ_REQUIRE(!granted || host.ice.carries(socket, peer));
-        CRD_FUZZ_REQUIRE(serving || (!granted && !host.ice.carries(socket, peer)));
+        view.bases[count] = host.pipes[socket].local;
+        view.serving[count] =
+            host.pipes[socket].open && host.ice.socket_of(view.bases[count]) == static_cast<isize>(socket);
+        sockets[count++] = socket;
     }
+    for (u32 number = 0U; side == 0U && number < kRelayNumbers; ++number)
+    {
+        IceRelayRoute route;
+        const bool standing = host.ice.relay() != nullptr && host.ice.relay()->relayed_route(number, route);
+        view.bases[count] = standing ? route.relayed : Endpoint{};
+        view.serving[count] = standing;
+        sockets[count++] = kFirstRelayedSocket + number;
+    }
+    for (usize index = 0U; index < kMaxAgents; ++index)
+    {
+        view.live[index] = world.live[side][index];
+    }
+    for (usize entry = 0U; entry < count; ++entry)
+    {
+        usize same = 0U;
+        while (same < entry && !(view.bases[same] == view.bases[entry]))
+        {
+            ++same;
+        }
+        for (usize peer = 0U; peer < kPeerCount; ++peer)
+        {
+            for (usize index = 0U; same == entry && index < kMaxAgents; ++index)
+            {
+                const bool consents = view.live[index] != nullptr &&
+                                      view.live[index]->consent(view.bases[entry], kPeers[peer], world.clock.now);
+                view.consents[entry][peer] |= static_cast<u8>(consents ? (1U << index) : 0U);
+            }
+            view.consents[entry][peer] = view.consents[same][peer];
+        }
+    }
+    const bool changed = !host.viewed || !(view == host.view);
+    const auto live = [&](u32 index)
+    {
+        return index < kMaxAgents && view.live[index] != nullptr;
+    };
+    for (usize entry = 0U; entry < count; ++entry)
+    {
+        const u32 socket = sockets[entry];
+        for (usize at = 0U; at < kPeerCount; ++at)
+        {
+            const Endpoint& peer = kPeers[at];
+            const bool consented = view.consents[entry][at] != 0U;
+            CRD_FUZZ_REQUIRE(!consented || !host.ice.base_lost(socket));
+            u32 hint = ~0U; // out of every range
+            const bool granted = host.ice.granted(socket, peer, world.clock.now, hint);
+            CRD_FUZZ_REQUIRE(granted == consented);
+            CRD_FUZZ_REQUIRE(granted == live(hint));
+            for (u32 start = 0U; changed && start <= kMaxAgents; ++start)
+            {
+                u32 other = start;
+                CRD_FUZZ_REQUIRE(host.ice.granted(socket, peer, world.clock.now, other) == granted);
+                CRD_FUZZ_REQUIRE(granted ? live(other) : other == start);
+            }
+            CRD_FUZZ_REQUIRE(!granted || host.ice.carries(socket, peer));
+            CRD_FUZZ_REQUIRE(view.serving[entry] || (!granted && !host.ice.carries(socket, peer)));
+        }
+    }
+    host.view = view;
+    host.viewed = true;
 }
 
 // The sockets of `host` that are no base now (lost, a free slot, opening or closing), bit i for socket i.
@@ -894,23 +961,8 @@ void turn(World& world)
     // A slot taken up this turn may send in it: what is no base after the turn sent nothing.
     collect(world, world.a, lost | idle_of(world.a));
     collect(world, world.b, 0U);
-    for (const Host* host : {&world.a, &world.b})
-    {
-        for (u32 socket = 0U; socket < host->count; ++socket)
-        {
-            const Endpoint& base = host->pipes[socket].local;
-            const bool serving = host->pipes[socket].open && host->ice.socket_of(base) == static_cast<isize>(socket);
-            check_consent(world, *host, (host == &world.a) ? 0U : 1U, socket, base, serving);
-        }
-    }
-    // A's relayed sockets, based at their relayed addresses while their allocations stand (S92).
-    for (u32 number = 0U; number < kRelayNumbers; ++number)
-    {
-        IceRelayRoute route;
-        const bool standing = world.a.ice.relay() != nullptr && world.a.ice.relay()->relayed_route(number, route);
-        check_consent(world, world.a, 0U, kFirstRelayedSocket + number, standing ? route.relayed : Endpoint{},
-                      standing);
-    }
+    check_consent(world, world.a, 0U);
+    check_consent(world, world.b, 1U);
     check_hosts(world.a);
     // The relay's counts, and only served bases relaying.
     const IceHostCounters& counted = world.a.ice.counters();
