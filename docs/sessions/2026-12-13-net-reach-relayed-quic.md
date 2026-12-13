@@ -34,6 +34,12 @@ hosted proof of ac8a2a67d, so that item is closed. Complete run 49102671745 was 
   wrap, hint, routes bump at the bind, all gone with the allocation); loop admission and answers through the relay;
   the SendQueue offset; ChannelData wrapped in place.
 - Mutations: 17, one per rule; 16 fail a case. The survivor is the relayed socket held with its set socket (Remaining).
+- Fuzz, linux-clang-fuzz, 300 s at 2 jobs each: `crd-fuzz-net-ice-relay` 85,669 and `crd-fuzz-net-turn-client`
+  133,460 executions, no finding. `crd-fuzz-net-ice-host` found a 437 to a fresh Allocate, which also reproduces at
+  015e62bdd: A released an allocation while its Allocate was in flight, and the delete overtook that Allocate on the
+  wire, so the server made an allocation A never asked for (the stale case of S91 decision 4). The oracle now dates
+  every wire datagram and excuses such an Allocate. The input is a corpus seed. Then 600 s more at 2 jobs: 21,446
+  executions, no finding.
 
 ## Board
 

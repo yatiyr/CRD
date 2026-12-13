@@ -141,6 +141,7 @@ struct Packet
     Endpoint to;
     u8 bytes[kIceHostDatagram] = {};
     usize size = 0U;
+    u64 sent = 0U; // its place in the order everything was put on the wire (World::put)
 };
 
 // A socket of fixed queues: what the wire delivers is read, what the host sends is kept for the wire.
@@ -380,9 +381,10 @@ public:
 struct World;
 
 // The TURN server's datagrams, onto the wire. A new Allocate of A it answers with 437 fails the run, unless an old
-// Allocate the wire delivered again made the server an allocation on that 5-tuple after A's was deleted (the replay
+// Allocate made the server an allocation on that 5-tuple after A's was deleted: one the wire delivered again, or one
+// its own delete overtook on the wire (sent before it, delivered after: A abandoned it, S91 decision 4). Either
 // carries a nonce still valid, so RFC 8656 section 7.2 lets it allocate; 437 is then the server's due answer, which
-// A's relay takes as the allocation's end).
+// A's relay takes as the allocation's end.
 class ServerLink final : public TurnServerOutput
 {
 public:
@@ -398,8 +400,9 @@ public:
     };
 
     bool fresh_allocate = false;    // the request being delivered is an Allocate whose ID the server never saw
-    bool replayed_allocate = false; // or one it saw before
+    bool replayed_allocate = false; // or one it saw before, or one its delete overtook
     FixedArray<Replayed, 8> replayed;
+    FixedArray<StunId, 64> overtaken; // Allocates still on the wire when a delete of their client was delivered
 };
 
 // The hosts' private range, which a public relay refuses (RFC 6890), allowed as peers here.
@@ -451,6 +454,14 @@ struct World
     Host a;
     Host b;
     FixedArray<Packet, 64> wire;
+    u64 sends = 0U; // datagrams put on the wire
+
+    // Puts `packet` on the wire after everything sent before it.
+    void put(Packet packet) noexcept
+    {
+        packet.sent = ++sends;
+        static_cast<void>(wire.try_push_back(packet));
+    }
     usize made = 0U;                    // agents made on each side
     IceAgent* live[2][kMaxAgents] = {}; // each host's sessions by index, null once ended
     IceAgent* peer_of[kMaxAgents] = {}; // the B agent each A session index was paired with
@@ -490,7 +501,7 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
     {
         std::memcpy(packet.bytes, bytes.data(), bytes.size());
         packet.size = bytes.size();
-        static_cast<void>(world->wire.try_push_back(packet));
+        world->put(packet);
     }
 }
 
@@ -503,7 +514,7 @@ void ServerLink::to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, E
     {
         std::memcpy(packet.bytes, bytes.data(), bytes.size());
         packet.size = bytes.size();
-        static_cast<void>(world->wire.try_push_back(packet));
+        world->put(packet);
     }
 }
 
@@ -590,7 +601,7 @@ void collect(World& world, Host& host, u32 lost)
                 // ChannelData (RFC 8656 section 12.4): a channel number of 0x4000 to 0x4FFF, then its length.
                 CRD_FUZZ_REQUIRE(to_server && packet.size >= 4U && packet.bytes[0] >= 0x40U &&
                                  packet.bytes[0] <= 0x4FU);
-                static_cast<void>(world.wire.try_push_back(packet));
+                world.put(packet);
                 continue;
             }
             CRD_FUZZ_REQUIRE(to_server || message.method() == kStunMethodBinding);
@@ -608,7 +619,7 @@ void collect(World& world, Host& host, u32 lost)
                 host.last_started = world.clock.now;
                 static_cast<void>(host.started.try_push_back(message.id()));
             }
-            static_cast<void>(world.wire.try_push_back(packet));
+            world.put(packet);
         }
         host.pipes[socket].outbound.clear();
     }
@@ -626,6 +637,14 @@ Pipe* pipe_at(World& world, const Endpoint& to)
     return (world.b.pipes[0].local == to) ? &world.b.pipes[0] : nullptr;
 }
 
+// Whether `message` is a Refresh of LIFETIME 0: a delete (RFC 8656 section 7.2).
+bool deletes(const StunMessage& message)
+{
+    StunAttribute lifetime;
+    return message.find(kStunAttributeLifetime, lifetime) && lifetime.value.size() == 4U && lifetime.value[0] == 0U &&
+           lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U;
+}
+
 void deliver(World& world, const Packet& packet)
 {
     const ConstSpan<u8> bytes(packet.bytes, packet.size);
@@ -634,8 +653,9 @@ void deliver(World& world, const Packet& packet)
         StunMessage message;
         bool allocate = false;
         bool fresh = false;
-        if (message.parse(bytes) == StunRefusal::None && message.method() == kStunMethodAllocate &&
-            message.klass() == StunClass::Request)
+        bool overtaken = false;
+        const bool parsed = message.parse(bytes) == StunRefusal::None && message.klass() == StunClass::Request;
+        if (parsed && message.method() == kStunMethodAllocate)
         {
             allocate = true;
             fresh = true;
@@ -644,9 +664,28 @@ void deliver(World& world, const Packet& packet)
                 fresh = fresh && !(id == message.id());
             }
             fresh = fresh && world.allocates.try_push_back(message.id());
+            for (const StunId& id : world.link.overtaken)
+            {
+                overtaken = overtaken || id == message.id();
+            }
         }
-        world.link.fresh_allocate = fresh;
-        world.link.replayed_allocate = allocate && !fresh;
+        if (parsed && message.method() == kStunMethodRefresh && deletes(message))
+        {
+            // A's Allocates sent before this delete and still on the wire were abandoned by it: if one arrives after
+            // it, it makes an allocation A never asked for.
+            for (const Packet& waiting : world.wire)
+            {
+                StunMessage queued;
+                if (waiting.from == packet.from && waiting.sent < packet.sent &&
+                    queued.parse(ConstSpan<u8>(waiting.bytes, waiting.size)) == StunRefusal::None &&
+                    queued.method() == kStunMethodAllocate && queued.klass() == StunClass::Request)
+                {
+                    static_cast<void>(world.link.overtaken.try_push_back(queued.id()));
+                }
+            }
+        }
+        world.link.fresh_allocate = fresh && !overtaken;
+        world.link.replayed_allocate = allocate && (!fresh || overtaken);
         world.server.on_client(0U, packet.from, bytes, Ecn::NotEct, world.clock.now);
         world.link.fresh_allocate = false;
         world.link.replayed_allocate = false;

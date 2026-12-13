@@ -161,9 +161,8 @@ QuicConnection* QuicHost::build(u32 index, QuicConnectionConfig config, const Qu
     {
         config.ecn = false; // marks the socket would drop would only fail the path's validation
     }
-    // Probes the host may fragment prove nothing (RFC 8899 section 3), nor those a relay may fragment beyond its server:
-    // ChannelData carries no DF, so a relayed path keeps its base (decision S92.2); an IPv6 path carries its 1280-byte
-    // floor.
+    // Probes the host may fragment prove nothing (RFC 8899 section 3), nor those a relay may fragment past its server:
+    // ChannelData carries no DF, so a relayed path keeps its base (decision S92.2). An IPv6 path carries 1280 bytes.
     config.path_mtu_discovery = config.path_mtu_discovery && features.dont_fragment && !relayed;
     if (peer.address.unmapped().family == AddressFamily::V6 && config.base_datagram_bytes < kQuicIpv6BaseDatagram)
     {
