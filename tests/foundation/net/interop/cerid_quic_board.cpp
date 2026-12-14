@@ -90,7 +90,8 @@
 // unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
 // dropped as neither STUN nor QUIC (`foreign`), whether the client's connection opened on a relayed socket
-// (`relayed_path`, 1 or 0), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
+// (`relayed_path`, 1 or 0) and whether the allocation under it took DONT-FRAGMENT (`relay_df`, 1 or 0; 0 on a direct
+// path), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
 // (`relayed_wrapped`), sent as Send indications (`relayed_indicated`), sent as path MTU probes carrying DONT-FRAGMENT
 // (`relayed_probes`) or dropped for want of a route (`relayed_dropped`), and a peer's QUIC unwrapped from the relay
 // (`relayed_quic`). The CPU time and memory are the driver's to measure.
@@ -721,7 +722,16 @@ public:
 
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
     [[nodiscard]] IceHost& host() noexcept { return m_host; }
+    [[nodiscard]] const IceHost& host() const noexcept { return m_host; }
     [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
+
+    // The allocation under the paired session's selected pair: its relayed base's TURN client, null for a direct one.
+    [[nodiscard]] const TurnClient* allocation() const noexcept
+    {
+        Endpoint base;
+        Endpoint remote;
+        return (m_host.relay() != nullptr && m_paired->selected(base, remote)) ? m_host.relay()->client(base) : nullptr;
+    }
 
     // A relaying paired session's local candidates end once the host gathered them, between the loop's turns.
     void end_candidates() noexcept
@@ -795,16 +805,18 @@ IoLoopConfig loop_config(const Options& options) noexcept
     return config;
 }
 
-// A guarded end's host and loop counters, after report_loop's, then its IceHost's relayed ones and whether its
-// connection opened on a relayed socket.
-void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const IceHost& ice, bool relayed) noexcept
+// A guarded end's host and loop counters, after report_loop's, then its IceHost's relayed ones, whether its
+// connection opened on a relayed socket, and whether the allocation under that took DONT-FRAGMENT.
+void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const Reach& reach, bool relayed) noexcept
 {
     std::printf("guarded=%llu\nconsent_refused=%llu\nmultiplexed=%llu\nforeign=%llu\n",
                 static_cast<unsigned long long>(counters.guarded),
                 static_cast<unsigned long long>(counters.consent_refused),
                 static_cast<unsigned long long>(loop.counters().multiplexed),
                 static_cast<unsigned long long>(loop.counters().foreign));
-    const IceHostCounters& relay = ice.counters();
+    const IceHostCounters& relay = reach.host().counters();
+    const TurnClient* const allocation = relayed ? reach.allocation() : nullptr;
+    std::printf("relay_df=%u\n", (allocation != nullptr && allocation->dont_fragment()) ? 1U : 0U);
     std::printf(
         "relayed_path=%u\nrelayed_wrapped=%llu\nrelayed_indicated=%llu\nrelayed_probes=%llu\n"
         "relayed_dropped=%llu\nrelayed_quic=%llu\n",
@@ -902,7 +914,7 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(server.counters(), loop, reach->host(), false);
+        report_reach(server.counters(), loop, *reach, false);
     }
     return result;
 }
@@ -983,7 +995,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(client.counters(), loop, reach->host(), is_relayed_socket(request.socket));
+        report_reach(client.counters(), loop, *reach, is_relayed_socket(request.socket));
     }
     return result;
 }

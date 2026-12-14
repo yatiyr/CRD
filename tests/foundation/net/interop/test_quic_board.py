@@ -508,10 +508,10 @@ class Crossed(unittest.TestCase):
                                   turn='relayed without DF')
         allocated = quic_board.Arm('crd-net, allocated', 'crd', offload=True, guarded=2, relay_paths=True,
                                    turn='allocated')
-        through = {'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2', 'relayed_probes': '5',
+        through = {'relay_df': '1', 'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2', 'relayed_probes': '5',
                    'relayed_dropped': '0', 'relayed_quic': '30'}
-        held = dict(through, relayed_probes='0')
-        beside = {'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
+        held = dict(through, relayed_probes='0', relay_df='0')
+        beside = {'relay_df': '0', 'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
                   'relayed_dropped': '0', 'relayed_quic': '0'}
         quic_board.check_turn(relayed, 0, turn, through, '')
         quic_board.check_turn(unprobed, 0, turn, held, '')
@@ -536,6 +536,14 @@ class Crossed(unittest.TestCase):
                 del changed[key]
             with self.subTest(arm=arm.name, key=key, value=value), \
                     self.assertRaisesRegex(AssertionError, f'the client reported {key}='):
+                quic_board.check_turn(arm, 0, turn, changed, '')
+        # An allocation whose DONT-FRAGMENT went otherwise than its arm asked: refused (a host that cannot set DF) or
+        # taken without DF, or not reported.
+        for arm, client, value in ((relayed, through, '0'), (unprobed, held, '1'), (relayed, through, None)):
+            changed = dict(client, relay_df=value) if value is not None else \
+                {key: client[key] for key in client if key != 'relay_df'}
+            with self.subTest(arm=arm.name, relay_df=value), \
+                    self.assertRaisesRegex(AssertionError, f'the client reported relay_df={value}'):
                 quic_board.check_turn(arm, 0, turn, changed, '')
         # A TURN server that failed, opened no relay, truncated a datagram or reported none of its counters.
         for changed, pattern in (({'relays_opened': '0'}, 'opened 0 relayed sockets'),

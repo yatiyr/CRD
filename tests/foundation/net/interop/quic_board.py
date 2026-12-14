@@ -405,7 +405,8 @@ def port_of(arm, name, line):
 def check_turn(arm, status, report, client, detail):
     """A TURN arm's run went where its arm says: its TURN server ended well, opened a relayed socket and truncated
     nothing; a relay-only client's connection opened on the relayed socket, its QUIC wrapped as ChannelData and the
-    server's unwrapped from the relay, its path searched by probes with DONT-FRAGMENT and never without it; a client
+    server's unwrapped from the relay, its allocation having taken DONT-FRAGMENT where its arm asks (relay_df) and its
+    path searched by probes then and never without it; a client
     beside its allocation's on the direct socket, none of its QUIC through the relay; and no QUIC datagram dropped for
     want of a route either way."""
     if os.waitstatus_to_exitcode(status) != 0:
@@ -417,6 +418,10 @@ def check_turn(arm, status, report, client, detail):
         raise AssertionError(f'{arm.name}: the TURN server opened {report["relays_opened"]} relayed sockets and '
                              f'truncated {report["truncated"]} datagrams')
     relayed, probed = arm.turn != 'allocated', arm.turn == 'relayed'
+    if client.get('relay_df') != str(int(probed)):
+        # The server answers DONT-FRAGMENT with 420 where its host cannot set DF (TurnServerConfig::dont_fragment).
+        raise AssertionError(f'{arm.name}: the client reported relay_df={client.get("relay_df")}: its allocation '
+                             f'{"did not take" if probed else "took"} DONT-FRAGMENT')
     for key, holds in (('relayed_path', lambda value: value == int(relayed)),
                        ('relayed_wrapped', lambda value: (value > 0) == relayed),
                        ('relayed_quic', lambda value: (value > 0) == relayed),
