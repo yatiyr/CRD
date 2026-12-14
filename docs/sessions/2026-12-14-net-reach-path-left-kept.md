@@ -8,56 +8,50 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S83 decision 6](../des
 
 ## CI
 
-49181019986 (9a2b7e52f, the macOS proof run) is still queued; its finished reds, win-vs and the Windows repository
-checks, are the register's Sudan entry only (S/RES/2841 still unpublished). 49192866498 (8d7380fc8) is pending.
+- 49181019986 (9a2b7e52f) is still queued; its finished reds are the register's Sudan entry only.
+- 49192866498 (8d7380fc8) is pending.
 
-## S83 decision 6's regression case: the stated cause did not hold
+## S83 decision 6's regression case
 
-- First run (relay leg held past the direct validation, client retiring at validation): no refusal in all 20 runs.
-  Counters showed why. At both moves the client's QUIC dropped every datagram of the server's section 9.3.3 check
-  of the path it left (6 to 7 `foreign_datagrams` per move), and the server's check failed by timeout each time.
-  The client forgot the path it left as soon as the server followed (`leave_fallback`), with a PATH_RESPONSE still
-  owed there, against section 8.2.2's MUST. So the answer a97505578 meant to protect was never sent, and macOS's
-  one refusal on 2f0b20e15 is **not explained by it. Its cause is still unproven.** Its log in 49181019986 is the
-  next read.
-- Fix: a client keeps the path it left one validation timeout after the server followed (`Tuples::left_until_ns`,
-  on the path timer). There it answers the server's check, then forgets the path and retires its ID. Another move
-  forgets the path at once.
-- The regression case is now deterministic. Holding the relay leg from the generation's start to the direct
-  validation, retiring at validation refuses the answer and fails the server's check. Retiring by the rule answers
-  it, with both server checks validated. 15 of 15 runs pass. HEAD's connection fails both arms.
+- **First attempt.** With the relay leg held past the direct validation and the generation retired at validation,
+  there was no refusal in 20 of 20 runs. At both moves the client forgot the path it left as soon as the server
+  followed (`leave_fallback`), so 6 to 7 of the server's section 9.3.3 check datagrams per move were dropped as
+  `foreign_datagrams`, and the server's check timed out. One check datagram per move was read before that, with its
+  PATH_RESPONSE owed (section 8.2.2), and that response never left.
+- **macOS.** a97505578's cause for the macOS refusal is unproven. The answer it protected was never sent. Its log in
+  49181019986 is the next read.
+- **Fix.** The client keeps the path it left for one validation timeout after the follow (`Tuples::left_until_ns`,
+  on the path timer), answers the check there, then forgets the path and retires its ID. A later move forgets it at
+  once. A move that needs the kept path's peer ID gives the path up then; the server's next ID comes a round trip later.
+- **S83 rule.** The rule now retires the generation once QUIC forgot the path left (`fallback()` empty).
+  Retiring at validation refuses that answer and fails the server's check. HEAD's connection fails both arms.
 
-## S89 decision 6: the ChannelBind retry's mutants
+## S89 decision 6: ChannelBind retry mutants
 
-Four of the five mutants fail cases in test_ice.cpp:
-- `channel_wait` with 403 and 420 as a minute fails 2426 and 2437.
-- `selecting()` without its epoch term fails 2531.
-- The refused early-out removed fails nine checks between 2378 and 2465.
-- `bind()` not rearming fails 2504 and 2505.
+Four of five fail test_ice.cpp cases:
+- `channel_wait` treating 403 and 420 as a minute.
+- No epoch term in `selecting()`.
+- No refused early-out.
+- `bind()` not rearming.
 
-`selecting()` without its joined term survived because it is equivalent: `complete()` requires a joined user, and
-`leave()` resets the user. That term is now removed and the invariant is commented.
+The fifth, no joined term, was equivalent: `complete()` requires a joined user, and `leave()`, `join()` and `release()`
+reset the user. That term is removed.
 
 ## Evidence (linux-gcc-debug; release for the board)
 
-- The full `crd-net-tests` run passed except two migration checks, which assumed the path is forgotten at once. They
-  now wait a validation timeout and assert the server's check ended unfailed. `[ice-relay],[turn],[relayed-quic],`
-  `[ice-host],[client-migration],[preferred-address]` pass, except the two netns cases that need root.
-- Loopback board, MiB per CPU-second at both ends, best of five interleaved rounds, `--guarded 64 --baseline-guarded`
-  `--relay-paths`, two runs with the programs swapped. Cells are HEAD / 8d7380fc8. `deliver` stays inlined.
-
-| row | run 1 | run 2 (swapped) |
-|---|---|---|
-| 1 MiB, plain | 880 / 867 | 877 / 875 |
-| 1 MiB, guarded | 863 / 853 | 873 / 864 |
-| fixed 64 KiB, plain | 526 / 526 | 525 / 523 |
-| fixed 64 KiB, guarded | 520 / 516 | 511 / 509 |
-
-- Fuzz (linux-clang-fuzz): the quic-connection, ice-host and ice-relay corpora replay clean; libFuzzer on
-  `crd-fuzz-net-quic-connection` for 600 s (seed 483) ran 25,803 inputs and found nothing.
+- Full `crd-net-tests`: 1,525 cases pass, 8 skipped (the netns cases need root). Move case: 25 of 25 on debug, 10 of
+  10 on release. CTest guards pass, except `crd-check-registers` (the Sudan entry).
+- Corpora replay clean: quic-connection, ice-host, ice-relay. libFuzzer `crd-fuzz-net-quic-connection`, 600 s, seed
+  483: 25,803 inputs, nothing found.
+- Loopback board: MiB per CPU-second, both ends, best of 5 interleaved rounds, guarded 64, relay attached; HEAD /
+  8d7380fc8. 1 MiB: 880/867 and 877/875 plain, 863/853 and 873/864 guarded. Fixed 64 KiB: 526/526 and 525/523 plain,
+  520/516 and 511/509 guarded. `deliver` stays inlined.
+- Simulator case (two ID limits) holds the server's datagrams to the left socket until the client heard the follow.
+  HEAD's connection fails it in 20 checks. Five mutants each fail a case: dropping at once, never dropping, no timer,
+  a move keeping the earlier path, no give-up on demand.
 
 ## Next
 
-Read 49181019986's macOS log for the refusal's real cause. Then the relayed rows on the loopback board (a TURN server
-in the board's arm, a channel bound, `rebind()` per relayed datagram), then the TSan SEGV in
-`crd-hesap-tensor-permute-kernels-at-sse2` (job 151200083632) on linux-clang-tsan, recorded on SIMD-PERF.
+Read the macOS log of 49181019986. Then the relayed rows on the loopback board (a TURN arm, a channel bound,
+`rebind()` per relayed datagram). Then the TSan SEGV in `crd-hesap-tensor-permute-kernels-at-sse2` (job 151200083632),
+on SIMD-PERF.

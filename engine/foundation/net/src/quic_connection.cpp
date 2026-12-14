@@ -4630,6 +4630,13 @@ QuicMigration QuicConnection::open_path(const QuicPath& path, u64 now_ns, usize&
     const bool addressed = index != kQuicNoPath && peer_held(0U, paths.peer_sequence(index));
     if (!addressed && !wait_for_id && unused_peer_sequence(0U, index) == kNoSequence)
     {
+        // A path a move left, kept for the server's check of it, gives its ID up now: the next one comes a round
+        // trip later (section 9.5).
+        if (m_first_paths.left_until_ns != kNeverNs)
+        {
+            m_first_paths.left_until_ns = now_ns;
+            leave_fallback(0U, now_ns);
+        }
         index = kQuicNoPath;
         return QuicMigration::NoConnectionId;
     }

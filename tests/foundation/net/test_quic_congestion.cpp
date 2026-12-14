@@ -36,6 +36,7 @@
 #include <crd/net/udp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstring>
 #include <memory>
 #include <ostream>
@@ -417,6 +418,19 @@ struct Hosted
 
     // The client's path from its socket `socket` to the server.
     [[nodiscard]] QuicPath socket(u32 socket) const { return QuicPath{socket, client.path().peer}; }
+
+    // Whether the server still checks a path other than its active one's address (RFC 9000 section 9.3.3).
+    [[nodiscard]] bool checking_left() const
+    {
+        const QuicPaths& paths = server.paths();
+        bool checking = false;
+        for (usize index = 0U; index < kQuicMaxPaths; ++index)
+        {
+            checking = checking || (paths.used(index) && !(paths.path(index).peer == server.path().peer) &&
+                                    paths.validating(index));
+        }
+        return checking;
+    }
 };
 
 } // namespace
@@ -2914,6 +2928,65 @@ TEST_CASE("QUIC client migration: a probe validates a new socket and moves nothi
     CHECK(pair.server.address_validated());
     CHECK(pair.client.state() == QuicConnectionState::Established);
     CHECK(pair.server.state() == QuicConnectionState::Established);
+}
+
+TEST_CASE("QUIC client migration: the path a move left answers the server's check of it for a validation timeout; a "
+          "move back there starts at once, and a move elsewhere gives that path up first",
+          "[net][net-path][quic-connection][client-migration]")
+{
+    // Each end's active_connection_id_limit: the default leaves no spare ID while the path left keeps its own.
+    const u64 limit = GENERATE(kQuicDefaultActiveIdLimit, u64{4U});
+    INFO("active_connection_id_limit " << limit);
+    Hosted pair(0U, false, true, Preferred::None, limit);
+    Net& net = *pair.net;
+    pair.confirm();
+    const QuicPath first = pair.socket(0U);
+    // The server's datagrams to the first socket are lost until the client heard it follow the move, so the server's
+    // check of the path left (RFC 9000 section 9.3.3) reaches the client by its resends, after the follow.
+    net.down_in = 1U << 0U;
+    REQUIRE(pair.client.migrate(pair.socket(1U), net.now) == QuicMigration::Started);
+    pair.client.ping();
+    REQUIRE(net.run_until([&] { return pair.server.path().peer == net.socket_at[0]; }));
+    const u64 heard = pair.client.counters().datagrams_received;
+    pair.client.ping();
+    REQUIRE(net.run_until([&] { return pair.client.counters().datagrams_received > heard; }));
+    CHECK(pair.checking_left());
+    CHECK(pair.client.paths().find(first) != kQuicNoPath); // kept, the server followed
+    net.down_in = 0U;
+    REQUIRE(net.run_until([&] { return !pair.checking_left(); }));
+    CHECK(pair.server.counters().path_failures == 0U); // answered on the path left (section 8.2.2)
+
+    SECTION("forgotten a validation timeout after the follow")
+    {
+        CHECK(net.run_until([&] { return pair.client.paths().find(first) == kQuicNoPath; },
+                            pair.client.validation_timeout_ns()));
+    }
+    SECTION("a move back there starts at once")
+    {
+        REQUIRE(pair.client.paths().find(first) != kQuicNoPath);
+        CHECK(pair.client.migrate(first, net.now) == QuicMigration::Started);
+        CHECK(pair.client.path() == first);
+        pair.client.ping();
+        CHECK(net.run_until([&] { return pair.server.path().peer == net.client_at && !pair.checking_left(); }));
+        CHECK(pair.server.counters().path_failures == 0U);
+    }
+    SECTION("a move elsewhere gives the path left up: at once with a spare ID, else for the server's next ID")
+    {
+        REQUIRE(pair.client.paths().find(first) != kQuicNoPath);
+        if (limit == kQuicDefaultActiveIdLimit)
+        {
+            CHECK(pair.client.migrate(pair.socket(2U), net.now) == QuicMigration::NoConnectionId);
+            CHECK(pair.client.paths().find(first) == kQuicNoPath); // its ID retired (section 9.5)
+            // The retirement leaves with the next packet; the server's answer to it issues the next ID.
+            const u64 before = pair.client.counters().datagrams_received;
+            pair.client.ping();
+            REQUIRE(net.run_until([&] { return pair.client.counters().datagrams_received > before; }));
+        }
+        CHECK(pair.client.migrate(pair.socket(2U), net.now) == QuicMigration::Started);
+        CHECK(pair.client.paths().find(first) == kQuicNoPath);
+        CHECK(pair.client.path().socket == 2U);
+    }
+    CHECK(pair.client.state() == QuicConnectionState::Established);
 }
 
 TEST_CASE("QUIC client migration: a path on a held socket gets nothing and changes nothing, while a path on another "
