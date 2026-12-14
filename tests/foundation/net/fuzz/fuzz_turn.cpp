@@ -460,7 +460,7 @@ struct Run
             write(writer, method, flags, choice);
             CRD_FUZZ_REQUIRE(clients[client]->seal(writer, attempt));
             StunTransaction transaction;
-            transaction.start(id, false, 500'000'000U, StunTimers{}, now);
+            transaction.start(id, method, false, 500'000'000U, StunTimers{}, now);
             StunMessage sent;
             CRD_FUZZ_REQUIRE(sent.parse(writer.bytes()) == StunRefusal::None);
             output.response_size = 0U;

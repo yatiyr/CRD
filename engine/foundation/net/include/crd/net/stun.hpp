@@ -316,8 +316,9 @@ enum class StunOutcome : u8
 class StunTransaction
 {
 public:
-    // The request goes out now; `rto_ns` is the server's StunRto. `reliable` is TCP or TLS: no retransmission.
-    void start(const StunId& id, bool reliable, u64 rto_ns, const StunTimers& timers, u64 now_ns) noexcept;
+    // The request of `method` goes out now; `rto_ns` is the server's StunRto. `reliable` is TCP or TLS: no
+    // retransmission.
+    void start(const StunId& id, u16 method, bool reliable, u64 rto_ns, const StunTimers& timers, u64 now_ns) noexcept;
 
     [[nodiscard]] const StunId& id() const noexcept { return m_id; }
     [[nodiscard]] StunOutcome outcome() const noexcept { return m_outcome; }
@@ -328,7 +329,7 @@ public:
     // True when the request must be sent again now; past the last wait the transaction ends TimedOut, or
     // IntegrityViolated when a response came and every one was discarded.
     [[nodiscard]] bool on_timer(u64 now_ns) noexcept;
-    // Whether `response` answers this transaction: a success or error response with its ID while pending.
+    // Whether `response` answers this transaction: a success or error response with its ID and method while pending.
     [[nodiscard]] bool matches(const StunMessage& response) const noexcept;
     // The matching response was accepted: the transaction is Answered. The RTT sample, or 0 when the request was
     // sent more than once (Karn's rule).
@@ -343,6 +344,7 @@ public:
 
 private:
     StunId m_id;
+    u16 m_method = 0U;
     StunTimers m_timers;
     u64 m_start_ns = 0U;
     u64 m_base_rto_ns = 0U;

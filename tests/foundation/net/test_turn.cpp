@@ -629,7 +629,7 @@ public:
             fill(writer);
             REQUIRE(m_stun.seal(writer, attempt));
             StunTransaction transaction;
-            transaction.start(id, false, 500'000'000U, StunTimers{}, now_ns);
+            transaction.start(id, method, false, 500'000'000U, StunTimers{}, now_ns);
             const usize before = output.client_count;
             last_sent_size = writer.bytes().size();
             std::memcpy(last_sent, writer.bytes().data(), last_sent_size);
@@ -2101,7 +2101,7 @@ TEST_CASE("TURN client: SHA-256 whenever the server offers it beside MD5 (sectio
     StunWriter first(bytes, kStunMethodAllocate, StunClass::Request, id);
     REQUIRE(turn_add_transport(first, kTurnProtocolUdp));
     REQUIRE(stun.seal(first, attempt));
-    transaction.start(id, false, kSecond, StunTimers{}, wire.now);
+    transaction.start(id, kStunMethodAllocate, false, kSecond, StunTimers{}, wire.now);
     wire.addresses[5] = Endpoint{IpAddress::v4(198U, 51U, 100U, 9U), 41005U};
     wire.latency_ns = 0U;
     wire.server->on_client(0U, wire.addresses[5], first.bytes(), Ecn::NotEct, wire.now);
@@ -2737,6 +2737,48 @@ TEST_CASE("TURN client: a release while its Allocate is on the wire sends no del
         CHECK(client.end() == TurnEnd::Deleted);
         CHECK(client.counters().requests - client.counters().retransmissions == 1U);
         CHECK(deletes() == 0U);
+    }
+}
+
+TEST_CASE("TURN client: unauthenticated answers to the first Allocate that are no challenge, a success or another "
+          "method's response under its ID, are discarded: no allocation, no delete, and its challenge still answers it",
+          "[net][turn][turn-client][net-reach]")
+{
+    // The wire takes 10 ms each way, so these reach the client before the server's 401 (crd-fuzz-net-ice-host found a
+    // 401 with its type byte flipped taken as a success, and the unusable allocation it named deleted, S91 decision 4).
+    Wire wire;
+    Application app;
+    TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+    wire.attach(0U, client, app);
+    const u64 start = wire.now;
+    REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+    REQUIRE(app.start_count == 1U);
+    const StunId first = app.starts[0].id;
+    const auto answer = [&](u16 method, StunClass klass, u16 error)
+    {
+        u8 bytes[128] = {};
+        StunWriter writer(bytes, method, klass, first);
+        REQUIRE((error == 0U || writer.add_error_code(error, text("Forbidden"))));
+        REQUIRE(writer.add_fingerprint());
+        client.on_datagram(0U, kServerAddress, writer.bytes(), Ecn::NotEct, wire.now);
+    };
+    const u64 unmatched = client.counters().unmatched;
+    // A success under the Allocate's method, as anyone who saw the request could write: unauthenticated, discarded.
+    answer(kStunMethodAllocate, StunClass::Success, 0U);
+    // Another method's success and error: never the Allocate's answer.
+    answer(kStunMethodRefresh, StunClass::Success, 0U);
+    answer(kStunMethodRefresh, StunClass::Error, 403U);
+    CHECK(client.counters().unmatched == unmatched + 2U);
+    CHECK(client.state() == TurnClientState::Allocating);
+    CHECK(client.end() == TurnEnd::None);
+
+    // The server's 401 still answers it, and the authenticated Allocate succeeds; nothing was deleted.
+    wire.run(start + kSecond);
+    CHECK(client.state() == TurnClientState::Allocated);
+    CHECK(wire.server->allocations() == 1U);
+    for (u32 index = 0U; index < app.start_count; ++index)
+    {
+        CHECK(app.starts[index].method == kStunMethodAllocate);
     }
 }
 

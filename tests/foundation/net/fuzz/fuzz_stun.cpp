@@ -248,7 +248,7 @@ void check_transaction(ConstSpan<u8> times)
     timers.requests = 1U + (times.empty() ? 0U : times[0] % 9U);
     StunTransaction transaction;
     StunId id;
-    transaction.start(id, !times.empty() && (times[0] & 0x80U) != 0U, 1'000'000U, timers, 0U);
+    transaction.start(id, kStunMethodBinding, !times.empty() && (times[0] & 0x80U) != 0U, 1'000'000U, timers, 0U);
     u64 now = 0U;
     u64 deadline = transaction.deadline_ns();
     for (usize index = 1U; index < times.size() && index < 64U; ++index)
@@ -328,7 +328,7 @@ void check_client(const StunMessage& response, u8 control)
             }
         }
         StunTransaction transaction;
-        transaction.start(response.id(), reliable, 1'000'000U, StunTimers{}, 0U);
+        transaction.start(response.id(), response.method(), reliable, 1'000'000U, StunTimers{}, 0U);
         const StunReply reply = client.on_response(attempt, transaction, response, 500'000U);
         CRD_FUZZ_REQUIRE(attempt.server_errors <= StunAttempt::kMaxServerErrors);
         CRD_FUZZ_REQUIRE(attempt.challenges <= StunAttempt::kMaxChallenges);

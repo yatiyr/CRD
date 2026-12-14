@@ -662,7 +662,8 @@ private:
     [[nodiscard]] TurnStart refusal(u32 socket, u64 now_ns) const noexcept;
     [[nodiscard]] u32 free_slot() const noexcept;
     [[nodiscard]] cont::Span<u8> request_bytes(u32 slot) const noexcept;
-    [[nodiscard]] bool write(u32 slot, const StunId& id) noexcept;
+    // Writes the request in `slot` under `id`; `method` its STUN method.
+    [[nodiscard]] bool write(u32 slot, const StunId& id, u16& method) noexcept;
     [[nodiscard]] bool start(u32 slot, u64 now_ns) noexcept;
     // Sends the request in `slot` as a new transaction when the output's pace lets it go now, else holds it there;
     // false when it cannot be sent.

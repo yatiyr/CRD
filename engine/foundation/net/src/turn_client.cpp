@@ -231,10 +231,10 @@ cont::Span<u8> TurnClient::request_bytes(u32 slot) const noexcept
     return cont::Span<u8>(m_requests + usize{slot} * kTurnRequestBytes, kTurnRequestBytes);
 }
 
-bool TurnClient::write(u32 slot, const StunId& id) noexcept
+bool TurnClient::write(u32 slot, const StunId& id, u16& method) noexcept
 {
     Pending& pending = m_slots[slot];
-    u16 method = iana::kStunMethodAllocate;
+    method = iana::kStunMethodAllocate;
     switch (pending.kind)
     {
         case Kind::Refresh:
@@ -345,13 +345,14 @@ void TurnClient::transmit(u32 slot, u64 now_ns) noexcept
 bool TurnClient::start(u32 slot, u64 now_ns) noexcept
 {
     StunId id;
-    if (!stun_new_id(id) || !write(slot, id))
+    u16 method = 0U;
+    if (!stun_new_id(id) || !write(slot, id, method))
     {
         return false;
     }
     Pending& pending = m_slots[slot];
     pending.first_ns = (pending.first_ns == 0U) ? now_ns : pending.first_ns;
-    pending.transaction.start(id, false, m_rto.rto_ns(m_config.timers, now_ns), m_config.timers, now_ns);
+    pending.transaction.start(id, method, false, m_rto.rto_ns(m_config.timers, now_ns), m_config.timers, now_ns);
     transmit(slot, now_ns);
     return true;
 }

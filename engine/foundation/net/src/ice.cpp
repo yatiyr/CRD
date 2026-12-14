@@ -1290,7 +1290,7 @@ bool IceAgent::start_check(Check& check, const Pair& pair, u64 rto_ns, u64 now_n
     {
         return false;
     }
-    check.transaction.start(id, false, rto_ns, m_config.timers.stun, now_ns);
+    check.transaction.start(id, iana::kStunMethodBinding, false, rto_ns, m_config.timers.stun, now_ns);
     check.priority = ice_priority(IceCandidateType::PeerReflexive, m_local[pair.local].local_preference, 1U);
     check.tiebreaker = m_tiebreaker;
     check.controlling = m_role == IceRole::Controlling;
@@ -1575,7 +1575,7 @@ IceTransmit IceAgent::poll(u64 now_ns, cont::Span<u8> out) noexcept
         {
             return transmit;
         }
-        check.transaction.start(id, false, m_config.timers.consent_expiry_ns, once, now_ns);
+        check.transaction.start(id, iana::kStunMethodBinding, false, m_config.timers.consent_expiry_ns, once, now_ns);
         check.priority = ice_priority(IceCandidateType::PeerReflexive, m_local[pair.local].local_preference, 1U);
         check.tiebreaker = m_tiebreaker;
         check.controlling = m_role == IceRole::Controlling;

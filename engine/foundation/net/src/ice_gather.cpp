@@ -315,7 +315,7 @@ IceTransmit IceGatherer::start(Binding& binding, u64 now_ns, cont::Span<u8> out)
     {
         return transmit;
     }
-    binding.transaction.start(id, false, rto_ns(binding, now_ns), m_config.stun, now_ns);
+    binding.transaction.start(id, iana::kStunMethodBinding, false, rto_ns(binding, now_ns), m_config.stun, now_ns);
     binding.phase = Phase::InFlight;
     transmit.from = binding.base;
     transmit.to = binding.server;

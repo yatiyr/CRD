@@ -769,11 +769,12 @@ void StunRto::on_sample(u64 rtt_ns, u64 now_ns) noexcept
     m_last_ns = now_ns;
 }
 
-void StunTransaction::start(const StunId& id, bool reliable, u64 rto_ns, const StunTimers& timers,
+void StunTransaction::start(const StunId& id, u16 method, bool reliable, u64 rto_ns, const StunTimers& timers,
                             u64 now_ns) noexcept
 {
     *this = StunTransaction{};
     m_id = id;
+    m_method = method;
     m_timers = timers;
     m_start_ns = now_ns;
     m_timers.requests = (timers.requests != 0U) ? timers.requests : 1U;
@@ -816,9 +817,10 @@ bool StunTransaction::on_timer(u64 now_ns) noexcept
 
 bool StunTransaction::matches(const StunMessage& response) const noexcept
 {
+    // A response is its request's by transaction ID and method (RFC 8489 section 6.3: the method is the request's).
     const StunClass klass = response.klass();
     return m_outcome == StunOutcome::Pending && (klass == StunClass::Success || klass == StunClass::Error) &&
-           response.id() == m_id;
+           response.id() == m_id && response.method() == m_method;
 }
 
 u64 StunTransaction::on_answer(u64 now_ns) noexcept
@@ -1307,8 +1309,11 @@ StunReply StunClient::on_response(StunAttempt& attempt, StunTransaction& transac
             m_integrity = carries(received, StunIntegrity::Sha256) ? StunIntegrity::Sha256 : StunIntegrity::Sha1;
         }
     }
-    else if (long_term && bid_down(response))
+    else if (long_term && (bid_down(response) || response.klass() == StunClass::Success))
     {
+        // Under the long-term mechanism a request goes without credentials only to learn the realm and nonce (section
+        // 9.2.3.1): a success to it is unauthenticated, whoever sent it (a TURN server authenticates every request,
+        // RFC 8656 section 5), so it is discarded as an integrity failure, never taken as an allocation.
         transaction.on_discarded();
         return reply;
     }

@@ -543,7 +543,7 @@ TEST_CASE("STUN: a transaction's retransmissions, timeout and outcomes", "[net][
     constexpr u64 ms = 1'000'000U;
     // Section 6.2.1's schedule with a 500 ms RTO: sends at 0, 500, 1500, 3500, 7500, 15500, 31500 ms, failure at 39500.
     StunTransaction transaction;
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     const u64 sends[] = {500U, 1500U, 3500U, 7500U, 15500U, 31500U};
     for (const u64 send : sends)
     {
@@ -562,18 +562,22 @@ TEST_CASE("STUN: a transaction's retransmissions, timeout and outcomes", "[net][
     Hex matching = response_bytes;
     std::memcpy(matching.bytes + 8U, id.bytes, kStunIdBytes);
     const StunMessage response = parsed(matching.span());
-    transaction.start(id, false, 500U * ms, timers, 1000U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 1000U);
     REQUIRE(transaction.matches(response));
     CHECK(!transaction.matches(parsed(response_bytes.span())));
+    // Its ID under another method (an Allocate success; one bit of a 401 flipped) answers no Binding request.
+    Hex other_method("01030000 2112a442 000000000000000000000000");
+    std::memcpy(other_method.bytes + 8U, id.bytes, kStunIdBytes);
+    CHECK(!transaction.matches(parsed(other_method.span())));
     CHECK(transaction.on_answer(1000U + (42U * ms)) == 42U * ms);
     CHECK(transaction.outcome() == StunOutcome::Answered);
     CHECK(!transaction.matches(response));
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     REQUIRE(transaction.on_timer(500U * ms));
     CHECK(transaction.on_answer(600U * ms) == 0U);
 
     // Responses discarded for their integrity end it IntegrityViolated, at once on a reliable transport.
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     transaction.on_discarded();
     CHECK(transaction.outcome() == StunOutcome::Pending);
     for (const u64 send : sends)
@@ -582,21 +586,21 @@ TEST_CASE("STUN: a transaction's retransmissions, timeout and outcomes", "[net][
     }
     CHECK(!transaction.on_timer(39500U * ms));
     CHECK(transaction.outcome() == StunOutcome::IntegrityViolated);
-    transaction.start(id, true, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, true, 500U * ms, timers, 0U);
     CHECK(transaction.deadline_ns() == timers.reliable_timeout_ns);
     transaction.on_discarded();
     CHECK(transaction.outcome() == StunOutcome::IntegrityViolated);
-    transaction.start(id, true, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, true, 500U * ms, timers, 0U);
     CHECK(!transaction.on_timer(timers.reliable_timeout_ns));
     CHECK(transaction.outcome() == StunOutcome::TimedOut);
     CHECK(transaction.sent() == 1U);
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     transaction.on_transport_failure();
     CHECK(transaction.outcome() == StunOutcome::Failed);
     // One request only: the wait is Rm times the RTO.
     StunTimers single = timers;
     single.requests = 1U;
-    transaction.start(id, false, 100U * ms, single, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 100U * ms, single, 0U);
     CHECK(transaction.deadline_ns() == 1600U * ms);
 
     // The per-server RTO: the initial one until a sample, RFC 6298 after, never under the floor, stale in ten minutes.
@@ -836,7 +840,7 @@ TEST_CASE("STUN: a cancelled transaction sends no more and ends neither answered
     constexpr u64 ms = 1'000'000U;
     // Cancelled at once: the schedule's end, 39.5 s, with no request sent in between, then Cancelled.
     StunTransaction transaction;
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     transaction.cancel();
     CHECK(transaction.cancelled());
     CHECK(transaction.deadline_ns() == 39500U * ms);
@@ -850,7 +854,7 @@ TEST_CASE("STUN: a cancelled transaction sends no more and ends neither answered
     CHECK(transaction.deadline_ns() == kNeverNs);
 
     // Cancelled after three sends: the same end; an answer before it is still taken (Karn's rule: no sample).
-    transaction.start(id, false, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, timers, 0U);
     CHECK(transaction.on_timer(500U * ms));
     CHECK(transaction.on_timer(1500U * ms));
     transaction.cancel();
@@ -872,10 +876,10 @@ TEST_CASE("STUN: a cancelled transaction sends no more and ends neither answered
     // A single-request schedule and a reliable transport keep their ends: Rm RTOs, and Ti.
     StunTimers once = timers;
     once.requests = 1U;
-    transaction.start(id, false, 500U * ms, once, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500U * ms, once, 0U);
     transaction.cancel();
     CHECK(transaction.deadline_ns() == 8000U * ms);
-    transaction.start(id, true, 500U * ms, timers, 0U);
+    transaction.start(id, iana::kStunMethodBinding, true, 500U * ms, timers, 0U);
     transaction.cancel();
     CHECK(transaction.deadline_ns() == 39500U * ms);
     CHECK(!transaction.on_timer(39500U * ms));
@@ -901,7 +905,7 @@ TEST_CASE("STUN: a Binding transaction over real loopback sockets", "[net][stun]
     const OutgoingDatagram sent[] = {{writer.bytes(), server.local_endpoint()}};
     REQUIRE(client.send(sent).count == 1U);
     StunTransaction transaction;
-    transaction.start(id, false, 500'000'000U, StunTimers{}, 0U);
+    transaction.start(id, iana::kStunMethodBinding, false, 500'000'000U, StunTimers{}, 0U);
 
     u8 storage[2048];
     ReceivedDatagram slot;
@@ -984,7 +988,7 @@ struct Sent
         REQUIRE(client.seal(writer, attempt));
         size = writer.bytes().size();
         REQUIRE(message.parse(ConstSpan<u8>(bytes, size)) == StunRefusal::None);
-        transaction.start(id, reliable, 500'000'000U, StunTimers{}, 0U);
+        transaction.start(id, kStunMethodBinding, reliable, 500'000'000U, StunTimers{}, 0U);
     }
 
     StunReply judge(StunClient& client, StunAttempt& attempt, ConstSpan<u8> response, u64 now_ns = 20'000'000U)
@@ -1283,6 +1287,11 @@ TEST_CASE("STUN client: the long-term challenge, bid-down checks and retries", "
     CHECK(!first.message.find(kStunAttributeUsername, attribute));
     CHECK(!first.message.find(kStunAttributeRealm, attribute));
     CHECK(!client.challenged());
+    // A success to it, which no authenticating server sends (a forgery, or a 401 with one bit flipped), is discarded
+    // as an integrity failure: the transaction goes on, and the challenge below still answers it.
+    const Scripted bare_success(first.id, StunClass::Success, 0U, StunIntegrity::None, {});
+    CHECK(first.judge(client, attempt, bare_success.span()).kind == StunReplyKind::Discarded);
+    CHECK(first.transaction.outcome() == StunOutcome::Pending);
 
     // 401 with the nonce cookie (password algorithms, username anonymity) and a list: the first supported entry of
     // the server's order is chosen, SHA-256 here.
