@@ -2220,6 +2220,8 @@ TEST_CASE("QUIC hosts: a relay-only server's answers to Initials go back through
 
     // The server's one connection is live: the next client's Initial, proven by its own Retry, is refused, and the
     // CONNECTION_REFUSED close crosses the relay to end it.
+    const IceHostCounters& relayed = world.server_ice.counters();
+    const u64 relayed_before = relayed.relayed_wrapped + relayed.relayed_indicated;
     const QuicHandle second = connect(10U);
     CHECK(world.serve_until([&] { return hosts.app.state(second).closed; }, 10U));
     const QuicCloseInfo& close = hosts.app.state(second).close;
@@ -2230,10 +2232,9 @@ TEST_CASE("QUIC hosts: a relay-only server's answers to Initials go back through
     CHECK(hosts.ingress.counters().refusals == flight);
     CHECK(hosts.server.counters().refused == flight);
 
-    // Every answer left through the relay and reached the client from the server's relayed address: nothing from the
-    // set's socket under it, nothing dropped.
-    const IceHostCounters& relayed = world.server_ice.counters();
-    CHECK(relayed.relayed_wrapped + relayed.relayed_indicated != 0U);
+    // Every answer left through the relay (its Retries and its refusals at least) and reached the client from the
+    // server's relayed address: nothing from the set's socket under it, nothing dropped.
+    CHECK(relayed.relayed_wrapped + relayed.relayed_indicated - relayed_before >= 2U * flight);
     CHECK(relayed.relayed_dropped == 0U);
     CHECK(relayed.relayed_unrouted == 0U);
     CHECK(hosts.server.counters().relay_dropped == 0U);
@@ -2470,6 +2471,11 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     const QuicPmtuState direct_state = live->path_mtu().state();
     const u32 direct_ceiling = live->path_mtu().ceiling();
     CHECK(direct_ceiling > kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    // The direct path's search settles first, so every probe after the move is the relayed path's.
+    if (direct_state != QuicPmtuState::Disabled)
+    {
+        REQUIRE(serve_until([&] { return live->path_mtu().state() == QuicPmtuState::SearchComplete; }, 20U));
+    }
     const auto answered = [&]
     {
         const u64 before = live->counters().datagrams_received;
