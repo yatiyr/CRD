@@ -256,7 +256,7 @@ private:
         usize held_size = 0U;
         Endpoint held_peer;
         Ecn held_ecn = Ecn::NotEct;
-        Asked* asked = nullptr; // the server's TurnClientConfig::permissions of them
+        Asked* asked = nullptr; // this allocation's, the server's TurnClientConfig::permissions of them at most
         u32 asked_count = 0U;
         u64 bind_ns = kNeverNs; // the earliest bind_ns of the users selecting it
     };

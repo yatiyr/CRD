@@ -1,16 +1,46 @@
 #pragma once
 
 // What the TURN tests share (NET-REACH; docs/design/network-foundation.md#turn): turn_users.hpp's text as bytes and
-// long-term users, and forged answers.
+// long-term users, forged answers, and a real server's and its client's configurations.
 
 #include "ingress_fixture.hpp"
 #include "turn_users.hpp"
 
 #include <crd/net/register_ids.hpp>
 #include <crd/net/stun.hpp>
+#include <crd/net/turn.hpp>
+#include <crd/net/turn_host.hpp>
 
 namespace crd::net::testing
 {
+
+// S85's server host answering on `listener`, relaying from `relay` (its one relayed family) to `peers`, kUsers its
+// users. The configuration names `listener` and `peers`, which outlive it.
+inline TurnHostConfig relaying_server(const Endpoint& listener, const IpAddress& relay, const IpPrefix& peers)
+{
+    TurnHostConfig config;
+    config.server.auth = auth_config();
+    config.server.peers.allow = cont::ConstSpan<IpPrefix>(&peers, 1U);
+    config.listeners = cont::ConstSpan<Endpoint>(&listener, 1U);
+    (relay.family == AddressFamily::V6 ? config.relay_v6 : config.relay_v4) = relay;
+    config.slot_bytes = 1500U;
+    return config;
+}
+
+// A client of `server` as kUsers' first user, asking for a relayed address of `family` and, with `dont_fragment`,
+// DONT-FRAGMENT.
+inline TurnClientConfig first_user_entry(const Endpoint& server, AddressFamily family = AddressFamily::V4,
+                                         bool dont_fragment = false)
+{
+    TurnClientConfig entry;
+    entry.server = server;
+    entry.families = (family == AddressFamily::V6) ? TurnFamilies::V6 : TurnFamilies::Default;
+    entry.stun.mechanism = StunMechanism::LongTerm;
+    entry.stun.username = text(Users::kNames[0]);
+    entry.stun.password = text(Users::kPasswords[0]);
+    entry.dont_fragment = dont_fragment;
+    return entry;
+}
 
 // A server's answers forged under the user's SHA-256 key: the next `count` requests of `method` answered with `code`,
 // either in place of the server's success (rewrite: the server acted, as section 12.3's out-of-sync server's 400) or

@@ -1935,12 +1935,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
 
 TurnClientConfig alice_at_turn()
 {
-    TurnClientConfig turn;
-    turn.server = turn_server();
-    turn.stun.mechanism = StunMechanism::LongTerm;
-    turn.stun.username = crd::net::testing::text("alice");
-    turn.stun.password = crd::net::testing::text("wonderland");
-    return turn;
+    return crd::net::testing::first_user_entry(turn_server());
 }
 
 } // namespace
@@ -2655,10 +2650,7 @@ TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach
     TurnClientConfig servers[kIceMaxServers + 1U];
     for (TurnClientConfig& server : servers)
     {
-        server.server = turn_server();
-        server.stun.mechanism = StunMechanism::LongTerm;
-        server.stun.username = crd::net::testing::text("alice");
-        server.stun.password = crd::net::testing::text("wonderland");
+        server = crd::net::testing::first_user_entry(turn_server());
     }
     IceRelayConfig config;
     config.servers = ConstSpan<TurnClientConfig>(servers, 1U);

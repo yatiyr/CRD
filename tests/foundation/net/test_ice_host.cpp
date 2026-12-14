@@ -2037,11 +2037,7 @@ struct RelayWire
     {
         link.wire = this;
         REQUIRE(server->ready());
-        turn.server = turn_at();
-        turn.stun.mechanism = StunMechanism::LongTerm;
-        turn.stun.username = text("alice");
-        turn.stun.password = text("wonderland");
-        turn.dont_fragment = dont_fragment;
+        turn = first_user_entry(turn_at(), AddressFamily::V4, dont_fragment);
         for (TurnClientConfig& each : turns)
         {
             each = turn;
@@ -2724,6 +2720,45 @@ TEST_CASE("ICE host: a base lost with no allocation standing has one made at its
     CHECK(wire->mismatches == 0U);
 }
 
+TEST_CASE("ICE host: an allocation made anew asks again for every permission its sessions need, the ended one's being "
+          "none of its own",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // Session 0 completes through the relay with B's first address, its permission granted; both sessions removed,
+    // section 8.3.1's delete is answered. A new pair of sessions to the same address has the allocation made anew,
+    // whose server holds no permission: it is asked for before any check goes through it.
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    const IcePermits& permits = *wire->a_ice->permits();
+    CHECK(permits.permission(relay_at(0U), wire->b_locals[0].address) == IcePermission::Granted);
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server->allocations() == 0U; }));
+    const u64 allocated = wire->server->counters().allocated;
+    RelayWire::make(wire->as[0], IceRole::Controlling, 20U, wire->a_ice->permits(), false, true);
+    RelayWire::make(wire->bs[0], IceRole::Controlled, 120U, nullptr);
+    REQUIRE(wire->as[0].agent->set_remote_credentials(wire->bs[0].agent->local_ufrag(),
+                                                      wire->bs[0].agent->local_password()));
+    REQUIRE(wire->bs[0].agent->set_remote_credentials(wire->as[0].agent->local_ufrag(),
+                                                      wire->as[0].agent->local_password()));
+    wire->add(0U, false);
+    REQUIRE(wire->run(10U * kSecond,
+                      [&]
+                      {
+                          return wire->as[0].agent->state() != IceState::Running &&
+                                 wire->bs[0].agent->state() != IceState::Running;
+                      }));
+    REQUIRE(wire->as[0].agent->state() == IceState::Completed);
+    CHECK(wire->server->counters().allocated == allocated + 1U);
+    Endpoint relayed;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(relayed, remote));
+    CHECK(wire->a_ice->relay()->client(relayed) != nullptr); // through the new allocation, the only path A offers
+    CHECK(remote == wire->b_locals[0]);
+    CHECK(permits.permission(relayed, remote.address) == IcePermission::Granted);
+}
+
 TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, whose route, consent and wrap follow its "
           "allocation and channel, and whose peer's QUIC goes to the loop from it",
           "[net][ice-host][net-reach][ice-relay][relayed-quic]")
@@ -3298,16 +3333,24 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID
 
-// A host on one real UDP socket: its I/O loop, the ICE host sharing the socket, and the host's clock.
+// A host on one real UDP socket: its I/O loop, the ICE host sharing the socket on the loop's clock, and that clock.
 struct RealIce
 {
     RealIce(const SocketSet& sockets, const IceHostConfig& config)
         : routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
-          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), ice(allocator, sockets, events, config),
+          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr),
+          ice(allocator, sockets, events, on_clock(config, clock)),
           loop(allocator, sockets, clock, ingress, quic, Host::loop_config(sockets.size()), &ice)
     {
         REQUIRE(ice.ready());
         REQUIRE(loop.ready());
+    }
+
+    // `config` on `clock`, which a host with TURN servers requires.
+    static IceHostConfig on_clock(IceHostConfig config, const HostClock& clock)
+    {
+        config.clock = &clock;
+        return config;
     }
 
     CountingAllocator allocator;
@@ -3602,6 +3645,196 @@ TEST_CASE("ICE host: the kernel's notice of an address added opens a free slot f
     b->ice.remove(0U);
     sh("ip link del ice2");
     sh("ip link del ice3");
+}
+
+TEST_CASE("ICE host: a TURN allocation whose base the kernel's notices take away and give back within its lifetime is "
+          "resumed by its refresh for a session gathering then, which completes through the same relayed address; "
+          "one no session wants then is deleted and made anew",
+          "[.netns][net][ice][ice-host][net-reach][host-watch][ice-relay][netns-turn]")
+{
+    // S91 decision 5 over real sockets: a namespace of the case's own, A's one base on ice6, the TURN server and B on
+    // ice7, whose addresses stay.
+    const OwnNamespace own;
+    for (const char* step :
+         {"ip link set lo up", "ip link add ice6 type veth peer name ice6p",
+          "ip link add ice7 type veth peer name ice7p", "ip addr add 10.74.6.2/24 dev ice6",
+          "ip addr add 10.74.7.2/24 dev ice7", "ip addr add 10.74.7.3/24 dev ice7", "ip link set ice6 up",
+          "ip link set ice6p up", "ip link set ice7 up", "ip link set ice7p up"})
+    {
+        sh(step);
+    }
+    CountingAllocator turn_allocator;
+    HostClock turn_clock;
+    const Endpoint listener{IpAddress::v4(10, 74, 7, 2), 0U};
+    const IpPrefix peers{IpAddress::v4(10, 74, 0, 0), 16U};
+    TurnServerHost turn(turn_allocator, turn_clock, relaying_server(listener, listener.address, peers));
+    REQUIRE(turn.ready());
+    const TurnServerCounters& served = turn.server().counters();
+    const TurnClientConfig entry = first_user_entry(turn.listener(0U));
+
+    // The agents before the hosts (a host outlives its sessions), A's made once its host names its permits.
+    std::unique_ptr<IceAgent> a_agents[2];
+    std::unique_ptr<IceAgent> b_agents[2];
+    UdpSocket a_socket;
+    UdpSocket b_socket;
+    const IceGathered a_host = bound_host("10.74.6.2", a_socket);
+    const IceGathered b_host = bound_host("10.74.7.3", b_socket);
+    HostAddressWatch watch;
+    REQUIRE(watch.watching());
+    IceHostConfig relaying;
+    relaying.watch = &watch;
+    relaying.relay.servers = ConstSpan<TurnClientConfig>(&entry, 1U);
+    auto a = std::make_unique<RealIce>(SocketSet(a_socket), relaying);
+    auto b = std::make_unique<RealIce>(SocketSet(b_socket), IceHostConfig{});
+
+    // The application's signalling between the pair of sessions now on: A's relayed candidates alone (it offers no
+    // host candidate), its ends once one was told; B's host candidate and its end.
+    IceAgent* a_on = nullptr;
+    IceAgent* b_on = nullptr;
+    usize relayed_told = 0U;
+    usize a_ends = 0U;
+    Endpoint relayed_last;
+    const auto signal = [&]
+    {
+        for (const Events::Signal& each : a->events.signals)
+        {
+            a_ends += each.end ? 1U : 0U;
+            if (each.end && relayed_told != 0U)
+            {
+                a_on->end_of_local_candidates();
+                b_on->end_of_remote_candidates();
+            }
+            else if (!each.end)
+            {
+                CHECK(each.candidate.type == IceCandidateType::Relayed);
+                ++relayed_told;
+                relayed_last = each.candidate.address;
+                CHECK(b_on->add_remote(each.candidate));
+            }
+        }
+        for (const Events::Signal& each : b->events.signals)
+        {
+            if (each.end)
+            {
+                b_on->end_of_local_candidates();
+                a_on->end_of_remote_candidates();
+            }
+            else
+            {
+                CHECK(a_on->add_remote(each.candidate));
+            }
+        }
+        a->events.signals.clear();
+        b->events.signals.clear();
+    };
+    // The server and both loops turn, each loop waiting a millisecond at most, A's wait ending at the watch's notice.
+    const auto serve = [&](auto done, u64 seconds)
+    {
+        const u64 end = a->clock.monotonic_ns() + seconds * kSecond;
+        while (!done())
+        {
+            if (a->clock.monotonic_ns() >= end)
+            {
+                return false;
+            }
+            static_cast<void>(turn.poll());
+            const u64 a_next_ns = a->loop.poll();
+            const u64 b_next_ns = b->loop.poll();
+            signal();
+            const u64 soon = a->clock.monotonic_ns() + kMs;
+            a->loop.wait((a_next_ns < soon) ? a_next_ns : soon);
+            b->loop.wait((b_next_ns < soon) ? b_next_ns : soon);
+        }
+        return true;
+    };
+    const auto pair = [&](usize index)
+    {
+        IceConfig controlling;
+        controlling.permits = a->ice.permits();
+        IceConfig controlled;
+        controlled.role = IceRole::Controlled;
+        a_agents[index] = std::make_unique<IceAgent>(controlling);
+        b_agents[index] = std::make_unique<IceAgent>(controlled);
+        a_on = a_agents[index].get();
+        b_on = b_agents[index].get();
+        REQUIRE(a_on->set_remote_credentials(b_on->local_ufrag(), b_on->local_password()));
+        REQUIRE(b_on->set_remote_credentials(a_on->local_ufrag(), a_on->local_password()));
+        relayed_told = 0U;
+        a_ends = 0U;
+        REQUIRE(a->ice.add(IceSession{a_on, nullptr}, ConstSpan<IceGathered>()) == 0);
+        REQUIRE(b->ice.add(IceSession{b_on, nullptr}, ConstSpan<IceGathered>(&b_host, 1U)) == 0);
+        REQUIRE(b->events.signals.try_push_back(Events::end_of(0U)));
+    };
+    const auto completes = [&]
+    {
+        const bool ended =
+            serve([&] { return a_on->state() != IceState::Running && b_on->state() != IceState::Running; }, 10U);
+        INFO("relayed told " << relayed_told << ", ends " << a_ends << "; server: allocated " << served.allocated
+                             << ", answered " << served.answered << ", refused " << served.refused << ", to peer "
+                             << served.to_peer << ", to client " << served.to_client << ", no permission "
+                             << served.no_permission << ", no allocation " << served.no_allocation << "; A sent "
+                             << a->ice.counters().sent << ", dropped " << a->ice.counters().send_dropped
+                             << ", received " << a->ice.counters().received << "; B sent " << b->ice.counters().sent
+                             << ", received " << b->ice.counters().received << "; B's pairs " << b_on->pair_count()
+                             << ", A's pairs " << a_on->pair_count());
+        REQUIRE(ended);
+        REQUIRE(a_on->state() == IceState::Completed);
+        REQUIRE(b_on->state() == IceState::Completed);
+        Endpoint base;
+        Endpoint remote;
+        REQUIRE(a_on->selected(base, remote));
+        CHECK(base == relayed_last); // through the relay: A offers nothing else
+        CHECK(remote == b_host.address);
+    };
+
+    // Session 0 completes through the relay, its channel bound; A's address leaves and the session fails on its lost
+    // relayed base, removed on both hosts.
+    pair(0U);
+    completes();
+    const Endpoint relayed = relayed_last;
+    const TurnClient* const client = a->ice.relay()->client(relayed);
+    REQUIRE(client != nullptr);
+    REQUIRE(serve([&] { return client->channel(b_host.address, a->clock.monotonic_ns()) != 0U; }, 5U));
+    REQUIRE(served.allocated == 1U);
+    const u64 notices = watch.counters().notices;
+    sh("ip addr del 10.74.6.2/24 dev ice6");
+    REQUIRE(serve([&] { return a_on->state() == IceState::Failed; }, 5U));
+    CHECK(a->ice.base_lost(0U));
+    CHECK(watch.counters().notices > notices);
+    CHECK(a_socket.local_endpoint() == a_host.address); // still bound there, for the address's return
+    a->ice.remove(0U);
+    b->ice.remove(0U);
+
+    SECTION("a session gathering when it returns: the refresh keeps the relayed address, and the session completes "
+            "through it")
+    {
+        pair(1U);
+        REQUIRE(serve([&] { return a_ends == 1U; }, 45U)); // its gathering ended with nothing from the relay
+        CHECK(relayed_told == 0U);
+        const u64 refused = served.refused;
+        sh("ip addr add 10.74.6.2/24 dev ice6");
+        completes();
+        CHECK(a->ice.counters().bases_restored == 1U);
+        CHECK(relayed_told == 1U);
+        CHECK(relayed_last == relayed);
+        CHECK(served.allocated == 1U); // no Allocate: the server's allocation resumed
+        CHECK(served.ended == 0U);
+        CHECK(served.refused == refused); // no 437, no stale nonce, no challenge
+        CHECK(turn.server().allocations() == 1U);
+        CHECK(a->ice.relay()->client(relayed) == client);
+    }
+    SECTION("no session when it returns: deleted, then made anew for a session joining")
+    {
+        sh("ip addr add 10.74.6.2/24 dev ice6");
+        REQUIRE(serve([&] { return turn.server().allocations() == 0U; }, 5U));
+        CHECK(a->ice.counters().bases_restored == 1U);
+        CHECK(served.ended == 1U);
+        pair(1U);
+        completes();
+        CHECK(served.allocated == 2U);
+        CHECK(turn.server().allocations() == 1U);
+    }
+    b->ice.remove(0U);
 }
 
 #endif

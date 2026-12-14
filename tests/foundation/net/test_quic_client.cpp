@@ -1862,10 +1862,10 @@ template <class AtTurn> struct RelayedWorld
                  const IpPrefix& peers, bool server_relays_in, bool dont_fragment, AtTurn at_turn = {},
                  const ServerTerms& terms = {})
         : server_relays(server_relays_in), m_listener(listener), m_peers(peers), m_at_turn(at_turn),
-          turn_config(turn_config_for(m_listener, relay, m_peers)),
+          turn_config(relaying_server(m_listener, relay, m_peers)),
           turn(open_turn(m_at_turn, turn_allocator, clock, turn_config)),
-          server_entry(entry_for(*turn, relay.family, dont_fragment)), server_sockets(server_socket),
-          client_sockets(client_socket), relaying(relaying_for(server_entry, clock)),
+          server_entry(first_user_entry(turn->listener(0U), relay.family, dont_fragment)),
+          server_sockets(server_socket), client_sockets(client_socket), relaying(relaying_for(server_entry, clock)),
           server_ice(ice_allocator, server_sockets, server_events, server_relays ? relaying : IceHostConfig{}),
           client_ice(ice_allocator, client_sockets, client_events, server_relays ? IceHostConfig{} : relaying),
           hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice, terms)
@@ -1979,17 +1979,6 @@ template <class AtTurn> struct RelayedWorld
     bool server_relays; // the server relays (its host has the relay), else the client
 
 private:
-    static TurnHostConfig turn_config_for(const Endpoint& listener, const IpAddress& relay, const IpPrefix& peers)
-    {
-        TurnHostConfig config;
-        config.server.auth = auth_config();
-        config.server.peers.allow = ConstSpan<IpPrefix>(&peers, 1U);
-        config.listeners = ConstSpan<Endpoint>(&listener, 1U);
-        (relay.family == AddressFamily::V6 ? config.relay_v6 : config.relay_v4) = relay;
-        config.slot_bytes = 1500U;
-        return config;
-    }
-
     static std::unique_ptr<TurnServerHost> open_turn(AtTurn& at_turn, CountingAllocator& allocator, HostClock& clock,
                                                      const TurnHostConfig& config)
     {
@@ -1997,18 +1986,6 @@ private:
         at_turn([&] { out = std::make_unique<TurnServerHost>(allocator, clock, config); });
         REQUIRE(out->ready());
         return out;
-    }
-
-    static TurnClientConfig entry_for(const TurnServerHost& turn, AddressFamily family, bool dont_fragment)
-    {
-        TurnClientConfig entry;
-        entry.server = turn.listener(0U);
-        entry.families = (family == AddressFamily::V6) ? TurnFamilies::V6 : TurnFamilies::Default;
-        entry.stun.mechanism = StunMechanism::LongTerm;
-        entry.stun.username = text("alice");
-        entry.stun.password = text("wonderland");
-        entry.dont_fragment = dont_fragment;
-        return entry;
     }
 
     static IceHostConfig relaying_for(const TurnClientConfig& entry, HostClock& clock)
@@ -2439,20 +2416,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     HostClock clock;
     const Endpoint any_port{IpAddress::v4_loopback(), 0U};
     const IpPrefix loopback{IpAddress::v4(127U, 0U, 0U, 0U), 8U};
-    TurnHostConfig turn_config;
-    turn_config.server.auth = auth_config();
-    turn_config.server.peers.allow = ConstSpan<IpPrefix>(&loopback, 1U);
-    turn_config.listeners = ConstSpan<Endpoint>(&any_port, 1U);
-    turn_config.relay_v4 = IpAddress::v4_loopback();
-    turn_config.slot_bytes = 1500U;
+    const TurnHostConfig turn_config = relaying_server(any_port, IpAddress::v4_loopback(), loopback);
     TurnServerHost turn(turn_allocator, clock, turn_config);
     REQUIRE(turn.ready());
-    TurnClientConfig server_entry;
-    server_entry.server = turn.listener(0U);
-    server_entry.stun.mechanism = StunMechanism::LongTerm;
-    server_entry.stun.username = text("alice");
-    server_entry.stun.password = text("wonderland");
-    server_entry.dont_fragment = dont_fragment;
+    const TurnClientConfig server_entry = first_user_entry(turn.listener(0U), AddressFamily::V4, dont_fragment);
 
     IceGathered server_host;
     server_host.address = any_port;

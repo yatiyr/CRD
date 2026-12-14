@@ -230,7 +230,8 @@ bool IceRelay::join(u32 user, IcePacer& pacer, IceGatherer* gatherer) noexcept
 }
 
 // An allocation that ended is made again for the users waiting for it once its client is idle (a delete answered);
-// the credentials' refusal (403) clears with it, as a new session's gathering asks anew.
+// the credentials' refusal (403) clears with it, as a new session's gathering asks anew, and so do the permissions
+// asked for: they were the ended allocation's (section 9), and the new one's server holds none.
 void IceRelay::revive(usize index) noexcept
 {
     Relay& relay = m_relays[index];
@@ -248,6 +249,7 @@ void IceRelay::revive(usize index) noexcept
         relay.phase = Phase::Due;
         relay.released = false;
         relay.due_ns = kNeverNs;
+        relay.asked_count = 0U;
     }
 }
 

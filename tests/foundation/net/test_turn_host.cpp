@@ -27,10 +27,10 @@ using namespace crd;
 using namespace crd::net;
 using crd::containers::ConstSpan;
 using crd::containers::Span;
-using crd::net::testing::auth_config;
 using crd::net::testing::CountingAllocator;
+using crd::net::testing::first_user_entry;
+using crd::net::testing::relaying_server;
 using crd::net::testing::same;
-using crd::net::testing::text;
 
 constexpr u64 kSecond = 1'000'000'000U;
 constexpr usize kBytes = 2048U;
@@ -48,15 +48,10 @@ const IpPrefix kLoopback{IpAddress::v4(127U, 0U, 0U, 0U), 8U};
 
 TurnHostConfig host_config(const Endpoint* listener, u16 first = 49152U, u16 last = 65535U)
 {
-    TurnHostConfig config;
-    config.server.auth = auth_config();
-    config.server.peers.allow = ConstSpan<IpPrefix>(&kLoopback, 1U);
+    TurnHostConfig config = relaying_server(*listener, IpAddress::v4_loopback(), kLoopback);
     config.server.allocations = 64U;
-    config.listeners = ConstSpan<Endpoint>(listener, 1U);
-    config.relay_v4 = IpAddress::v4_loopback();
     config.first_port = first;
     config.last_port = last;
-    config.slot_bytes = 1500U;
     return config;
 }
 
@@ -83,12 +78,7 @@ public:
 
     static TurnClientConfig config(const Endpoint& server, TurnPorts ports, ConstSpan<u8> token, TurnFamilies families)
     {
-        TurnClientConfig out;
-        out.server = server;
-        out.stun.mechanism = StunMechanism::LongTerm;
-        out.stun.username = text("alice");
-        out.stun.password = text("wonderland");
-        out.dont_fragment = true;
+        TurnClientConfig out = first_user_entry(server, AddressFamily::V4, true);
         out.ports = ports;
         out.token = token;
         out.families = families;
