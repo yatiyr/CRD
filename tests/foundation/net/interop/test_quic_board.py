@@ -478,22 +478,29 @@ class Crossed(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.arms_of('--workload', 'bytes', '--relay-paths')
 
-    def test_turn_arms_relay_their_clients_through_their_own_server(self):
+    def test_turn_arms_relay_one_end_through_their_own_server(self):
         arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--turn')
         turned = ('crd-net, relayed', 'crd-net, relayed without trains', 'crd-net, relayed without DF',
-                  'crd-net, allocated')
+                  'crd-net, allocated', 'crd-net, server relays')
         self.assertEqual(list(arms), ['crd-net', 'crd-net, guarded', *turned, 'crd-net, no offload'])
-        for name, only, df in zip(turned, ('1', '1', '1', '0'), ('1', '1', '0', '1')):
+        signalled = 'a=candidate:1 1 UDP 16777215 127.0.0.1 40000 typ relay raddr 127.0.0.1 rport 40001'
+        for name, only, df in zip(turned, ('1', '1', '1', '0', '1'), ('1', '1', '0', '1', '1')):
             arm = arms[name]
             # The control arm's server reads a datagram a slot; every other joins trains.
             self.assertEqual(arm.turn_command(), ['crd', '--role', 'turn', '--port', '0'] +
                              (['--coalesce', '0'] if name == 'crd-net, relayed without trains' else []))
-            client = arm.command('client', 4433, 1, 1, 4096, 65536, False, turn_port=3478)
+            client = arm.command('client', 4433, 1, 1, 4096, 65536, False, turn_port=3478, candidate=signalled)
             server = arm.command('server', 0, 1, 1, 4096, 65536, False, turn_port=3478)
+            relaying, direct = (server, client) if name == 'crd-net, server relays' else (client, server)
             with self.subTest(arm=name):
-                self.assertEqual(client[client.index('--turn'):client.index('--turn') + 6],
+                self.assertEqual(relaying[relaying.index('--turn'):relaying.index('--turn') + 6],
                                  ['--turn', '3478', '--relay-only', only, '--relay-df', df])
-                self.assertNotIn('--turn', server)
+                self.assertNotIn('--turn', direct)
+                # Only a relaying server's client is told its candidate; a relaying client learns the server's host
+                # candidate from --port.
+                self.assertEqual(client[client.index('--peer-candidate') + 1] if '--peer-candidate' in client else None,
+                                 signalled if name == 'crd-net, server relays' else None)
+                self.assertNotIn('--peer-candidate', server)
                 for command in (client, server):
                     self.assertEqual(command[command.index('--guarded') + 1], '2')
                     self.assertEqual(command[command.index('--relay-paths') + 1], '1')
@@ -514,57 +521,94 @@ class Crossed(unittest.TestCase):
                                   turn='relayed without DF')
         allocated = quic_board.Arm('crd-net, allocated', 'crd', offload=True, guarded=2, relay_paths=True,
                                    turn='allocated')
+        server_relays = quic_board.Arm('crd-net, server relays', 'crd', offload=True, guarded=2, relay_paths=True,
+                                       turn='server relays')
         through = {'relay_df': '1', 'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2', 'relayed_probes': '5',
                    'relayed_dropped': '0', 'relayed_quic': '30'}
         held = dict(through, relayed_probes='0', relay_df='0')
         beside = {'relay_df': '0', 'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
                   'relayed_dropped': '0', 'relayed_quic': '0'}
-        quic_board.check_turn(relayed, 0, turn, through, '')
-        quic_board.check_turn(control, 0, dict(turn, trains='0'), through, '')
-        quic_board.check_turn(unprobed, 0, turn, held, '')
+        # (client, server): the relaying end's report, and the other end's, which relays nothing.
+        quic_board.check_turn(relayed, 0, turn, (through, beside), '')
+        quic_board.check_turn(control, 0, dict(turn, trains='0'), (through, beside), '')
+        quic_board.check_turn(unprobed, 0, turn, (held, beside), '')
+        quic_board.check_turn(server_relays, 0, turn, (beside, through), '')
         # The control's server joined a train with its coalescing off.
         with self.assertRaisesRegex(AssertionError, 'joined 6 trains with its coalescing off'):
-            quic_board.check_turn(control, 0, turn, through, '')
-        quic_board.check_turn(allocated, 0, turn, beside, '')
+            quic_board.check_turn(control, 0, turn, (through, beside), '')
+        quic_board.check_turn(allocated, 0, turn, (beside, beside), '')
         # A relayed run that went direct, sent nothing as ChannelData, heard nothing through the relay, dropped a
         # datagram, or probed where its arm says it may not or never where it should; a direct one that relayed
-        # anything; or a client that reported none of it.
-        for arm, client, key, value in ((relayed, through, 'relayed_path', '0'),
-                                        (relayed, through, 'relayed_wrapped', '0'),
-                                        (relayed, through, 'relayed_quic', '0'),
-                                        (relayed, through, 'relayed_dropped', '1'),
-                                        (relayed, through, 'relayed_probes', '0'),
-                                        (control, through, 'relayed_probes', '0'),
-                                        (unprobed, held, 'relayed_probes', '3'),
-                                        (unprobed, held, 'relayed_wrapped', '0'),
-                                        (allocated, beside, 'relayed_path', '1'),
-                                        (allocated, beside, 'relayed_wrapped', '3'),
-                                        (allocated, beside, 'relayed_indicated', '1'),
-                                        (allocated, beside, 'relayed_quic', '2'),
-                                        (allocated, beside, 'relayed_dropped', None)):
-            changed = dict(client, **({key: value} if value is not None else {}))
+        # anything; or an end that reported none of it. The relaying end is the server in `server relays`, whose
+        # client relays nothing: a run whose relaying went to the other end fails on both.
+        for arm, role, ends, key, value in ((relayed, 'client', (through, beside), 'relayed_path', '0'),
+                                            (relayed, 'client', (through, beside), 'relayed_wrapped', '0'),
+                                            (relayed, 'client', (through, beside), 'relayed_quic', '0'),
+                                            (relayed, 'client', (through, beside), 'relayed_dropped', '1'),
+                                            (relayed, 'client', (through, beside), 'relayed_probes', '0'),
+                                            (relayed, 'server', (through, beside), 'relayed_quic', '3'),
+                                            (relayed, 'server', (through, beside), 'relayed_path', None),
+                                            (control, 'client', (through, beside), 'relayed_probes', '0'),
+                                            (unprobed, 'client', (held, beside), 'relayed_probes', '3'),
+                                            (unprobed, 'client', (held, beside), 'relayed_wrapped', '0'),
+                                            (allocated, 'client', (beside, beside), 'relayed_path', '1'),
+                                            (allocated, 'client', (beside, beside), 'relayed_wrapped', '3'),
+                                            (allocated, 'client', (beside, beside), 'relayed_indicated', '1'),
+                                            (allocated, 'client', (beside, beside), 'relayed_quic', '2'),
+                                            (allocated, 'client', (beside, beside), 'relayed_dropped', None),
+                                            (server_relays, 'server', (beside, through), 'relayed_path', '0'),
+                                            (server_relays, 'server', (beside, through), 'relayed_wrapped', '0'),
+                                            (server_relays, 'server', (beside, through), 'relayed_quic', '0'),
+                                            (server_relays, 'server', (beside, through), 'relayed_probes', '0'),
+                                            (server_relays, 'server', (beside, through), 'relayed_dropped', '2'),
+                                            (server_relays, 'client', (beside, through), 'relayed_path', '1'),
+                                            (server_relays, 'client', (beside, through), 'relayed_wrapped', '7'),
+                                            (server_relays, 'client', (beside, through), 'relayed_indicated', '1'),
+                                            (server_relays, 'client', (beside, through), 'relayed_probes', '1'),
+                                            (server_relays, 'client', (beside, through), 'relayed_quic', None)):
+            index = 0 if role == 'client' else 1
+            changed = dict(ends[index], **({key: value} if value is not None else {}))
             if value is None:
                 del changed[key]
-            with self.subTest(arm=arm.name, key=key, value=value), \
-                    self.assertRaisesRegex(AssertionError, f'the client reported {key}='):
-                quic_board.check_turn(arm, 0, dict(turn, trains='0') if arm is control else turn, changed, '')
+            reports = (changed, ends[1]) if index == 0 else (ends[0], changed)
+            with self.subTest(arm=arm.name, role=role, key=key, value=value), \
+                    self.assertRaisesRegex(AssertionError, f'the {role} reported {key}='):
+                quic_board.check_turn(arm, 0, dict(turn, trains='0') if arm is control else turn, reports, '')
+        # The arm's relaying run seen from the wrong end: a client relaying where its server should.
+        with self.assertRaisesRegex(AssertionError, 'the server reported relay_df=0'):
+            quic_board.check_turn(server_relays, 0, turn, (through, beside), '')
         # An allocation whose DONT-FRAGMENT went otherwise than its arm asked: refused (a host that cannot set DF) or
-        # taken without DF, or not reported.
-        for arm, client, value in ((relayed, through, '0'), (unprobed, held, '1'), (relayed, through, None)):
-            changed = dict(client, relay_df=value) if value is not None else \
-                {key: client[key] for key in client if key != 'relay_df'}
-            with self.subTest(arm=arm.name, relay_df=value), \
-                    self.assertRaisesRegex(AssertionError, f'the client reported relay_df={value}'):
-                quic_board.check_turn(arm, 0, turn, changed, '')
+        # taken without DF, or not reported; and a direct end reporting one.
+        for arm, role, ends, value in ((relayed, 'client', (through, beside), '0'),
+                                       (unprobed, 'client', (held, beside), '1'),
+                                       (relayed, 'client', (through, beside), None),
+                                       (server_relays, 'server', (beside, through), '0'),
+                                       (server_relays, 'client', (beside, through), '1')):
+            index = 0 if role == 'client' else 1
+            changed = dict(ends[index], relay_df=value) if value is not None else \
+                {key: ends[index][key] for key in ends[index] if key != 'relay_df'}
+            reports = (changed, ends[1]) if index == 0 else (ends[0], changed)
+            with self.subTest(arm=arm.name, role=role, relay_df=value), \
+                    self.assertRaisesRegex(AssertionError, f'the {role} reported relay_df={value}'):
+                quic_board.check_turn(arm, 0, turn, reports, '')
         # A TURN server that failed, opened no relay, truncated a datagram or reported none of its counters.
         for changed, pattern in (({'relays_opened': '0'}, 'opened 0 relayed sockets'),
                                  ({'truncated': '1'}, 'truncated 1 datagrams'),
                                  ({'sent': 'x'}, 'the TURN server reported sent=x'),
                                  ({'trains': ''}, 'the TURN server reported trains=')):
             with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, pattern):
-                quic_board.check_turn(relayed, 0, dict(turn, **changed), through, '')
+                quic_board.check_turn(relayed, 0, dict(turn, **changed), (through, beside), '')
         with self.assertRaisesRegex(AssertionError, 'the TURN server failed'):
-            quic_board.check_turn(relayed, 256, turn, through, '')
+            quic_board.check_turn(relayed, 256, turn, (through, beside), '')
+
+    def test_signalled_candidates_are_sdp_lines(self):
+        relays = quic_board.Arm('crd-net, server relays', 'crd', offload=True, guarded=1, relay_paths=True,
+                                turn='server relays')
+        line = 'a=candidate:1 1 UDP 2130706431 127.0.0.1 40000 typ host'
+        self.assertEqual(quic_board.candidate_of(relays, 'client', f'  {line}\n'), line)
+        for printed in ('port=40000\n', '', 'candidate:1 1 UDP 2130706431 127.0.0.1 40000 typ host\n'):
+            with self.subTest(printed=printed), self.assertRaisesRegex(AssertionError, 'the client signalled'):
+                quic_board.candidate_of(relays, 'client', printed)
 
     def test_relay_table_reads_the_turn_arms_alone(self):
         relayed = quic_board.Arm('crd-net, relayed', 'crd', offload=True, guarded=2, relay_paths=True, turn='relayed')

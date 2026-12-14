@@ -78,10 +78,13 @@ through it: `relayed`, a relay-only client whose allocation the server lets send
 relayed pair as ChannelData and searches its path MTU by Send indications carrying DONT-FRAGMENT; `relayed without
 DF`, the same without DONT-FRAGMENT, its path held unprobed at the size both legs carry; `relayed without trains`,
 `relayed` through a server whose sockets read a datagram a slot (`--coalesce 0`, the control of its coalesced
-receives, which must join no train; 2026-12-14); and `allocated`, a client
-that offers its host candidate too, whose connection runs on the direct pair beside the allocation (each run proves
-which: the path's socket, the datagrams wrapped and unwrapped, the probes, none dropped, a relay opened and nothing
-truncated; NET-REACH, 2026-12-14); `--workload` runs one workload alone. The arms run
+receives, which must join no train; 2026-12-14); `allocated`, a client
+that offers its host candidate too, whose connection runs on the direct pair beside the allocation; and `server
+relays`, the server relay-only with DONT-FRAGMENT and the client direct, the driver carrying each end's candidate to the
+other as an SDP line (the server's relayed one to the client's command, the client's host one to the server's input),
+so the client's bulk reaches the server unwrapped from its relay (each run proves which end relays: the path's socket,
+the datagrams wrapped and unwrapped, the probes, none dropped, a relay opened and nothing truncated, and nothing
+relayed at the other end; NET-REACH, 2026-12-14); `--workload` runs one workload alone. The arms run
 interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
 median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on
 every connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL
@@ -117,10 +120,16 @@ LEVELS = ('host_turn_ns', 'train_cap', 'window', 'slow_start_threshold', 'reduct
 SENDER = ('lost', 'spurious')
 # A TURN arm's server (crd-quic-board's `turn` role): its datagrams received, sent and dropped, truncated, its relays
 TURN_COUNTS = ('received', 'sent', 'send_dropped', 'truncated', 'trains', 'relays_opened')
-# A TURN arm's client: relay-only with DONT-FRAGMENT, the same through a server whose sockets join no trains (the
-# control of its coalesced receives), relay-only without DONT-FRAGMENT, or offering its host candidate beside the
-# allocation
-TURNS = ('relayed', 'relayed without trains', 'relayed without DF', 'allocated')
+# A guarded end's relaying: its allocation's DONT-FRAGMENT, its connection's relayed socket, its IceHost's
+# relayed counts
+RELAYED = ('relay_df', 'relayed_path', 'relayed_wrapped', 'relayed_indicated', 'relayed_probes', 'relayed_dropped',
+           'relayed_quic')
+# A TURN arm's relaying: a relay-only client with DONT-FRAGMENT, the same through a server whose sockets join no trains
+# (the control of its coalesced receives), a relay-only client without DONT-FRAGMENT, a client offering its host
+# candidate beside the allocation, or a relay-only server with DONT-FRAGMENT and a direct client
+TURNS = ('relayed', 'relayed without trains', 'relayed without DF', 'allocated', 'server relays')
+SERVER_RELAYS = 'server relays'
+CANDIDATE = 'a=candidate:'  # an SDP candidate line (RFC 8839 section 5.1), as an end signals it
 MAX_WINDOW = 1 << 32  # kCongestionMaxWindow: a slow start threshold that slow start has not set
 NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
@@ -261,7 +270,7 @@ class Arm:
         self.free_slots = free_slots  # closed sockets after each crd-net end's open ones in its set
         self.open_sockets = open_sockets  # idle open sockets after each crd-net end's own in its set
         self.relay_paths = relay_paths  # a guarded end's QUIC host takes its IceHost as its relay
-        self.turn = turn  # None, or the client's TURN use: one of TURNS
+        self.turn = turn  # None, or the arm's TURN use: one of TURNS
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -271,7 +280,13 @@ class Arm:
         """Both ends are crd-net's program: its loop's waits and its trims are reported at each end."""
         return self.offload is not None and self.end('server').offload is not None
 
-    def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0, turn_port=0):
+    def relaying(self):
+        """The end that relays through the arm's TURN server."""
+        return 'server' if self.turn == SERVER_RELAYS else 'client'
+
+    def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0, turn_port=0,
+                candidate=None):
+        """`role`'s command; a client of `server relays` is told the server's relayed `candidate`."""
         end = self.end(role)
         command = [end.program, '--role', role, '--port', str(port), '--seed', SEED, '--connections',
                    str(connections), '--window', str(window)]
@@ -300,9 +315,11 @@ class Arm:
             command += ['--free-slots', str(end.free_slots)]
         if end.relay_paths:
             command += ['--relay-paths', '1']
-        if role == 'client' and end.turn:
+        if end.turn and role == end.relaying():
             command += ['--turn', str(turn_port), '--relay-only', '0' if end.turn == 'allocated' else '1',
                         '--relay-df', '0' if end.turn == 'relayed without DF' else '1']
+        elif end.turn == SERVER_RELAYS:
+            command += ['--peer-candidate', candidate]
         return command
 
     def turn_command(self):
@@ -344,12 +361,20 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
             turn_port = 0
             if turn is not None:
                 turn_port = int(port_of(arm, 'TURN server', turn.stdout.readline()))
-            server = subprocess.Popen(arm.command('server', 0, connections, parallel, size, window, hold, bursts, gap),
-                                      stdout=subprocess.PIPE, stderr=server_err, text=True)
+            signalled = arm.turn == SERVER_RELAYS
+            server = subprocess.Popen(arm.command('server', 0, connections, parallel, size, window, hold, bursts, gap,
+                                                  turn_port),
+                                      stdin=subprocess.PIPE if signalled else None, stdout=subprocess.PIPE,
+                                      stderr=server_err, text=True)
             port = port_of(arm, 'server', server.stdout.readline())
+            # A relaying server's relayed candidate goes to the client, and the client's host candidate to the server.
+            candidate = candidate_of(arm, 'server', server.stdout.readline()) if signalled else None
             client = subprocess.Popen(arm.command('client', port, connections, parallel, size, window, hold, bursts,
-                                                  gap, turn_port),
+                                                  gap, turn_port, candidate),
                                       stdout=subprocess.PIPE, stderr=client_err, text=True)
+            if signalled:
+                server.stdin.write(candidate_of(arm, 'client', client.stdout.readline()) + '\n')
+                server.stdin.close()
             client_out, client_status, client_usage = reap(client)
             server_out, server_status, server_usage = reap(server)
             turn_out, turn_status, turn_usage = '', 0, None
@@ -373,7 +398,7 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
         reports = (report_of(client_out), report_of(server_out))
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
         if turn is not None:
-            check_turn(arm, turn_status, report_of(turn_out), reports[0], detail)
+            check_turn(arm, turn_status, report_of(turn_out), reports, detail)
         drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
                   for key in COUNTS + OWN + TRIMS}
@@ -406,13 +431,21 @@ def port_of(arm, name, line):
     return int(first[len('port='):])
 
 
-def check_turn(arm, status, report, client, detail):
+def candidate_of(arm, name, line):
+    """The SDP candidate line an end signalled."""
+    signalled = line.strip()
+    if not signalled.startswith(CANDIDATE):
+        raise AssertionError(f'{arm.name}: the {name} signalled {signalled!r}')
+    return signalled
+
+
+def check_turn(arm, status, report, reports, detail):
     """A TURN arm's run went where its arm says: its TURN server ended well, opened a relayed socket and truncated
-    nothing; a relay-only client's connection opened on the relayed socket, its QUIC wrapped as ChannelData and the
-    server's unwrapped from the relay, its allocation having taken DONT-FRAGMENT where its arm asks (relay_df) and its
-    path searched by probes then and never without it; a client
-    beside its allocation's on the direct socket, none of its QUIC through the relay; and no QUIC datagram dropped for
-    want of a route either way."""
+    nothing; a relay-only end's connection on the relayed socket, its QUIC wrapped as ChannelData and its peer's
+    unwrapped from the relay, its allocation having taken DONT-FRAGMENT where its arm asks (relay_df) and its path
+    searched by probes then and never without it; a client beside its allocation's on the direct socket, none of its
+    QUIC through the relay; no QUIC datagram dropped for want of a route either way; and the other end, which holds no
+    allocation, relaying nothing (`reports`: the client's and the server's)."""
     if os.waitstatus_to_exitcode(status) != 0:
         raise AssertionError(f'{arm.name}: the TURN server failed: {report} {detail}')
     for key in TURN_COUNTS:
@@ -423,20 +456,25 @@ def check_turn(arm, status, report, client, detail):
                              f'truncated {report["truncated"]} datagrams')
     if arm.turn == 'relayed without trains' and int(report['trains']) != 0:
         raise AssertionError(f'{arm.name}: the TURN server joined {report["trains"]} trains with its coalescing off')
-    relayed, probed = arm.turn != 'allocated', arm.turn in ('relayed', 'relayed without trains')
-    if client.get('relay_df') != str(int(probed)):
+    relayed, probed = arm.turn != 'allocated', arm.turn in ('relayed', 'relayed without trains', SERVER_RELAYS)
+    ends = dict(zip(('client', 'server'), reports))
+    name = arm.relaying()
+    end = ends[name]
+    if end.get('relay_df') != str(int(probed)):
         # The server answers DONT-FRAGMENT with 420 where its host cannot set DF (TurnServerConfig::dont_fragment).
-        raise AssertionError(f'{arm.name}: the client reported relay_df={client.get("relay_df")}: its allocation '
+        raise AssertionError(f'{arm.name}: the {name} reported relay_df={end.get("relay_df")}: its allocation '
                              f'{"did not take" if probed else "took"} DONT-FRAGMENT')
-    for key, holds in (('relayed_path', lambda value: value == int(relayed)),
-                       ('relayed_wrapped', lambda value: (value > 0) == relayed),
-                       ('relayed_quic', lambda value: (value > 0) == relayed),
-                       ('relayed_indicated', lambda value: relayed or value == 0),
-                       ('relayed_probes', lambda value: (value > 0) == probed),
-                       ('relayed_dropped', lambda value: value == 0)):
-        value = client.get(key, '')
+    other = 'server' if name == 'client' else 'client'
+    for role, key, holds in ((name, 'relayed_path', lambda value: value == int(relayed)),
+                             (name, 'relayed_wrapped', lambda value: (value > 0) == relayed),
+                             (name, 'relayed_quic', lambda value: (value > 0) == relayed),
+                             (name, 'relayed_indicated', lambda value: relayed or value == 0),
+                             (name, 'relayed_probes', lambda value: (value > 0) == probed),
+                             (name, 'relayed_dropped', lambda value: value == 0),
+                             *((other, key, lambda value: value == 0) for key in RELAYED)):
+        value = ends[role].get(key, '')
         if not value.isdigit() or not holds(int(value)):
-            raise AssertionError(f'{arm.name}: the client reported {key}={value or None}')
+            raise AssertionError(f'{arm.name}: the {role} reported {key}={value or None}')
 
 
 def check_guarded(arm, name, report, connections):
@@ -851,9 +889,10 @@ def parser():
                         help="with --guarded: each guarded arm's QUIC hosts, a baseline build's included (it must have "
                         "the switch), take their IceHost as their relay")
     parser.add_argument('--turn', action='store_true',
-                        help="with --guarded: three arms whose clients relay through a TURN server of crd-quic-board's "
-                        "own (relay-only with and without DONT-FRAGMENT, and beside an allocation on the direct pair), "
-                        "their QUIC hosts taking their IceHost as their relay")
+                        help="with --guarded: five arms that relay through a TURN server of crd-quic-board's own, "
+                        "their QUIC hosts taking their IceHost as their relay: a relay-only client with and without "
+                        "DONT-FRAGMENT, the same through a server that joins no trains, a client beside an allocation "
+                        "on the direct pair, and a relay-only server with a direct client")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")

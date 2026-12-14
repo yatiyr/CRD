@@ -6,7 +6,7 @@
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
 //                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1]
-//                       [--turn N [--relay-only 0|1] [--relay-df 0|1]]
+//                       [--turn N [--relay-only 0|1] [--relay-df 0|1]] [--peer-candidate SDP]
 //        crd-quic-board --role turn --port N [--coalesce 0|1]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach; a TURN server's
@@ -50,9 +50,13 @@
 //   relay-paths  1 (guarded only): each QUIC host takes its IceHost as its relay (QuicHost::relay_paths, S92), which
 //                holds no TURN allocation, so the connection's direct datagrams take the room a relay's header would
 //                and a held socket asks for the relayed sockets under it; 0, the default: no relay
-//   turn         N (a guarded client with relay-paths): the client's IceHost relays through the TURN server listening
-//                on 127.0.0.1:N (the `turn` role's), as turn_users.hpp's first user, and every session of it uses the
-//                one allocation (S89); 0, the default: no TURN server
+//   turn         N (a guarded end with relay-paths): the end's IceHost relays through the TURN server listening on
+//                127.0.0.1:N (the `turn` role's), as turn_users.hpp's first user, and every session of it uses the one
+//                allocation (S89); 0, the default: no TURN server. A relaying server is relay-only: once bound it
+//                prints `port=N`, gathers, prints its paired session's relayed candidate as an SDP line
+//                (`a=candidate:...`, RFC 8839 section 5.1) and reads the client's from its standard input, the
+//                signalling that tells the server's relay whom to permit (a TURN server relays nothing from a peer
+//                without a permission, RFC 8656 section 9), then serves
 //   relay-only   with turn, 1 (the default): the paired session offers no host candidate, only the relayed one the
 //                server gives it, so ICE selects the relayed pair and the connection runs through the TURN server as
 //                ChannelData (S92), a Send indication until its channel is bound; 0: it offers its host candidate too,
@@ -61,6 +65,9 @@
 //                which the server takes where its host can set DF, so a relayed path searches its MTU by Send
 //                indications carrying it (S92 decision 2); 0: it does not, and a relayed path stays at the size both
 //                legs carry, unprobed
+//   peer-candidate (a guarded client without turn): the server's candidate, an SDP candidate line a relaying server
+//                printed, in place of the host candidate on 127.0.0.1:port; the client prints its own host candidate
+//                as an SDP line before its ICE starts, for the server's standard input
 //   role turn    S85's TURN server (TurnServerHost) on 127.0.0.1:port, relaying between loopback addresses for
 //                turn_users.hpp's users, until its standard input closes; it prints `port=N` once bound, then its
 //                counters: datagrams `received` (listener and relayed sockets), `sent` and `send_dropped`, those it
@@ -91,7 +98,7 @@
 // (`wait_sockets`): an end idle while the other works. Why a connection ended
 // unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
-// dropped as neither STUN nor QUIC (`foreign`), whether the client's connection opened on a relayed socket
+// dropped as neither STUN nor QUIC (`foreign`), whether its connection is on a relayed socket
 // (`relayed_path`, 1 or 0) and whether the allocation under it took DONT-FRAGMENT (`relay_df`, 1 or 0; 0 on a direct
 // path), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
 // (`relayed_wrapped`), sent as Send indications (`relayed_indicated`), sent as path MTU probes carrying DONT-FRAGMENT
@@ -111,6 +118,7 @@
 #include <crd/net/connection_table.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_host.hpp>
+#include <crd/net/ice_sdp.hpp>
 #include <crd/net/ingress.hpp>
 #include <crd/net/io_loop.hpp>
 #include <crd/net/quic_client.hpp>
@@ -135,7 +143,7 @@ using namespace crd_net_interop;
 constexpr u64 kRunNs = 300000000000U;
 constexpr u64 kMaxWaitNs = 10000000U;
 constexpr u64 kMaxGapMs = 10000U;    // a third of the idle timeout
-constexpr u64 kIceNs = 10000000000U; // a guarded client's ICE completes within it
+constexpr u64 kIceNs = 10000000000U; // a guarded end's gathering, and a guarded client's ICE, complete within it
 // Live connections at most, closing ones included: a full server refuses a new one (CONNECTION_REFUSED), and each
 // closing one holds its slot for three PTOs (RFC 9000 section 10.2), about a tenth of a second at the board's rates.
 constexpr u32 kSlots = 4096U;
@@ -175,9 +183,11 @@ struct Options
     u64 open_sockets = 0U;                                // idle open sockets after the end's own in its set
     u64 free_slots = 0U;                                  // closed sockets after those
     bool relay_paths = false;                             // the guarded hosts take their IceHost as their relay
-    u64 turn_port = 0U;                                   // a guarded client's TURN server; 0: none
+    u64 turn_port = 0U;                                   // a guarded end's TURN server; 0: none
     bool relay_only = true;                               // with one: the paired session offers no host candidate
     bool relay_df = true;                                 // with one: the allocation asks for DONT-FRAGMENT
+    bool signalled = false;                               // a client told the server's candidate (--peer-candidate)
+    IceCandidate peer;                                    // with it: that candidate
 };
 
 // One live connection's place in the work, by its slot.
@@ -667,7 +677,9 @@ struct EndSockets
 // checks (peer reflexive, RFC 8445 section 7.3.1.3). The other N - 1 agents have no remote candidate: they never
 // pair, and a connection's first consent question walks past them (IceHost::granted). With a TURN server (--turn) the
 // host relays through it, its agents' permits the host's; a relay-only paired session offers no host candidate, and
-// its candidates end once the relay gathered its relayed one, which the server learns from its checks alike.
+// its candidates end once the relay gathered its relayed one, which a direct server learns from its checks alike. A
+// relaying server's relayed candidate and its client's host candidate are signalled (signal(), remote()): its relay
+// permits only a peer its agent was told of.
 class Reach final : public IceHostEvents
 {
 public:
@@ -686,8 +698,10 @@ public:
             m_agents[index] = agent(client, index, m_seeds[index], m_host.permits());
             const ConstSpan<IceGathered> offered =
                 (paired && relay_only) ? ConstSpan<IceGathered>() : ConstSpan<IceGathered>(&host, 1U);
+            m_adding_paired = paired; // its host candidate is signalled from add()
             const crd::isize added =
                 m_agents[index]->ready() ? m_host.add(IceSession{m_agents[index].get(), nullptr}, offered) : -1;
+            m_adding_paired = false;
             if (added < 0)
             {
                 return;
@@ -712,18 +726,19 @@ public:
             IceGathered server;
             server.address = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(options.port)};
             server.base = server.address;
-            IceCandidate candidate;
-            if (!peer->add_local(server, candidate) || !paired.add_remote(candidate))
+            IceCandidate candidate = options.peer;
+            if (!(options.signalled || peer->add_local(server, candidate)) || !remote(candidate))
             {
                 return;
             }
-            paired.end_of_remote_candidates();
         }
         m_ended = options.turn_port == 0U;
         m_ready = m_host.ready() && (options.turn_port == 0U || m_host.relay() != nullptr);
     }
 
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
+    // The paired session's local candidates ended: at once without a relay, once gathered with one.
+    [[nodiscard]] bool ended() const noexcept { return m_ended; }
     [[nodiscard]] IceHost& host() noexcept { return m_host; }
     [[nodiscard]] const IceHost& host() const noexcept { return m_host; }
     [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
@@ -736,6 +751,38 @@ public:
         return (m_host.relay() != nullptr && m_paired->selected(base, remote)) ? m_host.relay()->client(base) : nullptr;
     }
 
+    // Whether the paired session's selected pair is on a relayed socket (its relayed base's, never the set's).
+    [[nodiscard]] bool relayed() const noexcept
+    {
+        Endpoint base;
+        Endpoint remote;
+        const crd::isize socket = m_paired->selected(base, remote) ? m_host.socket_of(base) : -1;
+        return socket >= 0 && is_relayed_socket(static_cast<u32>(socket));
+    }
+
+    // The paired session's remote candidate, its only one: false when the agent refuses it.
+    [[nodiscard]] bool remote(const IceCandidate& candidate) noexcept
+    {
+        if (!m_paired->add_remote(candidate))
+        {
+            return false;
+        }
+        m_paired->end_of_remote_candidates();
+        return true;
+    }
+
+    // Prints the paired session's last signalled candidate as an SDP candidate line: false when it signalled none.
+    [[nodiscard]] bool signal() const noexcept
+    {
+        if (m_signal_size == 0U)
+        {
+            return false;
+        }
+        std::printf("a=%.*s\n", static_cast<int>(m_signal_size), m_signal);
+        std::fflush(stdout);
+        return true;
+    }
+
     // A relaying paired session's local candidates end once the host gathered them, between the loop's turns.
     void end_candidates() noexcept
     {
@@ -746,7 +793,13 @@ public:
         }
     }
 
-    void on_candidate(u32, const IceCandidate&, const Endpoint*) noexcept override {}
+    void on_candidate(u32 session, const IceCandidate& candidate, const Endpoint* related) noexcept override
+    {
+        if (m_adding_paired || session == m_paired_session)
+        {
+            m_signal_size = write_ice_candidate(candidate, 1U, related, crd::containers::Span<char>(m_signal));
+        }
+    }
     void on_gathered(u32 session) noexcept override { m_gathered = m_gathered || session == m_paired_session; }
     void on_state(u32, IceState) noexcept override {}
 
@@ -794,7 +847,10 @@ private:
     std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
     IceHost m_host;
     IceAgent* m_paired = nullptr;
-    u32 m_paired_session = 0U;
+    u32 m_paired_session = kIceMaxSessions; // none until added
+    bool m_adding_paired = false;
+    char m_signal[kIceMaxCandidateText] = {};
+    usize m_signal_size = 0U;
     bool m_gathered = false;
     bool m_ended = true;
     bool m_ready = false;
@@ -809,9 +865,10 @@ IoLoopConfig loop_config(const Options& options) noexcept
 }
 
 // A guarded end's host and loop counters, after report_loop's, then its IceHost's relayed ones, whether its
-// connection opened on a relayed socket, and whether the allocation under that took DONT-FRAGMENT.
-void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const Reach& reach, bool relayed) noexcept
+// connection is on a relayed socket, and whether the allocation under that took DONT-FRAGMENT.
+void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const Reach& reach) noexcept
 {
+    const bool relayed = reach.relayed();
     std::printf("guarded=%llu\nconsent_refused=%llu\nmultiplexed=%llu\nforeign=%llu\n",
                 static_cast<unsigned long long>(counters.guarded),
                 static_cast<unsigned long long>(counters.consent_refused),
@@ -828,26 +885,57 @@ void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const Re
         static_cast<unsigned long long>(relay.relayed_dropped), static_cast<unsigned long long>(relay.relayed_quic));
 }
 
-// A guarded client's ICE before its connection: the loop serves the checks until the paired agent completes, and the
-// connection then opens toward the selected pair's remote on its base's socket.
-bool connect_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, Reach& reach,
-                 QuicClientConnect& request) noexcept
+// A guarded end's loop turns before its connections, until `done()` or kIceNs: a relaying paired session's candidates
+// end once gathered. False at the deadline.
+template <typename Done>
+bool serve_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, Reach& reach, const Done& done) noexcept
 {
     const u64 deadline = clock.monotonic_ns() + kIceNs;
-    while (reach.paired().state() == IceState::Running)
+    while (!done())
     {
         reach.end_candidates();
         const u64 next = loop.poll();
         const u64 now = clock.monotonic_ns();
         if (now >= deadline)
         {
-            break;
+            return false;
         }
         if (next > now)
         {
             static_cast<void>(sockets.wait_readable(next - now < kMaxWaitNs ? next - now : kMaxWaitNs));
         }
     }
+    return true;
+}
+
+// A relaying server's signalling before it serves: it gathers, prints its relayed candidate, and takes the client's
+// from the first line of its standard input.
+bool signal_server(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, Reach& reach) noexcept
+{
+    char line[kIceMaxCandidateText + 4U] = {}; // "a=", the attribute and a CRLF
+    if (!serve_ice(clock, sockets, loop, reach, [&reach] { return reach.ended(); }) || !reach.signal() ||
+        std::fgets(line, sizeof(line), stdin) == nullptr)
+    {
+        std::fputs("crd-quic-board: the server gathered no relayed candidate or was told no client's\n", stderr);
+        return false;
+    }
+    const IceSdpAttribute told =
+        read_ice_attribute(ConstSpan<u8>(reinterpret_cast<const u8*>(line), std::strlen(line)));
+    if (told.kind != IceSdpKind::Candidate || told.component != 1U || !reach.remote(told.candidate))
+    {
+        std::fputs("crd-quic-board: the client's candidate was refused\n", stderr);
+        return false;
+    }
+    return true;
+}
+
+// A guarded client's ICE before its connection: the loop serves the checks until the paired agent completes, and the
+// connection then opens toward the selected pair's remote on its base's socket.
+bool connect_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, Reach& reach,
+                 QuicClientConnect& request) noexcept
+{
+    static_cast<void>(
+        serve_ice(clock, sockets, loop, reach, [&reach] { return reach.paired().state() != IceState::Running; }));
     Endpoint base;
     Endpoint remote;
     const crd::isize socket = reach.paired().selected(base, remote) ? reach.host().socket_of(base) : -1;
@@ -910,6 +998,10 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     }
     std::printf("port=%u\n", static_cast<unsigned>(socket.local_endpoint().port));
     std::fflush(stdout);
+    if (options.turn_port != 0U && !signal_server(clock, sockets, loop, *reach))
+    {
+        return 1;
+    }
     Waits waits;
     const int result = drive(clock, sockets, loop, board, [](u64) { return true; }, waits);
     board.report();
@@ -917,7 +1009,7 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(server.counters(), loop, *reach, false);
+        report_reach(server.counters(), loop, *reach);
     }
     return result;
 }
@@ -963,7 +1055,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
         {
             client.relay_paths(reach->host());
         }
-        if (!connect_ice(clock, sockets, loop, *reach, request))
+        if ((options.signalled && !reach->signal()) || !connect_ice(clock, sockets, loop, *reach, request))
         {
             return 1;
         }
@@ -998,7 +1090,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(client.counters(), loop, *reach, is_relayed_socket(request.socket));
+        report_reach(client.counters(), loop, *reach);
     }
     return result;
 }
@@ -1051,7 +1143,7 @@ int usage()
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
                "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--turn N [--relay-only 0|1] "
-               "[--relay-df 0|1]]\n"
+               "[--relay-df 0|1]] [--peer-candidate SDP]\n"
                "       crd-quic-board --role turn --port N [--coalesce 0|1]\n",
                stderr);
     return 2;
@@ -1163,6 +1255,17 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.relay_df = number != 0U;
         }
+        else if (std::strcmp(name, "--peer-candidate") == 0)
+        {
+            const IceSdpAttribute told =
+                read_ice_attribute(ConstSpan<u8>(reinterpret_cast<const u8*>(value), std::strlen(value)));
+            options.signalled = told.kind == IceSdpKind::Candidate && told.component == 1U;
+            options.peer = told.candidate;
+            if (!options.signalled)
+            {
+                return false;
+            }
+        }
         else if (std::strcmp(name, "--coalesce") == 0)
         {
             options.turn_coalesce = number != 0U;
@@ -1190,7 +1293,8 @@ bool parse(int argc, char** argv, Options& options)
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
            (options.guarded == 0U || (options.connections == 1U && options.open_sockets == 0U)) &&
            (!options.relay_paths || options.guarded != 0U) && options.turn_port <= 65535U &&
-           (options.turn_port == 0U || (options.client && options.relay_paths)) &&
+           (options.turn_port == 0U || (options.relay_paths && (options.client || options.relay_only))) &&
+           (!options.signalled || (options.client && options.guarded != 0U && options.turn_port == 0U)) &&
            options.open_sockets < kMaxSetSockets && options.free_slots < kMaxSetSockets - options.open_sockets &&
            options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
