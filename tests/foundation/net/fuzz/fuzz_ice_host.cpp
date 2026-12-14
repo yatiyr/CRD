@@ -1834,4 +1834,63 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     resumed[length++] = 0x03U;
     resumed_turns(80U);
     sink.add("resumed-past-permissions", resumed, length);
+    // The two sessions through the relay (on socket 0's allocation), complete by 1.2 s, kept by 60 ms of turns after
+    // each of 23 jumps of 25 s and one of 22 s, the allocation's Refresh dropped each time it is sent (at 553 s, 578 s
+    // and 601 s). At 601.09 s, past its 601.01 s expiry and with no timer of the host's due, the poll first reads two
+    // datagrams from the server on a channel A never bound: the first runs the allocation's timers, which end it.
+    // Then session 0 restarts, its new generation joining the relay, which makes the allocation anew (Due), and more
+    // of the server's channel data arrives on socket 0: the relay takes it as no allocation's, so it goes to QUIC.
+    // Without 67955f1d1's IceHost::on_channel noting the routes, the host still names socket 0 as relaying there.
+    u8 expired[kMaxInput] = {0x81U, 0x67U};
+    length = 2U;
+    const auto expired_turns = [&](usize count)
+    {
+        for (usize step = 0U; step < count; ++step)
+        {
+            expired[length++] = 0x00U; // advance 10 ms and turn
+            expired[length++] = 9U;
+            for (usize datagram = 0U; datagram < 6U; ++datagram)
+            {
+                expired[length++] = 0x01U; // deliver the first datagram of the wire
+                expired[length++] = 0x00U;
+            }
+        }
+    };
+    const auto server_data = [&]
+    {
+        // From the server to A's socket 0: ChannelData on 0x4FFF, 44 bytes, long enough for the ingress to hand on.
+        const u8 head[] = {0x04U, 0x04U, 0x00U, 48U, 0x4FU, 0xFFU, 0x00U, 44U};
+        for (const u8 byte : head)
+        {
+            expired[length++] = byte;
+        }
+        for (u8 index = 0U; index < 44U; ++index)
+        {
+            expired[length++] = index;
+        }
+    };
+    expired_turns(120U);
+    for (usize jump = 0U; jump < 24U; ++jump)
+    {
+        expired[length++] = 0x8FU; // the clock jumps 25 s, the last time 22 s
+        expired[length++] = static_cast<u8>((jump < 23U) ? 24U : 21U);
+        if (jump >= 21U)
+        {
+            expired[length++] = 0x03U; // drop the first datagram of the wire: the Refresh just sent
+            expired[length++] = 0x00U;
+        }
+        expired_turns(6U);
+    }
+    expired[length++] = 0x00U; // advance 250 ms and turn
+    expired[length++] = 249U;
+    server_data();
+    server_data();
+    expired[length++] = 0x00U; // advance 200 ms and turn
+    expired[length++] = 199U;
+    expired[length++] = 0x0EU; // restart session 0
+    expired[length++] = 0x00U;
+    expired[length++] = 0x00U;
+    server_data();
+    expired_turns(2U);
+    sink.add("channel-data-past-expiry", expired, length);
 }
