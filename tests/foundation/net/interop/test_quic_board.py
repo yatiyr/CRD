@@ -250,6 +250,45 @@ class Crossed(unittest.TestCase):
         quic_board.check(self.cerid, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
                                               dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
 
+    def test_watched_ends_proven_watching(self):
+        watched = quic_board.Arm('crd-net, guarded and watched', 'crd', offload=True, trims=True, guarded=2, watch=True)
+        reach = {'guarded': '1', 'consent_refused': '0', 'multiplexed': '5', 'foreign': '0', 'watching': '1',
+                 'watch_reads': '1', 'bases_lost': '0'}
+
+        def ends(**changed):
+            client = dict(report(True), bytes_sent='4096', work_ns='9', **reach)
+            server = dict(report(True), bytes_received='4096', **dict(reach, **changed))
+            return client, server
+
+        quic_board.check(watched, (0, 0), ends(), 1, 4096, False, 1, '')
+        # An end whose watch took no notices (its handle in no wait), never read, lost its base, or reported none of
+        # it fails the run.
+        for key, value in (('watching', '0'), ('watch_reads', '0'), ('bases_lost', '1'), ('watching', None)):
+            client, server = ends(**({key: value} if value is not None else {}))
+            if value is None:
+                del server[key]
+            with self.subTest(key=key, value=value), \
+                    self.assertRaisesRegex(AssertionError, f'the server reported {key}='):
+                quic_board.check(watched, (0, 0), (client, server), 1, 4096, False, 1, '')
+        # A guarded arm without the watch is not held to them.
+        guarded = quic_board.Arm('crd-net, guarded', 'crd', offload=True, trims=True, guarded=2)
+        quic_board.check(guarded, (0, 0), ends(watching='0', watch_reads='0'), 1, 4096, False, 1, '')
+
+    def test_watched_arm_beside_the_guarded_one(self):
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--watch')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net, guarded', 'crd-net, guarded and watched',
+                                      'crd-net, no offload'])
+        for name, arm in arms.items():
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                    self.assertEqual('--watch' in command, name == 'crd-net, guarded and watched')
+                    if '--watch' in command:
+                        self.assertEqual(command[command.index('--watch') + 1], '1')
+                        self.assertEqual(command[command.index('--guarded') + 1], '2')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.arms_of('--workload', 'bytes', '--watch')
+
     def test_open_sockets_proven_in_every_wait(self):
         arm = quic_board.Arm('crd-net', 'crd', offload=True, trims=True, open_sockets=2)
 

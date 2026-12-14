@@ -5,7 +5,7 @@
 // Usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N [--parallel N]
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
-//                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1]
+//                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--watch 0|1]
 //                       [--turn N [--relay-only 0|1] [--relay-df 0|1]] [--peer-candidate SDP]
 //        crd-quic-board --role turn --port N [--coalesce 0|1]
 //
@@ -47,6 +47,9 @@
 //   free-slots   N (0 to kMaxSetSockets - 1 - open-sockets): each end's socket set holds N closed sockets after its
 //                open ones, free slots (S84 decision 7) its loop looks at once a turn and its waits leave out, shared
 //                with STUN when guarded; 0, the default: none
+//   watch        1 (guarded only): each end's IceHost holds a HostAddressWatch on the host's own notices (netlink,
+//                the IP helper's event, a routing socket), so every wait of the loop is the set's wait on its sockets
+//                and the watch's handle (IoLoop::wait); 0, the default: no watch, the sockets alone
 //   relay-paths  1 (guarded only): each QUIC host takes its IceHost as its relay (QuicHost::relay_paths, S92), which
 //                holds no TURN allocation, so the connection's direct datagrams take the room a relay's header would
 //                and a held socket asks for the relayed sockets under it; 0, the default: no relay
@@ -100,7 +103,8 @@
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
 // dropped as neither STUN nor QUIC (`foreign`), whether its connection is on a relayed socket
 // (`relayed_path`, 1 or 0) and whether the allocation under it took DONT-FRAGMENT (`relay_df`, 1 or 0; 0 on a direct
-// path), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
+// path), with a watch whether it took the host's notices (`watching`, 1 or 0), the reads (`watch_reads`) and the
+// bases its IceHost lost (`bases_lost`), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
 // (`relayed_wrapped`), sent as Send indications (`relayed_indicated`), sent as path MTU probes carrying DONT-FRAGMENT
 // (`relayed_probes`) or dropped for want of a route (`relayed_dropped`), and a peer's QUIC unwrapped from the relay
 // (`relayed_quic`). The CPU time and memory are the driver's to measure.
@@ -116,6 +120,7 @@
 #include <crd/crypto/tls.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/net/connection_table.hpp>
+#include <crd/net/host_watch.hpp>
 #include <crd/net/ice.hpp>
 #include <crd/net/ice_host.hpp>
 #include <crd/net/ice_sdp.hpp>
@@ -183,6 +188,7 @@ struct Options
     u64 open_sockets = 0U;                                // idle open sockets after the end's own in its set
     u64 free_slots = 0U;                                  // closed sockets after those
     bool relay_paths = false;                             // the guarded hosts take their IceHost as their relay
+    bool watch = false;                                   // the guarded hosts' IceHosts watch the host's addresses
     u64 turn_port = 0U;                                   // a guarded end's TURN server; 0: none
     bool relay_only = true;                               // with one: the paired session offers no host candidate
     bool relay_df = true;                                 // with one: the allocation asks for DONT-FRAGMENT
@@ -685,7 +691,8 @@ class Reach final : public IceHostEvents
 public:
     Reach(crd::memory::IAllocator& allocator, const SocketSet& sockets, const UdpSocket& socket, bool client,
           const Options& options, const TransportClock& clock)
-        : m_turn(turn_entry(options)), m_host(allocator, sockets, *this, host_config(options, m_turn, clock))
+        : m_turn(turn_entry(options)), m_watch(HostWatchConfig{.notices = options.watch}), m_watched(options.watch),
+          m_host(allocator, sockets, *this, host_config(options, m_turn, m_watched ? &m_watch : nullptr, clock))
     {
         const u64 sessions = options.guarded;
         IceGathered host;
@@ -741,6 +748,8 @@ public:
     [[nodiscard]] bool ended() const noexcept { return m_ended; }
     [[nodiscard]] IceHost& host() noexcept { return m_host; }
     [[nodiscard]] const IceHost& host() const noexcept { return m_host; }
+    // The host's watch (--watch), null without one.
+    [[nodiscard]] const HostAddressWatch* watch() const noexcept { return m_watched ? &m_watch : nullptr; }
     [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
 
     // The allocation under the paired session's selected pair: its relayed base's TURN client, null for a direct one.
@@ -828,11 +837,13 @@ private:
         return entry;
     }
 
-    // The host's configuration: relaying through `turn` when the end has a TURN server.
-    static IceHostConfig host_config(const Options& options, const TurnClientConfig& turn,
+    // The host's configuration: watching the host's addresses through `watch` (null: none), and relaying through
+    // `turn` when the end has a TURN server.
+    static IceHostConfig host_config(const Options& options, const TurnClientConfig& turn, HostAddressWatch* watch,
                                      const TransportClock& clock) noexcept
     {
         IceHostConfig config;
+        config.watch = watch;
         if (options.turn_port != 0U)
         {
             config.relay.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
@@ -841,9 +852,11 @@ private:
         return config;
     }
 
-    // The seeds, the TURN entry and the agents before the host: a host outlives none of its sessions.
+    // The seeds, the TURN entry, the watch and the agents before the host: a host outlives none of its sessions.
     u8 m_seeds[kIceMaxSessions][kPrfKeyBytes] = {};
     TurnClientConfig m_turn;
+    HostAddressWatch m_watch; // asks for no notices when unwatched
+    bool m_watched = false;
     std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
     IceHost m_host;
     IceAgent* m_paired = nullptr;
@@ -875,6 +888,12 @@ void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const Re
                 static_cast<unsigned long long>(loop.counters().multiplexed),
                 static_cast<unsigned long long>(loop.counters().foreign));
     const IceHostCounters& relay = reach.host().counters();
+    if (const HostAddressWatch* const watch = reach.watch(); watch != nullptr)
+    {
+        std::printf("watching=%u\nwatch_reads=%llu\nbases_lost=%llu\n", watch->watching() ? 1U : 0U,
+                    static_cast<unsigned long long>(watch->counters().reads),
+                    static_cast<unsigned long long>(relay.bases_lost));
+    }
     const TurnClient* const allocation = relayed ? reach.allocation() : nullptr;
     std::printf("relay_df=%u\n", (allocation != nullptr && allocation->dont_fragment()) ? 1U : 0U);
     std::printf(
@@ -1142,7 +1161,7 @@ int usage()
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
-               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--turn N [--relay-only 0|1] "
+               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--watch 0|1] [--turn N [--relay-only 0|1] "
                "[--relay-df 0|1]] [--peer-candidate SDP]\n"
                "       crd-quic-board --role turn --port N [--coalesce 0|1]\n",
                stderr);
@@ -1243,6 +1262,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.relay_paths = number != 0U;
         }
+        else if (std::strcmp(name, "--watch") == 0)
+        {
+            options.watch = number != 0U;
+        }
         else if (std::strcmp(name, "--turn") == 0)
         {
             options.turn_port = number;
@@ -1292,7 +1315,7 @@ bool parse(int argc, char** argv, Options& options)
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
            (options.guarded == 0U || (options.connections == 1U && options.open_sockets == 0U)) &&
-           (!options.relay_paths || options.guarded != 0U) && options.turn_port <= 65535U &&
+           ((!options.relay_paths && !options.watch) || options.guarded != 0U) && options.turn_port <= 65535U &&
            (options.turn_port == 0U || (options.relay_paths && (options.client || options.relay_only))) &&
            (!options.signalled || (options.client && options.guarded != 0U && options.turn_port == 0U)) &&
            options.open_sockets < kMaxSetSockets && options.free_slots < kMaxSetSockets - options.open_sockets &&

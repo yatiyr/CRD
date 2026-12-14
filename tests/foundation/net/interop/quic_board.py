@@ -71,7 +71,10 @@ at once a turn (S84 decision 7; NET-REACH, 2026-12-12); `--open-sockets N` gives
 baseline build's included (it must have the switch), N more idle open sockets in its set, so each wait is the set's own
 on N + 1 sockets, and each such end must report that every wait saw them open (NET-REACH, 2026-12-13);
 `--relay-paths` has each guarded arm's QUIC hosts take their IceHost as their relay, holding no allocation, so their
-direct datagrams take a relay header's room (QuicHost::relay_paths; S92, 2026-12-13); `--turn` adds two guarded
+direct datagrams take a relay header's room (QuicHost::relay_paths; S92, 2026-12-13); `--watch` adds, beside the
+guarded arm, the same arm whose IceHosts watch the host's addresses on the host's own notices, so each wait of its loop
+is the set's wait on its socket and the watch's handle, and each end must report the notices taken, a read, and no
+base lost (IoLoop::wait; NET-REACH, 2026-12-15); `--turn` adds two guarded
 arms whose QUIC hosts take their IceHost as their relay, each with a TURN server of its own (crd-quic-board's `turn`
 role, S85's server on the loopback, a third process whose CPU the relay table reads per MiB), its client relaying
 through it: `relayed`, a relay-only client whose allocation the server lets send with DF, whose connection runs on the
@@ -256,7 +259,7 @@ class Link:
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
                  ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0,
-                 open_sockets=0, relay_paths=False, turn=None):
+                 open_sockets=0, relay_paths=False, turn=None, watch=False):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -273,6 +276,7 @@ class Arm:
         self.open_sockets = open_sockets  # idle open sockets after each crd-net end's own in its set
         self.relay_paths = relay_paths  # a guarded end's QUIC host takes its IceHost as its relay
         self.turn = turn  # None, or the arm's TURN use: one of TURNS
+        self.watch = watch  # a guarded end's IceHost watches the host's addresses, its handle in each wait
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -317,6 +321,8 @@ class Arm:
             command += ['--free-slots', str(end.free_slots)]
         if end.relay_paths:
             command += ['--relay-paths', '1']
+        if end.watch:
+            command += ['--watch', '1']
         if end.turn and role == end.relaying():
             command += ['--turn', str(turn_port), '--relay-only', '0' if end.turn == 'allocated' else '1',
                         '--relay-df', '0' if end.turn == 'relayed without DF' else '1']
@@ -484,6 +490,18 @@ def check_guarded(arm, name, report, connections):
     the shared socket and nothing foreign on it."""
     for key, holds in (('guarded', lambda value: value == connections), ('consent_refused', lambda value: value == 0),
                        ('multiplexed', lambda value: value > 0), ('foreign', lambda value: value == 0)):
+        value = report.get(key, '')
+        if not value.isdigit() or not holds(int(value)):
+            raise AssertionError(f'{arm.name}: the {name} reported {key}={value or None}')
+    if arm.end(name).watch:
+        check_watched(arm, name, report)
+
+
+def check_watched(arm, name, report):
+    """A watching end took the host's notices, so its handle was in each wait, read the addresses, and lost no base:
+    the arm differs from the guarded one in its waits alone."""
+    for key, holds in (('watching', lambda value: value == 1), ('watch_reads', lambda value: value > 0),
+                       ('bases_lost', lambda value: value == 0)):
         value = report.get(key, '')
         if not value.isdigit() or not holds(int(value)):
             raise AssertionError(f'{arm.name}: the {name} reported {key}={value or None}')
@@ -893,6 +911,9 @@ def parser():
     parser.add_argument('--relay-paths', action='store_true',
                         help="with --guarded: each guarded arm's QUIC hosts, a baseline build's included (it must have "
                         "the switch), take their IceHost as their relay")
+    parser.add_argument('--watch', action='store_true',
+                        help="with --guarded: the guarded arm again, beside it, its IceHosts watching the host's "
+                        "addresses, so each wait of its loop holds the watch's handle")
     parser.add_argument('--turn', action='store_true',
                         help="with --guarded: five arms that relay through a TURN server of crd-quic-board's own, "
                         "their QUIC hosts taking their IceHost as their relay: a relay-only client with and without "
@@ -924,6 +945,8 @@ def main():
         options.error("--baseline-plain pairs two builds' arms without offloads: give --baseline")
     if arguments.relay_paths and not arguments.guarded:
         options.error('--relay-paths relays through the guarded arms\' IceHosts: give --guarded')
+    if arguments.watch and not arguments.guarded:
+        options.error("--watch watches the guarded arms' IceHosts: give --guarded")
     if arguments.turn and not arguments.guarded:
         options.error('--turn relays a guarded connection: give --guarded')
     if arguments.open_sockets and arguments.guarded:
@@ -960,6 +983,10 @@ def main():
         arms.insert(1, Arm('crd-net, guarded', arguments.cerid, offload=True, trims=True, sent_packets=sent,
                            fixed=fixed, version=version, guarded=arguments.guarded,
                            relay_paths=arguments.relay_paths))
+        if arguments.watch:
+            arms.insert(2, Arm('crd-net, guarded and watched', arguments.cerid, offload=True, trims=True,
+                               sent_packets=sent, fixed=fixed, version=version, guarded=arguments.guarded,
+                               relay_paths=arguments.relay_paths, watch=True))
     if arguments.turn:
         # Each of the baseline build's TURN arms beside this tree's, so a round runs the two in turn.
         arms[2:2] = [Arm(f'crd-net{baseline}, {turn}', program, offload=True, trims=not baseline, sent_packets=sent,
