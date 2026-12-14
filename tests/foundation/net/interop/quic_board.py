@@ -71,8 +71,15 @@ at once a turn (S84 decision 7; NET-REACH, 2026-12-12); `--open-sockets N` gives
 baseline build's included (it must have the switch), N more idle open sockets in its set, so each wait is the set's own
 on N + 1 sockets, and each such end must report that every wait saw them open (NET-REACH, 2026-12-13);
 `--relay-paths` has each guarded arm's QUIC hosts take their IceHost as their relay, holding no allocation, so their
-direct datagrams take a relay header's room (QuicHost::relay_paths; S92, 2026-12-13); `--workload`
-runs one workload alone. The arms run
+direct datagrams take a relay header's room (QuicHost::relay_paths; S92, 2026-12-13); `--turn` adds two guarded
+arms whose QUIC hosts take their IceHost as their relay, each with a TURN server of its own (crd-quic-board's `turn`
+role, S85's server on the loopback, a third process whose CPU the relay table reads per MiB), its client relaying
+through it: `relayed`, a relay-only client whose allocation the server lets send with DF, whose connection runs on the
+relayed pair as ChannelData and searches its path MTU by Send indications carrying DONT-FRAGMENT; `relayed without
+DF`, the same without DONT-FRAGMENT, its path held unprobed at the size both legs carry; and `allocated`, a client
+that offers its host candidate too, whose connection runs on the direct pair beside the allocation (each run proves
+which: the path's socket, the datagrams wrapped and unwrapped, the probes, none dropped, a relay opened and nothing
+truncated; NET-REACH, 2026-12-14); `--workload` runs one workload alone. The arms run
 interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
 median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on
 every connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL
@@ -106,6 +113,11 @@ LEVELS = ('host_turn_ns', 'train_cap', 'window', 'slow_start_threshold', 'reduct
 # msquic's client also reports its sender's packets declared lost (less the spurious) and the spurious ones, as it
 # reports `reductions`, `window` and `smoothed_rtt_ns`: levels, counted where an end reports them
 SENDER = ('lost', 'spurious')
+# A TURN arm's server (crd-quic-board's `turn` role): its datagrams received, sent and dropped, truncated, its relays
+TURN_COUNTS = ('received', 'sent', 'send_dropped', 'truncated', 'relays_opened')
+# A TURN arm's client: relay-only with DONT-FRAGMENT, relay-only without, or offering its host candidate beside the
+# allocation
+TURNS = ('relayed', 'relayed without DF', 'allocated')
 MAX_WINDOW = 1 << 32  # kCongestionMaxWindow: a slow start threshold that slow start has not set
 NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
@@ -230,7 +242,7 @@ class Link:
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
                  ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0,
-                 open_sockets=0, relay_paths=False):
+                 open_sockets=0, relay_paths=False, turn=None):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -246,6 +258,7 @@ class Arm:
         self.free_slots = free_slots  # closed sockets after each crd-net end's open ones in its set
         self.open_sockets = open_sockets  # idle open sockets after each crd-net end's own in its set
         self.relay_paths = relay_paths  # a guarded end's QUIC host takes its IceHost as its relay
+        self.turn = turn  # None, or the client's TURN use: one of TURNS
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -255,7 +268,7 @@ class Arm:
         """Both ends are crd-net's program: its loop's waits and its trims are reported at each end."""
         return self.offload is not None and self.end('server').offload is not None
 
-    def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0):
+    def command(self, role, port, connections, parallel, size, window, hold, bursts=1, gap=0, turn_port=0):
         end = self.end(role)
         command = [end.program, '--role', role, '--port', str(port), '--seed', SEED, '--connections',
                    str(connections), '--window', str(window)]
@@ -284,7 +297,14 @@ class Arm:
             command += ['--free-slots', str(end.free_slots)]
         if end.relay_paths:
             command += ['--relay-paths', '1']
+        if role == 'client' and end.turn:
+            command += ['--turn', str(turn_port), '--relay-only', '0' if end.turn == 'allocated' else '1',
+                        '--relay-df', '0' if end.turn == 'relayed without DF' else '1']
         return command
+
+    def turn_command(self):
+        """The arm's TURN server, on any port."""
+        return [self.program, '--role', 'turn', '--port', '0']
 
 
 def report_of(text):
@@ -303,38 +323,53 @@ def cpu_of(usage):
 
 
 def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, link=None):
-    """One server and one client of `arm`: (client CPU, server CPU, client work seconds, counts), the counts by
-    (role, COUNTS or OWN name, or `peak_kib`: the end's peak resident set in KiB). Over a `link`, its counters prove
-    it, and netem's drops are the counts' ('link', 'drops')."""
+    """One server and one client of `arm`, behind the arm's TURN server where it has one: (client CPU, server CPU,
+    client work seconds, counts), the counts by (role, COUNTS or OWN name, or `peak_kib`: the end's peak resident set
+    in KiB), a TURN server's by ('turn', TURN_COUNTS name or `cpu`: its CPU seconds). Over a `link`, its counters
+    prove it, and netem's drops are the counts' ('link', 'drops')."""
     before = link.read() if link else None
-    with tempfile.TemporaryFile() as server_err, tempfile.TemporaryFile() as client_err:
-        server = subprocess.Popen(arm.command('server', 0, connections, parallel, size, window, hold, bursts, gap),
-                                  stdout=subprocess.PIPE, stderr=server_err, text=True)
+    with tempfile.TemporaryFile() as server_err, tempfile.TemporaryFile() as client_err, \
+            tempfile.TemporaryFile() as turn_err:
+        turn = subprocess.Popen(arm.turn_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=turn_err,
+                                text=True) if arm.turn else None
+        server = None
         client = None
-        watchdog = threading.Timer(RUN_SECONDS, lambda: [p.kill() for p in (server, client) if p is not None])
+        watchdog = threading.Timer(RUN_SECONDS, lambda: [p.kill() for p in (turn, server, client) if p is not None])
         watchdog.start()
         try:
-            first = server.stdout.readline().strip()
-            if not first.startswith('port='):
-                raise AssertionError(f'{arm.name}: the server printed {first!r}')
-            client = subprocess.Popen(arm.command('client', int(first[len('port='):]), connections, parallel, size,
-                                                  window, hold, bursts, gap),
+            turn_port = 0
+            if turn is not None:
+                turn_port = int(port_of(arm, 'TURN server', turn.stdout.readline()))
+            server = subprocess.Popen(arm.command('server', 0, connections, parallel, size, window, hold, bursts, gap),
+                                      stdout=subprocess.PIPE, stderr=server_err, text=True)
+            port = port_of(arm, 'server', server.stdout.readline())
+            client = subprocess.Popen(arm.command('client', port, connections, parallel, size, window, hold, bursts,
+                                                  gap, turn_port),
                                       stdout=subprocess.PIPE, stderr=client_err, text=True)
-            client_out = client.stdout.read()
-            _, client_status, client_usage = os.wait4(client.pid, 0)
-            server_out = server.stdout.read()
-            _, server_status, server_usage = os.wait4(server.pid, 0)
+            client_out, client_status, client_usage = reap(client)
+            server_out, server_status, server_usage = reap(server)
+            turn_out, turn_status, turn_usage = '', 0, None
+            if turn is not None:
+                turn.stdin.close()  # the TURN server ends once its input does
+                turn_out, turn_status, turn_usage = reap(turn)
+        except BaseException:
+            for process in (turn, server, client):
+                if process is not None and process.returncode is None:
+                    process.kill()
+            raise
         finally:
             watchdog.cancel()
-        for process in (server, client):
-            process.returncode = 0  # os.wait4 reaped it
-            process.stdout.close()
+        for process in (turn, server, client):
+            if process is not None:
+                process.stdout.close()
         detail = ''
-        for name, stream in (('server', server_err), ('client', client_err)):
+        for name, stream in (('server', server_err), ('client', client_err), ('turn', turn_err)):
             stream.seek(0)
             detail += f'{name}: {stream.read().decode(errors="replace").strip()} '
         reports = (report_of(client_out), report_of(server_out))
         check(arm, (client_status, server_status), reports, connections, size, hold, bursts, detail)
+        if turn is not None:
+            check_turn(arm, turn_status, report_of(turn_out), reports[0], detail)
         drops = link.check(arm.name, before, link.read(), reports, messages=arm.own()) if link else 0
         counts = {(role, key): int(report.get(key, 0)) for role, report in zip(('client', 'server'), reports)
                   for key in COUNTS + OWN + TRIMS}
@@ -344,7 +379,53 @@ def run(arm, connections, parallel, size, window, hold=False, bursts=1, gap=0, l
             counts[(role, 'peak_kib')] = usage.ru_maxrss  # KiB on Linux
             counts[(role, 'sleeps')] = usage.ru_nvcsw  # waits that blocked, every thread's
             counts[(role, 'system')] = usage.ru_stime  # seconds
+        if turn is not None:
+            turn_report = report_of(turn_out)
+            counts.update({('turn', key): int(turn_report[key]) for key in TURN_COUNTS})
+            counts[('turn', 'cpu')] = cpu_of(turn_usage)
         return cpu_of(client_usage), cpu_of(server_usage), int(reports[0]['work_ns']) / 1e9, counts
+
+
+def reap(process):
+    """A process's output to its end, then its status and resource usage (os.wait4 reaps it)."""
+    out = process.stdout.read()
+    _, status, usage = os.wait4(process.pid, 0)
+    process.returncode = 0  # reaped: never signalled or waited on again
+    return out, status, usage
+
+
+def port_of(arm, name, line):
+    """The port a process printed first, as `port=N`."""
+    first = line.strip()
+    if not first.startswith('port='):
+        raise AssertionError(f'{arm.name}: the {name} printed {first!r}')
+    return int(first[len('port='):])
+
+
+def check_turn(arm, status, report, client, detail):
+    """A TURN arm's run went where its arm says: its TURN server ended well, opened a relayed socket and truncated
+    nothing; a relay-only client's connection opened on the relayed socket, its QUIC wrapped as ChannelData and the
+    server's unwrapped from the relay, its path searched by probes with DONT-FRAGMENT and never without it; a client
+    beside its allocation's on the direct socket, none of its QUIC through the relay; and no QUIC datagram dropped for
+    want of a route either way."""
+    if os.waitstatus_to_exitcode(status) != 0:
+        raise AssertionError(f'{arm.name}: the TURN server failed: {report} {detail}')
+    for key in TURN_COUNTS:
+        if not report.get(key, '').isdigit():
+            raise AssertionError(f'{arm.name}: the TURN server reported {key}={report.get(key)}')
+    if int(report['relays_opened']) < 1 or int(report['truncated']) != 0:
+        raise AssertionError(f'{arm.name}: the TURN server opened {report["relays_opened"]} relayed sockets and '
+                             f'truncated {report["truncated"]} datagrams')
+    relayed, probed = arm.turn != 'allocated', arm.turn == 'relayed'
+    for key, holds in (('relayed_path', lambda value: value == int(relayed)),
+                       ('relayed_wrapped', lambda value: (value > 0) == relayed),
+                       ('relayed_quic', lambda value: (value > 0) == relayed),
+                       ('relayed_indicated', lambda value: relayed or value == 0),
+                       ('relayed_probes', lambda value: (value > 0) == probed),
+                       ('relayed_dropped', lambda value: value == 0)):
+        value = client.get(key, '')
+        if not value.isdigit() or not holds(int(value)):
+            raise AssertionError(f'{arm.name}: the client reported {key}={value or None}')
 
 
 def check_guarded(arm, name, report, connections):
@@ -566,6 +647,7 @@ def table(arms, results, sizes, link=None):
                       f'{levels[("client", "reductions")]:,}', f'{levels[("client", "smoothed_rtt_ns")] / 1e6:,.1f}']
             lines.append(f'| {arm.name} | ' + ' | '.join(cells) + ' |')
         lines.append('')
+        lines += relay_table(arms, results)
         if link is not None:
             lines += link_table(arms, results, link)
     if 'memory' in sizes:
@@ -588,6 +670,25 @@ def table(arms, results, sizes, link=None):
     if 'bursts' in sizes:
         lines += bursts_table(arms, results, sizes['bursts'])
     return '\n'.join(lines).rstrip()
+
+
+def relay_table(arms, results):
+    """The TURN arms' servers at their best round (both ends' CPU least), per MiB: the relay's own MiB per CPU-second,
+    the three processes' together, and the datagrams it received, sent and dropped."""
+    turned = [arm for arm in arms if arm.turn]
+    if not turned:
+        return []
+    lines = ['| arm (best round) | relay MiB per CPU-second | ends and relay MiB per CPU-second | relay datagrams '
+             'received per MiB | sent per MiB | dropped per MiB |', '|---|---|---|---|---|---|']
+    for arm in turned:
+        best = min(results[(arm.name, 'bytes')], key=lambda r: r[0])
+        counts = best[4]
+        # A relay that carried nothing (the allocated arm's) reads idle: its CPU slope is noise.
+        relay = rate(counts[("turn", "cpu")], MIB) if counts[("turn", "received")] * MIB >= 1 else 'idle'
+        lines.append(f'| {arm.name} | {relay} | '
+                     f'{rate(best[0] + counts[("turn", "cpu")], MIB)} | {counts[("turn", "received")] * MIB:,.0f} | '
+                     f'{counts[("turn", "sent")] * MIB:,.0f} | {counts[("turn", "send_dropped")] * MIB:,.1f} |')
+    return lines + ['']
 
 
 def link_run(amount, wall, counts, link):
@@ -737,6 +838,10 @@ def parser():
     parser.add_argument('--relay-paths', action='store_true',
                         help="with --guarded: each guarded arm's QUIC hosts, a baseline build's included (it must have "
                         "the switch), take their IceHost as their relay")
+    parser.add_argument('--turn', action='store_true',
+                        help="with --guarded: three arms whose clients relay through a TURN server of crd-quic-board's "
+                        "own (relay-only with and without DONT-FRAGMENT, and beside an allocation on the direct pair), "
+                        "their QUIC hosts taking their IceHost as their relay")
     parser.add_argument('--fixed-windows', action='store_true',
                         help="crd-net's stream windows and send buffers stay at --window instead of tuning "
                         "(msquic's tune regardless)")
@@ -761,6 +866,8 @@ def main():
         options.error("--baseline-plain pairs two builds' arms without offloads: give --baseline")
     if arguments.relay_paths and not arguments.guarded:
         options.error('--relay-paths relays through the guarded arms\' IceHosts: give --guarded')
+    if arguments.turn and not arguments.guarded:
+        options.error('--turn relays a guarded connection: give --guarded')
     if arguments.open_sockets and arguments.guarded:
         options.error('--open-sockets runs plain sockets: a guarded end shares its own with STUN')
     if arguments.open_sockets + arguments.free_slots > 3:
@@ -795,6 +902,10 @@ def main():
         arms.insert(1, Arm('crd-net, guarded', arguments.cerid, offload=True, trims=True, sent_packets=sent,
                            fixed=fixed, version=version, guarded=arguments.guarded,
                            relay_paths=arguments.relay_paths))
+    if arguments.turn:
+        arms[2:2] = [Arm(f'crd-net, {turn}', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed,
+                         version=version, guarded=arguments.guarded, relay_paths=True, turn=turn)
+                     for turn in TURNS]
     if arguments.baseline_guarded:
         arms.insert(2, Arm('crd-net baseline, guarded', arguments.baseline, offload=True, trims=False,
                            sent_packets=sent, fixed=fixed, version=arguments.baseline_version,

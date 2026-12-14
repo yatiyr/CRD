@@ -6,8 +6,11 @@
 //                       [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS]
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
 //                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1]
+//                       [--turn N [--relay-only 0|1] [--relay-df 0|1]]
+//        crd-quic-board --role turn --port N
 //
-//   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach
+//   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach; a TURN server's
+//                listener, as a server's
 //   seed         the 32-byte Ed25519 private key of the server's self-signed credential; a client pins its public key
 //   group        the one key exchange group each end offers (interop_echo.hpp's names); the AEAD is AES-128-GCM
 //   connections  a client's connections, `parallel` of them under way at once (closing ones not counted), each closed
@@ -47,6 +50,21 @@
 //   relay-paths  1 (guarded only): each QUIC host takes its IceHost as its relay (QuicHost::relay_paths, S92), which
 //                holds no TURN allocation, so the connection's direct datagrams take the room a relay's header would
 //                and a held socket asks for the relayed sockets under it; 0, the default: no relay
+//   turn         N (a guarded client with relay-paths): the client's IceHost relays through the TURN server listening
+//                on 127.0.0.1:N (the `turn` role's), as turn_users.hpp's first user, and every session of it uses the
+//                one allocation (S89); 0, the default: no TURN server
+//   relay-only   with turn, 1 (the default): the paired session offers no host candidate, only the relayed one the
+//                server gives it, so ICE selects the relayed pair and the connection runs through the TURN server as
+//                ChannelData (S92), a Send indication until its channel is bound; 0: it offers its host candidate too,
+//                so ICE selects the direct pair and the connection runs there while the allocation stands
+//   relay-df     with turn, 1 (the default): the allocation asks for DONT-FRAGMENT (TurnClientConfig::dont_fragment),
+//                which the server takes where its host can set DF, so a relayed path searches its MTU by Send
+//                indications carrying it (S92 decision 2); 0: it does not, and a relayed path stays at the size both
+//                legs carry, unprobed
+//   role turn    S85's TURN server (TurnServerHost) on 127.0.0.1:port, relaying between loopback addresses for
+//                turn_users.hpp's users, until its standard input closes; it prints `port=N` once bound, then its
+//                counters: datagrams `received` (listener and relayed sockets), `sent` and `send_dropped`, those it
+//                `truncated`, and the relayed sockets it opened (`relays_opened`)
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -71,7 +89,14 @@
 // (`wait_sockets`): an end idle while the other works. Why a connection ended
 // unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
-// dropped as neither STUN nor QUIC (`foreign`). The CPU time and memory are the driver's to measure.
+// dropped as neither STUN nor QUIC (`foreign`), whether the client's connection opened on a relayed socket
+// (`relayed_path`, 1 or 0), and its IceHost's relayed counters: QUIC datagrams wrapped as ChannelData
+// (`relayed_wrapped`), sent as Send indications (`relayed_indicated`), sent as path MTU probes carrying DONT-FRAGMENT
+// (`relayed_probes`) or dropped for want of a route (`relayed_dropped`), and a peer's QUIC unwrapped from the relay
+// (`relayed_quic`). The CPU time and memory are the driver's to measure.
+
+#include "../turn_users.hpp"
+#include "interop_echo.hpp"
 
 #include <crd/containers/span.hpp>
 #include <crd/containers/string_view.hpp>
@@ -88,14 +113,15 @@
 #include <crd/net/quic_client.hpp>
 #include <crd/net/quic_recovery.hpp>
 #include <crd/net/quic_server.hpp>
+#include <crd/net/turn_host.hpp>
 #include <crd/net/udp.hpp>
 
-#include "interop_echo.hpp"
-
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 namespace
 {
@@ -124,6 +150,7 @@ constexpr u8 kFill[kChunkBytes] = {};
 struct Options
 {
     bool client = false;
+    bool turn = false; // the TURN server's role
     u64 port = 0U;
     u8 seed[32] = {};
     AlgorithmId group = AlgorithmId::X25519;
@@ -144,6 +171,9 @@ struct Options
     u64 open_sockets = 0U;                                // idle open sockets after the end's own in its set
     u64 free_slots = 0U;                                  // closed sockets after those
     bool relay_paths = false;                             // the guarded hosts take their IceHost as their relay
+    u64 turn_port = 0U;                                   // a guarded client's TURN server; 0: none
+    bool relay_only = true;                               // with one: the paired session offers no host candidate
+    bool relay_df = true;                                 // with one: the allocation asks for DONT-FRAGMENT
 };
 
 // One live connection's place in the work, by its slot.
@@ -631,29 +661,42 @@ struct EndSockets
 // of its end and index, so each end derives the other's paired agent, as signalling would carry it: the client takes
 // the server's credentials and host candidate, the server the client's credentials, and learns its candidate from the
 // checks (peer reflexive, RFC 8445 section 7.3.1.3). The other N - 1 agents have no remote candidate: they never
-// pair, and a connection's first consent question walks past them (IceHost::granted).
+// pair, and a connection's first consent question walks past them (IceHost::granted). With a TURN server (--turn) the
+// host relays through it, its agents' permits the host's; a relay-only paired session offers no host candidate, and
+// its candidates end once the relay gathered its relayed one, which the server learns from its checks alike.
 class Reach final : public IceHostEvents
 {
 public:
     Reach(crd::memory::IAllocator& allocator, const SocketSet& sockets, const UdpSocket& socket, bool client,
-          u64 sessions, u64 server_port)
-        : m_host(allocator, sockets, *this, IceHostConfig{})
+          const Options& options, const TransportClock& clock)
+        : m_turn(turn_entry(options)), m_host(allocator, sockets, *this, host_config(options, m_turn, clock))
     {
+        const u64 sessions = options.guarded;
         IceGathered host;
         host.address = socket.local_endpoint();
         host.base = host.address;
+        const bool relay_only = options.turn_port != 0U && options.relay_only;
         for (u64 index = 0U; index < sessions; ++index)
         {
-            m_agents[index] = agent(client, index, m_seeds[index]);
-            if (!m_agents[index]->ready() ||
-                m_host.add(IceSession{m_agents[index].get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) < 0)
+            const bool paired = index + 1U == sessions;
+            m_agents[index] = agent(client, index, m_seeds[index], m_host.permits());
+            const ConstSpan<IceGathered> offered =
+                (paired && relay_only) ? ConstSpan<IceGathered>() : ConstSpan<IceGathered>(&host, 1U);
+            const crd::isize added =
+                m_agents[index]->ready() ? m_host.add(IceSession{m_agents[index].get(), nullptr}, offered) : -1;
+            if (added < 0)
             {
                 return;
             }
-            m_agents[index]->end_of_local_candidates();
+            m_paired_session = static_cast<u32>(added);
+            // A relaying paired session's candidates end once its relayed one came (end_candidates()).
+            if (!paired || options.turn_port == 0U)
+            {
+                m_agents[index]->end_of_local_candidates();
+            }
         }
         u8 seed[kPrfKeyBytes] = {};
-        const std::unique_ptr<IceAgent> peer = agent(!client, sessions - 1U, seed);
+        const std::unique_ptr<IceAgent> peer = agent(!client, sessions - 1U, seed, nullptr);
         IceAgent& paired = *m_agents[sessions - 1U];
         m_paired = &paired;
         if (!peer->ready() || !paired.set_remote_credentials(peer->local_ufrag(), peer->local_password()))
@@ -663,7 +706,7 @@ public:
         if (client)
         {
             IceGathered server;
-            server.address = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(server_port)};
+            server.address = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(options.port)};
             server.base = server.address;
             IceCandidate candidate;
             if (!peer->add_local(server, candidate) || !paired.add_remote(candidate))
@@ -672,34 +715,75 @@ public:
             }
             paired.end_of_remote_candidates();
         }
-        m_ready = m_host.ready();
+        m_ended = options.turn_port == 0U;
+        m_ready = m_host.ready() && (options.turn_port == 0U || m_host.relay() != nullptr);
     }
 
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
     [[nodiscard]] IceHost& host() noexcept { return m_host; }
     [[nodiscard]] const IceAgent& paired() const noexcept { return *m_paired; }
 
+    // A relaying paired session's local candidates end once the host gathered them, between the loop's turns.
+    void end_candidates() noexcept
+    {
+        if (m_gathered && !m_ended)
+        {
+            m_ended = true;
+            m_paired->end_of_local_candidates();
+        }
+    }
+
     void on_candidate(u32, const IceCandidate&, const Endpoint*) noexcept override {}
-    void on_gathered(u32) noexcept override {}
+    void on_gathered(u32 session) noexcept override { m_gathered = m_gathered || session == m_paired_session; }
     void on_state(u32, IceState) noexcept override {}
 
 private:
     // The agent of `client`'s end at `index`, from its seed (written to `seed`, which outlives the agent).
-    static std::unique_ptr<IceAgent> agent(bool client, u64 index, u8 (&seed)[kPrfKeyBytes])
+    static std::unique_ptr<IceAgent> agent(bool client, u64 index, u8 (&seed)[kPrfKeyBytes], IcePermits* permits)
     {
         seed[0] = client ? 0xC1U : 0x5EU;
         seed[1] = static_cast<u8>(index);
         IceConfig config;
         config.role = client ? IceRole::Controlling : IceRole::Controlled;
         config.entropy_seed = ConstSpan<u8>(seed);
+        config.permits = permits;
         return std::make_unique<IceAgent>(config);
     }
 
-    // The seeds and agents before the host: a host outlives none of its sessions.
+    // The TURN server's entry (--turn): its loopback listener, as turn_users.hpp's first user.
+    static TurnClientConfig turn_entry(const Options& options) noexcept
+    {
+        TurnClientConfig entry;
+        entry.server = Endpoint{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(options.turn_port)};
+        entry.stun.mechanism = StunMechanism::LongTerm;
+        entry.stun.username = crd::net::testing::text(crd::net::testing::Users::kNames[0]);
+        entry.stun.password = crd::net::testing::text(crd::net::testing::Users::kPasswords[0]);
+        entry.dont_fragment = options.relay_df;
+        return entry;
+    }
+
+    // The host's configuration: relaying through `turn` when the end has a TURN server.
+    static IceHostConfig host_config(const Options& options, const TurnClientConfig& turn,
+                                     const TransportClock& clock) noexcept
+    {
+        IceHostConfig config;
+        if (options.turn_port != 0U)
+        {
+            config.relay.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
+            config.clock = &clock;
+        }
+        return config;
+    }
+
+    // The seeds, the TURN entry and the agents before the host: a host outlives none of its sessions.
     u8 m_seeds[kIceMaxSessions][kPrfKeyBytes] = {};
+    TurnClientConfig m_turn;
     std::unique_ptr<IceAgent> m_agents[kIceMaxSessions];
     IceHost m_host;
-    const IceAgent* m_paired = nullptr;
+    IceAgent* m_paired = nullptr;
+    u32 m_paired_session = 0U;
+    bool m_gathered = false;
+    bool m_ended = true;
     bool m_ready = false;
 };
 
@@ -711,14 +795,22 @@ IoLoopConfig loop_config(const Options& options) noexcept
     return config;
 }
 
-// A guarded end's host and loop counters, after report_loop's.
-void report_reach(const QuicHostCounters& counters, const IoLoop& loop) noexcept
+// A guarded end's host and loop counters, after report_loop's, then its IceHost's relayed ones and whether its
+// connection opened on a relayed socket.
+void report_reach(const QuicHostCounters& counters, const IoLoop& loop, const IceHost& ice, bool relayed) noexcept
 {
     std::printf("guarded=%llu\nconsent_refused=%llu\nmultiplexed=%llu\nforeign=%llu\n",
                 static_cast<unsigned long long>(counters.guarded),
                 static_cast<unsigned long long>(counters.consent_refused),
                 static_cast<unsigned long long>(loop.counters().multiplexed),
                 static_cast<unsigned long long>(loop.counters().foreign));
+    const IceHostCounters& relay = ice.counters();
+    std::printf(
+        "relayed_path=%u\nrelayed_wrapped=%llu\nrelayed_indicated=%llu\nrelayed_probes=%llu\n"
+        "relayed_dropped=%llu\nrelayed_quic=%llu\n",
+        relayed ? 1U : 0U, static_cast<unsigned long long>(relay.relayed_wrapped),
+        static_cast<unsigned long long>(relay.relayed_indicated), static_cast<unsigned long long>(relay.relayed_probes),
+        static_cast<unsigned long long>(relay.relayed_dropped), static_cast<unsigned long long>(relay.relayed_quic));
 }
 
 // A guarded client's ICE before its connection: the loop serves the checks until the paired agent completes, and the
@@ -729,6 +821,7 @@ bool connect_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop,
     const u64 deadline = clock.monotonic_ns() + kIceNs;
     while (reach.paired().state() == IceState::Running)
     {
+        reach.end_candidates();
         const u64 next = loop.poll();
         const u64 now = clock.monotonic_ns();
         if (now >= deadline)
@@ -784,8 +877,7 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     config.connections = kSlots;
     config.new_tokens = false; // as the other board peers: no token for a later connection
     const std::unique_ptr<Reach> reach =
-        (options.guarded != 0U) ? std::make_unique<Reach>(allocator, sockets, socket, false, options.guarded, 0U)
-                                : nullptr;
+        (options.guarded != 0U) ? std::make_unique<Reach>(allocator, sockets, socket, false, options, clock) : nullptr;
     QuicServer server(allocator, sockets, clock, ingress, routes, reset, &tokens, board, config);
     IoLoop loop(allocator, sockets, clock, ingress, server, loop_config(options), reach ? &reach->host() : nullptr);
     if (reach)
@@ -810,7 +902,7 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(server.counters(), loop);
+        report_reach(server.counters(), loop, reach->host(), false);
     }
     return result;
 }
@@ -839,9 +931,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     config.connection = connection_config(options, context);
     config.connections = kSlots;
     const std::unique_ptr<Reach> reach =
-        (options.guarded != 0U)
-            ? std::make_unique<Reach>(allocator, sockets, socket, true, options.guarded, options.port)
-            : nullptr;
+        (options.guarded != 0U) ? std::make_unique<Reach>(allocator, sockets, socket, true, options, clock) : nullptr;
     QuicClient client(allocator, sockets, ingress, routes, reset, board, config);
     IoLoop loop(allocator, sockets, clock, ingress, client, loop_config(options), reach ? &reach->host() : nullptr);
     if (!client.ready() || !loop.ready() || (reach && !reach->ready()))
@@ -893,9 +983,50 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     report_loop(socket, loop, waits);
     if (reach)
     {
-        report_reach(client.counters(), loop);
+        report_reach(client.counters(), loop, reach->host(), is_relayed_socket(request.socket));
     }
     return result;
+}
+
+// The TURN server's role (--role turn): S85's server on the loopback, relaying between loopback addresses for
+// turn_users.hpp's users, its relayed sockets as the host binds them, until its standard input closes, read on a
+// thread of the process's own.
+int run_turn(crd::memory::IAllocator& allocator, const Options& options)
+{
+    const HostClock clock;
+    const Endpoint listener{IpAddress::v4(127, 0, 0, 1), static_cast<crd::u16>(options.port)};
+    const IpPrefix loopback{IpAddress::v4(127U, 0U, 0U, 0U), 8U};
+    TurnHostConfig config;
+    config.server.auth = crd::net::testing::auth_config();
+    config.server.peers.allow = ConstSpan<IpPrefix>(&loopback, 1U);
+    config.listeners = ConstSpan<Endpoint>(&listener, 1U);
+    config.relay_v4 = IpAddress::v4_loopback();
+    TurnServerHost turn(allocator, clock, config);
+    if (!turn.ready())
+    {
+        std::fputs("crd-quic-board: the TURN server could not be made\n", stderr);
+        return 1;
+    }
+    std::printf("port=%u\n", static_cast<unsigned>(turn.listener(0U).port));
+    std::fflush(stdout);
+    std::atomic<bool> stop{false};
+    std::thread input(
+        [&stop]
+        {
+            while (std::fgetc(stdin) != EOF)
+            {
+            }
+            stop.store(true);
+        });
+    turn.run(stop);
+    input.join();
+    const TurnHostCounters& counters = turn.counters();
+    std::printf("received=%llu\nsent=%llu\nsend_dropped=%llu\ntruncated=%llu\nrelays_opened=%llu\n",
+                static_cast<unsigned long long>(counters.received), static_cast<unsigned long long>(counters.sent),
+                static_cast<unsigned long long>(counters.send_dropped),
+                static_cast<unsigned long long>(counters.truncated),
+                static_cast<unsigned long long>(counters.relays_opened));
+    return 0;
 }
 
 int usage()
@@ -903,7 +1034,9 @@ int usage()
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
-               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1]\n",
+               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--turn N [--relay-only 0|1] "
+               "[--relay-df 0|1]]\n"
+               "       crd-quic-board --role turn --port N\n",
                stderr);
     return 2;
 }
@@ -920,7 +1053,8 @@ bool parse(int argc, char** argv, Options& options)
         if (std::strcmp(name, "--role") == 0)
         {
             options.client = std::strcmp(value, "client") == 0;
-            role = options.client || std::strcmp(value, "server") == 0;
+            options.turn = std::strcmp(value, "turn") == 0;
+            role = options.client || options.turn || std::strcmp(value, "server") == 0;
         }
         else if (std::strcmp(name, "--seed") == 0)
         {
@@ -1001,6 +1135,18 @@ bool parse(int argc, char** argv, Options& options)
         {
             options.relay_paths = number != 0U;
         }
+        else if (std::strcmp(name, "--turn") == 0)
+        {
+            options.turn_port = number;
+        }
+        else if (std::strcmp(name, "--relay-only") == 0)
+        {
+            options.relay_only = number != 0U;
+        }
+        else if (std::strcmp(name, "--relay-df") == 0)
+        {
+            options.relay_df = number != 0U;
+        }
         else if (std::strcmp(name, "--gap") == 0)
         {
             options.gap_ns = number <= kMaxGapMs ? number * 1000000U : kRunNs;
@@ -1009,6 +1155,10 @@ bool parse(int argc, char** argv, Options& options)
         {
             return false;
         }
+    }
+    if (options.turn)
+    {
+        return argc % 2 == 1 && options.port <= 65535U;
     }
     CongestionPolicy congestion; // the connection's, at the version asked
     congestion.version = static_cast<u32>(options.congestion_version);
@@ -1019,8 +1169,9 @@ bool parse(int argc, char** argv, Options& options)
            (options.bursts == 1U || options.connections == 1U) && options.gap_ns < kRunNs &&
            options.sent_packets <= kQuicMaxSentPackets && options.guarded <= kIceMaxSessions &&
            (options.guarded == 0U || (options.connections == 1U && options.open_sockets == 0U)) &&
-           (!options.relay_paths || options.guarded != 0U) && options.open_sockets < kMaxSetSockets &&
-           options.free_slots < kMaxSetSockets - options.open_sockets &&
+           (!options.relay_paths || options.guarded != 0U) && options.turn_port <= 65535U &&
+           (options.turn_port == 0U || (options.client && options.relay_paths)) &&
+           options.open_sockets < kMaxSetSockets && options.free_slots < kMaxSetSockets - options.open_sockets &&
            options.congestion_version <= kCongestionInterfaceVersion && congestion_policy_valid(congestion);
 }
 } // namespace
@@ -1031,6 +1182,10 @@ int main(int argc, char** argv)
     if (!parse(argc, argv, options))
     {
         return usage();
+    }
+    if (options.turn)
+    {
+        return run_turn(*crd::memory::default_allocator(), options);
     }
     SigningKey key;
     TlsCredential credential;

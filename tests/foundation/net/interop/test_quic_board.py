@@ -3,9 +3,9 @@
 installs and the setups install() refuses, a run's report without the client's work time refused, and Link.check()
 failing a run whose trains crossed the link whole, whose datagrams lo's ingress or its redirect dropped, whose
 datagrams missed netem, or whose drops are a queue's, not the random loss's; --cross's pairs, each end run and checked
-as its own program, with the sleeps and system time columns; --host-buffer's arm; and the arms' order reversed every
-other round; a link's table, read from each run (a lossless one's too). No build, no namespace. Run:
-python tests/foundation/net/interop/test_quic_board.py.
+as its own program, with the sleeps and system time columns; --host-buffer's arm; --turn's arms, their checks and
+relay table; and the arms' order reversed every other round; a link's table, read from each run (a lossless one's
+too). No build, no namespace. Run: python tests/foundation/net/interop/test_quic_board.py.
 """
 from pathlib import Path
 import argparse
@@ -477,6 +477,88 @@ class Crossed(unittest.TestCase):
         self.assertNotIn('--relay-paths', plain.command('client', 4433, 1, 1, 4096, 65536, False))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.arms_of('--workload', 'bytes', '--relay-paths')
+
+    def test_turn_arms_relay_their_clients_through_their_own_server(self):
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--turn')
+        turned = ('crd-net, relayed', 'crd-net, relayed without DF', 'crd-net, allocated')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net, guarded', *turned, 'crd-net, no offload'])
+        for name, only, df in zip(turned, ('1', '1', '0'), ('1', '0', '1')):
+            arm = arms[name]
+            self.assertEqual(arm.turn_command(), ['crd', '--role', 'turn', '--port', '0'])
+            client = arm.command('client', 4433, 1, 1, 4096, 65536, False, turn_port=3478)
+            server = arm.command('server', 0, 1, 1, 4096, 65536, False, turn_port=3478)
+            with self.subTest(arm=name):
+                self.assertEqual(client[client.index('--turn'):client.index('--turn') + 6],
+                                 ['--turn', '3478', '--relay-only', only, '--relay-df', df])
+                self.assertNotIn('--turn', server)
+                for command in (client, server):
+                    self.assertEqual(command[command.index('--guarded') + 1], '2')
+                    self.assertEqual(command[command.index('--relay-paths') + 1], '1')
+        # No other arm has a TURN server, the plain guarded one included.
+        self.assertTrue(all(arm.turn is None for name, arm in arms.items() if name not in turned))
+        self.assertNotIn('--relay-paths', arms['crd-net, guarded'].command('client', 4433, 1, 1, 4096, 65536, False))
+        self.assertIn('crd-net, relayed', self.arms_of('--workload', 'bursts', '--guarded', '1', '--turn'))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.arms_of('--workload', 'bytes', '--turn')
+
+    def test_turn_runs_proven_where_their_arm_says(self):
+        turn = {'received': '90', 'sent': '88', 'send_dropped': '0', 'truncated': '0', 'relays_opened': '1'}
+        relayed = quic_board.Arm('crd-net, relayed', 'crd', offload=True, guarded=2, relay_paths=True, turn='relayed')
+        unprobed = quic_board.Arm('crd-net, relayed without DF', 'crd', offload=True, guarded=2, relay_paths=True,
+                                  turn='relayed without DF')
+        allocated = quic_board.Arm('crd-net, allocated', 'crd', offload=True, guarded=2, relay_paths=True,
+                                   turn='allocated')
+        through = {'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2', 'relayed_probes': '5',
+                   'relayed_dropped': '0', 'relayed_quic': '30'}
+        held = dict(through, relayed_probes='0')
+        beside = {'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
+                  'relayed_dropped': '0', 'relayed_quic': '0'}
+        quic_board.check_turn(relayed, 0, turn, through, '')
+        quic_board.check_turn(unprobed, 0, turn, held, '')
+        quic_board.check_turn(allocated, 0, turn, beside, '')
+        # A relayed run that went direct, sent nothing as ChannelData, heard nothing through the relay, dropped a
+        # datagram, or probed where its arm says it may not or never where it should; a direct one that relayed
+        # anything; or a client that reported none of it.
+        for arm, client, key, value in ((relayed, through, 'relayed_path', '0'),
+                                        (relayed, through, 'relayed_wrapped', '0'),
+                                        (relayed, through, 'relayed_quic', '0'),
+                                        (relayed, through, 'relayed_dropped', '1'),
+                                        (relayed, through, 'relayed_probes', '0'),
+                                        (unprobed, held, 'relayed_probes', '3'),
+                                        (unprobed, held, 'relayed_wrapped', '0'),
+                                        (allocated, beside, 'relayed_path', '1'),
+                                        (allocated, beside, 'relayed_wrapped', '3'),
+                                        (allocated, beside, 'relayed_indicated', '1'),
+                                        (allocated, beside, 'relayed_quic', '2'),
+                                        (allocated, beside, 'relayed_dropped', None)):
+            changed = dict(client, **({key: value} if value is not None else {}))
+            if value is None:
+                del changed[key]
+            with self.subTest(arm=arm.name, key=key, value=value), \
+                    self.assertRaisesRegex(AssertionError, f'the client reported {key}='):
+                quic_board.check_turn(arm, 0, turn, changed, '')
+        # A TURN server that failed, opened no relay, truncated a datagram or reported none of its counters.
+        for changed, pattern in (({'relays_opened': '0'}, 'opened 0 relayed sockets'),
+                                 ({'truncated': '1'}, 'truncated 1 datagrams'),
+                                 ({'sent': 'x'}, 'the TURN server reported sent=x')):
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, pattern):
+                quic_board.check_turn(relayed, 0, dict(turn, **changed), through, '')
+        with self.assertRaisesRegex(AssertionError, 'the TURN server failed'):
+            quic_board.check_turn(relayed, 256, turn, through, '')
+
+    def test_relay_table_reads_the_turn_arms_alone(self):
+        relayed = quic_board.Arm('crd-net, relayed', 'crd', offload=True, guarded=2, relay_paths=True, turn='relayed')
+        counts = {('turn', 'cpu'): 0.5 / quic_board.MIB, ('turn', 'received'): 800 / quic_board.MIB,
+                  ('turn', 'sent'): 790 / quic_board.MIB, ('turn', 'send_dropped'): 0.0}
+        results = {('crd-net, relayed', 'bytes'): [(1.5 / quic_board.MIB, 0, 0, 0, counts)]}
+        self.assertEqual(quic_board.relay_table([self.cerid], results), [])
+        lines = quic_board.relay_table([self.cerid, relayed], results)
+        self.assertEqual(lines[2], '| crd-net, relayed | 2.0 | 0.5 | 800 | 790 | 0.0 |')
+        # A relay that carried nothing reads idle, not its CPU slope's noise.
+        idle = {**counts, ('turn', 'received'): 0.0, ('turn', 'sent'): 0.0}
+        lines = quic_board.relay_table([relayed], {('crd-net, relayed', 'bytes'): [(1.5 / quic_board.MIB, 0, 0, 0,
+                                                                                  idle)]})
+        self.assertEqual(lines[2], '| crd-net, relayed | idle | 0.5 | 0 | 0 | 0.0 |')
 
     def test_open_sockets_on_every_cerid_arm_the_baseline_included(self):
         arms = self.arms_of('--workload', 'bytes', '--baseline', 'old', '--baseline-plain', '--open-sockets', '1',
