@@ -4633,7 +4633,13 @@ sequences against a model of the composition), `test_tls_policy.cpp` (a session 
      with none (2026-12-14, [session](../sessions/2026-12-14-net-reach-netns-turn-resume.md)). Before, the table
      outlived the delete: a session to a peer the ended allocation had permitted read `Granted`, asked for nothing, and
      the server dropped every check. Found by decision 5's `[.netns]` arm, which resumes an allocation over real
-     sockets on the kernel's notices and deletes, then remakes, one that no session wants.
+     sockets on the kernel's notices and deletes, then remakes, one that no session wants. The relay reads a
+     permission `Granted` only while its client believes it live (2026-12-14,
+     [session](../sessions/2026-12-14-net-reach-permission-lapse.md)): a wanted permission whose lifetime passes
+     unrefreshed (its refreshes' answers lost, or a base away past its 300 s, decision 5) is reported lapsed
+     (`TurnClientOutput::on_permission`, code 0 and outcome Pending) and reads `Asked` while the client asks again, so
+     a check waits for it; the answer that installs it again, a CreatePermission's or a ChannelBind's (section 12.3),
+     reports it once, and one later than its request's lifetime reports nothing.
 - **Proof** (2026-12-13, [session](../sessions/2026-12-13-net-reach-turn-on-host.md)). `test_ice_host.cpp` `[ice-relay]` (8 cases) over virtual sockets with S85's server behind a firewall: completion through the relay and 40 s of channel-data consent both ways, the candidate at the Allocate's turn with its related address, the Binding answers kept by the gatherer; the per-socket gate; a shared allocation, a freed index rejoining, deletes on the floor from a removal between turns, a joiner waiting for an unanswered delete; a gained base's allocation; a lost base failing its session at the next turn; refusals (permits elsewhere, lite, failed, too many servers). `test_io_loop.cpp`: the gate's names read after each call. `test_ice.cpp`: the readiness case. 28 mutations, one per rule, each fail a case. `crd-fuzz-net-ice-host` with a TURN server and relay oracles (no input completes through the relay yet); the board rows in the session, within 2%.
 
 <a id="relayed-quic"></a>**S92. QUIC on a relayed pair** (NET-REACH; threats T13 and T17; [io_loop.hpp](../../engine/foundation/net/include/crd/net/io_loop.hpp), [quic_host.hpp](../../engine/foundation/net/include/crd/net/quic_host.hpp), [ice_host.hpp](../../engine/foundation/net/include/crd/net/ice_host.hpp); RFC 8656 sections 3.7, 11, 12 and 13 and RFC 8899 section 3 read 2026-12-13). A QUIC connection on S91's selected relayed pair, both roles.
