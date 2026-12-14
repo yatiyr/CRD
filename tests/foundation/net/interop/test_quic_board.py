@@ -511,6 +511,27 @@ class Crossed(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.arms_of('--workload', 'bytes', '--turn')
 
+    def test_baseline_turn_arms_beside_this_trees(self):
+        # Each of the baseline build's TURN arms follows this tree's, so a round runs the two in turn.
+        arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--turn', '--baseline', 'old', '--baseline-turn')
+        turned = [name for name in arms if arms[name].turn]
+        self.assertEqual(turned, [f'crd-net{side}, {turn}' for turn in quic_board.TURNS
+                                  for side in ('', ' baseline')])
+        for turn in quic_board.TURNS:
+            ours, theirs = arms[f'crd-net, {turn}'], arms[f'crd-net baseline, {turn}']
+            with self.subTest(turn=turn):
+                self.assertEqual((ours.program, theirs.program), ('crd', 'old'))
+                self.assertEqual(ours.turn, theirs.turn)
+                self.assertEqual(theirs.turn_command()[:3], ['old', '--role', 'turn'])
+                self.assertEqual(theirs.free_slots, 0)
+                self.assertFalse(theirs.trims)
+        self.assertNotIn('crd-net baseline, relayed', self.arms_of('--workload', 'bytes', '--guarded', '2', '--turn',
+                                                                   '--baseline', 'old'))
+        for flags in (('--guarded', '2', '--baseline', 'old'), ('--guarded', '2', '--turn')):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.arms_of('--workload', 'bytes', '--baseline-turn', *flags)
+
     def test_turn_runs_proven_where_their_arm_says(self):
         turn = {'received': '90', 'sent': '88', 'send_dropped': '0', 'truncated': '0', 'trains': '6',
                 'relays_opened': '1'}

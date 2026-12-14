@@ -84,7 +84,9 @@ relays`, the server relay-only with DONT-FRAGMENT and the client direct, the dri
 other as an SDP line (the server's relayed one to the client's command, the client's host one to the server's input),
 so the client's bulk reaches the server unwrapped from its relay (each run proves which end relays: the path's socket,
 the datagrams wrapped and unwrapped, the probes, none dropped, a relay opened and nothing truncated, and nothing
-relayed at the other end; NET-REACH, 2026-12-14); `--workload` runs one workload alone. The arms run
+relayed at the other end; NET-REACH, 2026-12-14), and with `--baseline-turn` the baseline build's TURN arms, each
+beside this tree's (a build that has `--turn`; a relayed path's before and after in one run, 2026-12-14); `--workload`
+runs one workload alone. The arms run
 interleaved, `rounds` times, every other round in reverse order, and the board keeps each arm's best round and its
 median. Every run must report every connection established, every byte delivered, and AES-128-GCM and version 1 on
 every connection; crd-net also reports its group (msquic's handshake information leaves the group out; its OpenSSL
@@ -875,6 +877,9 @@ def parser():
     parser.add_argument('--baseline-guarded', action='store_true',
                         help="with --guarded and --baseline: the baseline build's own guarded arm, interleaved with "
                         "the guarded arm (the baseline must have --guarded)")
+    parser.add_argument('--baseline-turn', action='store_true',
+                        help="with --turn and --baseline: the baseline build's own TURN arms, each beside this "
+                        "tree's (the baseline must have --turn)")
     parser.add_argument('--baseline-plain', action='store_true',
                         help="with --baseline: the baseline build's own arm without offloads (on Linux the io_uring "
                         "receive), interleaved with crd-net's")
@@ -913,6 +918,8 @@ def main():
         options.error('--guarded runs one connection: give --workload bytes or bursts')
     if arguments.baseline_guarded and not (arguments.guarded and arguments.baseline):
         options.error("--baseline-guarded pairs two builds' guarded arms: give --guarded and --baseline")
+    if arguments.baseline_turn and not (arguments.turn and arguments.baseline):
+        options.error("--baseline-turn pairs two builds' TURN arms: give --turn and --baseline")
     if arguments.baseline_plain and not arguments.baseline:
         options.error("--baseline-plain pairs two builds' arms without offloads: give --baseline")
     if arguments.relay_paths and not arguments.guarded:
@@ -954,9 +961,13 @@ def main():
                            fixed=fixed, version=version, guarded=arguments.guarded,
                            relay_paths=arguments.relay_paths))
     if arguments.turn:
-        arms[2:2] = [Arm(f'crd-net, {turn}', arguments.cerid, offload=True, trims=True, sent_packets=sent, fixed=fixed,
-                         version=version, guarded=arguments.guarded, relay_paths=True, turn=turn)
-                     for turn in TURNS]
+        # Each of the baseline build's TURN arms beside this tree's, so a round runs the two in turn.
+        arms[2:2] = [Arm(f'crd-net{baseline}, {turn}', program, offload=True, trims=not baseline, sent_packets=sent,
+                         fixed=fixed, version=arguments.baseline_version if baseline else version,
+                         guarded=arguments.guarded, relay_paths=True, turn=turn)
+                     for turn in TURNS
+                     for baseline, program in (('', arguments.cerid), (' baseline', arguments.baseline))
+                     if not baseline or arguments.baseline_turn]
     if arguments.baseline_guarded:
         arms.insert(2, Arm('crd-net baseline, guarded', arguments.baseline, offload=True, trims=False,
                            sent_packets=sent, fixed=fixed, version=arguments.baseline_version,
