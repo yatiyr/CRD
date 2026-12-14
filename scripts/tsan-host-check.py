@@ -30,7 +30,8 @@ CONTROL = ROOT / 'scripts/tsan_host_control.cpp'
 SUPPRESSIONS = ROOT / 'tests/support/diag/tsan-suppressions.txt'
 CASE = 'fiber keep: while tiny jobs stream*'
 # The options of the linux-clang-tsan test preset (CMakePresets.json), so the jobs arm runs as its CTest does.
-TSAN_OPTIONS = 'halt_on_error=1 second_deadlock_stack=1 history_size=4 suppressions=%s' % SUPPRESSIONS.as_posix()
+TSAN_OPTIONS = ('halt_on_error=1 second_deadlock_stack=1 history_size=4 fast_unwind_on_fatal=1 '
+                'dump_instruction_bytes=1 suppressions=%s') % SUPPRESSIONS.as_posix()
 COMPILE = ('clang++', '-std=c++20', '-O0', '-g', '-fno-omit-frame-pointer', '-pthread')
 # name, program key, arguments, the line a passing run prints. Frame counts give each control run about the length of
 # a jobs-case run on a hosted runner.

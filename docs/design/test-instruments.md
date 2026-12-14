@@ -468,6 +468,10 @@ fixed two engine races (the diagnostic snapshots' fiber and counter fields; the 
 32-bit fiber tag that could be 0, a test that skipped the pool's sanitizer switch protocol, and specimens that assumed
 ASan; see the [inventory and triage](../sessions/2026-10-05-clang-werror-and-tsan-inventory.md). The WSL2
 address-space note above did not reproduce with clang 18 on the 2026-10 reference host.
+A fatal signal is reported with `fast_unwind_on_fatal=1 dump_instruction_bytes=1` (2026-12-14): the default slow
+unwinder faulted on a smashed frame pointer and TSan aborted with "nested bug" before any frame (hosted job
+151200083632); the frame-pointer walk checks each frame against the stack's bounds, so the report keeps its first
+frame, file and line, and the code bytes at the pc.
 
 ## Seeded detector failures (DIAG.10b)
 
