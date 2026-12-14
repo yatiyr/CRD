@@ -38,11 +38,16 @@ decisions 5 and 6.
     and ran outside one.
   - `[net-reach]`: 215 of 222, with 1 skipped. The 6 failures are those same namespace-only cases, now including the
     new one.
-- **Static checks:** the pinned clang-tidy (LLVM 22.1.8) reads the six changed sources clean.
+  - The `[.netns]` set as `crd-net-router-namespace` runs it: 9 s on io_uring and 7 s on recvmmsg, against the
+    600 s timeout. The new case takes 0.3 s and 0.5 s for its two sections.
+- **Static checks:** the pinned clang-tidy (LLVM 22.1.8) reads the six changed sources and `test_turn.cpp` clean.
 
 ## Next
 
 - The audit of push run 49317666813 (249ece02d), and of runs 49299042127, 49272743562, 49256667001 and 49240238187.
 - A `crd-fuzz-net-ice-host` oracle that would have caught the stale-permission defect: a check goes through an
   allocation only under a permission that allocation's client asked for. Every existing oracle passed it.
+- A resumed allocation whose base was away longer than its permissions' 300 s but within its own lifetime, with a
+  peered session that then completes through it. The relay's table still reads `Granted` while the client re-creates
+  the overdue permission.
 - Then NET-REACH's Remaining items in row order.
