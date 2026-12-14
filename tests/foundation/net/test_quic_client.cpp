@@ -30,6 +30,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstring>
 #include <memory>
+#include <ostream>
 
 #if CRD_OS_LINUX
 #include "router_namespace_fixture.hpp"
@@ -2355,8 +2356,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
 
     // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
     move_to(1U, false, false, false);
-    INFO(refusal);
-    CHECK(hosts.client.counters().consent_refused == 0U);
+    {
+        INFO(refusal);
+        CHECK(hosts.client.counters().consent_refused == 0U);
+    }
     CHECK(live->path().socket == kFirstRelayedSocket);
     CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
     CHECK(live->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
@@ -2380,13 +2383,17 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     SECTION("retired at validation, the answer to the check of the relayed path left is refused")
     {
         move_to(2U, true, true, true);
+        INFO(refusal);
         CHECK(hosts.client.counters().consent_refused != 0U);
+        CHECK(refusal.step != nullptr);
         return;
     }
     // Kept a validation timeout, that answer leaves; then the direct pair's sizes and its search as before.
     move_to(2U, true, true, false);
-    INFO(refusal);
-    CHECK(hosts.client.counters().consent_refused == 0U);
+    {
+        INFO(refusal);
+        CHECK(hosts.client.counters().consent_refused == 0U);
+    }
     CHECK(live->path().socket == 0U);
     CHECK((live->path_mtu().state() == QuicPmtuState::Disabled) == (direct_state == QuicPmtuState::Disabled));
     CHECK(live->path_mtu().ceiling() == direct_ceiling);
@@ -2399,8 +2406,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     CHECK_FALSE(hosts.app.state(handle).closed);
     CHECK(hosts.client.counters().guarded == 1U);
     CHECK(hosts.server.counters().guarded == 1U);
-    INFO(refusal);
-    CHECK(hosts.client.counters().consent_refused == 0U);
+    {
+        INFO(refusal);
+        CHECK(hosts.client.counters().consent_refused == 0U);
+    }
     CHECK(hosts.server.counters().consent_refused == 0U);
     CHECK(hosts.client.counters().relay_dropped == 0U);
     CHECK(hosts.client.counters().send_dropped == 0U);
