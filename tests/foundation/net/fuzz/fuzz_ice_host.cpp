@@ -41,9 +41,9 @@
 // when sent, else relayed_dropped, and is sent only through an allocation whose server took DONT-FRAGMENT, no larger
 // than RelayRoute::probe_bytes, toward a pair a live session of A that has not failed carries. QUIC hears a Packet Too
 // Big report on a relayed socket only from the TURN server, while that socket's allocation stands, from a peer of its
-// family, its limit what the report left less kTurnSendIndicationBytes; the loop counts each. A restart is refused
-// exactly when the
-// session is gone or A's base for it is lost, and leaves its previous generation live exactly when that had completed.
+// family, its limit the largest probe whose Send indication toward that family fits what the report left
+// (TurnClient::indication_room); the loop counts each. A restart is refused exactly when the session is gone or
+// A's base for it is lost, and leaves its previous generation live exactly when that had completed.
 // A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
 // closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
 // the loop's count of slots taken up the host's; host_candidates() lists served bases only, under unique descending
@@ -282,7 +282,10 @@ public:
         CRD_FUZZ_REQUIRE(ice->relay() != nullptr &&
                          ice->relay()->relayed_route(report.socket - kFirstRelayedSocket, route));
         CRD_FUZZ_REQUIRE(report.peer.address.family == route.relayed.address.family);
-        CRD_FUZZ_REQUIRE(report.too_big + kTurnSendIndicationBytes <= kMostReported);
+        const TurnClient* const client = ice->relay()->client(route.relayed);
+        CRD_FUZZ_REQUIRE(client != nullptr);
+        CRD_FUZZ_REQUIRE(report.too_big <= client->indication_room(report.peer.address.family, kMostReported));
+        CRD_FUZZ_REQUIRE((report.too_big & 3U) == 0U); // DATA's padding
     }
 
     const IceHost* ice = nullptr;

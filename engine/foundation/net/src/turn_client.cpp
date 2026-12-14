@@ -756,6 +756,15 @@ cont::ConstSpan<u8> TurnClient::token() const noexcept
 
 // ---- Data ----
 
+usize TurnClient::indication_room(AddressFamily family, usize bytes) const noexcept
+{
+    // XOR-PEER-ADDRESS holds 8 bytes of an IPv4 address or 20 of an IPv6 one, and DATA's value pads to 4 bytes: the
+    // datagrams that fit are those whose padded size fits beside the rest.
+    const usize peer = (family == AddressFamily::V6) ? 20U : 8U;
+    const usize around = kStunHeaderBytes + (4U + peer) + 4U + 4U + (m_config.stun.fingerprint ? 4U + 4U : 0U);
+    return (bytes > around) ? (bytes - around) & ~usize{3U} : 0U;
+}
+
 TurnSend TurnClient::send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, bool dont_fragment,
                           u64 now_ns) noexcept
 {

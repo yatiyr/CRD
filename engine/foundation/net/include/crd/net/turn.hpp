@@ -594,6 +594,10 @@ public:
     [[nodiscard]] u64 expiry_ns() const noexcept { return m_expiry_ns; }
     // The server took DONT-FRAGMENT: a Send may set DF.
     [[nodiscard]] bool dont_fragment() const noexcept { return m_dont_fragment; }
+    // The largest datagram toward a peer of `family` whose Send indication carrying DONT-FRAGMENT, as this client
+    // writes it (section 11.1: the header, XOR-PEER-ADDRESS, DATA's header and padding, DONT-FRAGMENT, its
+    // FINGERPRINT), fits in `bytes`; 0 for none. Never under `bytes` less kTurnSendIndicationBytes.
+    [[nodiscard]] usize indication_room(AddressFamily family, usize bytes) const noexcept;
     [[nodiscard]] const TurnError& error() const noexcept { return m_error; }
     [[nodiscard]] TurnEnd end() const noexcept { return m_end; }
     // No Allocate of the configured families before this time (sections 7.3 and 7.4's waits); 0 for none.

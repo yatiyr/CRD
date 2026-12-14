@@ -235,8 +235,9 @@ public:
     // A Packet Too Big report (ReceivedDatagram::too_big) on a socket of channel_sockets() from a TURN server the
     // socket allocated on, quoting ChannelData or a Send indication one of the handler's relayed sockets sent there
     // (turn_read_quote): fills `relayed` with that relayed socket, the peer and the quoted start of the peer's
-    // datagram (inside the report), and returns the limit left for such a datagram, the report's less what a probe's
-    // Send indication puts around it (kTurnSendIndicationBytes). 0 for any other report, which goes on as it came.
+    // datagram (inside the report), and returns the limit left for such a datagram, the largest probe whose Send
+    // indication toward that peer fits the report's limit (TurnClient::indication_room). 0 for any other report, or
+    // one leaving no room, which goes on as it came.
     [[nodiscard]] virtual u32 relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept
     {
         static_cast<void>(report);

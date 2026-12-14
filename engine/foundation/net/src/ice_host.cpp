@@ -316,8 +316,7 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
 u32 IceHost::relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept
 {
     TurnQuote quote;
-    if (m_relay == nullptr || report.too_big <= kTurnSendIndicationBytes ||
-        !turn_read_quote(report.storage.first(report.size), quote))
+    if (m_relay == nullptr || !turn_read_quote(report.storage.first(report.size), quote))
     {
         return 0U;
     }
@@ -333,14 +332,17 @@ u32 IceHost::relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& re
         }
         Endpoint peer = quote.peer;
         const TurnClient* const client = m_relay->client(route.relayed);
-        if (quote.channel != 0U && (client == nullptr || !client->channel_peer(quote.channel, peer)))
+        if (client == nullptr || (quote.channel != 0U && !client->channel_peer(quote.channel, peer)))
         {
             return 0U;
         }
-        if (route.relayed.address.family == peer.address.family)
+        // QUIC's limit is the largest probe that leg carries, a Send indication of this client's toward the peer's
+        // family (S92 decision 2): a report leaving none is no limit.
+        const usize room = client->indication_room(peer.address.family, report.too_big);
+        if (route.relayed.address.family == peer.address.family && room != 0U)
         {
             relayed = RelayedDatagram{quote.data, peer, kFirstRelayedSocket + number, Ecn::NotEct};
-            return report.too_big - static_cast<u32>(kTurnSendIndicationBytes);
+            return static_cast<u32>(room);
         }
     }
     return 0U;

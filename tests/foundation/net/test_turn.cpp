@@ -11,6 +11,7 @@
 #include <crd/net/turn.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstring>
 
 namespace
@@ -1863,15 +1864,15 @@ public:
         return ConstSpan<u8>(newest->bytes, newest->size);
     }
 
-    // The newest request a client sent with `method`.
-    [[nodiscard]] StunMessage sent(u16 method, u32 skip = 0U) const
+    // The newest message of `klass` (a request unless named) a client sent with `method`.
+    [[nodiscard]] StunMessage sent(u16 method, u32 skip = 0U, StunClass klass = StunClass::Request) const
     {
         for (u32 back = 1U; back <= kLog && back <= m_log_count; ++back)
         {
             const Sent& entry = m_log[(m_log_count - back) % kLog];
             StunMessage message;
             if (message.parse(ConstSpan<u8>(entry.bytes, entry.size)) == StunRefusal::None &&
-                message.method() == method && message.klass() == StunClass::Request && skip-- == 0U)
+                message.method() == method && message.klass() == klass && skip-- == 0U)
             {
                 StunMessage out;
                 REQUIRE(out.parse(ConstSpan<u8>(entry.bytes, entry.size)) == StunRefusal::None);
@@ -2617,6 +2618,53 @@ TEST_CASE("TURN client: every new transaction waits for its pace, a retry for a 
         CHECK(waiting.start_count == 1U);
         CHECK(client.counters().requests == 1U);
         CHECK(wire.server->allocations() == 0U);
+    }
+}
+
+TEST_CASE("TURN client: indication_room() is the largest datagram whose Send indication carrying DONT-FRAGMENT fits, "
+          "toward each family, with and without FINGERPRINT, at every padding",
+          "[net][turn][turn-client][net-reach][relayed-quic]")
+{
+    const bool fingerprint = GENERATE(false, true);
+    INFO("FINGERPRINT " << fingerprint);
+    TurnClientConfig config = Wire::client_config();
+    config.families = TurnFamilies::Dual;
+    config.dont_fragment = true;
+    config.stun.fingerprint = fingerprint;
+    TurnServerConfig server;
+    server.fingerprint = fingerprint; // a client asking for FINGERPRINT requires it on responses
+    Wire wire(server);
+    Allocated a(wire, config);
+    TurnClient& client = a.client;
+    REQUIRE(client.dont_fragment());
+    // Section 11.1 and RFC 8489 sections 14.1, 14.3 and 14.7: the header, XOR-PEER-ADDRESS (8 bytes of an IPv4
+    // address, 20 of an IPv6 one), DATA's header and value padded to 4 bytes, DONT-FRAGMENT, FINGERPRINT.
+    const usize trailer = 4U + (fingerprint ? 8U : 0U);
+    CHECK(client.indication_room(AddressFamily::V4, 1300U) == ((1300U - 20U - 12U - 4U - trailer) & ~usize{3U}));
+    CHECK(client.indication_room(AddressFamily::V6, 1300U) == ((1300U - 20U - 24U - 4U - trailer) & ~usize{3U}));
+    CHECK(client.indication_room(AddressFamily::V4, 20U + 12U + 4U + trailer + 3U) == 0U);
+    CHECK(client.indication_room(AddressFamily::V6, 0U) == 0U);
+    static u8 data[1300];
+    for (const Endpoint& peer : {kPeer1, kPeer6})
+    {
+        REQUIRE(client.permit(peer.address, wire.now));
+    }
+    wire.run(wire.now + kSecond);
+    for (const Endpoint& peer : {kPeer1, kPeer6})
+    {
+        const AddressFamily family = peer.address.family;
+        for (usize size = 1196U; size < 1208U; ++size)
+        {
+            INFO("toward " << (family == AddressFamily::V6 ? "IPv6" : "IPv4") << ", " << size << " bytes");
+            REQUIRE(client.send(peer, ConstSpan<u8>(data, size), Ecn::NotEct, true, wire.now) == TurnSend::Sent);
+            const StunMessage sent = wire.sent(kStunMethodSend, 0U, StunClass::Indication);
+            CHECK(sent.fingerprinted() == fingerprint);
+            // What it wrote holds the datagram, and a byte less holds a smaller one only.
+            const usize written = sent.bytes().size();
+            CHECK(client.indication_room(family, written) >= size);
+            CHECK(client.indication_room(family, written - 1U) < size);
+            CHECK(client.indication_room(family, written) + kTurnSendIndicationBytes >= written);
+        }
     }
 }
 

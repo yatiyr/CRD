@@ -97,6 +97,14 @@ public:
         return socket;
     }
 
+    // Runs `work` inside `host`'s namespace, where every socket it opens stays (a server's opened as it works too).
+    template <class Work> void inside(Host host, const Work& work)
+    {
+        enter(host);
+        work();
+        enter(Near);
+    }
+
     // Sends the near host's datagrams toward the far host through IPsec, ESP in transport mode with AES-GCM under one
     // security association a family in both hosts, or `on` false takes it away. Through such a route every Linux
     // refuses a segmented send (EIO); Linux 6.11 and later segment past a device without checksum offload in software.

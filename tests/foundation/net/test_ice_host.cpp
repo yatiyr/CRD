@@ -2716,6 +2716,13 @@ TEST_CASE("ICE host: a Packet Too Big report from an allocation's server quoting
                           channel = ice.relay()->channel(0U, peer, wire->clock.now, until);
                           return channel != 0U;
                       }));
+    // The limit QUIC hears is the largest probe whose Send indication carrying DONT-FRAGMENT toward an IPv4 peer fits
+    // the report's (20 + 12 + 4 + 4 bytes around DATA, padded to 4 bytes; no FINGERPRINT here), not the IPv6 worst
+    // case's.
+    const auto room = [](u32 limit)
+    {
+        return (limit - 40U) & ~3U;
+    };
     // ChannelData of the bound channel, quoted cut after 40 of its 1300 bytes.
     Datagram quote;
     quote.size = kRelayHeaderBytes + 40U;
@@ -2734,7 +2741,7 @@ TEST_CASE("ICE host: a Packet Too Big report from an allocation's server quoting
     CHECK(wire->quic.last_socket == kFirstRelayedSocket);
     CHECK(wire->quic.last_peer == peer);
     CHECK(wire->quic.last_quote == 40U);
-    CHECK(wire->quic.last_limit == 1280U - kTurnSendIndicationBytes);
+    CHECK(wire->quic.last_limit == room(1280U));
     CHECK(wire->a_loop->counters().relayed_too_big == 1U);
 
     // A Send indication to B, cut inside its DATA.
@@ -2752,11 +2759,11 @@ TEST_CASE("ICE host: a Packet Too Big report from an allocation's server quoting
     CHECK(wire->quic.last_socket == kFirstRelayedSocket);
     CHECK(wire->quic.last_peer == peer);
     CHECK(wire->quic.last_quote == 10U);
-    CHECK(wire->quic.last_limit == 1300U - kTurnSendIndicationBytes);
+    CHECK(wire->quic.last_limit == room(1300U));
 
     // As they came: a channel the allocation does not hold, a quote cut inside XOR-PEER-ADDRESS, a Send indication to
-    // an IPv6 peer (the allocation holds no IPv6 relayed address), another sender than the server, and a limit under
-    // what a Send indication puts around a datagram.
+    // an IPv6 peer (the allocation holds no IPv6 relayed address), another sender than the server, and a limit at or
+    // under what a Send indication puts around a datagram.
     Datagram unbound = quote;
     unbound.bytes[1] = static_cast<u8>(unbound.bytes[1] + 1U);
     Datagram cut = indication;
@@ -2784,7 +2791,7 @@ TEST_CASE("ICE host: a Packet Too Big report from an allocation's server quoting
     as_came(cut, turn_at(), 1280U);
     as_came(v6, turn_at(), 1280U);
     as_came(quote, peer, 1280U);
-    as_came(quote, turn_at(), static_cast<u32>(kTurnSendIndicationBytes));
+    as_came(quote, turn_at(), 43U); // under 4 bytes of room
     as_came(quote, turn_at(), 40U);
     CHECK(wire->quic.too_big == 8U);
     CHECK(wire->a_loop->counters().relayed_too_big == 2U);

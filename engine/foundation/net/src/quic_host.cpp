@@ -4,6 +4,7 @@
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
 #include <crd/net/quic_host.hpp>
+#include <crd/net/stun.hpp>
 
 #include <cstring>
 #include <new>
@@ -464,23 +465,28 @@ QuicPathSizes QuicHost::limit(const QuicPath& path, const QuicPathSizes& own) co
     // IPv6 server leg's 1280 bytes less the header, an IPv4 one's what QUIC takes of any IPv4 path: the peer's own
     // over IPv4, 1200 bytes beside an IPv6 peer; with no route standing, the IPv6 leg's). A server may fragment
     // ChannelData on the peer's leg, so the path searches only through a server that took DONT-FRAGMENT, by probes
-    // the relay sends as Send indications carrying it, up to the largest such a probe holds (decision S92.2).
+    // the relay sends as Send indications carrying it, up to the largest such a probe holds (decision S92.2). Such a
+    // search confirms its base by a probe too: an IPv6 leg is sure of 1280 bytes, which hold no indication of a probe
+    // above QUIC's floor, so there it starts from the floor.
+    static_assert(kQuicIpv6BaseDatagram < kQuicPmtuFloor + kStunHeaderBytes + (4U + 8U) + 4U + 4U,
+                  "an IPv6 leg's least datagram holds no Send indication of a probe above the floor");
     RelayRoute route;
     const bool routed = m_relay != nullptr && m_relay->relayed_route(path.socket, route);
     const bool v4_leg = routed && route.server.address.unmapped().family == AddressFamily::V4;
+    const bool searches = own.path_mtu_discovery && route.probe_bytes != 0U;
     QuicPathSizes sizes = own;
     u32 most = static_cast<u32>(m_limits.datagram_bytes - kRelayHeaderBytes);
     most = (route.probe_bytes != 0U && route.probe_bytes < most) ? route.probe_bytes : most;
     sizes.max_datagram_bytes = (most < own.max_datagram_bytes) ? most : own.max_datagram_bytes;
     const bool v6_peer = path.peer.address.unmapped().family == AddressFamily::V6;
-    u32 server_leg = static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes);
+    u32 server_leg = searches ? kQuicPmtuFloor : static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes);
     if (v4_leg)
     {
         server_leg = v6_peer ? kQuicPmtuFloor : own.base_datagram_bytes;
     }
     const u32 base = (server_leg < own.base_datagram_bytes) ? server_leg : own.base_datagram_bytes;
     sizes.base_datagram_bytes = (base < sizes.max_datagram_bytes) ? base : sizes.max_datagram_bytes;
-    sizes.path_mtu_discovery = own.path_mtu_discovery && route.probe_bytes != 0U;
+    sizes.path_mtu_discovery = searches;
     return sizes;
 }
 
