@@ -529,6 +529,8 @@ TEST_CASE("TURN server host: a train relayed to one peer leaves in one segmented
     }
     CHECK(datagrams == kTrain);
     CHECK(ordered);
+    // Every read that counted carried at least one datagram, whatever the socket coalesces.
+    CHECK((reads >= 1U && reads <= datagrams));
 #if CRD_OS_LINUX
     if (end.socket.features().segmented_send && peer.features().coalesced_receive)
     {
