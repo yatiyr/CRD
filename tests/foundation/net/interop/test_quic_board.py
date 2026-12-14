@@ -544,11 +544,11 @@ class Crossed(unittest.TestCase):
                                    turn='allocated')
         server_relays = quic_board.Arm('crd-net, server relays', 'crd', offload=True, guarded=2, relay_paths=True,
                                        turn='server relays')
-        through = {'relay_df': '1', 'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2', 'relayed_probes': '5',
-                   'relayed_dropped': '0', 'relayed_quic': '30'}
+        through = {'relay_df': '1', 'relayed_path': '1', 'relayed_wrapped': '40', 'relayed_indicated': '2',
+                   'relayed_probes': '5', 'relayed_dropped': '0', 'relayed_quic': '30'}
         held = dict(through, relayed_probes='0', relay_df='0')
-        beside = {'relay_df': '0', 'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
-                  'relayed_dropped': '0', 'relayed_quic': '0'}
+        beside = {'relay_df': '0', 'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0',
+                  'relayed_probes': '0', 'relayed_dropped': '0', 'relayed_quic': '0'}
         # (client, server): the relaying end's report, and the other end's, which relays nothing.
         quic_board.check_turn(relayed, 0, turn, (through, beside), '')
         quic_board.check_turn(control, 0, dict(turn, trains='0'), (through, beside), '')
