@@ -498,13 +498,17 @@ def check_guarded(arm, name, report, connections):
 
 
 def check_watched(arm, name, report):
-    """A watching end took the host's notices, so its handle was in each wait, read the addresses, and lost no base:
-    the arm differs from the guarded one in its waits alone."""
+    """A watching end took the host's notices, read the addresses, lost no base, and waited on the watch's handle in
+    every wait: the arm differs from the guarded one in its waits alone."""
     for key, holds in (('watching', lambda value: value == 1), ('watch_reads', lambda value: value > 0),
                        ('bases_lost', lambda value: value == 0)):
         value = report.get(key, '')
         if not value.isdigit() or not holds(int(value)):
             raise AssertionError(f'{arm.name}: the {name} reported {key}={value or None}')
+    waits, handles = report.get('waits', ''), report.get('wait_handles', '')
+    if not (waits.isdigit() and handles.isdigit() and int(waits) > 0 and handles == waits):
+        raise AssertionError(f'{arm.name}: the {name} waited {waits or None} times, {handles or None} of them on the '
+                             "watch's handle")
 
 
 def check_open_sockets(arm, name, report):

@@ -257,7 +257,10 @@ class Crossed(unittest.TestCase):
 
         def ends(**changed):
             client = dict(report(True), bytes_sent='4096', work_ns='9', **reach)
-            server = dict(report(True), bytes_received='4096', **dict(reach, **changed))
+            client['wait_handles'] = client['waits']
+            server = dict(report(True), bytes_received='4096', **reach)
+            server['wait_handles'] = server['waits']
+            server.update(changed)
             return client, server
 
         quic_board.check(watched, (0, 0), ends(), 1, 4096, False, 1, '')
@@ -269,6 +272,13 @@ class Crossed(unittest.TestCase):
                 del server[key]
             with self.subTest(key=key, value=value), \
                     self.assertRaisesRegex(AssertionError, f'the server reported {key}='):
+                quic_board.check(watched, (0, 0), (client, server), 1, 4096, False, 1, '')
+        # An end that left the watch's handle out of any wait, never waited, or reported no such count fails the run.
+        for changed in ({'wait_handles': '0'}, {'waits': '0', 'wait_handles': '0'}, {'wait_handles': None}):
+            client, server = ends(**{key: value for key, value in changed.items() if value is not None})
+            if changed.get('wait_handles', '') is None:
+                del server['wait_handles']
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, 'the server waited'):
                 quic_board.check(watched, (0, 0), (client, server), 1, 4096, False, 1, '')
         # A guarded arm without the watch is not held to them.
         guarded = quic_board.Arm('crd-net, guarded', 'crd', offload=True, trims=True, guarded=2)

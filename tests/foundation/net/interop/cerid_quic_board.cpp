@@ -98,7 +98,8 @@
 // message being one datagram or one segmented or coalesced train (one buffer the host's stack carries whole on Linux),
 // and the loop's `waits` for its next event, the `wait_timeouts` among them that no datagram ended, and the time they
 // asked for (`wait_asked_ns`) and took (`wait_ns`), with the open sockets of the set each waited on, summed
-// (`wait_sockets`): an end idle while the other works. Why a connection ended
+// (`wait_sockets`), and those that also waited on a guarded end's host address watch (`wait_handles`): an end idle
+// while the other works. Why a connection ended
 // unestablished goes to standard error. A guarded end adds the connections its host `guarded`, the datagrams it refused
 // for want of consent (`consent_refused`), the STUN datagrams its loop handed the IceHost (`multiplexed`) and those it
 // dropped as neither STUN nor QUIC (`foreign`), whether its connection is on a relayed socket
@@ -566,8 +567,9 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
     return config;
 }
 
-// The loop's waits for its next event: how many, how many its timeout ended, the time they asked for and took, and the
-// open sockets of the set they waited on, summed (the set's own wait once two are open).
+// The loop's waits for its next event: how many, how many its timeout ended, the time they asked for and took, the
+// open sockets of the set they waited on, summed (the set's own wait once two are open), and how many also waited on
+// the multiplex handler's wait handle (a guarded end's host address watch).
 struct Waits
 {
     u64 count = 0U;
@@ -575,13 +577,29 @@ struct Waits
     u64 asked_ns = 0U;
     u64 taken_ns = 0U;
     u64 sockets = 0U;
+    u64 handles = 0U;
 };
+
+// One wait of the loop's, as IoLoop::wait waits: on the set and on `multiplex`'s wait handle (null: none), whose
+// on_wake() a ready handle calls. True when a datagram is waiting.
+bool wait_turn(const SocketSet& sockets, MultiplexHandler* multiplex, u64 timeout_ns, u64& handles) noexcept
+{
+    const u64 also = (multiplex != nullptr) ? multiplex->wait_handle() : kNoWaitHandle;
+    handles += (also != kNoWaitHandle) ? 1U : 0U;
+    bool woken = false;
+    const bool readable = sockets.wait_readable(timeout_ns, also, woken);
+    if (woken)
+    {
+        multiplex->on_wake();
+    }
+    return readable;
+}
 
 // Turns the loop until the board is done, starting a client's connections as earlier ones finish (and closing a holding
 // client's once all have): a turn that freed a place starts the next connection before any wait.
 template <typename Start>
-int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, const Board& board, const Start& start,
-          Waits& waits)
+int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, MultiplexHandler* multiplex,
+          const Board& board, const Start& start, Waits& waits)
 {
     const u64 deadline = clock.monotonic_ns() + kRunNs;
     while (!board.done())
@@ -605,7 +623,7 @@ int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, const 
             {
                 waits.sockets += sockets[index].is_open() ? 1U : 0U;
             }
-            const bool readable = sockets.wait_readable(asked);
+            const bool readable = wait_turn(sockets, multiplex, asked, waits.handles);
             ++waits.count;
             waits.timeouts += readable ? 0U : 1U;
             waits.asked_ns += asked;
@@ -618,10 +636,11 @@ int drive(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, const 
 // The loop's waits, then the socket's datagrams and messages each way: a train counts as one message of its datagrams.
 void report_loop(const UdpSocket& socket, const IoLoop& loop, const Waits& waits) noexcept
 {
-    std::printf("waits=%llu\nwait_timeouts=%llu\nwait_asked_ns=%llu\nwait_ns=%llu\nwait_sockets=%llu\n",
+    std::printf("waits=%llu\nwait_timeouts=%llu\nwait_asked_ns=%llu\nwait_ns=%llu\nwait_sockets=%llu\n"
+                "wait_handles=%llu\n",
                 static_cast<unsigned long long>(waits.count), static_cast<unsigned long long>(waits.timeouts),
                 static_cast<unsigned long long>(waits.asked_ns), static_cast<unsigned long long>(waits.taken_ns),
-                static_cast<unsigned long long>(waits.sockets));
+                static_cast<unsigned long long>(waits.sockets), static_cast<unsigned long long>(waits.handles));
     const OffloadCounters& offloads = socket.offload_counters();
     const u64 sent = socket.sends_taken();
     const u64 received = loop.counters().received;
@@ -921,7 +940,9 @@ bool serve_ice(const HostClock& clock, const SocketSet& sockets, IoLoop& loop, R
         }
         if (next > now)
         {
-            static_cast<void>(sockets.wait_readable(next - now < kMaxWaitNs ? next - now : kMaxWaitNs));
+            u64 handles = 0U;
+            static_cast<void>(
+                wait_turn(sockets, &reach.host(), next - now < kMaxWaitNs ? next - now : kMaxWaitNs, handles));
         }
     }
     return true;
@@ -1022,7 +1043,8 @@ int run_server(crd::memory::IAllocator& allocator, const Options& options, const
         return 1;
     }
     Waits waits;
-    const int result = drive(clock, sockets, loop, board, [](u64) { return true; }, waits);
+    const int result =
+        drive(clock, sockets, loop, reach ? &reach->host() : nullptr, board, [](u64) { return true; }, waits);
     board.report();
     std::printf("refused=%llu\n", static_cast<unsigned long long>(server.counters().refused));
     report_loop(socket, loop, waits);
@@ -1104,7 +1126,7 @@ int run_client(crd::memory::IAllocator& allocator, const Options& options, const
     };
     Waits waits;
     board.begin(clock.monotonic_ns());
-    const int result = drive(clock, sockets, loop, board, start, waits);
+    const int result = drive(clock, sockets, loop, reach ? &reach->host() : nullptr, board, start, waits);
     board.report();
     report_loop(socket, loop, waits);
     if (reach)
