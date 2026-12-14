@@ -4,7 +4,8 @@
 // Input: one control byte (FINGERPRINT, the user's rate), then a program of operations: forged datagrams from three
 // clients' 5-tuples, requests the clients seal with their long-term credentials (Allocate, Refresh, CreatePermission
 // and ChannelBind with attributes of the input's choosing), Send indications, ChannelData, peers' datagrams and ICMP
-// errors on any relay, time, and relays that refuse to open.
+// errors on any relay, time, relays that refuse to open, bytes of a client's stream (TCP or TLS) framed into its
+// messages, and a client's connection closing.
 //
 // Oracles, against a model each client keeps from the success responses it authenticated:
 //   - nothing reaches a peer but from a relay a client's live allocation holds, to an address that allocation holds
@@ -15,6 +16,9 @@
 //   - every response to a client's request authenticates under its key (the STUN client never discards it);
 //   - allocations stay within the server's and each user's quota; every relay opened is closed once, and all are
 //     once the server ends; on_timers never asks for a busy loop;
+//   - a stream frames whole messages of the length their header states (ChannelData padded to four), every prefix of
+//     one Partial and needing no more than the whole; what frames nothing closes the connection, and a close ends
+//     the 5-tuple's allocation alone, closing its relays;
 //   - a datagram reaches a peer with DF exactly when its Send asked DONT-FRAGMENT of a server that understands it and
 //     the peer is IPv4 (sections 13 and 14), so the dual-df-v6 seed's IPv6 Send fails it without section 13's rule.
 #include <crd/fuzz/harness.hpp>
@@ -455,6 +459,72 @@ struct Run
         CRD_FUZZ_REQUIRE(response.klass() == StunClass::Error || request.method() == kStunMethodBinding);
     }
 
+    // Bytes of `client`'s stream: each whole message framed off it is a forged datagram; a prefix of one frames as
+    // Partial (needing at most the whole) or as the whole; what frames nothing closes the connection.
+    void streamed(usize client, ConstSpan<u8> stream)
+    {
+        usize at = 0U;
+        for (;;)
+        {
+            const ConstSpan<u8> rest = stream.subspan(at);
+            const TurnFrame frame = turn_frame(rest);
+            if (frame.kind == TurnFrameKind::Partial)
+            {
+                CRD_FUZZ_REQUIRE(frame.bytes > rest.size() && frame.bytes <= kStunMaxBytes + 4U);
+                return;
+            }
+            if (frame.kind == TurnFrameKind::Invalid)
+            {
+                CRD_FUZZ_REQUIRE(frame.bytes == 0U);
+                closed(client);
+                return;
+            }
+            CRD_FUZZ_REQUIRE(frame.bytes != 0U && frame.bytes <= rest.size() && frame.bytes % 4U == 0U);
+            const ConstSpan<u8> message = rest.first(frame.bytes);
+            for (usize size = 0U; size < frame.bytes; ++size)
+            {
+                const TurnFrame part = turn_frame(message.first(size));
+                CRD_FUZZ_REQUIRE(part.kind == TurnFrameKind::Partial && part.bytes > size &&
+                                 part.bytes <= frame.bytes);
+            }
+            if (frame.kind == TurnFrameKind::ChannelData)
+            {
+                TurnChannelData data;
+                CRD_FUZZ_REQUIRE(turn_read_channel_data(message, data) &&
+                                 turn_stream_bytes(kTurnChannelHeaderBytes + data.data.size()) == frame.bytes);
+                output.response_size = 0U;
+                server->on_client(0U, kClient[client], message, Ecn::NotEct, now);
+                CRD_FUZZ_REQUIRE(output.response_size == 0U);
+            }
+            else
+            {
+                static constexpr u8 kCookie[4] = {0x21U, 0x12U, 0xA4U, 0x42U};
+                CRD_FUZZ_REQUIRE(frame.bytes == kStunHeaderBytes + ((usize{message[2]} << 8U) | message[3]) &&
+                                 message[0] < 0x40U && std::memcmp(message.data() + 4U, kCookie, 4U) == 0);
+                forged(client, message);
+            }
+            at += frame.bytes;
+        }
+    }
+
+    // `client`'s connection closes: its allocation ends, every relay it held closed.
+    void closed(usize client)
+    {
+        const u32 live = server->allocations();
+        const u64 ends = server->counters().ended;
+        const u64 closes = server->counters().closed;
+        Model& model = output.models[client];
+        server->on_closed(0U, kClient[client], now);
+        const u64 ended = server->counters().ended - ends;
+        CRD_FUZZ_REQUIRE(ended <= 1U && server->counters().closed - closes == ended &&
+                         server->allocations() + ended == live);
+        for (u32 family = 0U; family < 2U; ++family)
+        {
+            CRD_FUZZ_REQUIRE(model.relay[family] == 0U || !relays.open_now[model.relay[family] - 1U]);
+        }
+        model = Model{};
+    }
+
     void request(usize client, Input& input)
     {
         static constexpr u16 kMethods[] = {kStunMethodAllocate, kStunMethodRefresh, kStunMethodCreatepermission,
@@ -597,7 +667,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 case 0U:
                 {
                     const usize length = input.byte();
-                    run.forged(client, input.bytes(length));
+                    if ((op & 0x80U) != 0U)
+                    {
+                        run.streamed(client, input.bytes(length));
+                    }
+                    else
+                    {
+                        run.forged(client, input.bytes(length));
+                    }
                     break;
                 }
                 case 1U:
@@ -657,7 +734,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     break;
                 }
                 default:
-                    run.relays.refuse = !run.relays.refuse;
+                    if ((op & 0x80U) != 0U)
+                    {
+                        run.closed(client);
+                    }
+                    else
+                    {
+                        run.relays.refuse = !run.relays.refuse;
+                    }
                     break;
             }
             CRD_FUZZ_REQUIRE(server.allocations() <= config.allocations);
@@ -711,6 +795,19 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
          {0x02U, 0x01U, 0x00U, 0x10U, 0x08U, 0x01U, 0x02U, 0x00U, 0x05U, 0x92U, 0x02U,
           0x04U, 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0x92U, 0x00U, 0x02U, 0x11U, 0x22U},
          21U},
+        // An allocation and a permission, then its client's connection closes: peer 0's datagram on relay 1 reaches
+        // no one, and the 5-tuple allocates again.
+        {"stream-close",
+         {0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x02U, 0x00U, 0x01U, 0x97U, 0x04U,
+          0x01U, 0x00U, 0x03U, 0x11U, 0x22U, 0x33U, 0x01U, 0x00U, 0x00U, 0x00U},
+         21U},
+        // A client's stream: ChannelData padded to eight bytes, a Binding request, then a byte of the reserved range,
+        // which closes the connection.
+        {"stream-frames",
+         {0x00U, 0x80U, 0x1DU, 0x40U, 0x00U, 0x00U, 0x03U, 0xAAU, 0xBBU, 0xCCU, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U,
+          0x21U, 0x12U, 0xA4U, 0x42U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU, 0x0BU,
+          0x0CU, 0x50U},
+         32U},
         // A forged Allocate (401), relays refusing, an Allocate answered 508.
         {"forged",
          {0x00U, 0x00U, 0x14U, 0x00U, 0x03U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U, 0x01U, 0x02U, 0x03U,

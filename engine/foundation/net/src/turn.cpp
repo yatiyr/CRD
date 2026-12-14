@@ -243,6 +243,32 @@ bool turn_wrap_channel_data(u16 channel, cont::Span<u8> message) noexcept
     return true;
 }
 
+TurnFrame turn_frame(cont::ConstSpan<u8> stream) noexcept
+{
+    if (stream.empty())
+    {
+        return TurnFrame{TurnFrameKind::Partial, kTurnChannelHeaderBytes};
+    }
+    // Section 12's first byte: 64 to 79 ChannelData, 0 to 63 STUN; the rest (the reserved range, and DTLS, RTP or
+    // anything else a datagram's demultiplexing would take) frames nothing.
+    if ((stream[0] & 0xF0U) == 0x40U)
+    {
+        if (stream.size() < kTurnChannelHeaderBytes)
+        {
+            return TurnFrame{TurnFrameKind::Partial, kTurnChannelHeaderBytes};
+        }
+        const usize bytes = turn_stream_bytes(kTurnChannelHeaderBytes + wire_load<u16>(stream, 2U));
+        return TurnFrame{(stream.size() < bytes) ? TurnFrameKind::Partial : TurnFrameKind::ChannelData, bytes};
+    }
+    if (stream[0] > 0x3FU || (stream.size() >= 4U && (wire_load<u16>(stream, 2U) & 3U) != 0U) ||
+        (stream.size() >= 8U && wire_load<u32>(stream, 4U) != kStunMagicCookie))
+    {
+        return TurnFrame{TurnFrameKind::Invalid, 0U};
+    }
+    const usize bytes = kStunHeaderBytes + ((stream.size() >= 4U) ? usize{wire_load<u16>(stream, 2U)} : 0U);
+    return TurnFrame{(stream.size() < bytes) ? TurnFrameKind::Partial : TurnFrameKind::Stun, bytes};
+}
+
 bool turn_read_lifetime(const StunAttribute& attribute, u32& seconds) noexcept
 {
     return read_u32(attribute, seconds);
@@ -1412,6 +1438,21 @@ void TurnServer::on_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8> da
         return;
     }
     send_to_client(allocation, writer.bytes(), datagram.size(), ecn);
+}
+
+void TurnServer::on_closed(u16 listener, const Endpoint& client, u64 now_ns) noexcept
+{
+    if (!m_ready)
+    {
+        return;
+    }
+    m_now_ns = now_ns;
+    const u32 index = find(listener, client);
+    if (index != kNoConnection)
+    {
+        end(index, now_ns);
+        ++m_counters.closed;
+    }
 }
 
 void TurnServer::on_icmp(u32 relay, const Endpoint& peer, const TurnIcmp& icmp, u64 now_ns) noexcept

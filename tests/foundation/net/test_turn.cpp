@@ -419,6 +419,69 @@ TEST_CASE("TURN: ChannelData and the typed attributes keep their forms", "[net][
     CHECK(!turn_add_address_error(writer, 1U, 200U));
 }
 
+TEST_CASE("TURN: messages framed on a stream, ChannelData padded (RFC 8489 6.2.2, RFC 8656 12.5)",
+          "[net][turn][net-reach]")
+{
+    const auto frame = [](ConstSpan<u8> stream, TurnFrameKind kind, usize bytes)
+    {
+        const TurnFrame read = turn_frame(stream);
+        return read.kind == kind && read.bytes == bytes;
+    };
+    // A stream of three messages: ChannelData of 5 bytes (8 with its padding), a Binding request, an empty
+    // ChannelData message.
+    u8 stream[64] = {};
+    const u8 data[5] = {1U, 2U, 3U, 4U, 5U};
+    REQUIRE(turn_write_channel_data(0x4001U, data, stream) == 9U);
+    CHECK((turn_stream_bytes(9U) == 12U && turn_stream_bytes(12U) == 12U && turn_stream_bytes(0U) == 0U));
+    StunId id;
+    REQUIRE(stun_new_id(id));
+    StunWriter writer(Span<u8>(stream + 12U, 32U), kStunMethodBinding, StunClass::Request, id);
+    REQUIRE(writer.add(kStunAttributeSoftware, text("abc")));
+    const usize request = writer.bytes().size();
+    REQUIRE(request == 28U);
+    REQUIRE(turn_write_channel_data(0x4FFFU, {}, Span<u8>(stream + 40U, 4U)) == 4U);
+    const ConstSpan<u8> all(stream, 44U);
+    // Each prefix of a message is Partial, naming the header's bytes until its length is read, then the whole.
+    CHECK(frame(all.first(0U), TurnFrameKind::Partial, 4U));
+    for (usize size = 1U; size < 12U; ++size)
+    {
+        CHECK(frame(all.first(size), TurnFrameKind::Partial, (size < 4U) ? 4U : 12U));
+    }
+    CHECK(frame(all.first(12U), TurnFrameKind::ChannelData, 12U));
+    CHECK(frame(all, TurnFrameKind::ChannelData, 12U));
+    TurnChannelData read;
+    CHECK((turn_read_channel_data(all.first(12U), read) && read.channel == 0x4001U && same(read.data, data)));
+    const ConstSpan<u8> second = all.subspan(12U);
+    for (usize size = 1U; size < request; ++size)
+    {
+        CHECK(frame(second.first(size), TurnFrameKind::Partial, (size < 4U) ? kStunHeaderBytes : request));
+    }
+    CHECK(frame(second, TurnFrameKind::Stun, request));
+    StunMessage message;
+    CHECK(message.parse(second.first(request)) == StunRefusal::None);
+    CHECK(frame(second.subspan(request), TurnFrameKind::ChannelData, 4U));
+    // The longest of each: ChannelData of 65535 bytes, padded to 65540; a STUN length of 0xFFFC.
+    const u8 longest[4] = {0x40U, 0x00U, 0xFFU, 0xFFU};
+    CHECK(frame(longest, TurnFrameKind::Partial, 65540U));
+    const u8 longest_stun[8] = {0x00U, 0x01U, 0xFFU, 0xFCU, 0x21U, 0x12U, 0xA4U, 0x42U};
+    CHECK(frame(longest_stun, TurnFrameKind::Partial, kStunMaxBytes));
+    // What frames nothing, as soon as a byte shows it: the reserved range and every first byte past it; a STUN
+    // length that is no whole of fours; another cookie (RFC 3489's header, or bytes out of step).
+    const u8 reserved[1] = {0x50U};
+    const u8 high[1] = {0xFFU};
+    const u8 dtls[1] = {0x16U + 0x80U};
+    CHECK((frame(reserved, TurnFrameKind::Invalid, 0U) && frame(high, TurnFrameKind::Invalid, 0U) &&
+           frame(dtls, TurnFrameKind::Invalid, 0U)));
+    const u8 odd[4] = {0x00U, 0x01U, 0x00U, 0x06U};
+    CHECK(frame(odd, TurnFrameKind::Invalid, 0U));
+    const u8 cookie[8] = {0x00U, 0x01U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x43U};
+    CHECK(frame(ConstSpan<u8>(cookie, 7U), TurnFrameKind::Partial, kStunHeaderBytes));
+    CHECK(frame(cookie, TurnFrameKind::Invalid, 0U));
+    // The first two bits are all a STUN message's first byte is judged by (0 to 63; the type's checks are the reader's).
+    const u8 type[8] = {0x3FU, 0xFFU, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U};
+    CHECK(frame(type, TurnFrameKind::Partial, kStunHeaderBytes));
+}
+
 TEST_CASE("TURN: the peer policy refuses tunnels always and special ranges by default", "[net][turn][net-reach]")
 {
     const TurnPeerPolicy none;
@@ -1478,6 +1541,61 @@ TEST_CASE("TURN server: its end reports every allocation and closes every relay"
         CHECK(relays.opened == 3U);
     }
     CHECK((output.ends == 2U && relays.closed == 3U));
+}
+
+TEST_CASE("TURN server: a stream connection's close ends its allocation, and padded ChannelData relays",
+          "[net][turn][net-reach]")
+{
+    Harness harness;
+    Client alice(kClientA, "alice", "wonderland");
+    u64 now = kSecond;
+    REQUIRE(alice.request(*harness.server, harness.output, kStunMethodAllocate, udp, now).reply.kind ==
+            StunReplyKind::Accepted);
+    const auto bind = [&]
+    {
+        return alice
+            .request(
+                *harness.server, harness.output, kStunMethodChannelbind,
+                [](StunWriter& writer)
+                {
+                    REQUIRE(turn_add_channel_number(writer, 0x4000U));
+                    peer_address(writer, kPeer1);
+                },
+                now)
+            .code;
+    };
+    REQUIRE(bind() == 0U);
+    // ChannelData as a stream carries it, its padding included (section 12.6).
+    const u8 data[3] = {9U, 8U, 7U};
+    u8 message[8] = {};
+    REQUIRE(turn_write_channel_data(0x4000U, data, message) == 7U);
+    REQUIRE(turn_frame(message).kind == TurnFrameKind::ChannelData);
+    harness.server->on_client(0U, kClientA, ConstSpan<u8>(message, turn_stream_bytes(7U)), Ecn::NotEct, now);
+    REQUIRE(harness.output.peer_count == 1U);
+    CHECK(same(harness.output.last_peer().span(), data));
+    // Another 5-tuple's close, on this listener or the same client's on another, ends nothing.
+    const TurnServerCounters& counters = harness.server->counters();
+    harness.server->on_closed(0U, kClientB, now);
+    harness.server->on_closed(1U, kClientA, now);
+    CHECK((harness.server->allocations() == 1U && counters.closed == 0U && harness.output.ends == 0U));
+    // Its own ends the allocation: the relay closed, the use reported, nothing relayed either way after it.
+    now += kSecond;
+    const usize answers = harness.output.client_count;
+    harness.server->on_closed(0U, kClientA, now);
+    CHECK((harness.server->allocations() == 0U && counters.closed == 1U && counters.ended == 1U));
+    CHECK((harness.output.ends == 1U && harness.output.ended.ended_ns == now && harness.output.ended.to_peer_bytes == 3U));
+    CHECK((harness.relays.opened == 1U && harness.relays.closed == 1U && harness.relays.last_closed == 100U));
+    harness.server->on_client(0U, kClientA, ConstSpan<u8>(message, 8U), Ecn::NotEct, now);
+    harness.server->on_peer(100U, kPeer1, data, Ecn::NotEct, now);
+    CHECK((harness.output.peer_count == 1U && harness.output.client_count == answers));
+    CHECK(counters.no_allocation == 2U);
+    // A close again, or of a 5-tuple with none, is nothing; a new connection on the 5-tuple allocates afresh.
+    harness.server->on_closed(0U, kClientA, now);
+    CHECK((counters.closed == 1U && harness.output.ends == 1U));
+    REQUIRE(alice.request(*harness.server, harness.output, kStunMethodAllocate, udp, now).reply.kind ==
+            StunReplyKind::Accepted);
+    CHECK(bind() == 0U);
+    CHECK(harness.server->allocations() == 1U);
 }
 
 TEST_CASE("TURN server: an allocation past its lifetime is gone to requests before the timers run",

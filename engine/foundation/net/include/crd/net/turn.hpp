@@ -5,7 +5,8 @@
 // that keeps allocations, sans I/O.
 //
 //   wire     TURN's attributes over S80's reader and writer, and ChannelData (section 12.4): channels 0x4000 to
-//            0x4FFF, the reserved range refused, the length held to the datagram.
+//            0x4FFF, the reserved range refused, the length held to the datagram; and each message's frame on a
+//            stream (TCP or TLS), ChannelData padded there.
 //   server   TurnServer: allocations keyed by their 5-tuple (a listener and the client's address), each request
 //            authenticated by S80's long-term server and bound to the user that made the allocation (441); one or two
 //            relayed addresses (dual stack) with their lifetimes, permissions and channels; peers a policy refuses
@@ -76,6 +77,32 @@ struct TurnChannelData
 // False, writing nothing, when `message` is shorter than the header, its data longer than a message carries, or the
 // channel is not one.
 [[nodiscard]] bool turn_wrap_channel_data(u16 channel, cont::Span<u8> message) noexcept;
+
+// Over a stream (TCP or TLS-over-TCP: RFC 8489 section 6.2.2, RFC 8656 section 12.5) TURN's messages follow one
+// another unframed, each told by its own header.
+enum class TurnFrameKind : u8
+{
+    Partial,     // more bytes must come before the message is whole
+    Stun,        // a STUN message: its first two bits 0, RFC 8489's magic cookie, a length that is a whole of fours
+    ChannelData, // ChannelData of a channel number, padded to four
+    Invalid,     // neither: no stream is read past it, so its connection closes
+};
+
+struct TurnFrame
+{
+    TurnFrameKind kind = TurnFrameKind::Partial;
+    // The message's bytes on the stream with its padding; when Partial, as many as are known to be needed (the
+    // header's while it is not whole), so a reader refuses a message larger than it holds before it comes.
+    usize bytes = 0U;
+};
+
+// The message at the start of `stream`.
+[[nodiscard]] TurnFrame turn_frame(cont::ConstSpan<u8> stream) noexcept;
+// What a message of `bytes` takes on a stream: padded with zeros to four (section 12.5; a STUN message is already).
+[[nodiscard]] constexpr usize turn_stream_bytes(usize bytes) noexcept
+{
+    return (bytes + 3U) & ~usize{3U};
+}
 
 // What an ICMP error quotes of a datagram a client sent its server, which may be cut anywhere (RFC 8656 sections 11 and
 // 12): ChannelData's channel (peer unset), or a Send indication's XOR-PEER-ADDRESS (channel 0); `data` the start of
@@ -226,6 +253,7 @@ struct TurnServerCounters
 {
     u64 allocated = 0U;     // allocations created
     u64 ended = 0U;         // allocations ended
+    u64 closed = 0U;        // of them, ended as their client's connection closed
     u64 answered = 0U;      // success responses
     u64 refused = 0U;       // error responses
     u64 bindings = 0U;      // Binding requests answered
@@ -243,7 +271,7 @@ struct TurnServerCounters
     u64 too_large = 0U;     // dropped: a peer's datagram no Data indication can carry
 };
 
-// The server of section 7 to 12 over UDP, sans I/O.
+// The server of section 7 to 12 over UDP or a stream (each message framed by turn_frame), sans I/O.
 class TurnServer
 {
 public:
@@ -264,6 +292,10 @@ public:
     // An ICMP error (section 11.5) that a datagram from `relay` to `peer` met; `peer.port` 0 when the host cannot read
     // the quoted header's destination port.
     void on_icmp(u32 relay, const Endpoint& peer, const TurnIcmp& icmp, u64 now_ns) noexcept;
+    // `client`'s connection on the stream listener `listener` closed: the allocation of its 5-tuple ends, as nothing
+    // can refresh or use it any more (RFC 8489 section 6.2.2: what a client learns over a connection lasts while it
+    // is open).
+    void on_closed(u16 listener, const Endpoint& client, u64 now_ns) noexcept;
     // Expires allocations, permissions, channels and reservations due by `now_ns`; when to run again (kNeverNs: never).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept;
 
