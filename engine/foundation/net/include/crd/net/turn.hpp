@@ -439,7 +439,7 @@ struct TurnError
 {
     u16 code = 0U; // the error code, 0 for none
     StunFailure failure = StunFailure::None;
-    StunOutcome outcome = StunOutcome::Pending; // Answered, TimedOut, IntegrityViolated or Failed
+    StunOutcome outcome = StunOutcome::Pending; // Answered, TimedOut, IntegrityViolated or Failed (Pending: a lapse)
 };
 
 enum class TurnStart : u8

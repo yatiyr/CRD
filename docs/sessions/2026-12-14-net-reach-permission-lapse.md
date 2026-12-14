@@ -4,48 +4,51 @@
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
 Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S91](../design/network-foundation.md#ice-turn-host)
-decision 6.
+decision 6, [S86](../design/network-foundation.md#turn-client) decision 6.
 
-- **CI:** nothing from this track. The finished reds of 49299042127, 49272743562, 49256667001 and 49240238187 are
-  the register's Sudan entry, or `test_turn_host.cpp:509` and the win-tidy names, both fixed before those runs were
-  read. Push runs 49317666813 and 49312430323 were cancelled; 49322370739 (c1f6677a4) is pending.
-- **Oracle (`crd-fuzz-net-ice-host`):** at every turn the relay reads a permission `Granted` only while the
+- **CI:** nothing from this track. Every finished red in 49299042127, 49272743562, 49256667001 and 49240238187 is
+  one of three things: the register's Sudan entry, `test_turn_host.cpp:509`, or the win-tidy names. The last two
+  were fixed before these runs.
+- **Oracle (`crd-fuzz-net-ice-host`):** at every turn, the relay reads a permission `Granted` only while the
   allocation's client believes it live. With df68fb847's `revive` reset removed, the committed corpus fails it.
-- **Defect it found:** a wanted permission whose lifetime passed unrefreshed was never reported, so the relay kept
-  `Granted`. That happens when a base is away past the permissions' 300 s and its allocation is resumed, or when
-  every refresh answer is lost. Checks then went into a permission the server no longer held.
-  - Fix: `TurnClient` reports the lapse (`on_permission`, code 0, outcome Pending), and `IceRelay` reads it `Asked`
-    while the client asks again.
-  - The answer that installs it again reports it once, whether a CreatePermission's or a ChannelBind's (section
-    12.3). Before, a ChannelBind answered first left the permission unreported.
-  - An answer arriving after its request's lifetime reports nothing.
-- **`crd-fuzz-net-turn-client`:** its delete oracle still required the Allocate's success. 88c8f8dc6 and d5f5ef4c5
-  delete after an answer or after the Allocate's last send, as the host target's oracle already reads, so this
-  oracle now reads that rule too. A delete beside an unanswered Allocate still fails the corpus (mutant run).
-  - Its permission oracle now requires an installed report only while the client believes the permission live,
-    and a lapse report only after it no longer does.
-  - Both inputs it found are in the corpus.
+- **Defect it found:** when a base was away past its permissions' 300 s and its allocation was resumed, the relay
+  kept `Granted`. Checks went into a permission the server no longer held.
+  - `TurnClient` now reports a wanted permission's lapse (`on_permission`: code 0, outcome Pending), and `IceRelay`
+    reads it `Asked` until it is installed again.
+  - It also lapses when every refresh answer is lost. That arm is proven at the client only, and the server may
+    still hold the permission there.
+  - The answer that installs it again reports it once, whether it is a CreatePermission's or a ChannelBind's.
+    Before, a ChannelBind answered first left it unreported. An answer later than its request's lifetime reports
+    nothing.
+- **`crd-fuzz-net-turn-client` oracles:**
+  - The delete oracle is restated, not weakened. It required the Allocate's success, but 88c8f8dc6 and d5f5ef4c5
+    delete after an error answer or the last send. It now reads that rule, as the host target's does.
+  - Its finding e360bd1d fails against c91628450's engine: an error answer after two sends, then a delete.
+  - A delete beside an unanswered Allocate still fails the corpus (mutant run).
+  - Installed is now reported only while the permission is believed live; 46bb72a2 found a stale one, now fixed.
 
 ## Evidence
 
-- New `[turn-client]` case (three sections) and new `[ice-host]` `[ice-relay]` case: the session resumes past 300 s
-  and completes through the same relayed address, with no check refused and no Allocate. Both fail against HEAD's
-  engine, the host case with `granted_unheld` 3508 and `send_dropped` 3.
-- New seed `resumed-past-permissions` fails the oracle against HEAD's engine and passes after the fix.
-- **Mutants**, all killed:
-  - no lapse report: both cases and the seed fail;
-  - a lapse read as `Refused`: the host case fails;
-  - the ChannelBind path silent: the TURN case fails;
-  - a stale install reported: the TURN corpus fails.
-- **linux-gcc-debug:** `[net-reach]` passes 217 of 224, with 1 skipped. The 6 failures are the namespace-only cases.
-  `[.netns]` passes 22 of 22 under `unshare -Urn`.
-- **win-clang-cl:** `crd-net-tests` and both fuzz replays compile. The two new cases and both corpora pass.
-- **Fuzz search (`linux-clang-fuzz-search`):** after the fixes, the TURN client ran 602,545 executions in 360 s and
-  the ICE host 15,359 in 540 s, with nothing found. Static checks: the pinned clang-tidy (LLVM 22.1.8) reads all six
-  changed sources clean.
+- New cases, both failing against HEAD's engine:
+  - `[turn-client]`, three sections;
+  - `[ice-host]` `[ice-relay]`: resumed past 300 s, completes through the same relayed address with no check
+    refused and no Allocate (HEAD: `granted_unheld` 3508, `send_dropped` 3).
+- Seed `resumed-past-permissions` fails the oracle against HEAD's engine.
+- Mutants, all killed: no lapse report, lapse read as `Refused`, ChannelBind path silent, stale install reported.
+- **linux-gcc-debug:**
+  - `[net-reach]`: 217 of 224, with 1 skipped; the 6 failures are namespace-only cases.
+  - `[.netns]` under `unshare -Urn`: 22 of 22.
+  - CTest guards: 18 of 19; `crd-check-registers` is the Sudan entry.
+- **win-clang-cl:** `crd-net-tests` and both fuzz replays compile; the new cases and both corpora pass.
+- **Fuzz search** (`linux-clang-fuzz-search`), after the fixes, nothing found:
+  - TURN client: 602,545 executions in 360 s;
+  - ICE host: 15,359 executions in 540 s.
+- **clang-tidy** (LLVM 22.1.8): all six changed sources clean.
 
 ## Next
 
-- Audit 49322370739 and the push run on this batch's commit.
-- Then NET-REACH's Remaining items in row order. First comes a `crd-fuzz-net-ice-host` input for 67955f1d1's
-  QUIC-hears-no-channel-data cause, then the stale 5-tuple cases (S91 decisions 4 and 5).
+- CI audit: 49322370739, this batch's push run, and the open jobs of 49299042127 (clang-cl and macOS first),
+  49272743562, 49256667001 and 49240238187.
+- NET-REACH's Remaining items in row order:
+  - first, a `crd-fuzz-net-ice-host` input for 67955f1d1's QUIC-hears-no-channel-data cause;
+  - then the stale 5-tuple cases (S91 decisions 4 and 5).
