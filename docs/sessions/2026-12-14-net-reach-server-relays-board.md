@@ -1,4 +1,4 @@
-# 2026-12-14: NET-REACH, the loopback board's server-relays arm
+# 2026-12-14: NET-REACH, the loopback board's server-relays arm and the relayed receiver's timers
 
 <!-- doc-role: evidence -->
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
@@ -46,9 +46,38 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S92](../design/network
   against 1,900 and 1,902 for the direct server end of `relayed` at the same datagrams per receive. On the send side,
   wrapping at the relaying client of `relayed` (1,410 and 1,409) costs about 1% against this arm's direct client.
 
+## The relayed receiver's unwrap: a peer's data runs no TURN timers
+
+- **Cause, from perf (user samples of the relaying server end, one 1 GiB run):** `IceRelay::timers` 6.25% and
+  `TurnClient::settle` 4.28%, against none at the direct server end of `relayed`. `IceRelay::on_datagram` ran the
+  relay's flush and timers after every datagram the TURN server sent, the client's every ChannelData included.
+- **Fix (`ice_relay.cpp`):** only a datagram that is not a peer's data runs flush and timers. Such a datagram can answer
+  a transaction, grant a held answer's permission, or start, end or retime one; a peer's data does none of these, and
+  `poll` runs the timers at `due_ns` as before.
+- **Proof:** on linux-gcc-debug, 201 of 203 relay, TURN, relayed-QUIC, ICE host, TURN host and reach cases pass outside
+  a namespace, and the other 2 pass with the rest of the 20 `[.netns]` cases under `unshare -Urn`. libFuzzer at `-O1`,
+  `-seed=11`, 200 s each from the committed corpora: `crd-fuzz-net-ice-host` ran 9,099 executions and
+  `crd-fuzz-net-ice-relay` 296,244, with no finding.
+
+Board: 53fe90635's binary against this tree, run in turn (head, new, new, head), then again in the reverse order.
+Rows are MiB per CPU-second, both ends:
+
+| arm | 1 MiB, head | 1 MiB, this tree | 64 KiB, head | 64 KiB, this tree |
+|---|---|---|---|---|
+| crd-net | 862, 868 | 852, 863 | 520, 520 | 519, 513 |
+| guarded | 854, 839 | 838, 854 | 519, 512 | 511, 509 |
+| relayed | 805, 806 | 795, 808 | 411, 410 | 415, 414 |
+| allocated | 847, 844 | 848, 850 | 500, 509 | 511, 509 |
+| server relays | 768, 770 | 792, 809 | 388, 398 | 405, 407 |
+| server relays, server end | 1,659, 1,665 | 1,786, 1,814 | 825, 844 | 885, 883 |
+
+- **Gain:** the relaying server's end gains 7.7% and 9.0% at 1 MiB windows. Its gap to `relayed`'s direct server end
+  (1,874 and 1,895 in the same runs) drops from 12% to 4%.
+- **No regression:** none of the four arms that never take a peer's data through a relay falls more than 2% in both runs.
+
 ## Next
 
 1. CI: the rest of 49181019986 (its linux-clang-tsan permute case) and 49200743697, especially macOS's move case (a red
    prints its first refusal).
-2. Profile the relayed receiver's unwrap (the server end's 12%), then the relay's sends that reach either end at about
-   32 datagrams per receive against 40 direct.
+2. The relaying receiver's remaining 4% (`IceRelay::on_datagram` and the ChannelData unwrap), then the relay's sends
+   that reach either end at about 32 datagrams per receive against 40 direct.

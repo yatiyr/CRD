@@ -404,8 +404,13 @@ IceRelayResult IceRelay::on_datagram(const Endpoint& base, const Endpoint& sourc
         ++m_revision;
         m_data_seen = false;
         relay.client->on_datagram(0U, source, datagram, ecn, now_ns);
-        flush(relay, now_ns);
-        timers(relay, now_ns);
+        if (!m_data_seen)
+        {
+            // An answer may grant a held answer's permission and start, end or retime a transaction. A peer's data
+            // retimes nothing, so its datagrams (the relayed path's every one) leave the timers to poll at due_ns.
+            flush(relay, now_ns);
+            timers(relay, now_ns);
+        }
         if (!m_data_seen || relay.phase != Phase::Allocated)
         {
             return IceRelayResult::Taken;
