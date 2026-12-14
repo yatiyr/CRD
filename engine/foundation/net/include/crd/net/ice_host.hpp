@@ -200,7 +200,8 @@ struct IceHostCounters
     u64 relayed_indicated = 0U;   // and those sent as Send indications, before their channel was bound
     u64 relayed_dropped = 0U;     // and those neither took: no allocation stands, or the relay refused them
     u64 relayed_probes = 0U;      // path MTU probes on a relayed socket sent as Send indications carrying DONT-FRAGMENT
-    u64 relay_bases_refused = 0U; // bases the relay could not take (its table of allocations full)
+    // Bases the relay could not take whole (IceRelay::add_base: a server of its family found no entry free).
+    u64 relay_bases_refused = 0U;
 };
 
 class IceHost final : public MultiplexHandler, public PathConsent, public PathRelay

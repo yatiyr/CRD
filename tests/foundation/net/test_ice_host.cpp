@@ -2573,6 +2573,47 @@ TEST_CASE("ICE host: an address the host gains while a session gathers is a base
     CHECK(wire->delete_ns[1] - wire->delete_ns[0] >= 5U * kMs);
 }
 
+TEST_CASE("ICE host: a base whose socket closes frees the relay's entry for the next base, past kIceMaxRelays "
+          "addresses gained in turn, and its address and port back draw a 437, deleted under the relay's credentials, "
+          "then served",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // `late`, a session with no peer, gathers throughout: each base's allocation is made for it and told to it.
+    Session late; // outlives the hosts
+    auto wire = std::make_unique<RelayWire>();
+    RelayWire::make(late, IceRole::Controlling, 13U, wire->a_ice->permits());
+    REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
+    wire->late = 0U;
+    REQUIRE(wire->run(1U * kSecond, [&] { return wire->relayed_signals[2] == 1U; })); // socket 0's own
+    // A's addresses read as its own and 10.0.`net`.1 alone: the address before it gone, its socket is closed for the
+    // new one (S84 decision 9), which is opened in that slot, taken up and relayed, its candidate told.
+    const auto gain = [&](crd::u8 net)
+    {
+        const usize told = wire->relayed_signals[2];
+        Reading reading;
+        reading.add(wire->a_local.address, 1U);
+        reading.add(IpAddress::v4(10, 0, net, 1), 2U);
+        wire->a_ice->on_addresses(reading.read(), true, wire->clock.now);
+        static_cast<void>(wire->run(3U * kSecond, [&] { return wire->relayed_signals[2] > told; }));
+        return wire->relayed_signals[2] - told; // its relayed candidate, told once
+    };
+    for (crd::u8 net = 1U; net <= kIceMaxRelays + 1U; ++net)
+    {
+        CHECK(gain(net) == 1U);
+        CHECK(wire->a_ice->relay()->relay_count() == 2U); // socket 0's entry, and slot 1's taken again each time
+    }
+    CHECK(wire->a_ice->counters().slots_reclaimed == kIceMaxRelays);
+    CHECK(wire->server->counters().allocated == kIceMaxRelays + 2U);
+    CHECK(wire->mismatches == 0U);
+    // 10.0.1.1:5101 again: the server still holds the allocation that 5-tuple made, which the new client meets with
+    // 437 and deletes under the same user's credentials before it is served (RFC 8656 section 7.2's note).
+    CHECK(gain(1U) == 1U);
+    CHECK(wire->mismatches == 1U);
+    CHECK(wire->delete_ids.size() == 1U);
+    CHECK(wire->server->counters().allocated == kIceMaxRelays + 3U);
+    CHECK(wire->a_ice->counters().relay_bases_refused == 0U);
+}
+
 TEST_CASE("ICE host: a session joining while its allocation's delete is unanswered waits for the answer, then makes "
           "it again, never meeting 437",
           "[net][ice-host][net-reach][ice-relay]")

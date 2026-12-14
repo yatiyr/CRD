@@ -112,9 +112,16 @@ public:
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
 
     // A host candidate bound to its socket: an allocation from it to each TURN server of its family, which every user
-    // still gathering (joined and not completed) waits for. False when it is not a host candidate with a port, it is
-    // known, or the table is full.
+    // still gathering (joined and not completed) waits for, each in an entry of its own: a new one, or one a removed
+    // base freed (remove_base) once every user was told its candidates lost. False when it is not a host candidate
+    // with a port, it is known, the relay knows kIceMaxLocal bases, or a server of its family finds no entry (the
+    // others are made).
     bool add_base(const IceGathered& host) noexcept;
+    // The socket of host candidate `base` is closed (S84 decision 9's reclaim, or the application's): lost (lose_base)
+    // if it was not, its entries freed for later bases and the base forgotten, each user that selected a pair on them
+    // left with none. Nothing is sent: the 5-tuple is gone, and what its server holds expires there. False when the
+    // relay does not know it.
+    bool remove_base(const Endpoint& base) noexcept;
 
     // Session `user` takes the relay's allocations (section 5.1.1.2), its Ta `pacer` (shared with its agent and
     // gatherer) paying for each Allocate it waits for: those already made are its candidates at once (next()), any
@@ -194,8 +201,9 @@ public:
     // server sends then reaches QUIC as a datagram of no connection.
     [[nodiscard]] bool allocated_on(const Endpoint& base) const noexcept;
 
-    // Relayed sockets (S92): each relayed address a standing allocation holds is numbered 2 x its index + its family's
-    // (IPv4 0, IPv6 1), below kIceRelayedSockets, the number kept while the relay lives.
+    // Relayed sockets (S92): each relayed address a standing allocation holds is numbered 2 x its entry + its family's
+    // (IPv4 0, IPv6 1), below kIceRelayedSockets; an entry keeps its number until remove_base frees it, and a later
+    // base's allocation in it takes the number on.
     // The number of relayed address `relayed`; -1 when no allocation holds it now.
     [[nodiscard]] isize relayed_socket(const Endpoint& relayed) const noexcept;
     // Relayed socket `number`'s route; false when no allocation holds it now.
@@ -239,7 +247,7 @@ private:
 
     struct Relay
     {
-        Endpoint base;
+        Endpoint base;  // port 0: a free entry (remove_base), with no client
         u8 server = 0U; // index in IceRelayConfig::servers
         Phase phase = Phase::Ended;
         bool lost = false;     // its base is gone: never made again unless restore_base resumes it
@@ -247,7 +255,8 @@ private:
         bool released = false; // deleted by this relay or its client, never reported as lost by the server
         bool refused = false;  // its client reported a selected pair's ChannelBind refused since rebind() last ran
         u32 starter = 0U;      // the user whose Ta paid for its Allocate: its retries are that user's
-        u32 epoch = 0U;        // counts the times it was allocated: what each user was told of is of one of them
+        // Counts the times the entry was allocated, whatever its base: what each user was told of is of one of them.
+        u32 epoch = 0U;
         Endpoint relayed[2];   // IPv4, IPv6 (port 0 for none), as reported
         u64 due_ns = kNeverNs; // the client's next timer, or bind_ns if earlier
         TurnClient* client = nullptr;
@@ -281,6 +290,10 @@ private:
     };
 
     [[nodiscard]] isize find_relayed(const Endpoint& relayed) const noexcept;
+    // An entry for a new base's allocation: a free one no user still has to be told lost, else a new one; -1 for none.
+    [[nodiscard]] isize free_entry() noexcept;
+    // Entry `index`'s allocation from `base` to server `server`, which every user still gathering waits for.
+    void make(usize index, const Endpoint& base, usize server) noexcept;
     [[nodiscard]] bool joined(u32 user) const noexcept;
     // Whether `user`'s completion selected a pair on relay `index`'s allocation, which stands.
     [[nodiscard]] bool selecting(u32 user, usize index) const noexcept;

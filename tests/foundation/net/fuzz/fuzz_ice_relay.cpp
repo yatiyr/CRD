@@ -2,11 +2,11 @@
 // under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
 // Input: one control byte (FINGERPRINT, a second TURN server, the server's one allocation per user), then a program of
-// operations: host bases added and lost, time, a wire between the relay and an honest TurnServer that the input
-// delivers, drops and duplicates, peers' datagrams at the relays, two sessions sharing the relay (user 0 joined at the
-// start; each joins, leaves and completes), their agents' calls (permissions asked, checks and answers sent from
-// relayed bases, completion, release), and hostile datagrams of the input's bytes from a server's address or another
-// source.
+// operations: host bases added, lost and closed (their entries freed for bases added after, so a base is refused only
+// when known), time, a wire between the relay and an honest TurnServer that the input delivers, drops and duplicates,
+// peers' datagrams at the relays, two sessions sharing the relay (user 0 joined at the start; each joins, leaves and
+// completes), their agents' calls (permissions asked, checks and answers sent from relayed bases, completion,
+// release), and hostile datagrams of the input's bytes from a server's address or another source.
 //
 // Oracles:
 //   - every datagram leaves a base the relay was given and has not lost, toward a configured server of its family, as
@@ -431,7 +431,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     IceGathered host;
                     host.address = kBase[index];
                     host.base = host.address;
-                    run.added[index] = relay.add_base(host) || run.added[index];
+                    // Refused only when known: one closed (remove_base) is new again, and its entries free.
+                    const bool added = relay.add_base(host);
+                    CRD_FUZZ_REQUIRE(added != run.added[index]);
+                    run.gone[index] = run.gone[index] && !added;
+                    run.added[index] = true;
                     break;
                 }
                 case 1U:
@@ -527,10 +531,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     break;
                 case 8U:
                 {
+                    // Lost, or (bit 7) its socket closed: forgotten, its entries free for a base added after.
                     const usize index = (op >> 4U) % kBases;
-                    if (relay.lose_base(kBase[index]))
+                    const bool closed = (op & 0x80U) != 0U;
+                    if (closed ? relay.remove_base(kBase[index]) : relay.lose_base(kBase[index]))
                     {
                         run.gone[index] = true;
+                        run.added[index] = run.added[index] && !closed;
                     }
                     break;
                 }
@@ -681,6 +688,14 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
          {0x02U, 0x00U, 0x30U, 0x01U, 0x01U, 0xE2U, 0x9CU, 0x48U, 0x25U, 0x52U, 0x75U, 0x00U, 0x00U, 0x13U, 0x00U,
           0x06U, 0x1DU, 0x00U, 0x13U, 0x00U, 0x12U, 0x00U, 0x13U, 0x00U, 0x00U, 0x08U, 0x07U, 0x01U, 0x20U},
          29U},
+        // Base 0 allocated, its socket closed (remove_base) and the base added again: the new client's Allocate meets
+        // the 5-tuple's allocation with 437, deletes it and allocates anew, each step a Ta on.
+        {"closed-base-added-again",
+         {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U,
+          0x13U, 0x00U, 0x88U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U,
+          0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U,
+          0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x05U, 0x12U, 0x00U, 0x13U, 0x00U},
+         46U},
         // The challenge comes back at once and a poll 10 ms on is inside Ta: the retry waits for the poll at 61 ms.
         {"challenge-retry-waits-ta",
          {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x01U, 0x01U, 0x01U, 0x04U, 0x12U, 0x00U, 0x13U,

@@ -2248,6 +2248,130 @@ TEST_CASE("ICE relay: sessions on one socket share its allocation, each told its
     CHECK(!relay.next(2U, event));
 }
 
+TEST_CASE("ICE relay: a base whose socket closed frees its entry for a later base once every session was told its "
+          "candidate lost, the selections on it ending with it; a base no entry is free for is refused",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // Sessions 0 and 2 complete on the first base's relayed address, each with its own peer; session 1 still checks.
+    Shared shared(3U);
+    IceRelay& relay = *shared.relay;
+    for (u32 user = 0U; user < 3U; ++user)
+    {
+        REQUIRE(relay.join(user, shared.pacers[user], nullptr));
+    }
+    REQUIRE(relay.add_base(shared.host));
+    shared.run(kSecond);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    CHECK(shared.next(1U).candidate.address == relayed);
+    CHECK(shared.next(2U).candidate.address == relayed);
+    const Endpoint peers[2] = {endpoint("198.51.100.1:7000"), endpoint("198.51.100.2:7000")};
+    for (const Endpoint& peer : peers)
+    {
+        REQUIRE(relay.ask(relayed, peer.address, shared.now));
+        shared.pump.exchange(relay, *shared.server, shared.now);
+    }
+    relay.complete(0U, relayed, peers[0], shared.now);
+    relay.complete(2U, relayed, peers[1], shared.now);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+    u64 until = 0U;
+    REQUIRE(relay.channel(number, peers[0], shared.now, until) != 0U);
+
+    // Its socket closes in place: lost, forgotten (never restored), nothing sent, no route left.
+    const auto heard = [&]
+    {
+        return shared.server->counters().answered + shared.server->counters().refused;
+    };
+    const u64 sent = heard();
+    CHECK(relay.remove_base(shared.host.address));
+    CHECK(!relay.remove_base(shared.host.address));
+    CHECK(!relay.remove_base(endpoint("10.9.9.9:1")));
+    CHECK(!relay.restore_base(shared.host.address, shared.now));
+    CHECK(relay.relayed_socket(relayed) == -1);
+    CHECK(relay.channel(number, peers[0], shared.now, until) == 0U);
+    // Session 2 leaves with its selection gone: nothing of the freed entry is touched (it holds no client).
+    relay.leave(2U, shared.now);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(heard() == sent);
+    CHECK(shared.server->allocations() == 1U); // what the server holds expires there
+
+    // A base gained before sessions 0 and 1 looked: the entry still owes them its loss, so a new one is taken.
+    IceGathered second = shared.host;
+    second.address = endpoint("10.0.0.2:5000");
+    second.base = second.address;
+    REQUIRE(relay.add_base(second));
+    CHECK(relay.relay_count() == 2U);
+    for (u32 user = 0U; user < 2U; ++user)
+    {
+        const IceRelayEvent lost = shared.next(user);
+        CHECK(lost.kind == IceRelayEventKind::Lost);
+        CHECK(lost.candidate.address == relayed);
+    }
+    // One gained after: the freed entry, its relayed address taking the entry's number and preference on.
+    IceGathered third = second;
+    third.address = endpoint("10.0.0.3:5000");
+    third.base = third.address;
+    REQUIRE(relay.add_base(third));
+    CHECK(relay.relay_count() == 2U);
+    shared.run(kSecond);
+    CHECK(shared.server->allocations() == 3U);
+    Endpoint reused;
+    for (usize told = 0U; told < 2U; ++told)
+    {
+        const IceRelayEvent found = shared.next(1U);
+        CHECK(found.kind == IceRelayEventKind::Candidate);
+        reused = (found.candidate.local_preference == 65535U) ? found.candidate.address : reused;
+    }
+    REQUIRE(relay.client(reused) != nullptr);
+    CHECK(relay.client(reused)->mapped().address == third.address.address);
+    CHECK(relay.relayed_socket(reused) == static_cast<crd::isize>(number));
+    CHECK(relay.channel(number, peers[0], shared.now, until) == 0U);
+    // Session 1 completes on a host pair: once both settle, no session selects either allocation, both deleted (a
+    // selection of the closed base's kept would keep the entry's new allocation).
+    relay.complete(1U, second.address, peers[1], shared.now);
+    shared.run(shared.config.release_ns + 10U * kMs);
+    CHECK(shared.server->allocations() == 1U);
+    for (usize lost = 0U; lost < 2U; ++lost)
+    {
+        CHECK(shared.next(1U).kind == IceRelayEventKind::Lost);
+    }
+    IceRelayEvent event;
+    CHECK(!relay.next(0U, event)); // told neither: nothing owed
+
+    // Every entry taken (one server: one each), the next base is refused until one is freed; nothing is owed then.
+    for (u8 last = 4U; relay.relay_count() < kIceMaxRelays; ++last)
+    {
+        IceGathered more = second;
+        more.address = Endpoint{IpAddress::v4(10, 0, 0, last), u16{5000U}};
+        more.base = more.address;
+        REQUIRE(relay.add_base(more));
+    }
+    IceGathered refused = second;
+    refused.address = endpoint("10.0.1.1:5000");
+    refused.base = refused.address;
+    CHECK(!relay.add_base(refused));
+    REQUIRE(relay.remove_base(refused.address)); // known, though it holds no entry
+    CHECK(relay.remove_base(second.address));
+    CHECK(relay.add_base(refused));
+    CHECK(relay.relay_count() == kIceMaxRelays);
+
+    // A base of the other family takes a freed entry under its own server (another permissions table).
+    TurnClientConfig servers[2] = {shared.turn, shared.turn};
+    servers[1].server = endpoint("[2001:db8::20]:3478");
+    servers[1].permissions = 3U;
+    IceRelayConfig both = shared.config;
+    both.servers = ConstSpan<TurnClientConfig>(servers, 2U);
+    IceRelay mixed(both, shared.pump);
+    REQUIRE(mixed.ready());
+    REQUIRE(mixed.add_base(shared.host));
+    REQUIRE(mixed.remove_base(shared.host.address));
+    IceGathered six = shared.host;
+    six.address = endpoint("[2001:db8::1]:5000");
+    six.base = six.address;
+    CHECK(mixed.add_base(six));
+    CHECK(mixed.relay_count() == 1U);
+}
+
 TEST_CASE("ICE relay: an answer runs the relay's timers at once, a peer's data leaves them to the relay's deadline, "
           "which keeps the allocation, permission and channel refreshed: every datagram arrives for 25 minutes",
           "[net][ice][ice-relay][net-reach]")

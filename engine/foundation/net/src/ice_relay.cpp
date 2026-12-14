@@ -182,37 +182,111 @@ bool IceRelay::add_base(const IceGathered& host) noexcept
         return false;
     }
     m_bases.push_back(host);
+    bool held = true;
     for (usize server = 0U; server < m_config.servers.size(); ++server)
     {
-        if (!same_family(host.address, m_config.servers[server].server) || m_relays.full())
+        if (!same_family(host.address, m_config.servers[server].server))
         {
             continue;
         }
-        m_relays.push_back(Relay{});
-        Relay& relay = m_relays.back();
-        const usize index = m_relays.size() - 1U;
-        relay.base = host.address;
-        relay.server = static_cast<u8>(server);
-        relay.output.relay = this;
-        relay.output.index = static_cast<u8>(index);
-        const TurnClientConfig& config = m_config.servers[server];
-        relay.client = memory::construct<TurnClient>(*m_config.allocator, *m_config.allocator, config, relay.output);
-        relay.held = memory::try_allocate_array<u8>(*m_config.allocator, kIceMaxHeldBytes);
-        relay.asked = memory::try_construct_array<Asked>(*m_config.allocator, config.permissions);
-        if (relay.client == nullptr || !relay.client->ready() || relay.held == nullptr || relay.asked == nullptr)
+        const isize index = free_entry();
+        held = held && index >= 0;
+        if (index >= 0)
         {
-            relay.lost = true; // a configuration out of its bounds, or no storage: never made
-            continue;
+            make(static_cast<usize>(index), host.address, server);
         }
-        // Every user still gathering waits for it.
+    }
+    return held;
+}
+
+isize IceRelay::free_entry() noexcept
+{
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        bool told = false; // a user still to be told the candidates of the base that held it lost (next())
         for (u32 user = 0U; user < m_config.users; ++user)
         {
-            if (joined(user) && !m_users[user].completed)
+            told = told || m_users[user].told[index][0].port != 0U || m_users[user].told[index][1].port != 0U;
+        }
+        if (m_relays[index].base.port == 0U && !told)
+        {
+            return static_cast<isize>(index);
+        }
+    }
+    if (m_relays.full())
+    {
+        return -1;
+    }
+    m_relays.push_back(Relay{});
+    return static_cast<isize>(m_relays.size() - 1U);
+}
+
+void IceRelay::make(usize index, const Endpoint& base, usize server) noexcept
+{
+    Relay& relay = m_relays[index];
+    relay.base = base;
+    relay.server = static_cast<u8>(server);
+    relay.output.relay = this;
+    relay.output.index = static_cast<u8>(index);
+    const TurnClientConfig& config = m_config.servers[server];
+    relay.client = memory::construct<TurnClient>(*m_config.allocator, *m_config.allocator, config, relay.output);
+    relay.held = memory::try_allocate_array<u8>(*m_config.allocator, kIceMaxHeldBytes);
+    relay.asked = memory::try_construct_array<Asked>(*m_config.allocator, config.permissions);
+    relay.lost = relay.client == nullptr || !relay.client->ready() || relay.held == nullptr || relay.asked == nullptr;
+    if (relay.lost)
+    {
+        return; // a configuration out of its bounds, or no storage: never made
+    }
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        if (joined(user) && !m_users[user].completed)
+        {
+            m_users[user].owed |= 1U << index;
+        }
+    }
+    revive(index);
+}
+
+bool IceRelay::remove_base(const Endpoint& base) noexcept
+{
+    const auto known = std::ranges::find_if(m_bases, [&](const IceGathered& each) { return each.address == base; });
+    if (base.port == 0U || known == m_bases.end())
+    {
+        return false;
+    }
+    m_bases.swap_remove(static_cast<usize>(known - m_bases.begin()));
+    static_cast<void>(lose_base(base)); // a socket closed in place, its address never read gone
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        Relay& relay = m_relays[index];
+        if (!(relay.base == base))
+        {
+            continue;
+        }
+        memory::destroy(*m_config.allocator, relay.client);
+        memory::deallocate_array(*m_config.allocator, relay.held);
+        memory::destroy_array(*m_config.allocator, relay.asked, m_config.servers[relay.server].permissions);
+        // Free: its server stays, which next() names in the Lost events still owed, and so does its epoch, so no
+        // user's epoch or selection matches the next base's allocation in it.
+        relay.base = Endpoint{};
+        relay.client = nullptr;
+        relay.held = nullptr;
+        relay.held_size = 0U;
+        relay.asked = nullptr;
+        relay.asked_count = 0U;
+        relay.carried = false;
+        relay.refused = false;
+        relay.bind_ns = kNeverNs;
+        for (u32 user = 0U; user < m_config.users; ++user)
+        {
+            User& each = m_users[user];
+            if (each.selected == static_cast<isize>(index))
             {
-                m_users[user].owed |= 1U << index;
+                each.selected = -1; // its pair is gone with the base: nothing of it is unbound, routed or kept
+                each.bind_ns = kNeverNs;
+                each.refused_wait_ns = 0U;
             }
         }
-        revive(index);
     }
     return true;
 }

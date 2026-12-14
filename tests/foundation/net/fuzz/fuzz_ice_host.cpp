@@ -30,7 +30,8 @@
 // ChannelData. A host's new transactions (checks, 5xx resends, consent requests, every TURN request) leave at least 5
 // ms apart (section 14.2's floor across sessions and the relay). The server never answers a new Allocate of A with 437
 // (one allocation per 5-tuple, S89 decision 3) unless an old Allocate the wire replayed made it one A's relay never
-// asked for, still alive; A puts no delete (a Refresh of LIFETIME 0) on the wire from a 5-tuple whose latest Allocate
+// asked for, or A's relay made it from a socket since closed (which the relay forgets, S89 decision 7), still alive;
+// A puts no delete (a Refresh of LIFETIME 0) on the wire from a 5-tuple whose latest Allocate
 // is still unanswered, before an answer to it (its success, or an error an altered copy may have drawn) reached the
 // 5-tuple or its last send (Rc) went (S91 decision 4: a delete beside an unanswered Allocate may overtake it and leave
 // the allocation it makes); a candidate names a related address exactly when it is not a host one; the relaying sockets
@@ -50,6 +51,7 @@
 // A session of A selected on a relayed address whose allocation ended is Completed at the end of one turn at most.
 // The relay reads a permission Granted only while the allocation's client believes it live (a check goes through an
 // allocation only under a permission its client holds: none of an ended allocation's, none lapsed unrefreshed).
+// The relay takes every base A offers it, a closed socket's entries freed for the next.
 // A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
 // closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
 // the loop's count of slots taken up the host's; host_candidates() lists served bases only, under unique descending
@@ -369,8 +371,10 @@ public:
     bool relayed = false;              // its host holds a relay
 };
 
+class ServerLink;
+
 // Opens A's pipes in place as UdpSlotOpener its sockets: socket i at port 5000 + i, failing while `fail`, holding
-// less than the loop's slots (which the loop refuses) while `small`.
+// less than the loop's slots (which the loop refuses) while `small`. A close tells `link` the 5-tuple is gone.
 class PipeSlots final : public IceSlotOpener
 {
 public:
@@ -389,13 +393,10 @@ public:
         return true;
     }
 
-    void close(u32 socket) noexcept override
-    {
-        CRD_FUZZ_REQUIRE(socket < 3U && pipes[socket].open);
-        pipes[socket].open = false;
-    }
+    void close(u32 socket) noexcept override;
 
     Pipe* pipes = nullptr;
+    ServerLink* link = nullptr;
     bool fail = false;
     bool small = false;
 };
@@ -485,8 +486,13 @@ public:
     void to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept override;
     void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool) noexcept override;
 
+    // A's socket on `client` closed: what A's relay allocated there is no longer its own (IceRelay::remove_base),
+    // and a 437 to the next Allocate on that 5-tuple is due as after a replay.
+    void forget(const Endpoint& client) noexcept;
+
     World* world = nullptr;
-    // An allocation a replayed Allocate made: its client, until its granted lifetime ends.
+    // An allocation A's relay does not know of (a replayed Allocate made it, or the relay forgot it): its client, until
+    // its granted lifetime ends.
     struct Replayed
     {
         Endpoint client;
@@ -496,7 +502,27 @@ public:
     bool fresh_allocate = false;    // the request being delivered is an Allocate whose ID the server never saw
     bool replayed_allocate = false; // or one it saw before
     FixedArray<Replayed, 8> replayed;
+    FixedArray<Replayed, 8> granted; // what A's relay allocated, until the lifetime last granted
 };
+
+void PipeSlots::close(u32 socket) noexcept
+{
+    CRD_FUZZ_REQUIRE(socket < 3U && pipes[socket].open);
+    pipes[socket].open = false;
+    link->forget(pipes[socket].local);
+}
+
+void ServerLink::forget(const Endpoint& client) noexcept
+{
+    for (usize index = granted.size(); index > 0U; --index)
+    {
+        if (granted[index - 1U].client == client)
+        {
+            static_cast<void>(replayed.try_push_back(granted[index - 1U]));
+            granted.swap_remove(index - 1U);
+        }
+    }
+}
 
 // The hosts' private range, which a public relay refuses (RFC 6890), allowed as peers here.
 const IpPrefix kLab{IpAddress::v4(10, 0, 0, 0), 8U};
@@ -535,6 +561,7 @@ struct World
           b(heap, clock, 2U, kB)
     {
         link.world = this;
+        slots.link = &link;
     }
 
     // The TURN server restarted: one that holds none of the allocations before it, its relayed ports new (a peer's
@@ -545,6 +572,7 @@ struct World
         server.reset();
         server = std::make_unique<TurnServer>(heap, server_config(), relays, link);
         link.replayed.clear();
+        link.granted.clear();
     }
 
     crd::memory::IAllocator& heap;
@@ -598,12 +626,26 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
     const bool parsed = message.parse(bytes) == StunRefusal::None;
     const u64 now = world->clock.now;
     StunAttribute lifetime;
-    if (replayed_allocate && parsed && message.klass() == StunClass::Success &&
-        message.find(kStunAttributeLifetime, lifetime) && lifetime.value.size() == 4U)
+    if (parsed && message.klass() == StunClass::Success && message.find(kStunAttributeLifetime, lifetime) &&
+        lifetime.value.size() == 4U)
     {
         const u64 seconds = (u64{lifetime.value[0]} << 24U) | (u64{lifetime.value[1]} << 16U) |
                             (u64{lifetime.value[2]} << 8U) | u64{lifetime.value[3]};
-        static_cast<void>(replayed.try_push_back(Replayed{client, now + seconds * 1'000'000'000U}));
+        const u64 until = now + seconds * 1'000'000'000U;
+        // A refresh (a replayed one's too) extends whichever allocation stands there.
+        bool held = false;
+        for (FixedArray<Replayed, 8>* list : {&replayed, &granted})
+        {
+            for (Replayed& each : *list)
+            {
+                held = held || each.client == client;
+                each.until_ns = (each.client == client && seconds != 0U) ? until : each.until_ns;
+            }
+        }
+        if (message.method() == kStunMethodAllocate && !held)
+        {
+            static_cast<void>((replayed_allocate ? replayed : granted).try_push_back(Replayed{client, until}));
+        }
     }
     // A delete the server answered (its success, LIFETIME 0, ends the whole of the single-family allocations here), or
     // a 437 to any request but an Allocate, says the 5-tuple holds none now: a replay's allocation there excuses no
@@ -617,11 +659,14 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
           lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U) ||
          (message.method() != kStunMethodAllocate && message.klass() == StunClass::Error &&
           message.find(kStunAttributeErrorCode, code) && stun_read_error_code(code, answer) && answer.code == 437U));
-    for (usize index = replayed.size(); none_held && index > 0U; --index)
+    for (FixedArray<Replayed, 8>* list : {&replayed, &granted})
     {
-        if (replayed[index - 1U].client == client)
+        for (usize index = list->size(); none_held && index > 0U; --index)
         {
-            replayed.swap_remove(index - 1U);
+            if ((*list)[index - 1U].client == client)
+            {
+                list->swap_remove(index - 1U);
+            }
         }
     }
     bool replay_made = false;
@@ -1114,6 +1159,9 @@ void turn(World& world)
     CRD_FUZZ_REQUIRE(world.a.loop.counters().relayed_too_big == world.a.quic.relayed_reports);
     CRD_FUZZ_REQUIRE(world.a.quic.relayed_reports <= world.server_reports);
     CRD_FUZZ_REQUIRE(world.b.quic.relayed_reports == 0U);
+    // One TURN server, of the family of all A's addresses, and three sockets: with a closed socket's entries freed
+    // (IceRelay::remove_base) the relay always has one for a base, the same address and port back included.
+    CRD_FUZZ_REQUIRE(counted.relay_bases_refused == 0U);
 }
 
 // What the application's calls between turns sent (a session leaving the relay: its deletes), at their time.
@@ -1912,4 +1960,30 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     server_data();
     expired_turns(2U);
     sink.add("channel-data-past-expiry", expired, length);
+    // With A's relay and the direct path blocked: A gains 10.0.0.3 (the free slot, 5002), which then leaves as 10.0.0.4
+    // comes (the slot reclaimed for it), and then the other way round: 10.0.0.3:5002 is a base again. Without the
+    // relay's remove_base the relay still knows that base and refuses it.
+    u8 reopened[kMaxInput] = {0x80U, 0x67U};
+    length = 2U;
+    for (usize step = 0U; step < 300U; ++step)
+    {
+        const usize at_step[] = {3U, 100U, 200U};
+        const u8 masks[] = {0x07U, 0x0BU, 0x07U};
+        for (usize change = 0U; change < 3U; ++change)
+        {
+            if (step == at_step[change])
+            {
+                reopened[length++] = 0x17U;
+                reopened[length++] = masks[change];
+            }
+        }
+        reopened[length++] = 0x00U; // advance 10 ms and turn
+        reopened[length++] = 9U;
+        for (usize datagram = 0U; datagram < 4U; ++datagram)
+        {
+            reopened[length++] = 0x01U; // deliver the first datagram of the wire
+            reopened[length++] = 0x00U;
+        }
+    }
+    sink.add("reopened-base", reopened, length);
 }

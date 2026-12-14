@@ -640,6 +640,12 @@ void IceHost::on_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept
     {
         lose(socket, now_ns);
     }
+    if (m_relay != nullptr)
+    {
+        // Its 5-tuple is gone for good: the relay's entries for it serve later bases (restore_base never comes) once
+        // each session read their relayed candidates lost, at the poll its agent's lose_base (lose) brought.
+        static_cast<void>(m_relay->remove_base(m_bases[socket]));
+    }
     m_closing &= ~bit;
     m_lost &= ~bit;
     m_gone &= ~bit;
@@ -853,7 +859,17 @@ void IceHost::take_relay_events(u32 session, u64 now_ns) noexcept
     {
         if (event.kind == IceRelayEventKind::Candidate)
         {
-            take_candidate(session, event.candidate, &event.related);
+            // A lost candidate stays in the agent's table, so an allocation made anew in its entry (expired, lost, or
+            // a closed base's entry taken by the next) takes the relay's preference kIceRelayedSockets lower until it
+            // is free in this session: every priority unique (RFC 8445 section 5.1.2.1), as a gained base's
+            // (free_preference).
+            IceGathered relayed = event.candidate;
+            while (relayed.type == IceCandidateType::Relayed && relayed.local_preference >= kIceRelayedSockets &&
+                   m_sessions[session].agent->preference_used(IceCandidateType::Relayed, relayed.local_preference))
+            {
+                relayed.local_preference = static_cast<u16>(relayed.local_preference - kIceRelayedSockets);
+            }
+            take_candidate(session, relayed, &event.related);
         }
         else
         {
