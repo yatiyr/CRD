@@ -977,6 +977,19 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
         end(relay);
         return;
     }
+    if (state == TurnClientState::Deleting && relay.phase == Phase::Allocating && !relay.released)
+    {
+        // An Allocate that failed leaving unknown whether the server made the allocation, or a success the client
+        // cannot use: the client deletes it. Its users have their outcome now, without a candidate, and a user that
+        // joins has it made anew once the delete is answered.
+        relay.released = true;
+        end(relay);
+        for (u32 user = 0U; user < m_config.users; ++user)
+        {
+            m_users[user].owed &= ~(1U << index);
+        }
+        return;
+    }
     if (state != TurnClientState::Idle)
     {
         return;

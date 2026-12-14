@@ -280,6 +280,9 @@ struct Net
     u64 turn_due = kNeverNs;
     u32 refused_sends = 0U;  // sends from a relayed base the relay did not send
     u16 drop_answer_to = 0U; // the TURN server's next success to a request of this method is lost
+    // After the next authenticated request of this method reaches the TURN server, a copy of it with a byte of its
+    // USERNAME altered, as anyone on the path could send: the server's 401 goes back under the request's ID.
+    u16 alter_to_turn = 0U;
     // Before each send from a relayed base whose permission is still asked, the same bytes as a path MTU probe
     // (DONT-FRAGMENT), which the relay never holds: those it refused, and those it took.
     bool probe_asked = false;
@@ -809,6 +812,17 @@ struct Net
             if (turn != nullptr && datagram.to == turn_server())
             {
                 turn->on_client(0U, datagram.from, bytes, Ecn::NotEct, now);
+                StunMessage request;
+                StunAttribute username;
+                if (alter_to_turn != 0U && request.parse(bytes) == StunRefusal::None &&
+                    request.method() == alter_to_turn && request.find(kStunAttributeUsername, username))
+                {
+                    alter_to_turn = 0U;
+                    Datagram altered = datagram;
+                    const usize at = static_cast<usize>(username.value.data() - bytes.data());
+                    altered.bytes[at] = static_cast<u8>(altered.bytes[at] ^ 0x01U);
+                    turn->on_client(0U, altered.from, ConstSpan<u8>(altered.bytes, altered.size), Ecn::NotEct, now);
+                }
                 continue;
             }
             if (turn != nullptr && datagram.to.address == relayed_at(0U).address)
@@ -1612,6 +1626,36 @@ TEST_CASE("ICE relay: a server without the resources for an allocation is asked 
     }
     CHECK(reflexive == 2U); // the STUN server's mapping and the TURN server's
     CHECK(net->sides[1].relay->done(0U));
+}
+
+TEST_CASE("ICE relay: an Allocate whose end leaves unknown whether it made the allocation tells its users at once, "
+          "and a user joining has it made anew once its delete is answered",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // A's authenticated Allocate makes the allocation, its success is lost, and an altered copy draws the server's
+    // 401 under its ID: the client deletes what it may have made (S91 decision 4). A's gathering ends without a
+    // relayed candidate while that delete is on the wire; once it is answered, a user joining has the allocation made
+    // anew, which meets no 437.
+    auto net = relayed_net(88U, true, false);
+    net->drop_answer_to = kStunMethodAllocate;
+    net->alter_to_turn = kStunMethodAllocate;
+    net->connect();
+    IceRelay& relay = *net->sides[0].relay;
+    net->run(10U * kSecond, [&] { return relay.done(0U); });
+    REQUIRE(relay.done(0U));
+    CHECK(net->alter_to_turn == 0U);
+    CHECK(net->turn->allocations() == 1U); // told before the delete was answered
+    net->run(net->now + 5U * kSecond, [&] { return net->turn->allocations() == 0U; });
+    CHECK(net->turn->allocations() == 0U);
+    for (const IceCandidate& candidate : net->sides[0].signalled)
+    {
+        CHECK(candidate.type != IceCandidateType::Relayed);
+    }
+    relay.leave(0U, net->now);
+    REQUIRE(relay.join(0U, net->sides[0].pacer, net->sides[0].gatherer.get()));
+    net->run(net->now + 10U * kSecond, [&] { return relay.done(0U); });
+    CHECK(relay.done(0U));
+    CHECK(net->turn->allocations() == 1U); // a 437 would have made none
 }
 
 TEST_CASE("ICE relay: completion binds the selected pair's channel and deletes the other allocations 3 s later",

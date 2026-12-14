@@ -685,13 +685,16 @@ private:
     void abandon(u32 slot) noexcept;
     void remove(TurnEnd end, u64 now_ns) noexcept;
     void send_delete(u64 now_ns) noexcept;
+    // An Allocate failed without saying whether one of its sends made the allocation: deleted all the same.
+    void delete_unknown(u64 now_ns) noexcept;
     // A delete failed: no Allocate on the 5-tuple before the allocation it was to delete expires.
     void keep_tuple() noexcept;
     void ended(TurnEnd end) noexcept;
     void drop_family(u32 family, u64 now_ns) noexcept;
     void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;
     void on_failed(u32 slot, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
-    void fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
+    void fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message, bool unknown,
+                       u64 now_ns) noexcept;
     void on_allocated(const Pending& done, const StunMessage& message, u64 now_ns) noexcept;
     void on_refreshed(const Pending& done, const StunMessage& message, u64 now_ns) noexcept;
     // The server answered resume()'s refresh without a 437: the allocation is reported again.

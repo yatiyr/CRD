@@ -30,8 +30,9 @@
 // ChannelData. A host's new transactions (checks, 5xx resends, consent requests, every TURN request) leave at least 5
 // ms apart (section 14.2's floor across sessions and the relay). The server never answers a new Allocate of A with 437
 // (one allocation per 5-tuple, S89 decision 3) unless an old Allocate the wire replayed made it one A's relay never
-// asked for, still alive; A puts no delete (a Refresh of LIFETIME 0) on the wire from a socket whose latest Allocate
-// has not had its success delivered (S91 decision 4: a delete beside an unanswered Allocate may overtake it and leave
+// asked for, still alive; A puts no delete (a Refresh of LIFETIME 0) on the wire from a 5-tuple whose latest Allocate
+// is still unanswered, before an answer to it (its success, or an error an altered copy may have drawn) reached the
+// 5-tuple or its last send (Rc) went (S91 decision 4: a delete beside an unanswered Allocate may overtake it and leave
 // the allocation it makes); a candidate names a related address exactly when it is not a host one; the relaying sockets
 // are served bases. A turn never asks to run again at the time it ran. Each host grants a QUIC path (PathConsent, RFC
 // 7675 section 5.1), a relayed socket's too, exactly when a live session's agent consents to it, and only a path a live
@@ -551,10 +552,28 @@ struct World
     Relays relays;
     ServerLink link;
     std::unique_ptr<TurnServer> server;
-    FixedArray<StunId, 64> allocates;                // the Allocate IDs the server was given
-    StunId latest_allocate[3];                       // each A socket's latest Allocate on the wire
-    bool allocate_sent[3] = {};
-    bool allocate_succeeded[3] = {};                 // and its success delivered to that socket
+    FixedArray<StunId, 64> allocates; // the Allocate IDs the server was given
+    // Each 5-tuple of A's latest Allocate on the wire (a socket reclaimed for another address is another 5-tuple),
+    // whether an answer to it reached that 5-tuple, and its sends.
+    struct AllocateOnWire
+    {
+        Endpoint local;
+        StunId id;
+        bool answered = false;
+        u32 sends = 0U;
+    };
+    FixedArray<AllocateOnWire, 12> latest_allocates; // A's three sockets on any of its four addresses
+    AllocateOnWire* latest_allocate(const Endpoint& local) noexcept
+    {
+        for (AllocateOnWire& each : latest_allocates)
+        {
+            if (each.local == local)
+            {
+                return &each;
+            }
+        }
+        return nullptr;
+    }
     std::unique_ptr<IceAgent> agents[2][kMaxAgents]; // before the hosts: a host outlives none of its sessions
     u8 seeds[2][kMaxAgents][crd::crypto::kPrfKeyBytes] = {};
     Host a;
@@ -775,17 +794,26 @@ void collect(World& world, Host& host, u32 lost)
                 continue;
             }
             CRD_FUZZ_REQUIRE(to_server || message.method() == kStunMethodBinding);
-            if (to_server && message.klass() == StunClass::Request && message.method() == kStunMethodAllocate &&
-                !(world.allocate_sent[socket] && world.latest_allocate[socket] == message.id()))
+            const Endpoint& local = host.pipes[socket].local;
+            if (to_server && message.klass() == StunClass::Request && message.method() == kStunMethodAllocate)
             {
-                world.latest_allocate[socket] = message.id();
-                world.allocate_sent[socket] = true;
-                world.allocate_succeeded[socket] = false;
+                World::AllocateOnWire* latest = world.latest_allocate(local);
+                if (latest == nullptr)
+                {
+                    CRD_FUZZ_REQUIRE(world.latest_allocates.try_push_back(World::AllocateOnWire{local, message.id()}));
+                    latest = &world.latest_allocates[world.latest_allocates.size() - 1U];
+                }
+                if (!(latest->id == message.id()))
+                {
+                    *latest = World::AllocateOnWire{local, message.id()};
+                }
+                ++latest->sends;
             }
             if (to_server && message.klass() == StunClass::Request && message.method() == kStunMethodRefresh &&
                 deletes(message))
             {
-                CRD_FUZZ_REQUIRE(world.allocate_sent[socket] && world.allocate_succeeded[socket]);
+                const World::AllocateOnWire* latest = world.latest_allocate(local);
+                CRD_FUZZ_REQUIRE(latest != nullptr && (latest->answered || latest->sends >= StunTimers{}.requests));
             }
             bool known = false;
             for (const StunId& id : host.started)
@@ -860,17 +888,13 @@ void deliver(World& world, const Packet& packet)
     Pipe* const pipe = pipe_at(world, packet.to);
     if (pipe != nullptr)
     {
-        usize socket = 0U;
-        while (socket < 3U && pipe != &world.a.pipes[socket])
-        {
-            ++socket;
-        }
         StunMessage message;
-        if (packet.from == kTurn && socket < 3U && world.allocate_sent[socket] &&
-            message.parse(bytes) == StunRefusal::None && message.method() == kStunMethodAllocate &&
-            message.klass() == StunClass::Success && message.id() == world.latest_allocate[socket])
+        World::AllocateOnWire* const latest = world.latest_allocate(packet.to);
+        if (packet.from == kTurn && latest != nullptr && message.parse(bytes) == StunRefusal::None &&
+            message.method() == kStunMethodAllocate && message.klass() != StunClass::Request &&
+            message.klass() != StunClass::Indication && message.id() == latest->id)
         {
-            world.allocate_succeeded[socket] = true;
+            latest->answered = true;
         }
         static_cast<void>(pipe->inbound.try_push_back(packet));
     }

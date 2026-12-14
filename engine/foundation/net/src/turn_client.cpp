@@ -106,6 +106,16 @@ void earliest(u64& next, u64 at) noexcept
     return error.code == 0U && error.failure == StunFailure::None;
 }
 
+// Whether a failed Allocate leaves unknown if one of its sends made the allocation (S91 decision 4). One that carried
+// credentials may have, and only a success or a refusal the server sealed says: an unanswered request, a 401 (which
+// any altered copy draws) or a 438 to a request sent more than once (an earlier send may have come before the nonce
+// went stale) says nothing of the other sends. A request without credentials makes none.
+[[nodiscard]] bool allocation_unknown(StunIntegrity sealed, u32 sends, const TurnError& error) noexcept
+{
+    return sealed != StunIntegrity::None && (unanswered(error) || error.code == iana::kStunErrorUnauthenticated ||
+                                             (error.code == iana::kStunErrorStaleNonce && sends > 1U));
+}
+
 // UNKNOWN-ATTRIBUTES lists DONT-FRAGMENT (section 7.4's 420).
 [[nodiscard]] bool lists_dont_fragment(const StunMessage& message) noexcept
 {
@@ -161,6 +171,16 @@ bool TurnClient::reset(const TurnClientConfig& config) noexcept
         config.channels != m_config.channels)
     {
         return false;
+    }
+    // A 5-tuple kept from an Allocate guards what these credentials may have made there (keep_tuple). New ones are
+    // the application's answer to their refusal and start afresh: what the old ones made meets their Allocate as 437.
+    const auto same = [](cont::ConstSpan<u8> a, cont::ConstSpan<u8> b)
+    {
+        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+    };
+    if (!same(config.stun.username, m_config.stun.username) || !same(config.stun.password, m_config.stun.password))
+    {
+        m_kept_ns = 0U;
     }
     m_config = with_turn_stun(config);
     m_stun.reset(m_config.stun);
@@ -440,8 +460,8 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     // An Allocate waiting for its pace was refused the last time it went (a challenge, or a 420): the server holds no
     // allocation, so none is deleted. One on the wire is kept: a delete sent beside it may reach the server first and
     // leave the allocation the Allocate then makes on the 5-tuple, which no one deletes and which blocks it until it
-    // expires (section 7.2's one allocation per 5-tuple). Its success is deleted when it comes; an error or no answer
-    // made none.
+    // expires (section 7.2's one allocation per 5-tuple). Its success is deleted when it comes, and so is what an end
+    // that leaves the allocation unknown may hide (allocation_unknown); any other refusal made none.
     bool refused = false;
     bool unanswered = false;
     for (u32 slot = 0U; slot < m_config.transactions; ++slot)
@@ -481,6 +501,20 @@ void TurnClient::send_delete(u64 now_ns) noexcept
         keep_tuple();
         ended(m_end);
     }
+}
+
+void TurnClient::delete_unknown(u64 now_ns) noexcept
+{
+    // The longest lifetime the server could have granted (section 7.2: the one asked for, never below the default),
+    // counted from now, after every send: kept that long from an Allocate should the delete fail.
+    const u32 lifetime_s = (m_config.lifetime_s > kTurnDefaultLifetimeS) ? m_config.lifetime_s : kTurnDefaultLifetimeS;
+    m_expiry_ns = now_ns + u64{lifetime_s} * kNanosPerSecond;
+    if (m_state != TurnClientState::Deleting)
+    {
+        m_state = TurnClientState::Deleting;
+        m_output.on_state(m_state);
+    }
+    send_delete(now_ns);
 }
 
 void TurnClient::keep_tuple() noexcept
@@ -1016,9 +1050,13 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             return;
         case StunReplyKind::Retry:
             // A challenge or a 5xx is sent again as a new transaction, paced as one; 508 never is (section 7.4,
-            // decision S85.7), nor an Allocate released while it went (it made no allocation).
+            // decision S85.7), nor an Allocate released while it went, nor one that may have made the allocation the
+            // retry would meet as another's (437).
             if (reply.error == iana::kStunErrorInsufficientCapacity ||
-                (pending.kind == Kind::Allocate && m_state == TurnClientState::Deleting) ||
+                (pending.kind == Kind::Allocate &&
+                 (m_state == TurnClientState::Deleting ||
+                  allocation_unknown(pending.attempt.sent, pending.transaction.sent(),
+                                     TurnError{reply.error, reply.failure, StunOutcome::Answered}))) ||
                 !launch(slot, TurnPace::Retry, now_ns))
             {
                 on_failed(slot, TurnError{reply.error, reply.failure, StunOutcome::Answered}, &message, now_ns);
@@ -1096,13 +1134,22 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
     switch (done.kind)
     {
         case Kind::Allocate:
-            if (m_state == TurnClientState::Deleting)
+        {
+            const bool unknown = allocation_unknown(done.attempt.sent, done.transaction.sent(), error);
+            if (m_state != TurnClientState::Deleting)
             {
-                ended(m_end); // released while it went, and refused or unanswered: nothing was allocated
-                return;
+                fail_allocate(done, error, message, unknown, now_ns);
             }
-            fail_allocate(done, error, message, now_ns);
+            else if (unknown)
+            {
+                delete_unknown(now_ns); // released while it went, and what it made unknown
+            }
+            else
+            {
+                ended(m_end); // released while it went, and refused: nothing was allocated
+            }
             return;
+        }
         case Kind::Refresh:
             if (done.deletes)
             {
@@ -1189,7 +1236,7 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
     m_output.on_channel(channel.peer, static_cast<u16>(kTurnChannelFirst + done.target), error);
 }
 
-void TurnClient::fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message,
+void TurnClient::fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message, bool unknown,
                                u64 now_ns) noexcept
 {
     // Section 7.4: a 420 naming DONT-FRAGMENT is retried at once without it.
@@ -1246,6 +1293,11 @@ void TurnClient::fail_allocate(const Pending& done, const TurnError& error, cons
                         error.failure == StunFailure::BidDown || error.failure == StunFailure::NoAlgorithm ||
                         error.failure == StunFailure::Unusable || error.failure == StunFailure::Refused;
             break;
+    }
+    if (unknown)
+    {
+        delete_unknown(now_ns); // Idle once the delete is answered, with this error
+        return;
     }
     m_state = TurnClientState::Idle;
     m_output.on_state(m_state);

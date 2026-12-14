@@ -1780,6 +1780,10 @@ public:
 
     void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
+        if (drop_to_clients)
+        {
+            return;
+        }
         StunMessage message;
         if (drop_answer_to != 0U && message.parse(bytes) == StunRefusal::None && message.method() == drop_answer_to)
         {
@@ -1903,7 +1907,8 @@ public:
     u32 lost = 0U;
     u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
     bool drop_to_server = false;
-    u16 drop_answer_to = 0U; // the next answer to a request of this method is lost
+    bool drop_to_clients = false; // every answer the server sends is lost
+    u16 drop_answer_to = 0U;      // the next answer to a request of this method is lost
     static constexpr u16 kMethods = 16U;
     u32 requests[kMethods] = {}; // the requests the clients sent, by method, retransmissions included
     AnswerForge forge; // the server's successes turned into errors (section 12.3's out-of-sync server's 400, a 500)
@@ -1983,6 +1988,21 @@ void Application::to_server(u32 socket, const Endpoint& server, ConstSpan<u8> by
         }
     }
     wire->queue(true, socket, bytes, ecn);
+}
+
+// A copy of the newest `method` request client 0 sent with a byte of its USERNAME altered, from that client's address,
+// as anyone on the path could send it: the server's 401 to it, unauthenticated, goes back under the request's ID.
+void deliver_altered(Wire& wire, u16 method)
+{
+    const StunMessage sent = wire.sent(method);
+    StunAttribute username;
+    REQUIRE(sent.find(kStunAttributeUsername, username));
+    u8 altered[512] = {};
+    REQUIRE(sent.bytes().size() <= sizeof(altered));
+    std::memcpy(altered, sent.bytes().data(), sent.bytes().size());
+    const usize at = static_cast<usize>(username.value.data() - sent.bytes().data());
+    altered[at] = static_cast<u8>(altered[at] ^ 0x01U);
+    wire.server->on_client(0U, wire.addresses[0], ConstSpan<u8>(altered, sent.bytes().size()), Ecn::NotEct, wire.now);
 }
 
 bool Application::pace(TurnPace kind, u64 now_ns) noexcept
@@ -2393,7 +2413,9 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
         CHECK(client.allocate(0U, wire.now) == TurnStart::Family);
         REQUIRE(client.reset(v6));
         CHECK(client.allocate(0U, wire.now) == TurnStart::Family);
-        // A wrong password: 401 to credentials the client cannot change.
+        // A wrong password: 401 to credentials the client cannot change. An altered copy draws the same 401, so the
+        // client deletes what the Allocate may have made; the delete meets 401 too, so the 5-tuple is kept from an
+        // Allocate under these credentials, and new ones start afresh.
         TurnClientConfig wrong = Wire::client_config("alice", "looking-glass");
         REQUIRE(client.reset(wrong));
         REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
@@ -2401,6 +2423,8 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
         CHECK(client.error().code == 401U);
         CHECK(client.error().failure == StunFailure::Refused);
         CHECK(client.allocate(0U, wire.now) == TurnStart::Blocked);
+        REQUIRE(client.reset(wrong));
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
         REQUIRE(client.reset(Wire::client_config()));
         REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
         wire.run(wire.now + kSecond);
@@ -2677,7 +2701,8 @@ TEST_CASE("TURN client: indication_room() is the largest datagram whose Send ind
 }
 
 TEST_CASE("TURN client: a release while its Allocate is on the wire sends no delete before the answer; a success is "
-          "deleted then, a challenge or no answer ends it with nothing to delete (section 7.2)",
+          "deleted then, as is what an authenticated one's end may leave unknown; a first one's challenge or no answer "
+          "ends it with nothing to delete (section 7.2)",
           "[net][turn][turn-client][net-reach]")
 {
     // The wire takes 10 ms each way: the first Allocate meets its 401 at 20 ms, the authenticated one its success at
@@ -2745,6 +2770,125 @@ TEST_CASE("TURN client: a release while its Allocate is on the wire sends no del
         CHECK(client.end() == TurnEnd::Deleted);
         CHECK(client.counters().requests - client.counters().retransmissions == 1U);
         CHECK(deletes() == 0U);
+    }
+    SECTION("its success lost, an altered copy's 401 deletes what it made: a fresh Allocate meets no 437")
+    {
+        // crd-fuzz-net-ice-host: the success reached a base the host had lost, and a copy with one byte flipped drew
+        // the server's 401 under the Allocate's ID; the release ended on it, leaving the allocation (S91 decision 4).
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 25U * kMs);
+        REQUIRE(client.counters().requests == 2U);
+        client.release(wire.now);
+        wire.drop_answer_to = kStunMethodAllocate;
+        wire.run(start + 35U * kMs);
+        REQUIRE(wire.server->allocations() == 1U);
+        deliver_altered(wire, kStunMethodAllocate);
+        wire.run(start + kSecond);
+        CHECK(deletes() == 1U);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.error().code == 0U);
+    }
+    SECTION("unanswered through its transaction after the server took it, it is deleted all the same")
+    {
+        REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+        wire.run(start + 25U * kMs);
+        client.release(wire.now);
+        wire.drop_to_clients = true;
+        wire.run(start + 30U * kSecond);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(deletes() == 0U);
+        wire.run(start + 45U * kSecond); // the Allocate's transaction ended at 39.5 s (RFC 8489 section 6.2.1)
+        CHECK(client.state() == TurnClientState::Deleting);
+        CHECK(deletes() == 1U);
+        CHECK(wire.server->allocations() == 0U); // the delete reached the server; its answer is lost
+        wire.drop_to_clients = false;
+        wire.run(start + 90U * kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Deleted);
+        CHECK(wire.server->allocations() == 0U);
+    }
+}
+
+TEST_CASE("TURN client: an authenticated Allocate that fails leaving unknown whether it made the allocation deletes "
+          "it before reporting the failure; a 438 to one sent once is retried at once (S91 decision 4)",
+          "[net][turn][turn-client][net-reach]")
+{
+    // The nonce lives 1 s, so an Allocate retransmitted past it meets 438 while an earlier send made the allocation.
+    StunLongTermConfig auth = auth_config();
+    auth.nonce_lifetime_ns = kSecond;
+    Wire wire(TurnServerConfig{}, auth);
+    Application app;
+    TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+    wire.attach(0U, client, app);
+    const auto deletes = [&app]
+    {
+        u32 count = 0U;
+        for (u32 index = 0U; index < app.start_count; ++index)
+        {
+            count += (app.starts[index].method == kStunMethodRefresh) ? 1U : 0U;
+        }
+        return count;
+    };
+    const u64 start = wire.now;
+    REQUIRE(client.allocate(0U, start) == TurnStart::Started);
+    wire.run(start + 25U * kMs);
+    REQUIRE(client.counters().requests == 2U); // the authenticated Allocate is on the wire
+    SECTION("an altered copy's 401 after its success was lost")
+    {
+        wire.drop_answer_to = kStunMethodAllocate;
+        wire.run(start + 35U * kMs);
+        REQUIRE(wire.server->allocations() == 1U);
+        deliver_altered(wire, kStunMethodAllocate);
+        wire.run(start + 100U * kMs);
+        CHECK(deletes() == 1U);
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 401U);
+        CHECK(app.last_state == TurnClientState::Idle);
+        CHECK(wire.server->allocations() == 0U);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Blocked); // section 9.2.5: the same credentials refused
+        REQUIRE(client.reset(Wire::client_config()));
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
+    SECTION("a 438 to a retransmission after its earlier sends' successes were lost")
+    {
+        wire.drop_to_clients = true;
+        wire.run(start + 2500U * kMs);
+        REQUIRE(wire.server->allocations() == 1U);
+        REQUIRE(client.state() == TurnClientState::Allocating);
+        REQUIRE(client.counters().retransmissions >= 1U);
+        wire.drop_to_clients = false;
+        wire.run(start + 45U * kSecond);
+        CHECK(deletes() == 1U);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 438U);
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
+    SECTION("a 438 to an Allocate sent once, its nonce gone stale since, is retried under the new one")
+    {
+        wire.run(start + 100U * kMs);
+        REQUIRE(client.state() == TurnClientState::Allocated);
+        client.release(wire.now);
+        wire.run(wire.now + 3U * kSecond);
+        REQUIRE(client.state() == TurnClientState::Idle);
+        REQUIRE(deletes() == 1U);
+        const u64 requests = client.counters().requests;
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.counters().requests == requests + 2U); // the stale one, then its retry
+        CHECK(deletes() == 1U);
+        CHECK(wire.server->allocations() == 1U);
     }
 }
 
