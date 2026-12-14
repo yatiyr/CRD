@@ -618,8 +618,9 @@ void IceRelay::complete(u32 user, const Endpoint& base, const Endpoint& remote, 
 
 bool IceRelay::selecting(u32 user, usize index) const noexcept
 {
+    // Completed implies joined: complete() asks it, and leave() resets the user (a relay stands only with the users).
     const Relay& relay = m_relays[index];
-    return joined(user) && m_users[user].completed && m_users[user].selected == static_cast<isize>(index) &&
+    return m_users[user].completed && m_users[user].selected == static_cast<isize>(index) &&
            m_users[user].selected_epoch == relay.epoch && relay.phase == Phase::Allocated;
 }
 

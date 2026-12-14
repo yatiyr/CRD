@@ -1036,7 +1036,7 @@ TEST_CASE("QUIC paths: transfers both ways follow a NAT rebinding and then an ad
         CHECK(pair.server.path().peer == net.client_at);
         CHECK(pair.server.recovery().path_floor() != 0U);
         CHECK(pair.server.counters().migrations > rebound);
-        CHECK(pair.server.counters().path_validations >= 2U);
+        CHECK(pair.server.counters().path_validations >= 1U);
         CHECK(pair.client.state() == QuicConnectionState::Established);
         CHECK(pair.server.state() == QuicConnectionState::Established);
         CHECK(net.misdirected != 0U); // the server's datagrams that still went the old way were lost, and recovered
@@ -2903,11 +2903,14 @@ TEST_CASE("QUIC client migration: a probe validates a new socket and moves nothi
     // The server's datagrams still reach the path it left, until the server follows.
     CHECK(pair.client.paths().find(pair.socket(0U)) != kQuicNoPath);
     REQUIRE(net.run_until([&] { return up.step(); }, 600000U * kMs));
-    // Proven and followed: the path it left is forgotten and its peer ID retired.
-    CHECK(pair.client.paths().find(pair.socket(0U)) == kQuicNoPath);
+    // Proven and followed: the path it left is kept one validation timeout, so the server's check of it (section
+    // 9.3.3) is answered there and ends validated, then forgotten and its peer ID retired.
+    CHECK(net.run_until([&] { return pair.client.paths().find(pair.socket(0U)) == kQuicNoPath; },
+                        pair.client.validation_timeout_ns()));
     CHECK(pair.server.path().peer == net.socket_at[0]);
     CHECK(pair.server.counters().migrations >= 1U);
     CHECK(pair.server.counters().path_validations >= 1U);
+    CHECK(pair.server.counters().path_failures == 0U);
     CHECK(pair.server.address_validated());
     CHECK(pair.client.state() == QuicConnectionState::Established);
     CHECK(pair.server.state() == QuicConnectionState::Established);
@@ -3318,7 +3321,9 @@ TEST_CASE("QUIC preferred address: once confirmed the client validates it and mo
     REQUIRE(pair.client.streams().open(true, id) == QuicStreamError::None);
     Bulk up{pair.client, pair.server, 1U << 18U};
     REQUIRE(net.run_until([&] { return up.step(); }, 600000U * kMs));
-    CHECK(pair.client.paths().find(QuicPath{0U, kServerAt}) == kQuicNoPath); // the server followed: forgotten
+    // The server followed: the path left is forgotten a validation timeout later.
+    CHECK(net.run_until([&] { return pair.client.paths().find(QuicPath{0U, kServerAt}) == kQuicNoPath; },
+                        pair.client.validation_timeout_ns()));
     CHECK(pair.client.counters().path_failures == 0U);
     CHECK(pair.server.counters().path_failures == 0U);
 

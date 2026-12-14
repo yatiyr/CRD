@@ -1466,6 +1466,7 @@ private:
         QuicPaths paths;
         u64 largest_non_probing = kQuicNoPacket; // the Application packet that last chose the path (section 9.3)
         bool peer_followed = true; // a client's server sends on its active path: the latest move is followed
+        u64 left_until_ns = kNeverNs; // a client keeps the path it left, answering checks there, until then
         usize waiting = kQuicNoPath; // where that packet came from, a move waiting for a peer ID (section 9.5)
     };
     Tuples m_first_paths;

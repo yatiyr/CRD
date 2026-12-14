@@ -2134,6 +2134,8 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     usize gathered_before = 0U;
     bool server_ended = false;
     bool client_ended = false;
+    // The relay leg held: the TURN server forwards nothing while it is set, so whatever crosses it lands later.
+    bool relay_held = false;
     const auto serve_until = [&](auto done, u64 seconds)
     {
         IceAgent& client_agent = *client_agents[current];
@@ -2165,7 +2167,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
                 client_agent.end_of_local_candidates();
                 server_agent.end_of_remote_candidates();
             }
-            static_cast<void>(turn.poll());
+            if (!relay_held)
+            {
+                static_cast<void>(turn.poll());
+            }
             static_cast<void>(hosts.client_loop.poll());
             static_cast<void>(hosts.server_loop.poll());
             static_cast<void>(client_sockets.wait_readable(kMs / 4U));
@@ -2252,11 +2257,18 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
         return serve_until([&] { return live->counters().datagrams_received > before; }, 2U);
     };
     // A generation's move (S83 decision 6): the client migrates to its selected socket and retires the last generation
-    // a validation timeout after the new path is validated, so the server's check of the path it left (RFC 9000
-    // section 9.3.3) is answered there; from the relayed pair that check reaches the client a hop after the direct
-    // path's validation. The server retires its own once that check ended.
-    const auto move_to = [&](usize generation, bool client_direct)
+    // a validation timeout after the new path is validated. Its QUIC keeps the path it left as long, so the server's
+    // check of that path (RFC 9000 section 9.3.3) is answered there (section 8.2.2), with the generation's consent;
+    // from the relayed pair that check reaches the client a TURN hop after the direct path's validation. The server
+    // retires its own once that check ended. `hold_relay` holds the relay leg from the generation's start to the new
+    // path's validation, so the check crossing it lands after that; `at_validation` retires the instant the path
+    // validated (the rule before a97505578), when that answer is refused and the check fails.
+    const auto move_to = [&](usize generation, bool client_direct, bool hold_relay, bool at_validation)
     {
+        const QuicConnection* const first_served = hosts.server.connection(hosts.echo.last);
+        REQUIRE(first_served != nullptr);
+        const u64 failed = first_served->counters().path_failures;
+        relay_held = hold_relay;
         begin_generation(generation, client_direct);
         REQUIRE(serve_until([&] { return completed(generation); }, 10U));
         const auto [socket, base] = selected_socket(generation);
@@ -2269,7 +2281,12 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
                 return paths.path(paths.active()).socket == socket && paths.validated(paths.active());
             },
             5U));
-        const u64 retire_ns = clock.monotonic_ns() + live->validation_timeout_ns();
+        const u64 retire_ns = at_validation ? 0U : clock.monotonic_ns() + live->validation_timeout_ns();
+        if (at_validation)
+        {
+            client_ice.remove(client_sessions[generation - 1U]);
+        }
+        relay_held = false;
         CHECK(answered());
         QuicConnection* const served = hosts.server.connection(hosts.echo.last);
         REQUIRE(served != nullptr);
@@ -2286,15 +2303,19 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
             return checking;
         };
         CHECK(serve_until([&] { return !checking_left(); }, 5U));
+        CHECK((served->counters().path_failures == failed) == !at_validation);
         server_ice.remove(server_sessions[generation - 1U]);
-        CHECK(serve_until([&] { return clock.monotonic_ns() >= retire_ns; }, 10U));
-        client_ice.remove(client_sessions[generation - 1U]);
-        CHECK(hosts.client.counters().consent_refused == 0U);
+        if (!at_validation)
+        {
+            CHECK(serve_until([&] { return clock.monotonic_ns() >= retire_ns; }, 10U));
+            client_ice.remove(client_sessions[generation - 1U]);
+        }
         CHECK(hosts.server.counters().consent_refused == 0U);
     };
 
     // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
-    move_to(1U, false);
+    move_to(1U, false, false, false);
+    CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(live->path().socket == kFirstRelayedSocket);
     CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
     CHECK(live->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
@@ -2313,8 +2334,17 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     CHECK(through_relay() > relayed);
     CHECK(client_ice.counters().relayed_quic != 0U);
 
-    // Back to the direct pair: its sizes and its search as before.
-    move_to(2U, true);
+    // Back to the direct pair, the relay leg held past the direct path's validation (S83 decision 6's regression
+    // case): retired at validation, the client's answer to the server's check of the relayed path it left is refused.
+    SECTION("retired at validation, the answer to the check of the relayed path left is refused")
+    {
+        move_to(2U, true, true, true);
+        CHECK(hosts.client.counters().consent_refused != 0U);
+        return;
+    }
+    // Kept a validation timeout, that answer leaves; then the direct pair's sizes and its search as before.
+    move_to(2U, true, true, false);
+    CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(live->path().socket == 0U);
     CHECK((live->path_mtu().state() == QuicPmtuState::Disabled) == (direct_state == QuicPmtuState::Disabled));
     CHECK(live->path_mtu().ceiling() == direct_ceiling);
@@ -2664,10 +2694,13 @@ TEST_CASE("QUIC client: a connection probes the host's second socket, then moves
         CHECK(network->live(handle).counters().path_failures == 0U);
         CHECK(network->client.counters().send_dropped == 0U);
 
-        // Once the server is proven to follow, the path left behind goes quiet: nothing more leaves the first socket.
+        // Once the server is proven to follow, the path left behind is kept a validation timeout, answering the
+        // server's check of it (RFC 9000 sections 9.3.3 and 8.2.2), then goes quiet: nothing more leaves the first
+        // socket.
         network->live(handle).ping();
         network->wake(handle);
         REQUIRE(network->run_until([&] { return network->live(handle).paths().fallback() == kQuicNoPath; }));
+        CHECK(network->served(0U, network->server(0U).app.last).counters().path_failures == 0U);
         const usize first_before = network->sent_from[0];
         const usize second_before = network->sent_from[1];
         network->live(handle).ping();

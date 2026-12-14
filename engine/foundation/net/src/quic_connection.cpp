@@ -4770,6 +4770,16 @@ void QuicConnection::follow_peer(usize slot, usize index, u64 now_ns) noexcept
 void QuicConnection::move_to(usize slot, usize index, u64 now_ns) noexcept
 {
     QuicPaths& paths = tuples(slot);
+    Tuples& tuple = *m_tuples[slot];
+    if (tuple.left_until_ns != kNeverNs)
+    {
+        // Another move forgets the path left before at once, unless it returns there.
+        tuple.left_until_ns = kNeverNs;
+        if (paths.fallback() != index)
+        {
+            drop_path(slot, paths.fallback(), now_ns);
+        }
+    }
     const usize from = paths.active();
     paths.set_peer_sequence(from, path_sequence(slot, from));
     paths.activate(index);
@@ -4791,11 +4801,24 @@ void QuicConnection::move_to(usize slot, usize index, u64 now_ns) noexcept
 void QuicConnection::leave_fallback(usize slot, u64 now_ns) noexcept
 {
     const QuicPaths& paths = tuples(slot);
+    Tuples& tuple = *m_tuples[slot];
     // A client proven on the path it moved to, whose server sends there too, forgets the path it left and retires
-    // that path's peer ID, so the server issues the ID the next move takes (section 9.5). Until then the server's
-    // datagrams to the old path still arrive.
-    if (m_config.side == crypto::QuicSide::Client && paths.proven(paths.active()) && m_tuples[slot]->peer_followed)
+    // that path's peer ID, so the server issues the ID the next move takes (section 9.5). It keeps it one validation
+    // timeout first: the server's check of that path (section 9.3.3), which runs as long, is answered there (section
+    // 8.2.2) instead of timing out. Until then the server's datagrams to the old path still arrive.
+    if (m_config.side != crypto::QuicSide::Client || !paths.proven(paths.active()) || !tuple.peer_followed ||
+        !paths.used(paths.fallback()))
     {
+        tuple.left_until_ns = kNeverNs; // no path left to keep: no timer either
+        return;
+    }
+    if (tuple.left_until_ns == kNeverNs)
+    {
+        tuple.left_until_ns = add_saturating(now_ns, validation_timeout_ns());
+    }
+    else if (now_ns >= tuple.left_until_ns)
+    {
+        tuple.left_until_ns = kNeverNs;
         drop_path(slot, paths.fallback(), now_ns);
     }
 }
@@ -4926,6 +4949,10 @@ void QuicConnection::expire_paths(u64 now_ns) noexcept
         if (!m_protection.path_open(slot) || m_controls[slot] == nullptr)
         {
             continue;
+        }
+        if (now_ns >= m_tuples[slot]->left_until_ns)
+        {
+            leave_fallback(slot, now_ns);
         }
         QuicPaths& paths = tuples(slot);
         for (usize index = paths.expired(now_ns); index != kQuicNoPath; index = paths.expired(now_ns))
@@ -5112,6 +5139,7 @@ u64 QuicConnection::path_timer_ns() const noexcept
             continue;
         }
         const QuicPaths& paths = tuples(slot);
+        next = min_u64(next, m_tuples[slot]->left_until_ns);
         for (usize index = 0U; index < kQuicMaxPaths; ++index)
         {
             if (paths.used(index))
