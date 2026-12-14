@@ -230,7 +230,8 @@ public:
                                      (method == kStunMethodRefresh && state != TurnClientState::Idle) ||
                                      ((method == kStunMethodCreatepermission || method == kStunMethodChannelbind) &&
                                       state == TurnClientState::Allocated);
-                // 508 and section 7.4's other final refusals end the Allocate: none is sent again on their account.
+                // 508 and section 7.4's other final refusals end the Allocate: none is sent again on their account
+                // (a 437's goes only after its delete is answered).
                 CRD_FUZZ_REQUIRE(allowed && !(refusing && method == kStunMethodAllocate));
                 if (method == kStunMethodAllocate || method == kStunMethodRefresh)
                 {
@@ -386,12 +387,21 @@ public:
         from_server = source == kServer && socket == current_socket;
         refusing = final_refusal(bytes);
         StunMessage message;
+        const bool answers = from_server && message.parse(bytes) == StunRefusal::None &&
+                             message.method() == kStunMethodAllocate && message.id() == latest_allocate;
         allocate_answered = allocate_answered ||
-                            (from_server && message.parse(bytes) == StunRefusal::None &&
-                             message.method() == kStunMethodAllocate &&
-                             (message.klass() == StunClass::Success || message.klass() == StunClass::Error) &&
-                             message.id() == latest_allocate);
+                            (answers && (message.klass() == StunClass::Success || message.klass() == StunClass::Error));
+        StunAttribute attribute;
+        StunErrorCode error;
+        const bool mismatch = answers && message.klass() == StunClass::Error &&
+                              message.find(kStunAttributeErrorCode, attribute) &&
+                              stun_read_error_code(attribute, error) && error.code == 437U;
+        const bool allocating = client->state() == TurnClientState::Allocating;
         client->on_datagram(socket, source, bytes, Ecn::Ect0, now);
+        // RFC 8656 section 7.2's note: the first 437 of an allocate() is the client's own orphan, deleted before the
+        // Allocate goes again, so the client is still allocating (a 437 it discarded leaves it so too).
+        CRD_FUZZ_REQUIRE(!mismatch || !allocating || mismatches > 0U || client->state() == TurnClientState::Allocating);
+        mismatches += mismatch ? 1U : 0U;
         from_server = false;
         refusing = false;
     }
@@ -434,6 +444,7 @@ public:
     bool pacing = false;
     u64 ta_next = 0U;
     u64 floor_next = 0U;
+    u32 mismatches = 0U; // 437s to an Allocate handed to the client since its allocate() started
     bool grant_open = false;
     u64 granted_at = 0U;
     static constexpr usize kIds = 1024U; // every ID a run sends: past it, none is held to the oracle
@@ -578,6 +589,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     if (client.allocate(socket, run.now) == TurnStart::Started)
                     {
                         run.current_socket = socket;
+                        run.mismatches = 0U;
                     }
                     break;
                 }

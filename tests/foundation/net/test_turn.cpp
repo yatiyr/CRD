@@ -2929,6 +2929,27 @@ TEST_CASE("TURN client: an authenticated Allocate that ends leaving unknown whet
         wire.run(wire.now + kSecond);
         CHECK(client.state() == TurnClientState::Allocated);
     }
+    SECTION("every answer lost and its delete lost too: the 5-tuple waits the longest lifetime the server could grant "
+            "from that delete, then is served")
+    {
+        wire.drop_to_clients = true;
+        wire.run(start + 30U * kSecond);
+        REQUIRE(wire.server->allocations() == 1U);
+        wire.drop_to_server = true; // from before the Allocate's transaction ends at 39.52 s
+        wire.run(start + 100U * kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(deletes() == 1U);
+        CHECK(wire.server->allocations() == 1U);
+        wire.drop_to_clients = false;
+        wire.drop_to_server = false;
+        wire.run(start + 39'520'000'000U + 600U * kSecond - kMs);
+        CHECK(wire.server->allocations() == 0U); // made at 30 ms for 600 s
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        wire.run(start + 39'520'000'000U + 600U * kSecond);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
     SECTION("a 438 to a retransmission after its earlier sends' successes were lost: deleted, then asked again")
     {
         wire.drop_to_clients = true;
@@ -3456,6 +3477,30 @@ TEST_CASE("TURN client: an Allocate met by 437 deletes what its 5-tuple holds un
         wire.run(start + 40'000'000U + 600U * kSecond - kMs);
         CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
         CHECK(wire.server->allocations() == 0U);
+        wire.run(start + 40'000'000U + 600U * kSecond);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
+    SECTION("its own allocation, the delete unanswered: the 5-tuple waits the longest lifetime the server could grant")
+    {
+        Allocated lost(wire);
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        const u64 start = wire.now;
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(start + 35U * kMs); // the 437 is on its way back; the delete goes at 40 ms
+        wire.drop_to_server = true;
+        wire.run(start + 60U * kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 437U);
+        CHECK(wire.requests[kStunMethodRefresh] == StunTimers{}.requests); // one delete, retransmitted to its end
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        CHECK(client.hold_ns() == 0U);
+        wire.drop_to_server = false;
+        wire.run(start + 40'000'000U + 600U * kSecond - kMs);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        CHECK(wire.server->allocations() == 0U); // the lost one expired, unrefreshed
         wire.run(start + 40'000'000U + 600U * kSecond);
         REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
         wire.run(wire.now + kSecond);
