@@ -102,7 +102,7 @@ public:
     [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override
     {
         out = RelayRoute{1U, kTurnAt, probe_bytes};
-        return socket == kFirstRelayedSocket;
+        return socket == kFirstRelayedSocket && !closed;
     }
     [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, Span<u8> datagram, Ecn, u64, RelayHint&,
                                  RelayRoute& out) noexcept override
@@ -131,6 +131,7 @@ public:
     }
 
     u32 probe_bytes = 0U;
+    bool closed = false; // its allocation gone: the relayed socket stands no more
     usize wrapped = 0U;
     usize dropped = 0U;
     usize probes = 0U;
@@ -3393,6 +3394,62 @@ TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up
     CHECK(network->client.counters().relayed == relay.wrapped);
     CHECK(relay.dropped == 0U);
     CHECK(network->sent_from[0] == 0U);
+    CHECK(network->stray == 0U);
+    CHECK_FALSE(network->app.state(handle).closed);
+}
+
+TEST_CASE("QUIC client: a relayed socket that closes under a live connection takes nothing more of it, each datagram "
+          "counted dropped at the relay and none put on a socket, and the connection moves to the direct path",
+          "[net][net-reach][quic-client][relayed-quic][client-migration]")
+{
+    Identity identity;
+    TurnStandIn relay;
+    auto network = std::make_unique<Network>(
+        identity, Setup{}, sharing(client_config(identity, QuicVersion::V1, {}), &relay), 1U, 2U, &relay);
+    network->client.relay_paths(relay);
+    QuicClientConnect request;
+    request.server = server_at(0U);
+    request.socket = kFirstRelayedSocket;
+    const QuicHandle handle = network->client.connect(request, network->now);
+    REQUIRE(handle.valid());
+    network->app.begin(handle, 9U);
+    network->wake(handle);
+    REQUIRE(network->run_until([&] { return network->live(handle).confirmed(); }));
+    REQUIRE(network->live(handle).path().socket == kFirstRelayedSocket);
+    REQUIRE(relay.wrapped != 0U);
+    REQUIRE_FALSE(network->app.echoed(handle));
+
+    // The allocation goes with the transfer under way: the relayed socket has no route, and the TURN server relays
+    // nothing either way. The connection's datagrams, its probe timeouts' among them, reach no socket.
+    relay.closed = true;
+    network->dead[1] = true;
+    const usize wrapped = relay.wrapped;
+    // What the host wrapped before the close still leaves: queued, or taken by the socket and not yet on the wire.
+    const usize to_server = network->sent_from[1] + network->moved_socket.sent_count + network->client.queued(1U);
+    const u64 until = network->now + (2000U * kMs);
+    REQUIRE(network->run_until([&] { return network->now >= until; }));
+    CHECK(relay.dropped != 0U);
+    CHECK(network->client.counters().relay_dropped == relay.dropped);
+    CHECK(relay.wrapped == wrapped);
+    CHECK(network->sent_from[1] == to_server);
+    CHECK(network->sent_from[0] == 0U);
+    CHECK(network->client.counters().send_dropped == 0U);
+    CHECK_FALSE(network->app.state(handle).closed);
+
+    // A move to the direct socket: the transfer completes there, and the path left takes nothing more either.
+    REQUIRE(network->client.migrate(handle, 0U, network->now) == QuicMigration::Started);
+    REQUIRE(network->run_until(
+        [&]
+        {
+            return network->app.echoed(handle) &&
+                   network->served(0U, network->server(0U).app.last).path().peer == kClientAt;
+        }));
+    CHECK(network->live(handle).path().socket == 0U);
+    CHECK(network->sent_from[0] != 0U);
+    CHECK(network->sent_from[1] == to_server);
+    CHECK(relay.wrapped == wrapped);
+    CHECK(network->client.counters().relay_dropped == relay.dropped);
+    CHECK(network->client.counters().send_dropped == 0U);
     CHECK(network->stray == 0U);
     CHECK_FALSE(network->app.state(handle).closed);
 }
