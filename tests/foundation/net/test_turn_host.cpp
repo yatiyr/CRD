@@ -1526,7 +1526,8 @@ TEST_CASE("TURN server host on an injected poller: a listener the poller refuses
 {
     TurnHostConfig config = scripted_config(4U);
     config.listeners = ConstSpan<Endpoint>(kScriptedListeners, 2U);
-    ScriptedPoller poller(2U);
+    const std::unique_ptr<ScriptedPoller> scripted = std::make_unique<ScriptedPoller>(2U); // too large for a stack
+    ScriptedPoller& poller = *scripted;
     poller.refusals.push_back(SocketError::None); // the DF probe
     poller.refusals.push_back(SocketError::None); // the first listener
     poller.refusals.push_back(SocketError::AddressUnavailable);

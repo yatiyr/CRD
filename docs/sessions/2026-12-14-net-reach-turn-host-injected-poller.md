@@ -17,25 +17,21 @@ Follows [every ICMP error relayed](2026-12-14-net-reach-relayed-icmp.md).
   recorded as keeping DF, so a DF Send through it needs no switch. Every relayed socket is now asked to allow
   fragmentation as it opens, also on a host whose probe failed (it kept the DF it opened with: the search's finding).
 - `serve()` takes the socket `poll()` already checked: GCC's LTO saw a null dereference through the virtual seam.
-- **Stand-in:** `datagram_poller_fixture.hpp`, framework-free, level-triggered as the contract says, with every
-  refusal on the script's say and the host's contract breaches counted.
+- **Stand-in:** `datagram_poller_fixture.hpp` (framework-free, level-triggered), every refusal on the script's say.
 
 ## Evidence
 
-- Eight `[turn-host]` cases on the scripted poller (linux-gcc-debug in WSL): slots and teardown; Busy and refused
-  sends; a datagram past its slot and a failed receive; no free slot (508, no draw); taken and kept ports drawn again
-  and any other refusal ending the draws; EVEN-PORT's pair both or neither; DF probe refused, allow asked anyway, a
-  refused allow keeping DF, a refused DF dropping; a refused listener leaving no socket open.
+- Eight `[turn-host]` cases on the scripted poller: teardown, Busy and refused sends, truncation and a failed receive,
+  no free slot, the port redraw, EVEN-PORT's pair, every DF path, a refused listener.
 - `crd-fuzz-net-turn-host`: 8 seeds and the search's finding (`74035a76...`). Oracles: the poller's contract,
   conservation of every counter against the sockets', relays in count and range, live relayed addresses open and even
   under EVEN-PORT, nothing cut delivered, DF as asked, no allocation in a turn, every socket closed at the end. Two
   600 s libFuzzer searches (`linux-clang-fuzz-search`): the first found the DF case above; the second ran 349,708
   inputs clean.
-- Twelve mutants each fail a case or the corpus: listeners left open, a refused DF sent anyway, a refused allow not
-  kept, Busy passing over one, a refusal ending the flush, Permission not drawn again, the probe's slot kept, a
-  truncated datagram handed on, receive errors not counted, every refusal drawn again, a pair's half kept, and the
-  allow asked only where DF switches.
-- crd-net-tests passed 1,561 of 1,569 cases (8 skipped); the turn, turn-host and ice-host corpora pass. win-debug
+- Twelve mutants (teardown, DF, flush, redraw, probe, truncation, receive errors, pair) each fail a case or the corpus.
+- crd-net-tests passed 1,561 of 1,569 cases (8 skipped); the turn, turn-host and ice-host corpora pass. All 24 `[.netns]`
+  cases pass under `unshare -Urn`; the CTest guards and `crd-fuzz-net-turn-host-corpus` pass but `crd-check-registers`
+  (Sudan). win-debug
   (MSVC): `[turn-host]` 19 cases and the turn-host corpus pass. LLVM 22.1.8 tidy is clean on the four changed sources.
 - Loopback board (linux-gcc-release; TURN arms; MiB per CPU-second at both ends, best of 5; HEAD/592dc07cc; run 2's
   arm order reversed): 1 MiB relayed 811/810 and 817/795, without trains 697/699 and 713/683, without DF 732/737 and
