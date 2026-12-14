@@ -138,10 +138,24 @@ struct Bulk
     }
 };
 
+// The client's record of the packet in a short-header `datagram` it sent and no ACK frame acknowledged yet, found by
+// its tag (the four bytes after the server's connection ID, as the connection takes them); null for none.
+[[nodiscard]] const QuicSentPacket* client_record(const QuicConnection& client, ConstSpan<u8> datagram)
+{
+    static constexpr usize kTagAt = 1U + sizeof(kNetServerCid);
+    u32 tag = 0U;
+    if (datagram.size() < kTagAt + sizeof(tag) || (datagram[0] & 0x80U) != 0U)
+    {
+        return nullptr;
+    }
+    std::memcpy(&tag, datagram.data() + kTagAt, sizeof(tag));
+    return client.recovery().unacknowledged(QuicSpace::Application, (tag == 0U) ? 1U : tag);
+}
+
 // Watches every client datagram: one whose packet went in flight never leaves the flight past the window once
-// confirmed (no probe runs on these paths). The packet is the client's record of it, found by its tag (the four bytes
-// after the server's connection ID, as the connection takes them): an ACK-only packet, in no flight, may leave while a
-// loss's cut holds the window under what is in flight (BBR's inflight_shortterm), as RFC 9002 section 7 allows.
+// confirmed (no probe runs on these paths). The packet is the client's record of it (client_record): an ACK-only
+// packet, in no flight, may leave while a loss's cut holds the window under what is in flight (BBR's
+// inflight_shortterm), as RFC 9002 section 7 allows.
 class WindowWatch final : public Filter
 {
 public:
@@ -152,7 +166,7 @@ public:
         if (from == 0U && m_client.confirmed() && m_client.recovery().pto_count() == 0U)
         {
             const u64 in_flight = m_client.recovery().bytes_in_flight();
-            const QuicSentPacket* const packet = record_of(datagram);
+            const QuicSentPacket* const packet = client_record(m_client, datagram);
             unmatched += (packet == nullptr) ? 1U : 0U;
             over = over || (packet != nullptr && packet->in_flight && in_flight > m_client.congestion().window());
             peak = (in_flight > peak) ? in_flight : peak;
@@ -171,18 +185,6 @@ public:
     usize storage = 0U; // and its largest storage
 
 private:
-    [[nodiscard]] const QuicSentPacket* record_of(ConstSpan<u8> datagram) const
-    {
-        static constexpr usize kTagAt = 1U + sizeof(kNetServerCid);
-        u32 tag = 0U;
-        if (datagram.size() < kTagAt + sizeof(tag) || (datagram[0] & 0x80U) != 0U)
-        {
-            return nullptr;
-        }
-        std::memcpy(&tag, datagram.data() + kTagAt, sizeof(tag));
-        return m_client.recovery().unacknowledged(QuicSpace::Application, (tag == 0U) ? 1U : tag);
-    }
-
     const QuicConnection& m_client;
 };
 
@@ -2928,6 +2930,89 @@ TEST_CASE("QUIC client migration: a probe validates a new socket and moves nothi
     CHECK(pair.server.address_validated());
     CHECK(pair.client.state() == QuicConnectionState::Established);
     CHECK(pair.server.state() == QuicConnectionState::Established);
+}
+
+// Notes the client's latest path MTU probe; once `moved`, carries no client datagram larger than `base`, so the path
+// moved to proves no size above its base.
+class ProbeWatch final : public Filter
+{
+public:
+    explicit ProbeWatch(const QuicConnection& client) : m_client(client) {}
+
+    bool drop(usize from, ConstSpan<u8> datagram) override
+    {
+        if (from != 0U)
+        {
+            return false;
+        }
+        if (moved)
+        {
+            return datagram.size() > base;
+        }
+        const QuicSentPacket* const packet = client_record(m_client, datagram);
+        if (packet != nullptr && packet->path_probe)
+        {
+            probe = packet->number;
+            probe_bytes = packet->bytes;
+        }
+        return false;
+    }
+
+    bool moved = false;
+    usize base = 0U;
+    u64 probe = kQuicNoPacket;
+    u32 probe_bytes = 0U;
+
+private:
+    const QuicConnection& m_client;
+};
+
+TEST_CASE("QUIC client migration: a path MTU probe in flight across a move proves nothing of the path moved to when "
+          "its acknowledgement arrives (RFC 9000 section 9.4)",
+          "[net][net-path][quic-connection][client-migration][quic-pmtu]")
+{
+    Hosted pair;
+    Net& net = *pair.net;
+    ProbeWatch watch(pair.client);
+    net.filter = &watch;
+    // The client's datagrams over 1,400 bytes are lost: the first path's search, from the ceiling down, still runs
+    // once the second socket is proven.
+    constexpr usize kCarried = 1400U;
+    net.path[0].mtu = kCarried;
+    REQUIRE(net.run_until([&] { return pair.client.confirmed() && pair.server.confirmed(); }));
+    REQUIRE(pair.client.probe_path(pair.socket(1U), net.now) == QuicMigration::Started);
+    const usize probed = pair.client.paths().find(pair.socket(1U));
+    REQUIRE(probed != kQuicNoPath);
+    REQUIRE(net.run_until([&] { return pair.client.paths().proven(probed); }));
+    const QuicRecovery& recovery = pair.client.recovery();
+    const auto outstanding = [&](u64 number)
+    {
+        return number != kQuicNoPacket && recovery.unacknowledged_sent_ns(QuicSpace::Application, number) != kNeverNs;
+    };
+    // The first path's search sends a probe; the move leaves while it is in flight.
+    REQUIRE(net.run_until([&] { return outstanding(watch.probe) && watch.probe_bytes <= kCarried; }));
+    REQUIRE(pair.client.path_mtu().state() == QuicPmtuState::Searching);
+    const u64 probe = watch.probe;
+    REQUIRE(pair.client.migrate(pair.socket(1U), net.now) == QuicMigration::Started);
+    REQUIRE(recovery.path_floor() > probe); // the restart: nothing sent before it counts for the new path
+    const u32 base = pair.client.path_mtu().size();
+    REQUIRE(base < watch.probe_bytes);
+    const u64 lost = pair.client.path_mtu().counters().probes_lost;
+    watch.base = base;
+    watch.moved = true;
+    // The server acknowledges the probe on the path left, then on the new one: that says nothing of the new path.
+    REQUIRE(net.run_until([&] { return !outstanding(probe); }));
+    CHECK(recovery.largest_acked(QuicSpace::Application) >= probe); // acknowledged, not given up
+    CHECK(pair.client.path_mtu().size() == base);
+    // Every probe of the new path is lost: the search there ends at its base, and a transfer completes.
+    u64 id = 0U;
+    REQUIRE(pair.client.streams().open(true, id) == QuicStreamError::None);
+    REQUIRE(id == kStream);
+    Bulk up{pair.client, pair.server, 1U << 19U};
+    REQUIRE(net.run_until([&] { return up.step(); }, 600000U * kMs));
+    CHECK(pair.client.path_mtu().size() == base);
+    CHECK(pair.client.path_mtu().counters().probes_lost > lost);
+    CHECK(pair.client.state() == QuicConnectionState::Established);
 }
 
 TEST_CASE("QUIC client migration: the path a move left answers the server's check of it for a validation timeout; a "
