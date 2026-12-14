@@ -55,8 +55,15 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S91](../design/network
   - Fuzz: `IceRelay::end` without its routes bump survives, because between turns the sessions fail in the same turn.
     The in-turn unit sender kills it.
   - None of the 16 earlier corpus inputs reaches the new operations, so their kills stand.
-- **libFuzzer (seed 4821, linux-clang-fuzz-search):** three searches found the two fixes and the harness defect. After
-  them, 18,631 executions in 541 s found nothing.
+- **libFuzzer (seed 4821, linux-clang-fuzz-search):** three searches found the two fixes and the harness defect.
+  - After the fixes, `ice-host` ran 18,631 executions in 541 s and found nothing.
+  - The STUN-path targets ran 150 s each and found nothing: `stun` 17.1 million executions, `turn` 365 thousand,
+    `turn-client` 322 thousand, `ice` 635 thousand, `ice-gather` 1.63 million.
+- **linux-gcc-release:** the three new cases each pass 30 of 30. `crd-net-quic-board-guarded-check` passes.
+- **CTest guards (linux-gcc-debug):** `crd-check-*`, `crd-no-*` and the seven touched fuzz corpora pass 25 of 26. The
+  one failure is `crd-check-registers`, on the register's Sudan entry only.
+- **Sibling paths:** every other `IceHost` entry into the relay already reads its allocations: `on_stun`, `send` and
+  the indicate path, `poll`, `leave`, `complete`, and `lose` through `on_addresses`.
 - **TURN board** (linux-gcc-release, best of 5 interleaved rounds, MiB per CPU-second, fix/parent in two runs with the
   programs swapped):
   - 1 MiB windows: relayed 770/779 and 722/725, server relays 733/770 and 739/746.
