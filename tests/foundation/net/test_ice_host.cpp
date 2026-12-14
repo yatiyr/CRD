@@ -2646,6 +2646,21 @@ TEST_CASE("ICE host: an allocation whose base leaves and returns within its life
         CHECK(wire->server->allocations() == 1U);
         CHECK(wire->refresh_requests > refreshes + 1U);
     }
+    SECTION("its refresh unanswered: the session's gathering ends after that transaction, nothing made, no 437")
+    {
+        join();
+        REQUIRE_FALSE(wire->run(30U * kSecond, [&] { return wire->relayed_signals[2] != 0U; }, 10U * kMs));
+        REQUIRE(wire->late_ends == 1U);
+        wire->drop_refresh = true;
+        const u64 restored = wire->clock.now;
+        back();
+        REQUIRE(wire->run(45U * kSecond, [&] { return wire->late_ends == 2U; }, 10U * kMs));
+        CHECK(wire->clock.now - restored > 39U * kSecond); // the refresh's whole transaction
+        REQUIRE_FALSE(wire->run(10U * kSecond, [] { return false; }, 10U * kMs));
+        CHECK(wire->relayed_signals[2] == 0U);
+        CHECK(wire->server->counters().allocated == allocated);
+        CHECK(wire->mismatches == 0U);
+    }
     SECTION("the server restarted meanwhile: its 437 to the refresh, and the allocation made anew for the session")
     {
         join();

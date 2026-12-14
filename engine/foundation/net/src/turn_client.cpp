@@ -1130,14 +1130,21 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 ended(TurnEnd::Lost);
                 return;
             }
+            if (m_resuming && error.code != iana::kStunErrorWrongCredentials &&
+                error.code != iana::kStunErrorPeerAddressFamilyMismatch)
+            {
+                // Unanswered, or refused before the server looked the 5-tuple up (section 5 answers 441 and 443 only
+                // for an allocation it holds): whether it still does is unknown, so it ends here, and no Allocate goes
+                // on the 5-tuple before it would have expired.
+                keep_tuple();
+                ended(TurnEnd::Expired);
+                return;
+            }
             // Unanswered, it is asked again at once as a retry (the allocation still lives); refused, it runs to its
-            // expiry, and refused with an error code it is the server's still.
+            // expiry, the server's still when that answers a resume.
             m_refresh_ns = unanswered(error) ? now_ns : kNeverNs;
             m_refresh_again = unanswered(error);
-            if (error.code != 0U)
-            {
-                resumed(now_ns);
-            }
+            resumed(now_ns);
             return;
         case Kind::Permission:
         case Kind::Channel:

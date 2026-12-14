@@ -3071,19 +3071,32 @@ TEST_CASE("TURN client: resumed after its 5-tuple carried nothing, an allocation
         CHECK(app.last_state == TurnClientState::Idle);
         CHECK(asked(kStunMethodRefresh) == client.counters().requests - requests);
     }
-    SECTION("no answer: the refresh asked again as a retry and nothing else until the lifetime ends")
+    SECTION("no answer through its transaction: ended, nothing else asked, its 5-tuple kept until it would expire")
     {
         wire.drop_to_server = true;
         REQUIRE(client.resume(wire.now));
-        wire.run(a.start_ns + 599U * kSecond);
+        wire.run(wire.now + 39U * kSecond);
         CHECK(client.counters().retransmissions != 0U);
         CHECK(client.channel(kPeer1, wire.now) == 0U);
         CHECK(app.state_count == states);
-        CHECK(asked(kStunMethodCreatepermission) == 0U);
-        CHECK(asked(kStunMethodChannelbind) == 0U);
-        wire.run(a.start_ns + 600U * kSecond + 1U);
+        wire.run(wire.now + 2U * kSecond);
         CHECK(client.state() == TurnClientState::Idle);
         CHECK(client.end() == TurnEnd::Expired);
+        CHECK(asked(kStunMethodRefresh) == 7U); // RFC 8489's Rc
+        CHECK(asked(kStunMethodCreatepermission) == 0U);
+        CHECK(asked(kStunMethodChannelbind) == 0U);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        wire.run(a.start_ns + 600U * kSecond);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+    SECTION("refused before the server looked the 5-tuple up (a 400): ended as unknown, its 5-tuple kept")
+    {
+        REQUIRE(wire.forge.arm(kStunMethodRefresh, 400U, 1U));
+        REQUIRE(client.resume(wire.now));
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Expired);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
     }
     SECTION("refused with an error code: the server's still, and reported")
     {

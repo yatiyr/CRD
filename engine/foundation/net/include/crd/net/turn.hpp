@@ -571,9 +571,10 @@ public:
     // The 5-tuple carries again after a time it could not (the host's address under its socket back, S84), during
     // which nothing ran the client: the requests then on the wire are abandoned (a permission's or channel's asked
     // again as a retry), and the allocation is refreshed at once (section 8: the server's answer tells whether it still
-    // holds it). Until that answer nothing more is asked; then on_state(Allocated) reports it again, or a 437 ends it
-    // Lost (section 8.3). An answer refusing the refresh otherwise holds it too (section 5 checks the 5-tuple first).
-    // False, and nothing sent, unless Allocated with its lifetime not yet passed.
+    // holds it). Until that answer nothing more is asked; then on_state(Allocated) reports it again, as does a 441 or
+    // 443 (section 5 answers them only for an allocation it holds), or a 437 ends it Lost (section 8.3). Unanswered
+    // through its transaction, or refused otherwise, it ends Expired, and its 5-tuple takes no Allocate until it would
+    // have expired (SameTuple). False, and nothing sent, unless Allocated with its lifetime not yet passed.
     [[nodiscard]] bool resume(u64 now_ns) noexcept;
 
     // Installs a permission for `peer` and keeps it refreshed until forget(); false when not Allocated, for a family
