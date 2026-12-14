@@ -2,7 +2,9 @@
 
 // crd-net -- TURN's server on the host's sockets (NET-REACH; contract: docs/design/network-foundation.md#turn-host):
 // S85's sans-I/O TurnServer behind listener sockets and one relayed socket per relayed address, every one a slot of a
-// DatagramPoller, so a turn costs what is readable however many allocations stand.
+// DatagramPoller, so a turn costs what is readable however many allocations stand: the host's UdpPoller, or one the
+// caller injects (NET-SIM's virtual sockets, a test's), listener i in slot i and the relayed sockets in the slots
+// after.
 //
 //   ports     a relayed address binds a port in first_port to last_port (RFC 8656 section 7.2: 49152 to 65535 by
 //             default, never below 1024) as RFC 6056's Algorithm 2 chooses it: drawn from the CSPRNG, and drawn
@@ -21,8 +23,10 @@
 //   DF        RFC 8656 section 14: a relayed socket sends with DF set for a Send indication carrying DONT-FRAGMENT
 //             (IPv4 to IPv4, as the server decides: section 13 ignores it elsewhere) and with fragmentation allowed
 //             otherwise, the incoming DF taken as 0 (section 14's alternate: a socket reports no DF); listeners send
-//             with fragmentation allowed. A host that cannot switch it (UdpSocket::forbid_fragments) serves without
-//             DONT-FRAGMENT, answering it 420 (TurnServerConfig::dont_fragment).
+//             with fragmentation allowed. A host whose relayed socket cannot switch it
+//             (DatagramSocket::forbid_fragments, asked of one opened at construction) serves without DONT-FRAGMENT,
+//             answering it 420 (TurnServerConfig::dont_fragment). A switch a socket refuses later drops the datagram
+//             that asked DF, never sent fragmentable, and sends one that did not with DF still set.
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -79,7 +83,7 @@ struct TurnHostCounters
     u64 trains = 0U;    // the trains coalescing sockets joined, each of their datagrams in `received`
     u64 receive_errors = 0U;
     u64 sent = 0U;           // datagrams the host took
-    u64 send_dropped = 0U;   // datagrams the host refused or could not take now
+    u64 send_dropped = 0U;   // datagrams the host refused or could not take now, or that asked DF it refused
     u64 relays_opened = 0U;  // relayed sockets bound
     u64 port_taken = 0U;     // draws that met a port the host held or kept from applications
     u64 relays_refused = 0U; // relayed addresses not opened: no slot, no port within port_draws, or the host refused
@@ -91,6 +95,10 @@ class TurnServerHost final : private TurnRelays, private TurnServerOutput
 public:
     // `clock` outlives the host.
     TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock, const TurnHostConfig& config) noexcept;
+    // On `poller`'s sockets, which outlives the host and holds the listeners' and the relays' slots: the host opens
+    // and closes them, and every one is closed again when it ends.
+    TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock, const TurnHostConfig& config,
+                   DatagramPoller& poller) noexcept;
     ~TurnServerHost() override;
     TurnServerHost(const TurnServerHost&) = delete;
     TurnServerHost& operator=(const TurnServerHost&) = delete;
@@ -124,14 +132,19 @@ private:
     void to_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn,
                  bool dont_fragment) noexcept override;
 
+    // Opens the listeners and the server on m_poller (a UdpPoller of its own when `own`); nothing kept when any
+    // refused.
+    void start(bool own) noexcept;
+    // Whether a relayed socket switches between DF and fragmentation: one opened on a free slot and asked both ways.
+    [[nodiscard]] bool probe_df() noexcept;
     // A relayed socket of `family` on `port` into a free slot; the slot, or kTurnNoRelay with `taken` set when the
     // host held the port.
     [[nodiscard]] u32 bind_relay(AddressFamily family, u16 port, bool& taken) noexcept;
     // The ports `ports` may take: `count` of them from `base`, `step` apart (even ones for Even and EvenPair, with room
     // for N + 1 under EvenPair); false when the range holds none.
     [[nodiscard]] bool port_range(TurnPorts ports, u32& base, u32& step, u32& count) const noexcept;
-    // Reads what slot `slot` holds this turn and hands it to the server.
-    void serve(u32 slot, u64 now_ns) noexcept;
+    // Reads what slot `slot`, open as `socket`, holds this turn and hands it to the server.
+    void serve(DatagramSocket& socket, u32 slot, u64 now_ns) noexcept;
     // One datagram read on `slot` (a slot's, or one of a train's) to the server.
     void hand(u32 slot, const ReceivedDatagram& datagram, u64 now_ns) noexcept;
     // Stages a datagram for `slot`, sending what is staged first when the stage is another socket's or full.
@@ -145,7 +158,9 @@ private:
     u32 m_listeners = 0U;
     Endpoint m_bound[kTurnMaxListeners];
     u32 m_relays = 0U; // relayed slots, after the listeners'
-    UdpPoller* m_poller = nullptr;
+    DatagramPoller* m_poller = nullptr;
+    UdpPoller* m_own_poller = nullptr; // the host's UDP, when no poller was injected
+    u32 m_listeners_open = 0U;
     TurnServer* m_server = nullptr;
     u32* m_free = nullptr; // the free relayed slots, a stack
     u32 m_free_count = 0U;

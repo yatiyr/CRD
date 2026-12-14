@@ -2,6 +2,7 @@
 // over a loopback socket against TurnServerHost's listener and relayed sockets, a peer's socket beyond them, and a
 // clock the test moves.
 
+#include "datagram_poller_fixture.hpp"
 #include "turn_fixture.hpp"
 
 #include <crd/net/turn_host.hpp>
@@ -9,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 #if CRD_OS_LINUX
@@ -1129,3 +1131,416 @@ TEST_CASE("TURN server host: a port the host refuses is drawn again, as one it h
     CHECK(host.counters().relays_refused == 0U);
 }
 #endif
+
+// ---- On a scripted poller (NET-SIM's stand-in): each refusal a host makes, on the script's say ----
+
+namespace
+{
+using crd::net::testing::ScriptedDatagram;
+using crd::net::testing::ScriptedPoller;
+using crd::net::testing::ScriptedSend;
+
+const Endpoint kScriptedListeners[2] = {{IpAddress::v4(192U, 0U, 2U, 1U), 3478U},
+                                        {IpAddress::v4(192U, 0U, 2U, 1U), 3479U}};
+const IpAddress kScriptedRelay = IpAddress::v4(192U, 0U, 2U, 2U);
+const IpPrefix kScriptedPeers{IpAddress::v4(203U, 0U, 113U, 0U), 24U};
+const Endpoint kScriptedPeer{IpAddress::v4(203U, 0U, 113U, 9U), 5000U};
+const Endpoint kScriptedClients[2] = {{IpAddress::v4(198U, 51U, 100U, 7U), 40000U},
+                                      {IpAddress::v4(198U, 51U, 100U, 8U), 40000U}};
+
+TurnHostConfig scripted_config(u32 relays)
+{
+    TurnHostConfig config = relaying_server(kScriptedListeners[0], kScriptedRelay, kScriptedPeers);
+    config.relays = relays;
+    config.first_port = 50000U;
+    config.last_port = 50099U;
+    config.slot_bytes = 1280U;
+    config.coalesce_receive = false;
+    return config;
+}
+
+// A TURN client whose datagrams reach the scripted listener's queue from its own address.
+class ScriptedClient final : public TurnClientOutput
+{
+public:
+    ScriptedClient(CountingAllocator& allocator, ScriptedPoller& poller_, const Endpoint& self_, TurnPorts ports)
+        : poller(poller_), self(self_), client(allocator, config(ports), *this)
+    {
+        REQUIRE(client.ready());
+    }
+
+    static TurnClientConfig config(TurnPorts ports)
+    {
+        TurnClientConfig out = first_user_entry(kScriptedListeners[0], AddressFamily::V4, true);
+        out.ports = ports;
+        out.keepalive_ns = 0U;
+        return out;
+    }
+
+    void to_server(u32, const Endpoint&, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+    {
+        ScriptedDatagram datagram;
+        datagram.peer = self;
+        std::memcpy(datagram.bytes, bytes.data(), bytes.size());
+        datagram.size = bytes.size();
+        datagram.ecn = ecn;
+        static_cast<void>(poller.sockets[0].deliver(datagram));
+    }
+
+    void on_data(const Endpoint&, ConstSpan<u8> data, Ecn) noexcept override
+    {
+        ++data_count;
+        last_size = data.size();
+    }
+
+    void on_permission(const IpAddress&, const TurnError& error) noexcept override
+    {
+        permitted = error.code == 0U && error.outcome == StunOutcome::Answered;
+    }
+
+    ScriptedPoller& poller;
+    Endpoint self;
+    TurnClient client;
+    u32 data_count = 0U;
+    usize last_size = 0U;
+    bool permitted = false;
+};
+
+// A host on a scripted poller, two clients before its listener and a peer behind its relays; what the relays sent is
+// kept in `to_peer`.
+class ScriptedWorld
+{
+public:
+    explicit ScriptedWorld(const TurnHostConfig& config, bool switches = true, TurnPorts ports = TurnPorts::Any)
+        : poller(std::make_unique<ScriptedPoller>(static_cast<u32>(config.listeners.size())))
+    {
+        poller->switches = switches;
+        host = std::make_unique<TurnServerHost>(allocator, clock, config, *poller);
+        for (usize index = 0U; index < 2U; ++index)
+        {
+            clients[index] = std::make_unique<ScriptedClient>(allocator, *poller, kScriptedClients[index], ports);
+        }
+    }
+
+    // One turn of the host, what its listener sent handed to the clients, then the clients' timers.
+    void turn()
+    {
+        static_cast<void>(host->poll());
+        for (const ScriptedSend& sent : poller->sent)
+        {
+            if (sent.slot >= poller->first_relay)
+            {
+                REQUIRE(!to_peer.full());
+                to_peer.push_back(sent);
+                continue;
+            }
+            for (const std::unique_ptr<ScriptedClient>& end : clients)
+            {
+                if (sent.peer == end->self)
+                {
+                    end->client.on_datagram(0U, poller->sockets[sent.slot].local, ConstSpan<u8>(sent.bytes, sent.size),
+                                            sent.ecn, clock.now);
+                }
+            }
+        }
+        poller->sent.clear();
+        for (const std::unique_ptr<ScriptedClient>& end : clients)
+        {
+            static_cast<void>(end->client.on_timers(clock.now));
+        }
+    }
+
+    // Whether client `index`'s Allocate ends Allocated within a few turns.
+    bool allocate(usize index)
+    {
+        TurnClient& client = clients[index]->client;
+        if (client.allocate(0U, clock.now) != TurnStart::Started)
+        {
+            return false;
+        }
+        for (int turns = 0; turns < 8 && client.state() == TurnClientState::Allocating; ++turns)
+        {
+            turn();
+        }
+        return client.state() == TurnClientState::Allocated;
+    }
+
+    bool permit(usize index)
+    {
+        if (!clients[index]->client.permit(kScriptedPeer.address, clock.now))
+        {
+            return false;
+        }
+        for (int turns = 0; turns < 8 && !clients[index]->permitted; ++turns)
+        {
+            turn();
+        }
+        return clients[index]->permitted;
+    }
+
+    // The slot of client `index`'s relayed socket; kScriptedSlots for none.
+    [[nodiscard]] u32 relay_slot(usize index) const
+    {
+        const Endpoint relayed = clients[index]->client.relayed(AddressFamily::V4);
+        for (u32 slot = poller->first_relay; slot < crd::net::testing::kScriptedSlots; ++slot)
+        {
+            if (poller->sockets[slot].open && poller->sockets[slot].local == relayed)
+            {
+                return slot;
+            }
+        }
+        return crd::net::testing::kScriptedSlots;
+    }
+
+    // A Send indication of `size` bytes, each `fill`, from client 0 to the peer.
+    void send(u8 fill, bool dont_fragment, usize size = 4U)
+    {
+        u8 data[64] = {};
+        std::memset(data, fill, sizeof(data));
+        REQUIRE(clients[0]->client.send(kScriptedPeer, ConstSpan<u8>(data, size), Ecn::NotEct, dont_fragment,
+                                        clock.now) == TurnSend::Sent);
+    }
+
+    // The peer's datagram of `size` bytes to `slot`.
+    void from_peer(u32 slot, usize size)
+    {
+        ScriptedDatagram datagram;
+        datagram.peer = kScriptedPeer;
+        datagram.size = size;
+        REQUIRE(poller->sockets[slot].deliver(datagram));
+    }
+
+    CountingAllocator allocator;
+    TestClock clock;
+    std::unique_ptr<ScriptedPoller> poller;
+    std::unique_ptr<TurnServerHost> host;
+    std::unique_ptr<ScriptedClient> clients[2];
+    crd::containers::FixedArray<ScriptedSend, 16> to_peer;
+};
+} // namespace
+
+TEST_CASE("TURN server host on an injected poller: listeners in the first slots, relays after, every socket closed "
+          "when it ends",
+          "[net][turn-host][net-reach]")
+{
+    ScriptedWorld world(scripted_config(4U));
+    REQUIRE(world.host->ready());
+    CHECK(world.host->listener(0U) == kScriptedListeners[0]);
+    CHECK(world.host->switches_df());
+    CHECK(world.poller->open_count() == 1U); // the DF probe's socket closed again
+    REQUIRE(world.allocate(0U));
+    const Endpoint relayed = world.clients[0]->client.relayed(AddressFamily::V4);
+    CHECK(relayed.address == kScriptedRelay);
+    CHECK((relayed.port >= 50000U && relayed.port <= 50099U));
+    const u32 slot = world.relay_slot(0U);
+    CHECK(slot == 1U);                                 // the lowest free slot
+    CHECK(!world.poller->sockets[slot].dont_fragment); // fragmentable until a Send asks DF (section 14)
+    REQUIRE(world.permit(0U));
+    world.send(7U, false);
+    world.turn();
+    REQUIRE(world.to_peer.size() == 1U);
+    CHECK((world.to_peer[0].peer == kScriptedPeer && world.to_peer[0].size == 4U && world.to_peer[0].bytes[0] == 7U));
+    world.from_peer(slot, 9U);
+    world.turn();
+    CHECK((world.clients[0]->data_count == 1U && world.clients[0]->last_size == 9U));
+    CHECK(world.host->relays_open() == 1U);
+    world.host.reset();
+    CHECK(world.poller->open_count() == 0U);
+    CHECK(world.poller->relays_closed == world.poller->relays_opened);
+    CHECK(world.poller->faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller: a send the host cannot take now drops the rest of its stage, and "
+          "one it refuses for good is passed over",
+          "[net][turn-host][net-reach]")
+{
+    ScriptedWorld world(scripted_config(4U));
+    REQUIRE((world.host->ready() && world.allocate(0U) && world.permit(0U)));
+    const u32 slot = world.relay_slot(0U);
+    world.poller->sockets[slot].busy_after = 1U;
+    const TurnHostCounters before = world.host->counters();
+    world.send(1U, false);
+    world.send(2U, false);
+    world.send(3U, false);
+    world.turn();
+    REQUIRE(world.to_peer.size() == 1U);
+    CHECK(world.to_peer[0].bytes[0] == 1U);
+    CHECK(world.host->counters().send_dropped - before.send_dropped == 2U);
+    CHECK(world.poller->busy_dropped == 2U);
+    world.to_peer.clear();
+    world.poller->sockets[slot].busy_after = ~u32{0};
+    world.poller->sockets[slot].refuse = 1U;
+    world.send(4U, false);
+    world.send(5U, false);
+    world.send(6U, false);
+    world.turn();
+    REQUIRE(world.to_peer.size() == 2U);
+    CHECK((world.to_peer[0].bytes[0] == 5U && world.to_peer[1].bytes[0] == 6U));
+    CHECK(world.host->counters().send_dropped - before.send_dropped == 3U);
+    CHECK(world.host->counters().sent == world.poller->taken);
+    CHECK(world.poller->faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller: a datagram longer than its slot is dropped and counted, and a "
+          "failed receive leaves what waits for the next turn",
+          "[net][turn-host][net-reach]")
+{
+    ScriptedWorld world(scripted_config(4U));
+    REQUIRE((world.host->ready() && world.allocate(0U) && world.permit(0U)));
+    const u32 slot = world.relay_slot(0U);
+    world.from_peer(slot, 1281U);
+    world.from_peer(slot, 4U);
+    world.turn();
+    CHECK(world.host->counters().truncated == 1U);
+    CHECK(world.poller->read_truncated == 1U);
+    CHECK((world.clients[0]->data_count == 1U && world.clients[0]->last_size == 4U));
+    world.poller->sockets[slot].fail_receive = true;
+    world.from_peer(slot, 5U);
+    world.turn();
+    CHECK(world.host->counters().receive_errors == 1U);
+    CHECK(world.clients[0]->data_count == 1U);
+    world.turn(); // level-triggered: still readable
+    CHECK((world.clients[0]->data_count == 2U && world.clients[0]->last_size == 5U));
+    CHECK(world.host->counters().received == world.poller->read);
+}
+
+TEST_CASE("TURN server host on an injected poller: an Allocate with no relayed slot free meets 508 without a draw",
+          "[net][turn-host][net-reach]")
+{
+    ScriptedWorld world(scripted_config(1U));
+    REQUIRE((world.host->ready() && world.allocate(0U)));
+    const u64 attempts = world.poller->relay_attempts;
+    CHECK(!world.allocate(1U));
+    CHECK(world.clients[1]->client.error().code == 508U);
+    CHECK(world.host->counters().relays_refused == 1U);
+    CHECK(world.poller->relay_attempts == attempts);
+}
+
+TEST_CASE("TURN server host on an injected poller: a port taken or kept is drawn again, and any other refusal ends "
+          "the draws",
+          "[net][turn-host][net-reach]")
+{
+    TurnHostConfig config = scripted_config(4U);
+    config.port_draws = 3U;
+    ScriptedWorld world(config);
+    REQUIRE(world.host->ready());
+    u64 attempts = world.poller->relay_attempts;
+    world.poller->refusals.push_back(SocketError::AddressInUse);
+    world.poller->refusals.push_back(SocketError::Permission);
+    REQUIRE(world.allocate(0U));
+    CHECK(world.poller->relay_attempts - attempts == 3U);
+    CHECK(world.host->counters().port_taken == 2U);
+    attempts = world.poller->relay_attempts;
+    world.poller->refusals.push_back(SocketError::Resources);
+    CHECK(!world.allocate(1U));
+    CHECK(world.clients[1]->client.error().code == 508U);
+    CHECK(world.poller->relay_attempts - attempts == 1U);
+    CHECK(world.host->relays_open() == 1U);
+    REQUIRE(world.clients[1]->client.hold_ns() > world.clock.now); // section 7.4's wait after a 508
+    world.clock.now = world.clients[1]->client.hold_ns();
+    attempts = world.poller->relay_attempts;
+    for (int draw = 0; draw < 3; ++draw)
+    {
+        world.poller->refusals.push_back(SocketError::AddressInUse);
+    }
+    CHECK(!world.allocate(1U));
+    CHECK(world.poller->relay_attempts - attempts == 3U); // port_draws, then 508
+    CHECK(world.host->counters().port_taken == 5U);
+    CHECK(world.host->counters().relays_refused == 2U);
+    CHECK(world.poller->refusals.empty());
+    CHECK(world.poller->faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller: EVEN-PORT's R bit binds N and N + 1, both or neither",
+          "[net][turn-host][net-reach]")
+{
+    ScriptedWorld world(scripted_config(4U), true, TurnPorts::EvenPair);
+    REQUIRE(world.host->ready());
+    const u64 closed = world.poller->relays_closed; // the DF probe's
+    u64 attempts = world.poller->relay_attempts;
+    world.poller->refusals.push_back(SocketError::None);
+    world.poller->refusals.push_back(SocketError::Resources); // N + 1
+    CHECK(!world.allocate(0U));
+    CHECK(world.poller->relay_attempts - attempts == 2U);
+    CHECK(world.poller->relays_closed - closed == 1U);
+    CHECK(world.host->relays_open() == 0U);
+    attempts = world.poller->relay_attempts;
+    world.poller->refusals.push_back(SocketError::None);
+    world.poller->refusals.push_back(SocketError::AddressInUse); // N + 1 taken: both drawn again
+    REQUIRE(world.allocate(1U));
+    CHECK(world.poller->relay_attempts - attempts == 4U);
+    const Endpoint relayed = world.clients[1]->client.relayed(AddressFamily::V4);
+    CHECK(relayed.port % 2U == 0U);
+    CHECK(world.poller->holds(Endpoint{kScriptedRelay, static_cast<u16>(relayed.port + 1U)}));
+    CHECK(world.host->relays_open() == 2U);
+    CHECK(world.host->counters().port_taken == 1U);
+    CHECK(world.poller->faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller: a relayed socket that cannot switch DF serves without "
+          "DONT-FRAGMENT, and a switch refused later drops only what asked DF",
+          "[net][turn-host][net-reach]")
+{
+    {
+        ScriptedWorld fixed(scripted_config(4U), false);
+        REQUIRE(fixed.host->ready());
+        CHECK(!fixed.host->switches_df());
+        fixed.poller->switches = true; // a relayed socket that can allow fragmentation is still asked to
+        REQUIRE(fixed.allocate(0U));
+        CHECK(!fixed.clients[0]->client.dont_fragment()); // its 420 retried without (section 7.4)
+        CHECK(!fixed.poller->sockets[fixed.relay_slot(0U)].dont_fragment);
+    }
+    ScriptedWorld world(scripted_config(4U));
+    REQUIRE((world.host->ready() && world.allocate(0U) && world.permit(0U)));
+    REQUIRE(world.clients[0]->client.dont_fragment());
+    const u32 slot = world.relay_slot(0U);
+    world.send(1U, true);
+    world.turn();
+    REQUIRE(world.to_peer.size() == 1U);
+    CHECK(world.to_peer[0].dont_fragment);
+    CHECK(world.host->counters().df_switches == 1U);
+    world.poller->sockets[slot].switches = false;
+    world.send(2U, false); // the allow refused: sent with DF still set
+    world.turn();
+    REQUIRE(world.to_peer.size() == 2U);
+    CHECK(world.to_peer[1].dont_fragment);
+    CHECK(world.poller->allow_refused == 1U);
+    world.poller->sockets[slot].switches = true;
+    world.send(3U, false);
+    world.turn();
+    REQUIRE(world.to_peer.size() == 3U);
+    CHECK(!world.to_peer[2].dont_fragment);
+    CHECK(world.host->counters().df_switches == 2U);
+    world.poller->sockets[slot].switches = false;
+    const u64 dropped = world.host->counters().send_dropped;
+    world.send(4U, true); // never sent fragmentable
+    world.turn();
+    CHECK(world.to_peer.size() == 3U);
+    CHECK(world.host->counters().send_dropped == dropped + 1U);
+    CHECK(world.poller->df_refused == 1U);
+    CHECK(world.poller->faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller: a listener the poller refuses leaves no socket open",
+          "[net][turn-host][net-reach]")
+{
+    TurnHostConfig config = scripted_config(4U);
+    config.listeners = ConstSpan<Endpoint>(kScriptedListeners, 2U);
+    ScriptedPoller poller(2U);
+    poller.refusals.push_back(SocketError::None); // the DF probe
+    poller.refusals.push_back(SocketError::None); // the first listener
+    poller.refusals.push_back(SocketError::AddressUnavailable);
+    CountingAllocator allocator;
+    TestClock clock;
+    {
+        const TurnServerHost host(allocator, clock, config, poller);
+        CHECK(!host.ready());
+        CHECK(poller.open_count() == 0U);
+    }
+    CHECK(poller.faults == 0U);
+    CHECK(poller.other_attempts == 2U);
+    config.first_port = 80U; // out of bounds: nothing opened
+    const TurnServerHost refused(allocator, clock, config, poller);
+    CHECK(!refused.ready());
+    CHECK(poller.other_attempts + poller.relay_attempts == 3U);
+}

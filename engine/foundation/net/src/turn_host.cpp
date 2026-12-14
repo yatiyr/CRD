@@ -54,53 +54,57 @@ constexpr u32 kV6Headers = 48U;
            (!config.coalesce_receive || (config.train_slots >= 1U && config.train_slots <= kMaxTrainDatagrams)) &&
            (relayed(config, AddressFamily::V4) || relayed(config, AddressFamily::V6));
 }
-
-// Whether a socket of `address`'s family may switch between DF and fragmentation (UdpSocket::forbid_fragments).
-[[nodiscard]] bool can_switch_df(const IpAddress& address) noexcept
-{
-    UdpOptions options;
-    options.bind = Endpoint{address, 0U};
-    options.dual_stack = false;
-    options.ring_buffers = 0U;
-    SocketError error = SocketError::None;
-    UdpSocket probe = UdpSocket::open(options, error);
-    return error == SocketError::None && probe.forbid_fragments(false) && probe.forbid_fragments(true);
-}
 } // namespace
 
 TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock,
                                const TurnHostConfig& config) noexcept
     : m_allocator(allocator), m_clock(clock), m_config(config)
 {
-    if (!valid(config))
+    start(true);
+}
+
+TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock, const TurnHostConfig& config,
+                               DatagramPoller& poller) noexcept
+    : m_allocator(allocator), m_clock(clock), m_config(config), m_poller(&poller)
+{
+    start(false);
+}
+
+void TurnServerHost::start(bool own) noexcept
+{
+    if (!valid(m_config))
     {
+        m_poller = nullptr;
         return;
     }
+    const TurnHostConfig& config = m_config;
+    const cont::ConstSpan<Endpoint> listeners = config.listeners; // the caller's: not kept
     m_config.listeners = {};
-    m_listeners = static_cast<u32>(config.listeners.size());
+    m_listeners = static_cast<u32>(listeners.size());
     m_config.server.ipv4 = relayed(config, AddressFamily::V4);
     m_config.server.ipv6 = relayed(config, AddressFamily::V6);
-    m_switches_df = can_switch_df(m_config.server.ipv4 ? config.relay_v4 : config.relay_v6);
-    m_config.server.dont_fragment = m_switches_df;
     m_relays = (config.relays != 0U) ? config.relays : 2U * config.server.allocations + config.server.reservations;
-    const u32 slots = m_listeners + m_relays;
-    m_free = memory::try_construct_array<u32>(allocator, m_relays);
-    m_forbids = memory::try_construct_array<u8>(allocator, m_relays);
-    m_received = memory::try_construct_array<ReceivedDatagram>(allocator, config.batch);
-    m_receive_bytes = memory::try_construct_array<u8>(allocator, usize{config.batch} * config.slot_bytes);
-    m_staged = memory::try_construct_array<OutgoingDatagram>(allocator, kStageDatagrams);
-    m_stage_bytes = memory::try_construct_array<u8>(allocator, kStageBytes);
-    m_readable = memory::try_construct_array<u32>(allocator, kReadableSlots);
+    m_free = memory::try_construct_array<u32>(m_allocator, m_relays);
+    m_forbids = memory::try_construct_array<u8>(m_allocator, m_relays);
+    m_received = memory::try_construct_array<ReceivedDatagram>(m_allocator, config.batch);
+    m_receive_bytes = memory::try_construct_array<u8>(m_allocator, usize{config.batch} * config.slot_bytes);
+    m_staged = memory::try_construct_array<OutgoingDatagram>(m_allocator, kStageDatagrams);
+    m_stage_bytes = memory::try_construct_array<u8>(m_allocator, kStageBytes);
+    m_readable = memory::try_construct_array<u32>(m_allocator, kReadableSlots);
     const usize trains = config.coalesce_receive ? config.train_slots : 0U;
     if (trains != 0U)
     {
-        m_trains = memory::try_construct_array<ReceivedDatagram>(allocator, trains);
-        m_train_bytes = memory::try_construct_array<u8>(allocator, trains * kMaxTrainBytes);
+        m_trains = memory::try_construct_array<ReceivedDatagram>(m_allocator, trains);
+        m_train_bytes = memory::try_construct_array<u8>(m_allocator, trains * kMaxTrainBytes);
     }
-    m_poller = memory::construct<UdpPoller>(allocator, allocator, slots);
-    if (m_relays == 0U || m_poller == nullptr || !m_poller->ready() || m_free == nullptr || m_forbids == nullptr ||
-        m_received == nullptr || m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr ||
-        m_readable == nullptr || (trains != 0U && (m_trains == nullptr || m_train_bytes == nullptr)))
+    if (own)
+    {
+        m_own_poller = memory::construct<UdpPoller>(m_allocator, m_allocator, m_listeners + m_relays);
+        m_poller = (m_own_poller != nullptr && m_own_poller->ready()) ? m_own_poller : nullptr;
+    }
+    if (m_relays == 0U || m_poller == nullptr || m_free == nullptr || m_forbids == nullptr || m_received == nullptr ||
+        m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr || m_readable == nullptr ||
+        (trains != 0U && (m_trains == nullptr || m_train_bytes == nullptr)))
     {
         release();
         return;
@@ -110,30 +114,50 @@ TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClo
         m_free[index] = m_listeners + m_relays - 1U - index; // the lowest slot on top
     }
     m_free_count = m_relays;
+    m_switches_df = probe_df();
+    m_config.server.dont_fragment = m_switches_df;
     for (u32 index = 0U; index < m_listeners; ++index)
     {
         UdpOptions options;
-        options.bind = config.listeners[index];
+        options.bind = listeners[index];
         options.dual_stack = config.dual_stack;
         options.coalesce_receive = config.coalesce_receive;
         SocketError error = SocketError::None;
-        UdpSocket* socket = m_poller->open(index, options, error);
+        DatagramSocket* socket = m_poller->open(index, options, error);
         if (socket == nullptr)
         {
             release();
             return;
         }
+        ++m_listeners_open;
         // Data indications and ChannelData carry peers' data: section 14 takes their DF as 0.
         static_cast<void>(socket->forbid_fragments(false));
         m_bound[index] = socket->local_endpoint();
     }
     TurnRelays& relays = *this; // the bases are private: converted here, where they are reachable
     TurnServerOutput& output = *this;
-    m_server = memory::construct<TurnServer>(allocator, allocator, m_config.server, relays, output);
+    m_server = memory::construct<TurnServer>(m_allocator, m_allocator, m_config.server, relays, output);
     if (m_server == nullptr || !m_server->ready())
     {
         release();
     }
+}
+
+bool TurnServerHost::probe_df() noexcept
+{
+    const u32 slot = m_free[m_free_count - 1U];
+    UdpOptions options;
+    options.bind = Endpoint{relay_address(m_config, m_config.server.ipv4 ? AddressFamily::V4 : AddressFamily::V6), 0U};
+    options.dual_stack = false;
+    SocketError error = SocketError::None;
+    DatagramSocket* probe = m_poller->open(slot, options, error);
+    if (probe == nullptr)
+    {
+        return false;
+    }
+    const bool switches = probe->forbid_fragments(false) && probe->forbid_fragments(true);
+    m_poller->close(slot);
+    return switches;
 }
 
 TurnServerHost::~TurnServerHost()
@@ -147,7 +171,12 @@ void TurnServerHost::release() noexcept
     memory::destroy(m_allocator, m_server);
     m_server = nullptr;
     flush();
-    memory::destroy(m_allocator, m_poller);
+    for (u32 index = 0U; index < m_listeners_open; ++index)
+    {
+        m_poller->close(index);
+    }
+    m_listeners_open = 0U;
+    memory::destroy(m_allocator, m_own_poller);
     memory::destroy_array(m_allocator, m_free, m_relays);
     memory::destroy_array(m_allocator, m_forbids, m_relays);
     memory::destroy_array(m_allocator, m_received, m_config.batch);
@@ -159,6 +188,7 @@ void TurnServerHost::release() noexcept
     memory::destroy_array(m_allocator, m_trains, trains);
     memory::destroy_array(m_allocator, m_train_bytes, trains * kMaxTrainBytes);
     m_poller = nullptr;
+    m_own_poller = nullptr;
     m_free = nullptr;
     m_forbids = nullptr;
     m_received = nullptr;
@@ -210,7 +240,7 @@ u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noex
     options.coalesce_receive = m_config.coalesce_receive;
     options.icmp_reports = true;
     SocketError error = SocketError::None;
-    UdpSocket* socket = m_poller->open(slot, options, error);
+    DatagramSocket* socket = m_poller->open(slot, options, error);
     if (socket == nullptr)
     {
         // A port in use, or one the host keeps from applications (Windows' excluded port ranges), is passed over.
@@ -220,12 +250,9 @@ u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noex
     --m_free_count;
     ++m_relays_open;
     ++m_counters.relays_opened;
-    // What a relayed socket sends may fragment unless a Send asks DF (section 14).
-    m_forbids[slot - m_listeners] = 0U;
-    if (m_switches_df)
-    {
-        static_cast<void>(socket->forbid_fragments(false));
-    }
+    // What a relayed socket sends may fragment unless a Send asks DF (section 14), on a host that switches DF or not;
+    // one that refuses keeps the DF it opened with, which the next Send asking DF then needs no switch for.
+    m_forbids[slot - m_listeners] = socket->forbid_fragments(false) ? 0U : 1U;
     return slot;
 }
 
@@ -319,11 +346,16 @@ void TurnServerHost::to_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8
         {
             flush(); // what was staged leaves as it was asked to
         }
-        UdpSocket* socket = m_poller->socket(relay);
+        DatagramSocket* socket = m_poller->socket(relay);
         if (socket != nullptr && socket->forbid_fragments(dont_fragment))
         {
             forbids = dont_fragment ? 1U : 0U;
             ++m_counters.df_switches;
+        }
+        else if (dont_fragment)
+        {
+            ++m_counters.send_dropped; // never sent fragmentable (section 14); a refused allow leaves DF set
+            return;
         }
     }
     stage(relay, peer, bytes, ecn);
@@ -384,13 +416,13 @@ void TurnServerHost::flush() noexcept
 
 // ---- The turn ----
 
-void TurnServerHost::serve(u32 slot, u64 now_ns) noexcept
+void TurnServerHost::serve(DatagramSocket& socket, u32 slot, u64 now_ns) noexcept
 {
     // A coalescing socket reads into the train slots, each train split in place; any other into the batch. Either is
     // read until it has handed on batches_per_poll batches of datagrams this turn (the receive that reaches the bound
     // may end inside a train): a train slot holds one datagram of a peer that does not segment, so counting receives
     // would cut a coalescing socket's turn to train_slots datagrams each (IoLoop's rule).
-    const bool trains = m_trains != nullptr && m_poller->socket(slot)->features().coalesced_receive;
+    const bool trains = m_trains != nullptr && socket.features().coalesced_receive;
     ReceivedDatagram* const slots = trains ? m_trains : m_received;
     const u32 count = trains ? m_config.train_slots : m_config.batch;
     const usize slot_bytes = trains ? kMaxTrainBytes : m_config.slot_bytes;
@@ -472,9 +504,10 @@ u64 TurnServerHost::poll() noexcept
     for (u32 index = 0U; index < m_readable_count; ++index)
     {
         // A slot closed earlier this turn (an allocation that ended) is read no more.
-        if (m_poller->socket(m_readable[index]) != nullptr)
+        DatagramSocket* socket = m_poller->socket(m_readable[index]);
+        if (socket != nullptr)
         {
-            serve(m_readable[index], now_ns);
+            serve(*socket, m_readable[index], now_ns);
         }
     }
     m_readable_count = 0U;

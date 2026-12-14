@@ -279,6 +279,9 @@ public:
     // False for a socket not open, such as a free slot of a SocketSet: the set, its loop and its hosts then read, wait
     // on and judge features by its open sockets alone, and take it up once it opens. True by default.
     [[nodiscard]] virtual bool is_open() const noexcept { return true; }
+    // Forbids fragmentation of what is sent from now on, or allows it (UdpSocket's); false, nothing changed, for a
+    // socket that cannot switch, as by default.
+    [[nodiscard]] virtual bool forbid_fragments(bool /*forbid*/) noexcept { return false; }
 
 protected:
     DatagramSocket() = default;
@@ -358,7 +361,7 @@ public:
     // allows it: IPv4's DF clear, and the host fragments what its MTU cannot carry, as a TURN relay sends without
     // DONT-FRAGMENT (RFC 8656 section 14; turn_host.hpp). False, nothing changed, where the host refuses (macOS until
     // MAC.1).
-    [[nodiscard]] bool forbid_fragments(bool forbid) noexcept;
+    [[nodiscard]] bool forbid_fragments(bool forbid) noexcept override;
 
 private:
     friend class UdpPoller; // watches m_handle in its ready set

@@ -44,6 +44,18 @@ crd_fuzz_target(crd-fuzz-net-turn
 #                       no deadline that asks for a busy loop, every relay closed once.
 crd_fuzz_target(crd-fuzz-net-turn-client
     SOURCES fuzz_turn_client.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-client")
+#   crd-fuzz-net-turn-host  the TURN server host on a scripted poller (NET-SIM's stand-in) under two clients, a peer,
+#                       forged datagrams, time and every refusal the host meets (ports taken or kept, opens refused,
+#                       Busy and refused sends, failed receives, datagrams past their slot, DF switches refused): the
+#                       poller's contract kept, its counters conserved against the sockets', relays within their range
+#                       and count, nothing cut delivered, DF as each Send asked, no allocation in a turn, every socket
+#                       closed at the end.
+crd_fuzz_target(crd-fuzz-net-turn-host
+    SOURCES fuzz_turn_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-host")
+target_include_directories(crd-fuzz-net-turn-host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(TARGET crd-fuzz-net-turn-host-libfuzzer)
+    target_include_directories(crd-fuzz-net-turn-host-libfuzzer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+endif()
 #   crd-fuzz-net-ice-relay  ICE's relay over an honest TURN server on a wire the input delivers, drops and duplicates,
 #                       bases added, lost and closed, permissions asked, sends, completion, release and hostile
 #                       datagrams: a base refused only when known, every datagram from a held base to a configured

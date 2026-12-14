@@ -90,6 +90,8 @@ TARGETS = {
                  'executable': 'tests/net/fuzz/crd-fuzz-net-turn'},
     'net-turn-client': {'corpus': 'tests/foundation/net/fuzz/corpus-turn-client',
                         'executable': 'tests/net/fuzz/crd-fuzz-net-turn-client'},
+    'net-turn-host': {'corpus': 'tests/foundation/net/fuzz/corpus-turn-host',
+                      'executable': 'tests/net/fuzz/crd-fuzz-net-turn-host'},
     'net-http3': {'corpus': 'tests/foundation/net/fuzz/corpus-http3',
                   'executable': 'tests/net/fuzz/crd-fuzz-net-http3'},
     'net-webtransport': {'corpus': 'tests/foundation/net/fuzz/corpus-webtransport',
