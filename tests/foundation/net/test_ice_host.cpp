@@ -2848,6 +2848,45 @@ TEST_CASE("ICE host: an allocation that ends under its standing session, expired
     CHECK(wire->stray == 0U);
 }
 
+TEST_CASE("ICE host: channel data the relay takes as no peer's datagram runs its allocation's timers, and an "
+          "allocation that expired there names no channel socket at once and fails its session at the next turn",
+          "[net][ice-host][net-reach][ice-relay][relayed-quic]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const TurnClient* const client = ice.relay()->client(relay_at(0U));
+    REQUIRE(client != nullptr);
+    REQUIRE(ice.channel_sockets() == 1U);
+    // A's refreshes are lost: the allocation runs to its expiry, the session standing on consent until then. The
+    // last turn before it.
+    wire->drop_refresh = true;
+    REQUIRE(wire->run(700U * kSecond, [&] { return wire->clock.now >= client->expiry_ns(); }));
+    REQUIRE(client->state() == TurnClientState::Allocated);
+    REQUIRE(wire->as[0].agent->state() == IceState::Completed);
+
+    // At the expiry's turn, read before the host's timers: the server's channel data on a channel A holds no more
+    // (never bound here), which the relay takes as no peer's datagram, so the client's timers run and end it.
+    u8 bytes[kRelayHeaderBytes + 32U] = {};
+    const u8 data[32] = {0x41U};
+    REQUIRE(turn_write_channel_data(0x4FFFU, ConstSpan<u8>(data), Span<u8>(bytes)) == sizeof(bytes));
+    const u64 channel_data = wire->a_loop->counters().channel_data;
+    const u64 relayed_quic = ice.counters().relayed_quic;
+    wire->a_sockets[0].deliver(datagram_of(ConstSpan<u8>(bytes)), turn_at());
+    wire->tick();
+    CHECK(wire->a_loop->counters().channel_data == channel_data + 1U); // the relay's, never QUIC's
+    CHECK(ice.counters().relayed_quic == relayed_quic);
+    CHECK(client->end() == TurnEnd::Expired);
+    // At once: the socket takes no more channel data, and its route is gone.
+    CHECK(ice.channel_sockets() == 0U);
+    RelayRoute route;
+    CHECK_FALSE(ice.relayed_route(kFirstRelayedSocket, route));
+    // The session hears of it at that turn's timers and fails on its lost base at the next.
+    REQUIRE(wire->run(2U * kMs, [&] { return wire->as[0].agent->state() == IceState::Failed; }));
+    CHECK(wire->as[0].agent->failure() == IceFailure::BaseLost);
+}
+
 TEST_CASE("ICE host: a relayed socket's path MTU probe is a Send indication carrying DONT-FRAGMENT through a server "
           "that took it, at most what the host's queue slot holds beside its STUN, none through one that did not",
           "[net][ice-host][net-reach][ice-relay][relayed-quic]")

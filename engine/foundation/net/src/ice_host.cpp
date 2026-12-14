@@ -970,12 +970,15 @@ bool IceHost::on_channel(const ReceivedDatagram& datagram, u64 now_ns, RelayedDa
         return false;
     }
     IceRelayed inner;
+    const u64 routes = m_relay->routes();
     const IceRelayResult result = m_relay->on_datagram(
         m_bases[datagram.socket], datagram.peer, datagram.storage.first(datagram.size), datagram.ecn, now_ns, inner);
     if (result == IceRelayResult::Ignored)
     {
         return false; // QUIC's: not from a server the base allocated on
     }
+    // Channel data that was no peer's datagram ran the allocation's timers, where its lifetime may pass.
+    note_routes(routes);
     take_turn(result, inner, now_ns, relayed); // a peer's datagram, or channel data the relay drops
     return true;
 }
