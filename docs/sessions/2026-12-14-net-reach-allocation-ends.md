@@ -7,51 +7,72 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Design: [S92](../design/network
 
 ## CI
 
-Nothing to read: 49220329508, 49237617295 and 49240238187 had no finished job (49237617295's other 14 were cancelled),
-and the push runs for 3e1afc3c6 and 3a9a6da3a were superseded or still pending.
+Nothing to read: 49220329508, 49237617295 and 49240238187 had no finished job, and the push runs for 3e1afc3c6 and
+3a9a6da3a were cancelled or pending.
 
 ## What landed
 
-- **Defect fixed.** `TurnClient::remove` started a delete without telling its output, so `IceRelay` learned of section
-  12.3's out-of-sync delete only when it was answered. Until then a sender's kept `RelayHint` (and a fresh search,
-  since `TurnClient::channel` ignored the state) wrote ChannelData through the allocation being deleted, to whatever peer
-  the out-of-sync server bound that number to.
-  - `TurnClient` now reports Deleting, and `channel()` returns none unless allocated.
-  - `IceRelay` ends a relay whose client starts its own delete: new routes, candidates lost, and the delete's answer
-    still passed on (`released`).
-  - `allocated_on` keeps the socket a channel socket while the delete is unanswered, so channel data the server sends
-    meanwhile is taken.
-- **The real IceHost under each end**, through S85's server: a new `test_ice_host.cpp` case with four causes.
-  - Expiry: A's Refresh requests are lost while consent, the permission and the channel hold to 595 s.
-  - A 437 from a restarted server, met by another session's CreatePermission.
-  - The same 437 forged while the server still holds the allocation.
-  - A 400 to another session's ChannelBind.
-  - In each, a sender at the loop's turn writes on its kept hint before the host's timers tell the sessions, and gets
-    `Dropped`. A search drops too, and the socket names no route, base or consent. The session fails with `BaseLost`,
-    nothing more crosses the relay, and B's QUIC relayed late never reaches the loop as B's.
-  - `RelayWire` gained a restartable server, `AnswerForge`, a Refresh filter and coarse ticks for that.
-- `test_turn.cpp`: the client reports Deleting at the 400, before the answer; its bound channel is none and a send is
-  refused.
+Four defects on the way from an allocation's end to its senders, fixed:
+
+- `TurnClient::remove` started section 12.3's delete without telling `IceRelay`, so a kept `RelayHint` wrote
+  ChannelData through the allocation being deleted until the answer. The client now reports Deleting and gives no
+  channel and sends nothing unless allocated and unexpired. The relay ends the allocation at once and still passes the
+  delete's answer on; the socket stays a channel socket until that answer.
+- At an expiry's turn a hint still wrapped: its `until_ns` was the channel's expiry. The allocation's expiry now bounds
+  it.
+- A Send indication that ran the client's timers into its expiry ended the allocation without the host knowing: the
+  session stayed Completed and the socket a channel socket. `IceHost::note_routes` now reads and polls that turn.
+- After an expiry or a 437, the server's late channel data reached QUIC as a datagram of no connection, and a host
+  holding a reset key answered the TURN server with a stateless reset. The loop now sends none there
+  (`MultiplexHandler::turn_server`, counted as `turn_unanswered`).
+
+New cases:
+
+- `test_ice_host.cpp`, four causes through S85's server: expiry with the refreshes lost to 595 s; a 437 from a
+  restarted server; a 437 forged while the server still holds the allocation; and a ChannelBind 400.
+  - In each, a sender at the loop's turn writes on its kept hint and gets `Dropped` (on expiry, in the expiry's own
+    turn).
+  - The socket then names no route or consent, the session fails on `BaseLost`, and nothing more crosses.
+- `test_turn.cpp`: the client reports Deleting at the 400.
+- `test_io_loop.cpp`: no reset goes to the TURN server, while a peer's datagram is still answered.
 
 ## Evidence
 
-- linux-gcc-debug (WSL): the new case passed 3 of 3 runs. `[net-reach],[quic-client],[turn],[ice],[ice-host],[io-loop]`
-  passed 256 of 262 cases; the 5 failures need root here (`unshare`, `ip link`, a forged netlink message) and 1 skipped.
-  linux-clang-fuzz: the `crd-fuzz-net-ice-host`, `-ice` and `-turn-client` corpus replays pass.
-- The `end()` mutant's binary also failed the existing base-lost case's routes check.
-- Each mutant was run on its own. The counts are failures in the new ICE host case / the TURN case (the first four
-  ran before the sender hook, and their TURN case was not read):
-  - no Deleting report: 6 / -
-  - the relay ignoring Deleting: 6 / -
-  - Deleting not `released`: 4 / -
-  - the delete's socket not a channel socket: 2 / -
-  - `channel()` ungated: 2 / 1
-  - `end()` without a new routes revision: 3 (the sender hook; without it this mutant survived)
-- No board run: no per-datagram path changed. `allocated_on` reads its new term only for a relay that is not allocated,
-  and `channel()` is read only on a hint's miss.
+- linux-gcc-debug (WSL): `[net-reach],[quic-client],[turn],[ice],[ice-host],[io-loop]` passed 257 of 263 cases. The 5
+  failures need root here (`unshare`, `ip link`, a forged netlink message), and 1 case was skipped.
+- linux-clang-fuzz: the corpus replays of `crd-fuzz-net-ice-host`, `-ice`, `-ice-relay`, `-turn` and `-turn-client`
+  pass. libFuzzer on linux-clang-fuzz-search (seed 4821, into scratch directories) found nothing: `-turn-client`
+  325,917 executions in 150 s, `-ice-host` 16,678 in 360 s.
+- Mutants, each built alone. Counts are failed assertions in the ICE host / TURN / IoLoop cases; a dash means not
+  read (those four ran before the later cases existed).
+
+| mutant | ICE host / TURN / IoLoop |
+|---|---|
+| no Deleting report | 6 / - / - |
+| relay ignores Deleting | 6 / - / - |
+| Deleting not `released` | 4 / - / - |
+| delete not a channel socket | 2 / - / - |
+| `channel()` ignores state | 1 / 1 / 0 |
+| send's end unnoticed | 2 / 0 / 0 |
+| `live()` ignores expiry | 1 / 0 / 0 |
+| hint unbounded | 1 / 0 / 0 |
+| reset to the server | 0 / 0 / 6 |
+| `end()` keeps routes | 3 / 0 / 0, and the existing base-lost case |
+
+- Loopback board (the reset guard sits in `IoLoop::admit`): linux-gcc-release, MiB per CPU-second at both ends, best
+  of five interleaved rounds, `--guarded 64 --baseline-guarded --relay-paths`, two runs with the programs swapped.
+  Cells are this change / f722fdacb; every row is within 2%.
+
+| row | run 1 | run 2 (swapped) |
+|---|---|---|
+| 1 MiB, plain | 860 / 853 | 851 / 851 |
+| 1 MiB, guarded, relay attached | 851 / 850 | 843 / 839 |
+| fixed 64 KiB, plain | 512 / 509 | 520 / 507 |
+| fixed 64 KiB, guarded, relay attached | 502 / 493 | 503 / 497 |
 
 ## Next
 
-A live QUIC connection over real sockets whose allocation a 437 ends (restart `TurnServerHost`, then a second
-session's permission), and an allocation-ending operation in `crd-fuzz-net-ice-host`. Then the restored base resuming
-its allocation by Refresh.
+- A live QUIC connection over real sockets whose allocation a 437 ends (restart `TurnServerHost`, then a second
+  session's permission).
+- An allocation-ending operation in `crd-fuzz-net-ice-host`.
+- Then the restored base resuming its allocation by Refresh.
