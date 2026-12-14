@@ -30,16 +30,17 @@ only; no engine source changed, so no board run.
   beyond what was wrapped before the close. A move to the direct socket then completes the transfer.
   - Two mutants (a dropped datagram sent unwrapped from the set's socket; relay drops left uncounted) fail only this
     case of the 15 `[relayed-quic]` cases.
-  - The real IceHost's close under a guarded connection was already proven: when the relaying side ends its session,
-    consent refuses the connection's next datagram.
+  - A real IceHost session's end was already proven: consent refuses the connection's next datagram. Still owed (a
+    dated Remaining item): the real IceHost when the allocation ends while its session stands.
 
 ## Evidence
 
 - linux-gcc-debug (WSL): `[client-migration],[relayed-quic],[quic-pmtu],[path_control]` passed 86 of 86, three runs at
-  HEAD. `[quic-connection],[quic-pmtu],[path_control]` passed 269 of 269, and `[quic-client]` passed 57 of 57.
+  HEAD. Before a whitespace-only reformat, `[quic-connection],[quic-pmtu],[path_control]` passed 269 of 269 and
+  `[quic-client],[relayed-quic],[client-migration]` 57 of 57. Debug only; release and the other platforms are CI's.
 - The `crd-no-*` and `crd-check-*` guards pass, except the register. clang-format leaves the added lines as they are.
 
 ## Next
 
 CI: 49240238187, 49220329508, and linux-clang-tsan in 49200743697 and 49211649457. Then NET-REACH's Remaining, in
-row order: a restored base resuming its allocation by Refresh.
+row order: the real IceHost close above, then a restored base resuming its allocation by Refresh.
