@@ -2061,6 +2061,30 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     CHECK(relayed.relayed_indicated == indicated);
 }
 
+namespace
+{
+// A client's first datagram refused for want of consent (QuicHostCounters::consent_refused leaving 0), as a case
+// records it between turns, so a failing check names where it came: the step under way, the ICE generation, and the
+// connection's active path's socket and its fallback path then (kQuicNoPath for none).
+struct FirstRefusal
+{
+    const char* step = nullptr;
+    usize generation = 0U;
+    u32 active = 0U;
+    usize fallback = kQuicNoPath;
+};
+
+std::ostream& operator<<(std::ostream& out, const FirstRefusal& refusal)
+{
+    if (refusal.step == nullptr)
+    {
+        return out << "no client refusal";
+    }
+    return out << "the client's first refusal in step '" << refusal.step << "' of generation " << refusal.generation
+               << ", the active path on socket " << refusal.active << ", fallback path " << refusal.fallback;
+}
+} // namespace
+
 TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair to a relayed one and back over real "
           "UDP sockets through a TURN server, each path taking its socket's sizes",
           "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic][client-migration]")
@@ -2136,6 +2160,10 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     bool client_ended = false;
     // The relay leg held: the TURN server forwards nothing while it is set, so whatever crosses it lands later.
     bool relay_held = false;
+    // The step under way and the connection, for the client's first refusal.
+    const char* step = "connect";
+    const QuicConnection* watched = nullptr;
+    FirstRefusal refusal;
     const auto serve_until = [&](auto done, u64 seconds)
     {
         IceAgent& client_agent = *client_agents[current];
@@ -2173,6 +2201,11 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
             }
             static_cast<void>(hosts.client_loop.poll());
             static_cast<void>(hosts.server_loop.poll());
+            if (refusal.step == nullptr && hosts.client.counters().consent_refused != 0U)
+            {
+                refusal = FirstRefusal{step, current, watched != nullptr ? watched->path().socket : 0U,
+                                       watched != nullptr ? watched->paths().fallback() : kQuicNoPath};
+            }
             static_cast<void>(client_sockets.wait_readable(kMs / 4U));
         }
         return true;
@@ -2246,6 +2279,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     REQUIRE(serve_until([&] { return hosts.app.echoed(handle); }, 10U));
     QuicConnection* const live = hosts.client.connection(handle);
     REQUIRE(live != nullptr);
+    watched = live;
     const QuicPmtuState direct_state = live->path_mtu().state();
     const u32 direct_ceiling = live->path_mtu().ceiling();
     CHECK(direct_ceiling > kQuicDefaultMaxDatagram - kRelayHeaderBytes);
@@ -2269,11 +2303,13 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
         REQUIRE(first_served != nullptr);
         const u64 failed = first_served->counters().path_failures;
         relay_held = hold_relay;
+        step = "ICE";
         begin_generation(generation, client_direct);
         REQUIRE(serve_until([&] { return completed(generation); }, 10U));
         const auto [socket, base] = selected_socket(generation);
         CHECK(is_relayed_socket(socket) == !client_direct);
         REQUIRE(hosts.client.migrate(handle, socket, clock.monotonic_ns()) == QuicMigration::Started);
+        step = "validation of the new path";
         REQUIRE(serve_until(
             [&]
             {
@@ -2286,9 +2322,11 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
             client_ice.remove(client_sessions[generation - 1U]);
         }
         relay_held = false;
+        step = "ping on the new path";
         CHECK(answered());
         QuicConnection* const served = hosts.server.connection(hosts.echo.last);
         REQUIRE(served != nullptr);
+        step = "the server's follow";
         REQUIRE(serve_until([&] { return served->path().peer == base; }, 5U));
         const auto checking_left = [&]
         {
@@ -2301,19 +2339,23 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
             }
             return checking;
         };
+        step = "the server's check of the path left";
         CHECK(serve_until([&] { return !checking_left(); }, 5U));
         CHECK((served->counters().path_failures == failed) == !at_validation);
         server_ice.remove(server_sessions[generation - 1U]);
         if (!at_validation)
         {
+            step = "the client forgetting the path left";
             CHECK(serve_until([&] { return live->paths().fallback() == kQuicNoPath; }, 10U));
             client_ice.remove(client_sessions[generation - 1U]);
         }
         CHECK(hosts.server.counters().consent_refused == 0U);
+        step = "pings";
     };
 
     // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
     move_to(1U, false, false, false);
+    INFO(refusal);
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(live->path().socket == kFirstRelayedSocket);
     CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
@@ -2343,6 +2385,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     }
     // Kept a validation timeout, that answer leaves; then the direct pair's sizes and its search as before.
     move_to(2U, true, true, false);
+    INFO(refusal);
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(live->path().socket == 0U);
     CHECK((live->path_mtu().state() == QuicPmtuState::Disabled) == (direct_state == QuicPmtuState::Disabled));
@@ -2356,6 +2399,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     CHECK_FALSE(hosts.app.state(handle).closed);
     CHECK(hosts.client.counters().guarded == 1U);
     CHECK(hosts.server.counters().guarded == 1U);
+    INFO(refusal);
     CHECK(hosts.client.counters().consent_refused == 0U);
     CHECK(hosts.server.counters().consent_refused == 0U);
     CHECK(hosts.client.counters().relay_dropped == 0U);
