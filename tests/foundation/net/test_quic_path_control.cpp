@@ -513,13 +513,34 @@ TEST_CASE("A rebinding keeps a path's state and a restart starts every part over
     CHECK(control.pace_timer_ns() == kNeverNs);
 }
 
-TEST_CASE("A restart takes the sizes of the path it moves to, a relayed one's without its search",
+TEST_CASE("A restart takes the sizes of the path it moves to, a relayed one's searched only where its relay probes",
           "[path_control][multipath][relayed-quic]")
 {
     QuicPathControl control;
     REQUIRE(begin(control, QuicPathControlConfig{}, path_v4(1), 1U));
     REQUIRE(control.path_mtu().state() == QuicPmtuState::Searching); // from 1200 bytes, IPv4's base
     REQUIRE(control.path_mtu().ceiling() == kQuicDefaultMaxDatagram);
+    // The direct path's search proved a size: nothing of it is the next path's.
+    const u32 probe = control.probe(0U, false);
+    REQUIRE(probe > kQuicPmtuFloor);
+    control.on_probe_sent(probe);
+    QuicSentPacket probed = packet(0U, 1U * kMs, probe);
+    probed.path_probe = true;
+    send(control, probed, 0U, probed.sent_ns);
+    control.on_acked(QuicSpace::Application, probed, kNeverNs, 30U * kMs);
+    REQUIRE(control.path_mtu().size() == probe);
+
+    // A relayed socket through a server that took DONT-FRAGMENT (S92 decision 2): searched from the floor, up to the
+    // most a probe's Send indication carries.
+    control.restart(path_v4(5), QuicPathSizes{kQuicPmtuFloor, 1400U, true}, 5U);
+    CHECK(control.path_mtu().state() == QuicPmtuState::Searching);
+    CHECK(control.path_mtu().ceiling() == 1400U);
+    CHECK(control.path_mtu().size() == kQuicPmtuFloor);
+    CHECK(control.datagram_bytes() == kQuicPmtuFloor);
+    CHECK(control.path_mtu().counters().probes_acked == 0U);
+    const u32 relayed_probe = control.probe(0U, false);
+    CHECK(relayed_probe > kQuicPmtuFloor);
+    CHECK(relayed_probe <= 1400U);
 
     // A relayed socket's sizes (S92): its most 4 bytes under the slot, its base kept, nothing searched.
     const u32 relayed_most = kQuicDefaultMaxDatagram - 4U;

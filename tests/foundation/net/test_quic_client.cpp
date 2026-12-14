@@ -2174,10 +2174,13 @@ std::ostream& operator<<(std::ostream& out, const FirstRefusal& refusal)
 } // namespace
 
 TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair to a relayed one and back over real "
-          "UDP sockets through a TURN server, each path taking its socket's sizes",
+          "UDP sockets through a TURN server, each path taking its socket's sizes and searching where it may",
           "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic][client-migration]")
 {
-    // S85's server on the loopback, relaying to loopback peers; the client relays, the server is direct.
+    // S85's server on the loopback, relaying to loopback peers; the client relays, the server is direct. The client's
+    // Allocate asks for DONT-FRAGMENT or not: through a server that took it the relayed path searches once moved to.
+    const bool dont_fragment = GENERATE(false, true);
+    INFO("the client asks its TURN server for DONT-FRAGMENT: " << dont_fragment);
     CountingAllocator turn_allocator;
     HostClock clock;
     const Endpoint any_port{IpAddress::v4_loopback(), 0U};
@@ -2195,6 +2198,7 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
     server_entry.stun.mechanism = StunMechanism::LongTerm;
     server_entry.stun.username = text("alice");
     server_entry.stun.password = text("wonderland");
+    server_entry.dont_fragment = dont_fragment;
 
     IceGathered server_host;
     server_host.address = any_port;
@@ -2441,15 +2445,39 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
         step = "pings";
     };
 
-    // To the relayed pair: 4 bytes under the slot, at the base both legs carry, never probed.
+    // To the relayed pair: 4 bytes under the slot, at the base both legs carry. Through a server that did not take
+    // DONT-FRAGMENT never probed; through one that did, searched by probes the relay sends as Send indications carrying
+    // it (decision S92.2), up to where the server's 1500-byte slot still holds an IPv4 peer's indication, as on a
+    // connection that began there.
+    const u64 probes_direct = live->counters().path_probes;
+    const u64 relayed_probes = client_ice.counters().relayed_probes;
     move_to(1U, false, false, false);
     {
         INFO(refusal);
         CHECK(hosts.client.counters().consent_refused == 0U);
     }
     CHECK(live->path().socket == kFirstRelayedSocket);
-    CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
     CHECK(live->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+    const TurnClient* const allocation = client_ice.relay()->client(selected_socket(1U).base);
+    REQUIRE(allocation != nullptr);
+    // The server takes DONT-FRAGMENT where its host can set DF, and the client searches where its own sockets can.
+    CHECK((dont_fragment || !allocation->dont_fragment()));
+    if (allocation->dont_fragment() && direct_state != QuicPmtuState::Disabled)
+    {
+        CHECK(serve_until([&] { return live->path_mtu().state() == QuicPmtuState::SearchComplete; }, 20U));
+        CHECK(live->path_mtu().ceiling() == kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        const u32 found = live->path_mtu().size();
+        CHECK(found > kQuicPmtuFloor);
+        CHECK(found + 40U + ((4U - (found % 4U)) % 4U) <= 1500U);
+        CHECK(live->counters().path_probes > probes_direct);
+        CHECK(client_ice.counters().relayed_probes - relayed_probes == live->counters().path_probes - probes_direct);
+        CHECK(turn.counters().truncated != 0U);
+    }
+    else
+    {
+        CHECK(live->path_mtu().state() == QuicPmtuState::Disabled);
+        CHECK(client_ice.counters().relayed_probes == relayed_probes);
+    }
     const u64 probes = live->counters().path_probes;
     // What left through the relay: ChannelData, or Send indications until the generation's channel is bound.
     const auto through_relay = [&]
@@ -2467,13 +2495,16 @@ TEST_CASE("QUIC hosts: ICE restarts move a guarded connection from a direct pair
 
     // Back to the direct pair, the relay leg held past the direct path's validation (S83 decision 6's regression
     // case): retired at validation, the client's answer to the server's check of the relayed path it left is refused.
-    SECTION("retired at validation, the answer to the check of the relayed path left is refused")
+    if (!dont_fragment)
     {
-        move_to(2U, true, true, true);
-        INFO(refusal);
-        CHECK(hosts.client.counters().consent_refused != 0U);
-        CHECK(refusal.step != nullptr);
-        return;
+        SECTION("retired at validation, the answer to the check of the relayed path left is refused")
+        {
+            move_to(2U, true, true, true);
+            INFO(refusal);
+            CHECK(hosts.client.counters().consent_refused != 0U);
+            CHECK(refusal.step != nullptr);
+            return;
+        }
     }
     // Kept a validation timeout, that answer leaves; then the direct pair's sizes and its search as before.
     move_to(2U, true, true, false);
@@ -3266,13 +3297,17 @@ TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up
 }
 
 TEST_CASE("QUIC client: a connection moves from a direct path to a relayed one and back, each path taking its "
-          "socket's sizes: the whole datagram searched directly, the header's room and no probe relayed",
+          "socket's sizes: the whole datagram searched directly, the header's room relayed, searched by the relay's "
+          "probes only through a server that took DONT-FRAGMENT",
           "[net][net-reach][quic-client][relayed-quic][client-migration]")
 {
     // A host with a relay writes every datagram behind ChannelData's room, so the move's path validation leaves on
     // whichever path it names (decision S92.4), and each path starts with its socket's sizes (QuicPathLimits).
+    const bool dont_fragment = GENERATE(false, true);
+    INFO("the TURN server took DONT-FRAGMENT: " << dont_fragment);
     Identity identity;
     TurnStandIn relay;
+    relay.probe_bytes = dont_fragment ? 1400U : 0U;
     QuicClientConfig config = sharing(client_config(identity, QuicVersion::V1, {}), &relay);
     config.send_slots = 2U; // a slot each: one datagram waiting holds a socket back
     auto network = std::make_unique<Network>(identity, Setup{}, config, 1U, 2U, &relay);
@@ -3324,7 +3359,11 @@ TEST_CASE("QUIC client: a connection moves from a direct path to a relayed one a
     CHECK(network->live(handle).path().socket == 0U);
     CHECK(network->relayed_largest != 0U);
 
-    // To the relayed socket: 4 bytes under the slot, at its base, never probed.
+    // To the relayed socket: 4 bytes under the slot, at its base; probed only through a server that took
+    // DONT-FRAGMENT, each probe the relay's own (decision S92.2), never ChannelData. The stand-in's relay loses every
+    // probe, so that search ends at the base, the connection's data unharmed.
+    const usize relay_probes = relay.probes;
+    const usize relay_wrapped = relay.wrapped;
     const auto moved_to = [&](u32 socket, const Endpoint& seen)
     {
         REQUIRE(network->run_until(
@@ -3340,13 +3379,30 @@ TEST_CASE("QUIC client: a connection moves from a direct path to a relayed one a
                        paths.fallback() == kQuicNoPath && served.path().peer == seen;
             });
     };
+    const u64 probes_direct = network->live(handle).counters().path_probes;
+    CHECK(probes_direct != 0U);
     REQUIRE(moved_to(kFirstRelayedSocket, kRelayedAt));
     const QuicPathMtu& relayed_mtu = network->live(handle).path_mtu();
-    CHECK(relayed_mtu.state() == QuicPmtuState::Disabled);
-    CHECK(relayed_mtu.ceiling() == kQuicDefaultMaxDatagram - kRelayHeaderBytes);
     CHECK(relayed_mtu.size() == kQuicPmtuFloor);
+    if (dont_fragment)
+    {
+        CHECK(relayed_mtu.ceiling() == relay.probe_bytes);
+        REQUIRE(network->run_until([&] { return relayed_mtu.state() == QuicPmtuState::SearchComplete; }));
+        CHECK(relayed_mtu.size() == kQuicPmtuFloor);
+        CHECK(relayed_mtu.counters().probes_lost == relayed_mtu.counters().probes_sent);
+        CHECK(relayed_mtu.counters().probes_sent != 0U);
+        CHECK(relay.probes - relay_probes == network->live(handle).counters().path_probes - probes_direct);
+        CHECK(relay.last_probe.size > kQuicPmtuFloor);
+        CHECK(relay.last_probe.size <= relay.probe_bytes);
+    }
+    else
+    {
+        CHECK(relayed_mtu.state() == QuicPmtuState::Disabled);
+        CHECK(relayed_mtu.ceiling() == kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        CHECK(relay.probes == relay_probes);
+    }
+    CHECK(relay.wrapped > relay_wrapped);
     const u64 probes = network->live(handle).counters().path_probes;
-    CHECK(probes != 0U);
     REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
     const auto answered = [&]
     {
