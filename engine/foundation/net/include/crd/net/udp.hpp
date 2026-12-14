@@ -150,7 +150,7 @@ struct ReceivedDatagram
     u32 socket = 0U;
     // Nonzero for a train (SocketFeatures::coalesced_receive): storage then holds `size` bytes of datagrams of this
     // many bytes each, the last one shorter or as long, all from `peer` with codepoint `ecn`; a truncated train's last
-    // datagram is cut and its whole ones are intact. A coalescing socket sets it on every slot it fills.
+    // datagram is cut and its whole ones are intact. A slot holding one datagram leaves it 0, on any socket.
     u32 segment = 0U;
 };
 

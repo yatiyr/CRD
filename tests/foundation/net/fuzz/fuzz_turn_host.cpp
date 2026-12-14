@@ -3,15 +3,18 @@
 // docs/design/test-instruments.md).
 //
 // Input: five configuration bytes (relays, the port range and its draws, batch and batches a turn, EVEN-PORT per
-// client, whether sockets switch DF), then a program: two TURN clients' Allocates, permissions, channels, Send
-// indications with and without DF and releases; a peer's datagrams to any relayed slot, some longer than a slot; ICMP
-// errors; forged datagrams on the listener; turns and time; and every refusal the host meets: opens refused (a port
-// taken or kept, or for good), sends that meet Busy or are refused for good, failed receives and DF switches refused.
+// client, whether sockets switch DF, whether the host asks to coalesce, whether the poller does and train slots), then
+// a program: two TURN clients' Allocates, permissions, channels, Send indications with and without DF and releases;
+// bursts of a peer's datagrams to any relayed slot, some longer than a slot, which a coalescing socket joins into
+// trains the host splits; ICMP errors; forged datagrams on the listener; turns and time; and every refusal the host
+// meets: opens refused (a port taken or kept, or for good), sends that meet Busy or are refused for good, failed
+// receives and DF switches refused.
 //
 // Oracles:
 //   - the poller's contract: no slot opened twice or closed while free, no read or send on a closed socket;
 //   - conservation: the host's sent is what the sockets took, send_dropped what they refused, left with Busy, and the
-//     DF switches they refused; received, truncated and receive_errors what they handed, cut and failed;
+//     DF switches they refused; received, truncated, receive_errors and trains what they handed (each of a train's
+//     datagrams), cut or held longer than a slot, failed and joined;
 //     relays_opened and port_taken the relayed opens and their taken refusals;
 //   - relays_open is the poller's open relayed sockets, at most `relays`, the listener open throughout, every relayed
 //     socket on the relay address within the range, a client's live relayed address an open one, even under
@@ -141,6 +144,7 @@ struct World
         CRD_FUZZ_REQUIRE(counters.received == scripted.read);
         CRD_FUZZ_REQUIRE(counters.truncated == scripted.read_truncated);
         CRD_FUZZ_REQUIRE(counters.receive_errors == scripted.failed_receives);
+        CRD_FUZZ_REQUIRE(counters.trains == scripted.trains_read);
         CRD_FUZZ_REQUIRE(counters.relays_opened == scripted.relays_opened - opened_at_start);
         CRD_FUZZ_REQUIRE(counters.port_taken == scripted.relay_taken);
         CRD_FUZZ_REQUIRE(host->relays_open() == scripted.open_count(1U));
@@ -256,7 +260,7 @@ void run(World& world, Reader& input)
             case 5U:
                 client.release(world.clock.now);
                 break;
-            case 6U: // a peer's datagram to a relayed slot, longer than a slot when asked
+            case 6U: // a burst of a peer's datagrams of one size to a relayed slot, longer than a slot when asked
             {
                 const u32 slot = 1U + (input.byte() % relays);
                 if (slot >= kScriptedSlots || !poller.sockets[slot].open)
@@ -267,12 +271,15 @@ void run(World& world, Reader& input)
                 datagram.peer = peer;
                 datagram.size = ((arg & 4U) != 0U) ? kSlotBytes + 1U + input.byte() : 2U + input.byte();
                 datagram.bytes[0] = kPeerTag;
-                datagram.bytes[1] = world.next_id;
-                if (poller.sockets[slot].deliver(datagram) && datagram.size > kSlotBytes)
+                for (u32 burst = 0U; burst <= ((arg >> 3U) & 7U); ++burst)
                 {
-                    world.cut[world.next_id] = true;
+                    datagram.bytes[1] = world.next_id;
+                    if (poller.sockets[slot].deliver(datagram) && datagram.size > kSlotBytes)
+                    {
+                        world.cut[world.next_id] = true;
+                    }
+                    ++world.next_id;
                 }
-                ++world.next_id;
                 break;
             }
             case 7U: // an ICMP error a relayed datagram met
@@ -378,11 +385,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     config.batch = 1U + batch % 4U;
     config.batches_per_poll = 1U + (batch >> 2U) % 2U;
     config.slot_bytes = kSlotBytes;
-    config.coalesce_receive = false;
+    config.coalesce_receive = (shape & 0x20U) != 0U;
+    config.train_slots = 1U + ((shape >> 7U) & 1U);
     world.relays = (config.relays != 0U) ? config.relays : 8U;
     world.last_port = config.last_port;
     world.poller = std::make_unique<ScriptedPoller>(1U);
     world.poller->switches = (shape & 0x10U) == 0U;
+    world.poller->coalesces = (shape & 0x40U) != 0U;
+    world.poller->datagram_bytes = kSlotBytes;
     world.host = std::make_unique<TurnServerHost>(allocator, world.clock, config, *world.poller);
     CRD_FUZZ_REQUIRE(world.host->ready());
     CRD_FUZZ_REQUIRE(world.host->switches_df() == world.poller->switches);
@@ -434,8 +444,9 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         const char* name;
         Program program;
     };
-    // Configuration bytes: relays, port range, draws, batch, shape (EVEN-PORT per client; 0x10 sockets keep DF).
-    Seed seeds[8];
+    // Configuration bytes: relays, port range, draws, batch, shape (EVEN-PORT per client; 0x10 sockets keep DF; 0x20
+    // the host asks to coalesce, 0x40 sockets do; 0x80 two train slots).
+    Seed seeds[10];
     usize count = 0U;
     // Allocate, permit, Send; the peer's datagram back, then one longer than its slot.
     seeds[count].name = "relay-both-ways-and-cut";
@@ -506,6 +517,22 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     // Sockets that keep DF from the start: the DF probe refused, DONT-FRAGMENT answered 420 and retried without.
     seeds[count].name = "df-probe-refused";
     seeds[count++].program.add({4U, 15U, 3U, 0U, 0x10U}).allocate(0U).permit(0U).send(false, 1U).add({0U, 0U});
+    // A coalescing host: four of the peer's datagrams and a shorter fifth ending their train; one longer than a slot
+    // leading a train; then a burst and a report. A batch of one, so a turn's bound falls inside a train.
+    seeds[count].name = "trains-split";
+    seeds[count++]
+        .program.add({4U, 15U, 3U, 0U, 0xE0U})
+        .allocate(0U)
+        .permit(0U)
+        .add({6U, 0x18U, 0U, 40U, 6U, 0U, 0U, 20U, 0U, 0U, 6U, 4U, 0U, 9U, 6U, 0U, 0U, 3U, 0U, 0U, 6U, 0x30U, 0U, 7U})
+        .add({7U, 0U, 0U, 2U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
+    // The host asks to coalesce and the poller refuses: every datagram is read into the batch, none as a train.
+    seeds[count].name = "coalescing-refused";
+    seeds[count++]
+        .program.add({4U, 15U, 3U, 0U, 0x20U})
+        .allocate(0U)
+        .permit(0U)
+        .add({6U, 0x18U, 0U, 40U, 6U, 4U, 0U, 9U, 0U, 0U, 0U, 0U, 0U, 0U});
     for (usize index = 0U; index < count; ++index)
     {
         sink.add(seeds[index].name, seeds[index].program.bytes, seeds[index].program.size);

@@ -5,11 +5,13 @@
 #include "datagram_poller_fixture.hpp"
 #include "turn_fixture.hpp"
 
+#include <crd/containers/fixed_array.hpp>
 #include <crd/net/turn_host.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <thread>
 
@@ -1191,6 +1193,10 @@ public:
     {
         ++data_count;
         last_size = data.size();
+        if (!sizes.full())
+        {
+            sizes.push_back(data.size());
+        }
     }
 
     void on_permission(const IpAddress&, const TurnError& error) noexcept override
@@ -1203,6 +1209,7 @@ public:
     TurnClient client;
     u32 data_count = 0U;
     usize last_size = 0U;
+    crd::containers::FixedArray<usize, 16> sizes; // each datagram's, in order
     bool permitted = false;
 };
 
@@ -1211,10 +1218,13 @@ public:
 class ScriptedWorld
 {
 public:
-    explicit ScriptedWorld(const TurnHostConfig& config, bool switches = true, TurnPorts ports = TurnPorts::Any)
+    explicit ScriptedWorld(const TurnHostConfig& config, bool switches = true, TurnPorts ports = TurnPorts::Any,
+                           bool coalesces = false)
         : poller(std::make_unique<ScriptedPoller>(static_cast<u32>(config.listeners.size())))
     {
         poller->switches = switches;
+        poller->coalesces = coalesces;
+        poller->datagram_bytes = config.slot_bytes;
         host = std::make_unique<TurnServerHost>(allocator, clock, config, *poller);
         for (usize index = 0U; index < 2U; ++index)
         {
@@ -1544,4 +1554,41 @@ TEST_CASE("TURN server host on an injected poller: a listener the poller refuses
     const TurnServerHost refused(allocator, clock, config, poller);
     CHECK(!refused.ready());
     CHECK(poller.other_attempts + poller.relay_attempts == 3U);
+}
+
+TEST_CASE("TURN server host on an injected poller: a coalescing socket's trains are split in place, each datagram "
+          "relayed and one longer than its slot cut, and a host whose sockets refuse to coalesce reads the same",
+          "[net][turn-host][net-reach]")
+{
+    for (const bool coalesces : {true, false})
+    {
+        CAPTURE(coalesces);
+        TurnHostConfig config = scripted_config(4U);
+        config.coalesce_receive = true;
+        config.train_slots = 2U;
+        ScriptedWorld world(config, true, TurnPorts::Any, coalesces);
+        REQUIRE((world.host->ready() && world.allocate(0U) && world.permit(0U)));
+        const u32 slot = world.relay_slot(0U);
+        CHECK(world.poller->sockets[slot].features().coalesced_receive == coalesces);
+        // Four alike and a shorter fifth make one train; one longer than a slot leads a second, ended by a shorter.
+        for (const usize size : {42U, 42U, 42U, 42U, 22U, 1290U, 5U})
+        {
+            world.from_peer(slot, size);
+        }
+        world.turn();
+        const ScriptedClient& client = *world.clients[0];
+        REQUIRE(client.sizes.size() == 6U);
+        const usize expected[6] = {42U, 42U, 42U, 42U, 22U, 5U};
+        for (usize index = 0U; index < 6U; ++index)
+        {
+            CHECK(client.sizes[index] == expected[index]);
+        }
+        const TurnHostCounters& counters = world.host->counters();
+        CHECK(counters.trains == (coalesces ? 2U : 0U));
+        CHECK(counters.trains == world.poller->trains_read);
+        CHECK(counters.truncated == 1U);
+        CHECK(world.poller->read_truncated == 1U);
+        CHECK(counters.received == world.poller->read);
+        CHECK(world.poller->faults == 0U);
+    }
 }

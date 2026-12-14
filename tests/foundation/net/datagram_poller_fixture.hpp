@@ -3,7 +3,8 @@
 // A DatagramPoller of scripted sockets (NET-REACH; docs/design/network-foundation.md#turn-host), NET-SIM's stand-in
 // under TurnServerHost's cases and crd-fuzz-net-turn-host: no kernel, and every refusal a host makes on the script's
 // say (a port taken or kept, a socket the host will not open, a send it cannot take now or refuses for good, a receive
-// that fails, a datagram longer than its slot, a DF switch refused). It keeps DatagramPoller's contract: readiness is
+// that fails, a datagram longer than its slot, a DF switch refused), and trains joined as UDP GRO joins them where the
+// script offers coalescing. It keeps DatagramPoller's contract: readiness is
 // level-triggered and each readable slot is reported once a wait. What the host does against that contract (a slot
 // opened twice or closed while free, a read or a send on a closed socket) is counted in `faults`. No test framework:
 // the fuzz target takes it too.
@@ -13,6 +14,7 @@
 #include <crd/core/types.hpp>
 #include <crd/net/udp_poller.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 namespace crd::net::testing
@@ -59,6 +61,12 @@ public:
     [[nodiscard]] BatchResult send(cont::ConstSpan<OutgoingDatagram> datagrams) noexcept override;
     [[nodiscard]] bool wait_readable(u64 /*timeout_ns*/) noexcept override { return readable(); }
     [[nodiscard]] bool forbid_fragments(bool forbid) noexcept override;
+    [[nodiscard]] SocketFeatures features() const noexcept override
+    {
+        SocketFeatures features;
+        features.coalesced_receive = coalesces;
+        return features;
+    }
 
     [[nodiscard]] bool readable() const noexcept { return open && (!inbound.empty() || fail_receive); }
     // Queues a datagram for the socket to read; false when its queue is full.
@@ -80,8 +88,40 @@ public:
     u32 busy_after = ~u32{0};        // datagrams taken before every send meets Busy
     u32 refuse = 0U;                 // the next sends refused for good (Failed), one a call
     bool fail_receive = false;       // the next receive fails, reading nothing
+    bool coalesces = false;          // it opened asked to coalesce where the script offers it (ScriptedPoller)
     cont::FixedArray<ScriptedDatagram, kScriptedQueue> inbound;
     ScriptedPoller* owner = nullptr;
+
+private:
+    // How many queued datagrams from `first` on one slot of `capacity` bytes takes: a coalescing socket joins a run
+    // from one peer with one codepoint, each as long as the first but the last, which may be shorter, up to
+    // kMaxTrainDatagrams and the slot's bytes (UDP GRO); a report, an empty datagram or one the slot cuts goes alone.
+    [[nodiscard]] usize train(usize first, usize capacity) const noexcept
+    {
+        const ScriptedDatagram& head = inbound[first];
+        usize count = 1U;
+        if (!coalesces || head.icmp_type != 0U || head.size == 0U || head.size > capacity)
+        {
+            return count;
+        }
+        usize bytes = head.size;
+        while (first + count < inbound.size() && count < kMaxTrainDatagrams)
+        {
+            const ScriptedDatagram& next = inbound[first + count];
+            if (next.icmp_type != 0U || next.size == 0U || next.size > head.size || next.peer != head.peer ||
+                next.ecn != head.ecn || bytes + next.size > capacity)
+            {
+                break;
+            }
+            bytes += next.size;
+            ++count;
+            if (next.size < head.size)
+            {
+                break; // a shorter datagram ends the train
+            }
+        }
+        return count;
+    }
 };
 
 class ScriptedPoller final : public DatagramPoller
@@ -141,6 +181,7 @@ public:
         socket.busy_after = ~u32{0};
         socket.refuse = 0U;
         socket.fail_receive = false;
+        socket.coalesces = options.coalesce_receive && coalesces;
         socket.inbound.clear();
         relays_opened += relay ? 1U : 0U;
         return &socket;
@@ -191,14 +232,8 @@ public:
     // Whether an open socket is bound to `endpoint`.
     [[nodiscard]] bool holds(const Endpoint& endpoint) const noexcept
     {
-        for (const ScriptedSocket& socket : sockets)
-        {
-            if (socket.open && socket.local == endpoint)
-            {
-                return true;
-            }
-        }
-        return false;
+        return std::ranges::any_of(sockets, [&](const ScriptedSocket& socket)
+                                   { return socket.open && socket.local == endpoint; });
     }
 
     [[nodiscard]] u32 open_count(u32 from = 0U) const noexcept
@@ -213,7 +248,11 @@ public:
 
     ScriptedSocket sockets[kScriptedSlots];
     u32 first_relay = 1U;
-    bool switches = true; // what each socket opened from now on answers forbid_fragments()
+    bool switches = true;   // what each socket opened from now on answers forbid_fragments()
+    bool coalesces = false; // each socket opened from now on that asks to coalesce does (coalesced_receive)
+    // The host's datagram slot: a datagram longer than it that a train slot holds whole is one the host must cut, and
+    // counts in read_truncated as one a slot of that size cut; 0 for none.
+    usize datagram_bytes = 0U;
     // The next opens' outcomes, in order, whatever their ports; once empty a port an open socket holds meets
     // AddressInUse and any other opens.
     cont::FixedArray<SocketError, 16> refusals;
@@ -225,8 +264,9 @@ public:
     u64 relays_opened = 0U;
     u64 relays_closed = 0U;
     u64 relay_taken = 0U;    // relay opens refused with AddressInUse or Permission
-    u64 read = 0U;           // datagrams and reports receive() handed the host
-    u64 read_truncated = 0U; // of them, cut to their slot
+    u64 read = 0U;           // datagrams and reports receive() handed the host, each of a train's counted
+    u64 read_truncated = 0U; // of them, cut to their slot or longer than datagram_bytes
+    u64 trains_read = 0U;    // slots that held two datagrams or more
     u64 failed_receives = 0U;
     u64 taken = 0U;         // datagrams the sockets took
     u64 refused = 0U;       // datagrams a send refused for good
@@ -251,33 +291,44 @@ inline BatchResult ScriptedSocket::receive(cont::Span<ReceivedDatagram> slots) n
         result.error = SocketError::Failed;
         return result;
     }
-    while (result.count < slots.size() && result.count < inbound.size())
+    usize taken = 0U;
+    while (result.count < slots.size() && taken < inbound.size())
     {
-        const ScriptedDatagram& datagram = inbound[result.count];
         ReceivedDatagram& slot = slots[result.count++];
-        slot.truncated = datagram.size > slot.storage.size();
-        slot.size = slot.truncated ? slot.storage.size() : datagram.size;
-        if (slot.size != 0U)
+        const ScriptedDatagram& head = inbound[taken];
+        const usize joined = train(taken, slot.storage.size());
+        slot.truncated = head.size > slot.storage.size();
+        slot.size = 0U;
+        for (usize index = taken; index < taken + joined; ++index)
         {
-            std::memcpy(slot.storage.data(), datagram.bytes, slot.size);
+            const ScriptedDatagram& datagram = inbound[index];
+            const usize size = slot.truncated ? slot.storage.size() : datagram.size;
+            if (size != 0U)
+            {
+                std::memcpy(slot.storage.data() + slot.size, datagram.bytes, size);
+            }
+            slot.size += size;
+            const bool long_one = owner->datagram_bytes != 0U && datagram.size > owner->datagram_bytes;
+            owner->read_truncated += (slot.truncated || long_one) ? 1U : 0U;
         }
-        slot.peer = datagram.peer;
-        slot.ecn = datagram.ecn;
-        slot.icmp_type = datagram.icmp_type;
-        slot.icmp_code = datagram.icmp_code;
-        slot.too_big = datagram.too_big;
-        slot.segment = 0U;
-        owner->read_truncated += slot.truncated ? 1U : 0U;
+        slot.peer = head.peer;
+        slot.ecn = head.ecn;
+        slot.icmp_type = head.icmp_type;
+        slot.icmp_code = head.icmp_code;
+        slot.too_big = head.too_big;
+        slot.segment = (joined > 1U) ? static_cast<u32>(head.size) : 0U;
+        owner->trains_read += (joined > 1U) ? 1U : 0U;
+        owner->read += joined;
+        taken += joined;
     }
-    for (usize index = result.count; index < inbound.size(); ++index)
+    for (usize index = taken; index < inbound.size(); ++index)
     {
-        inbound[index - result.count] = inbound[index];
+        inbound[index - taken] = inbound[index];
     }
-    for (usize index = 0U; index < result.count; ++index)
+    for (usize index = 0U; index < taken; ++index)
     {
         inbound.pop_back();
     }
-    owner->read += result.count;
     return result;
 }
 
