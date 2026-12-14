@@ -22,7 +22,7 @@ Follows [the injected poller](2026-12-14-net-reach-turn-host-injected-poller.md)
 - **Windows' ICMP errors (Remaining item, unresolved):** this host took `IP_RECVERR`/`IPV6_RECVERR` but reported
   nothing on any loopback arm; `MSG_ERRQUEUE` as an input flag fails WSAEOPNOTSUPP; off-host ICMP (a TTL 1 send, a
   closed port on the WSL VM) never reached a UDP socket, not even as WSAECONNRESET, so there was no positive control.
-  msquic 4504c535 does not read the option. The item stays open with these facts.
+  msquic 4504c535's `datapath_winuser.c` does not name the option; macOS is unprobed. The item stays open.
 
 ## Evidence
 
@@ -35,9 +35,13 @@ Follows [the injected poller](2026-12-14-net-reach-turn-host-injected-poller.md)
   libFuzzer search (`linux-clang-fuzz-search`) ran 308,595 executions, corpus 11 to 1,370, no artifact.
 - After the tidy fix: `[turn-host]` passes on linux-gcc-debug, win-clang-cl and win-debug, and the lane's CTest guards
   and `crd-fuzz-net-turn-host-corpus` pass but `crd-check-registers` (the Sudan entry).
-- LLVM 22.1.8 tidy is clean on the four changed files.
+- LLVM 22.1.8 tidy is clean on the four changed files. linux-gcc-release (LTO) builds both targets; `[turn-host]`
+  and the corpus pass there, and the corpus replays on win-debug (MSVC).
+- The kept finding `74035a76...` sets the new shape bits, so its program now coalesces; it still fails with last
+  batch's fix reverted (no allow asked at open on a host whose DF probe failed), as `df-probe-refused` does.
 
 ## Next
 
+CI audit: 49399653981 and 49399649178 (6e8498e9f), 49370813573, 49356378314 and 49345283747, all queued. Then
 NET-REACH's Remaining in row order: the `settle` test seam and the loop's watch handle on the board, then TURN and
 STUN over TCP, TLS and DTLS.
