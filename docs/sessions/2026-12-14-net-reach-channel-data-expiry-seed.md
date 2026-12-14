@@ -30,6 +30,8 @@ Follows the [permission lapse](2026-12-14-net-reach-permission-lapse.md).
 
 - linux-gcc-debug `crd-fuzz-net-ice-host`: seeds and corpus pass on HEAD; the mutant fails this seed alone; the lane
   was rebuilt after the restore and passes again.
+- linux-gcc-debug CTest guards and the corpus test: all pass but `crd-check-registers` (the Sudan entry).
+- linux-clang-fuzz `fuzz.py replay --target net-ice-host` and win-clang-cl's replay exe: 26 inputs, all pass.
 - The pinned clang-tidy (LLVM 22.1.8) reads `fuzz_ice_host.cpp` clean. clang-format changes none of the added lines.
 
 ## Next

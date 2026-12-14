@@ -1836,7 +1836,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     sink.add("resumed-past-permissions", resumed, length);
     // The two sessions through the relay (on socket 0's allocation), complete by 1.2 s, kept by 60 ms of turns after
     // each of 23 jumps of 25 s and one of 22 s, the allocation's Refresh dropped each time it is sent (at 553 s, 578 s
-    // and 601 s). At 601.09 s, past its 601.01 s expiry and with no timer of the host's due, the poll first reads two
+    // and 600.6 s). At 601.09 s, past its 601.01 s expiry and with no timer of the host's due, the poll first reads two
     // datagrams from the server on a channel A never bound: the first runs the allocation's timers, which end it.
     // Then session 0 restarts, its new generation joining the relay, which makes the allocation anew (Due), and more
     // of the server's channel data arrives on socket 0: the relay takes it as no allocation's, so it goes to QUIC.
