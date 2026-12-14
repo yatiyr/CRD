@@ -2209,6 +2209,67 @@ TEST_CASE("ICE relay: sessions on one socket share its allocation, each told its
     CHECK(!relay.next(2U, event));
 }
 
+TEST_CASE("ICE relay: an answer runs the relay's timers at once, a peer's data leaves them to the relay's deadline, "
+          "which keeps the allocation, permission and channel refreshed: every datagram arrives for 25 minutes",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // A peer's data refuses, grants and retimes nothing, so the relayed path's datagrams run no TURN timers (S89
+    // decision 6, 2026-12-14), while an answer still runs them: the relay is polled here only at deadline_ns(), as a
+    // host that waits for it would.
+    Shared shared(1U);
+    IceRelay& relay = *shared.relay;
+    REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+    REQUIRE(relay.add_base(shared.host));
+    shared.run(kSecond);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    const Endpoint peer = endpoint("198.51.100.1:7000");
+    REQUIRE(relay.ask(relayed, peer.address, shared.now));
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    relay.complete(0U, relayed, peer, shared.now);
+    shared.run(shared.config.release_ns + 10U * kMs);
+    const TurnClient& client = *relay.client(relayed);
+    REQUIRE(client.channel(peer, shared.now) != 0U);
+    const u8 hello[] = {1U, 2U, 3U};
+    REQUIRE(relay.send(relayed, peer, hello, Ecn::NotEct, shared.now) == TurnSend::Sent);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    REQUIRE(shared.pump.to_peer_count == 1U);
+    // An answer runs them: an answer held for its permission leaves when the grant arrives, not at the next poll.
+    const Endpoint other = endpoint("198.51.100.2:7000");
+    REQUIRE(relay.ask(relayed, other.address, shared.now));
+    REQUIRE(relay.send(relayed, other, hello, Ecn::NotEct, shared.now) == TurnSend::Sent); // held
+    CHECK(shared.pump.to_peer_count == 1U);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(relay.permission(relayed, other.address) == IcePermission::Granted);
+    CHECK(shared.pump.to_peer_count == 2U);
+    CHECK(shared.pump.peer_to == other);
+    const u64 requests = client.counters().requests;
+    u64 sent = 0U;
+    u64 delivered = 0U;
+    for (const u64 end = shared.now + (25U * 60U * kSecond); shared.now < end; shared.now += 20U * kMs)
+    {
+        if (shared.now >= relay.deadline_ns())
+        {
+            relay.poll(shared.now);
+            shared.pump.exchange(relay, *shared.server, shared.now);
+        }
+        shared.server->on_peer(shared.pump.peer_relay, peer, hello, Ecn::NotEct, shared.now);
+        ++sent;
+        IceRelayed data;
+        shared.pump.exchange(relay, *shared.server, shared.now, &data);
+        delivered += (data.source == peer && data.bytes.size() == sizeof(hello)) ? 1U : 0U;
+    }
+    // Nothing the server holds lapsed: every datagram came through the channel (a lapsed permission or channel drops
+    // the peer's data at the server, an expired allocation every one).
+    CHECK(delivered == sent);
+    CHECK(client.channel(peer, shared.now) != 0U);
+    CHECK(client.permitted(peer.address, shared.now));
+    CHECK(shared.server->allocations() == 1U);
+    // In 25 minutes the allocation (600 s) and the channel (10 minutes) are each refreshed twice at least, each
+    // answered before its retransmission was due (this wire loses nothing).
+    CHECK(client.counters().requests >= requests + 4U);
+    CHECK(client.counters().retransmissions == 0U);
+}
+
 TEST_CASE("ICE relay: a restart's next generation takes the allocation at once and both keep the shared channel "
           "while either selects it; a session leaving hands the Allocate it paid for to the relay's own Ta",
           "[net][ice][ice-relay][net-reach]")
