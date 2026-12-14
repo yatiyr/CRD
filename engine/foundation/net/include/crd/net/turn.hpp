@@ -567,6 +567,13 @@ public:
     void release(u64 now_ns) noexcept;
     // Deletes one family of a dual allocation (section 8.1), its permissions and channels with it.
     void release_family(AddressFamily family, u64 now_ns) noexcept;
+    // The 5-tuple carries again after a time it could not (the host's address under its socket back, S84), during
+    // which nothing ran the client: the requests then on the wire are abandoned (a permission's or channel's asked
+    // again as a retry), and the allocation is refreshed at once (section 8: the server's answer tells whether it still
+    // holds it). Until that answer nothing more is asked; then on_state(Allocated) reports it again, or a 437 ends it
+    // Lost (section 8.3). An answer refusing the refresh otherwise holds it too (section 5 checks the 5-tuple first).
+    // False, and nothing sent, unless Allocated with its lifetime not yet passed.
+    [[nodiscard]] bool resume(u64 now_ns) noexcept;
 
     // Installs a permission for `peer` and keeps it refreshed until forget(); false when not Allocated, for a family
     // with no relayed address, or a full table.
@@ -682,7 +689,9 @@ private:
     void on_failed(u32 slot, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
     void fail_allocate(const Pending& done, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;
     void on_allocated(const Pending& done, const StunMessage& message, u64 now_ns) noexcept;
-    void on_refreshed(const Pending& done, const StunMessage& message) noexcept;
+    void on_refreshed(const Pending& done, const StunMessage& message, u64 now_ns) noexcept;
+    // The server answered resume()'s refresh without a 437: the allocation is reported again.
+    void resumed(u64 now_ns) noexcept;
     void on_data_indication(const StunMessage& message, Ecn ecn, u64 now_ns) noexcept;
     void on_channel_data(cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept;
     void settle(u64 now_ns) noexcept;
@@ -712,6 +721,7 @@ private:
     u64 m_expiry_ns = 0U;
     u64 m_refresh_ns = kNeverNs;  // when the next Refresh is due
     bool m_refresh_again = false; // the last Refresh went unanswered: the next is a retry
+    bool m_resuming = false;      // resume()'s refresh is unanswered: nothing else is asked
     u64 m_sent_ns = 0U;           // the last datagram to the server: the keepalive counts from it
     u8 m_token[kTurnTokenBytes] = {};
     bool m_token_held = false;

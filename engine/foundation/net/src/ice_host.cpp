@@ -451,6 +451,18 @@ void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete
             {
                 m_lost &= ~bit;
                 ++m_counters.bases_restored; // its socket, still bound to the address, serves the sessions added now
+                if (m_relay != nullptr && m_relay->restore_base(base, now_ns))
+                {
+                    // Its allocations come back for the sessions still gathering: their gathering runs again, and
+                    // its end is told again.
+                    for (u32 session = 0U; session < m_session_end; ++session)
+                    {
+                        if (m_sessions[session].relayed && !m_relay->done(session))
+                        {
+                            m_sessions[session].gathered = false;
+                        }
+                    }
+                }
             }
         }
         m_gone = (gone && absent) ? (m_gone | bit) : (m_gone & ~bit);

@@ -2166,8 +2166,12 @@ struct RelayWire
             const bool from_a = &from == &a_events;
             if (from_a && signal.session == late)
             {
-                // A's late session, which has no peer: its relayed candidates counted alone.
-                relayed_signals[2] += (signal.candidate.type == IceCandidateType::Relayed) ? 1U : 0U;
+                // A's late session, which has no peer: its relayed candidates and gathering's ends counted alone.
+                const bool relayed_candidate = !signal.end && signal.candidate.type == IceCandidateType::Relayed;
+                relayed_signals[2] += relayed_candidate ? 1U : 0U;
+                late_relayed_at = relayed_candidate ? sequence : late_relayed_at;
+                late_ends += signal.end ? 1U : 0U;
+                late_end_at = signal.end ? sequence : late_end_at;
                 continue;
             }
             if (signal.end)
@@ -2206,6 +2210,8 @@ struct RelayWire
                     const u8 first = (out.datagram.size != 0U) ? out.datagram.bytes[0] : 0U;
                     channel_from_a += (first >= 64U && first <= 79U) ? 1U : 0U;
                     note_delete(out.datagram.view());
+                    refresh_requests += is_request(out.datagram.view(), iana::kStunMethodRefresh) ? 1U : 0U;
+                    channel_binds += is_request(out.datagram.view(), iana::kStunMethodChannelbind) ? 1U : 0U;
                     if (drop_refresh && is_request(out.datagram.view(), iana::kStunMethodRefresh))
                     {
                         ++refreshes_dropped;
@@ -2344,6 +2350,9 @@ struct RelayWire
     u64 sequence = 0U;
     u64 relayed_signal_at[2] = {};
     usize relayed_signals[3] = {}; // [2]: the late session's
+    u64 late_relayed_at = 0U;      // when the late session's last relayed candidate was signalled, in sequence
+    usize late_ends = 0U;          // the late session's ends of gathering signalled
+    u64 late_end_at = 0U;
     u32 late = ~0U;                // A's session added with no peer, its signals counted alone
     FixedArray<StunId, 8> delete_ids;
     FixedArray<u64, 8> delete_ns;
@@ -2362,6 +2371,8 @@ struct RelayWire
     usize blocked = 0U;        // datagrams the firewall dropped
     usize stray = 0U;
     bool drop_refresh = false; // A's Refresh requests are lost on the way to the server
+    usize refresh_requests = 0U; // A's Refresh requests, deletes and retransmissions included
+    usize channel_binds = 0U;    // A's ChannelBind requests, retransmissions included
     usize refreshes_dropped = 0U;
     AnswerForge forge;           // the server's answers forged: in place of its success, or before it sees a request
     bool forge_in_place = false; // rewrite (the server acted) rather than refuse (it saw nothing)
@@ -2575,6 +2586,127 @@ TEST_CASE("ICE host: a base lost under its allocation fails at the next turn the
     CHECK(wire->a_ice->counters().bases_lost == 1U);
     wire->tick();
     CHECK_FALSE(wire->a_ice->relay()->done(0U)); // no longer a user from the next turn
+}
+
+TEST_CASE("ICE host: an allocation whose base leaves and returns within its lifetime is resumed by a refresh for a "
+          "session gathering then, its relayed address told again; a 437 makes it anew, and one no session wants or "
+          "past its lifetime is deleted first",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // Session 0 completed through the relay on its relayed candidate alone, its channel bound; then A's address
+    // leaves the host, session 0 fails on its lost relayed base and is removed on both hosts. `late`, a session added
+    // while the address is away with no host candidate (its relayed candidates are the relay's), outlives the hosts.
+    Session late;
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    Endpoint relayed;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(relayed, remote));
+    const TurnClient* const client = wire->a_ice->relay()->client(relayed);
+    REQUIRE(client != nullptr);
+    REQUIRE(wire->run(1U * kSecond, [&] { return client->channel(remote, wire->clock.now) != 0U; }));
+    wire->a_ice->on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
+    REQUIRE(wire->run(1U * kMs, [&] { return wire->as[0].agent->state() == IceState::Failed; }));
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    const u64 allocated = wire->server->counters().allocated;
+    Reading reading;
+    reading.add(wire->a_local.address, 1U);
+    RelayWire::make(late, IceRole::Controlling, 11U, wire->a_ice->permits());
+    const auto join = [&]
+    {
+        REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
+        wire->late = 0U;
+    };
+    const auto back = [&]
+    {
+        wire->a_ice->on_addresses(reading.read(), true, wire->clock.now);
+    };
+    SECTION("a session gathering when it returns: one refresh, the same relayed address, no Allocate and no 437")
+    {
+        join();
+        REQUIRE_FALSE(wire->run(30U * kSecond, [&] { return wire->relayed_signals[2] != 0U; }, 10U * kMs));
+        REQUIRE(wire->late_ends == 1U); // its gathering ended with nothing from the relay
+        const usize refreshes = wire->refresh_requests;
+        const usize binds = wire->channel_binds;
+        back();
+        CHECK(wire->a_ice->counters().bases_restored == 1U);
+        CHECK(wire->a_ice->relay()->relayed_socket(relayed) == -1); // nothing of it before the server answers
+        REQUIRE(wire->run(1U * kSecond, [&] { return wire->relayed_signals[2] == 1U && wire->late_ends == 2U; }));
+        CHECK(wire->late_end_at > wire->late_relayed_at); // gathering ran again, its end told after the candidate
+        CHECK(wire->refresh_requests == refreshes + 1U);
+        CHECK(wire->a_ice->relay()->relayed_socket(relayed) >= 0);
+        CHECK(wire->server->counters().allocated == allocated);
+        CHECK(wire->mismatches == 0U);
+        CHECK(wire->delete_ids.empty());
+        // The removed session's channel is no one's: the resumed allocation is kept refreshed, its channel never.
+        REQUIRE_FALSE(wire->run(600U * kSecond, [] { return false; }, 100U * kMs));
+        CHECK(wire->channel_binds == binds);
+        CHECK(wire->server->allocations() == 1U);
+        CHECK(wire->refresh_requests > refreshes + 1U);
+    }
+    SECTION("the server restarted meanwhile: its 437 to the refresh, and the allocation made anew for the session")
+    {
+        join();
+        wire->restart_server();
+        back();
+        REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+        CHECK(wire->mismatches == 1U);
+        CHECK(wire->server->counters().allocated == 1U);
+        CHECK(wire->server->allocations() == 1U);
+        CHECK(wire->delete_ids.empty());
+    }
+    SECTION("no session when it returns: deleted with no refresh, then made anew for a session joining")
+    {
+        const usize refreshes = wire->refresh_requests;
+        back();
+        REQUIRE(wire->run(1U * kSecond, [&] { return wire->server->allocations() == 0U; }));
+        CHECK(wire->delete_ids.size() == 1U);
+        CHECK(wire->refresh_requests == refreshes + 1U);
+        join();
+        REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+        CHECK(wire->server->counters().allocated == allocated + 1U);
+        CHECK(wire->mismatches == 0U);
+    }
+    SECTION("back after its lifetime: deleted first (the server's 437 as good), then made anew for the session")
+    {
+        join();
+        REQUIRE_FALSE(wire->run(620U * kSecond, [] { return false; }, 100U * kMs));
+        CHECK(wire->server->allocations() == 0U);
+        back();
+        REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+        CHECK(wire->delete_ids.size() == 2U); // its nonce went stale meanwhile: 438, then again under a new one
+        CHECK(wire->mismatches == 1U);
+        CHECK(wire->server->counters().allocated == allocated + 1U);
+    }
+}
+
+TEST_CASE("ICE host: a base lost with no allocation standing has one made at its return for the session that joined "
+          "meanwhile, still gathering",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    Session late; // outlives the hosts
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    // Both sessions removed: section 8.3.1's delete answered, nothing stands; then A's address leaves the host, and a
+    // session with no host candidate joins.
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server->allocations() == 0U; }));
+    wire->a_ice->on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
+    RelayWire::make(late, IceRole::Controlling, 11U, wire->a_ice->permits());
+    REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
+    wire->late = 0U;
+    REQUIRE_FALSE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] != 0U; }));
+    const u64 allocated = wire->server->counters().allocated;
+    Reading reading;
+    reading.add(wire->a_local.address, 1U);
+    wire->a_ice->on_addresses(reading.read(), true, wire->clock.now);
+    REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+    CHECK(wire->server->counters().allocated == allocated + 1U);
+    CHECK(wire->mismatches == 0U);
 }
 
 TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, whose route, consent and wrap follow its "

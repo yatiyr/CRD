@@ -1735,6 +1735,12 @@ public:
                     ++faults;
                 }
             }
+            StunMessage request;
+            if (request.parse(bytes) == StunRefusal::None && request.klass() == StunClass::Request &&
+                request.method() < kMethods)
+            {
+                ++requests[request.method()];
+            }
             Sent& sent = m_log[m_log_count++ % kLog];
             std::memcpy(sent.bytes, bytes.data(), bytes.size());
             sent.size = bytes.size();
@@ -1898,6 +1904,8 @@ public:
     u32 faults = 0U; // a datagram too large, a full wire, an answer to no client, a datagram to another server
     bool drop_to_server = false;
     u16 drop_answer_to = 0U; // the next answer to a request of this method is lost
+    static constexpr u16 kMethods = 16U;
+    u32 requests[kMethods] = {}; // the requests the clients sent, by method, retransmissions included
     AnswerForge forge; // the server's successes turned into errors (section 12.3's out-of-sync server's 400, a 500)
     u32 peer_count = 0U;
     u32 peer_relay = kTurnNoRelay;
@@ -2987,6 +2995,139 @@ TEST_CASE("TURN client: an allocation expires unrefreshed, is lost to a restarte
         CHECK(a.client.end() == TurnEnd::OutOfSync);
         CHECK(a.application.state_count == states + 2U);
         CHECK(wire.server->allocations() == 0U);
+    }
+}
+
+TEST_CASE("TURN client: resumed after its 5-tuple carried nothing, an allocation is refreshed at once and asks and "
+          "carries nothing more until the server answers, which reports it again; a 437 ends it Lost",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    Application& app = a.application;
+    const u8 hello[] = {4U, 5U, 6U, 7U};
+    const u16 number = client.bind(kPeer1, wire.now);
+    REQUIRE(number != 0U);
+    wire.run(wire.now + kSecond);
+    REQUIRE(client.channel(kPeer1, wire.now) == number);
+    // The host's address under its socket gone for 250 s, a CreatePermission for another peer just sent: nothing runs
+    // the client, its answer reaches no one, and the first permission's refresh, due a minute before its 300 s end, is
+    // not asked.
+    REQUIRE(client.permit(kPeer2.address, wire.now));
+    wire.clients[0] = nullptr;
+    wire.run(wire.now + 250U * kSecond);
+    wire.attach(0U, client, app);
+    const u32 states = app.state_count;
+    u32 before[Wire::kMethods] = {};
+    std::memcpy(before, wire.requests, sizeof(before));
+    const auto asked = [&](u16 method)
+    {
+        return wire.requests[method] - before[method];
+    };
+    const u64 requests = client.counters().requests;
+    SECTION("the server still holds it: reported again, then the permission due meanwhile, the channel as before")
+    {
+        const u64 resumed = wire.now;
+        const u32 retries = app.grants[1];
+        REQUIRE(client.resume(wire.now));
+        CHECK(client.counters().requests == requests + 1U);
+        CHECK(!has(wire.sent(kStunMethodRefresh), kStunAttributeLifetime)); // a refresh, never a delete
+        CHECK(client.channel(kPeer1, wire.now) == 0U);
+        CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoAllocation);
+        wire.run(wire.now + 15U * kMs); // the answer is still on the way: nothing else asked
+        CHECK(asked(kStunMethodRefresh) == 1U);
+        CHECK(asked(kStunMethodCreatepermission) == 0U);
+        CHECK(app.state_count == states);
+        wire.run(wire.now + kSecond);
+        CHECK(app.state_count == states + 1U);
+        CHECK(app.last_state == TurnClientState::Allocated);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.relayed(AddressFamily::V4) == kRelay4);
+        CHECK(client.expiry_ns() == resumed + 600U * kSecond);
+        CHECK(asked(kStunMethodRefresh) == 1U);
+        // The first peer's refresh, and the other's request asked again as a retry (it went unanswered).
+        CHECK(asked(kStunMethodCreatepermission) == 2U);
+        CHECK(app.grants[1] == retries + 1U);
+        CHECK(asked(kStunMethodChannelbind) == 0U);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(client.channel(kPeer1, wire.now) == number);
+        CHECK(client.permitted(kPeer2.address, wire.now));
+        const u32 data = app.data_count;
+        wire.from_peer(kRelay4, kPeer1, hello);
+        wire.run(wire.now + kSecond);
+        CHECK(app.data_count == data + 1U);
+        CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::Sent);
+    }
+    SECTION("the server restarted meanwhile: its 437 ends it Lost, and nothing else was asked")
+    {
+        wire.restart_server();
+        REQUIRE(client.resume(wire.now));
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Lost);
+        CHECK(client.error().code == 437U);
+        CHECK(app.state_count == states + 1U);
+        CHECK(app.last_state == TurnClientState::Idle);
+        CHECK(asked(kStunMethodRefresh) == client.counters().requests - requests);
+    }
+    SECTION("no answer: the refresh asked again as a retry and nothing else until the lifetime ends")
+    {
+        wire.drop_to_server = true;
+        REQUIRE(client.resume(wire.now));
+        wire.run(a.start_ns + 599U * kSecond);
+        CHECK(client.counters().retransmissions != 0U);
+        CHECK(client.channel(kPeer1, wire.now) == 0U);
+        CHECK(app.state_count == states);
+        CHECK(asked(kStunMethodCreatepermission) == 0U);
+        CHECK(asked(kStunMethodChannelbind) == 0U);
+        wire.run(a.start_ns + 600U * kSecond + 1U);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Expired);
+    }
+    SECTION("refused with an error code: the server's still, and reported")
+    {
+        // A 441 (another user's credentials) comes only from an allocation on the 5-tuple (section 5): it runs to
+        // the expiry it had.
+        REQUIRE(wire.forge.arm(kStunMethodRefresh, 441U, 1U));
+        REQUIRE(client.resume(wire.now));
+        wire.run(wire.now + kSecond);
+        CHECK(wire.forge.forged == 1U);
+        CHECK(client.error().code == 441U);
+        CHECK(app.state_count == states + 1U);
+        CHECK(app.last_state == TurnClientState::Allocated);
+        CHECK(client.expiry_ns() == a.start_ns + 600U * kSecond);
+        CHECK(client.channel(kPeer1, wire.now) == number);
+    }
+    SECTION("a second absence before the answer: the first refresh abandoned, its late answer no one's")
+    {
+        wire.latency_ns = 2U * kSecond;
+        REQUIRE(client.resume(wire.now));
+        const StunId first = wire.sent(kStunMethodRefresh).id();
+        wire.clients[0] = nullptr;
+        wire.run(wire.now + kSecond);
+        wire.attach(0U, client, app);
+        wire.latency_ns = 10U * kMs;
+        REQUIRE(client.resume(wire.now));
+        CHECK(asked(kStunMethodRefresh) == 2U); // a new transaction at once, the first one's never sent again
+        CHECK(!(wire.sent(kStunMethodRefresh).id() == first));
+        const u64 unmatched = client.counters().unmatched;
+        wire.run(wire.now + 5U * kSecond);
+        CHECK(app.state_count == states + 1U);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.counters().unmatched == unmatched + 1U);
+        CHECK(asked(kStunMethodRefresh) == 2U);
+    }
+    SECTION("only an allocation whose lifetime has not passed resumes")
+    {
+        wire.clients[0] = nullptr;
+        wire.run(a.start_ns + 600U * kSecond);
+        wire.attach(0U, client, app);
+        CHECK_FALSE(client.resume(wire.now));
+        CHECK(asked(kStunMethodRefresh) == 0U);
+        static_cast<void>(client.on_timers(wire.now));
+        CHECK(client.end() == TurnEnd::Expired);
+        CHECK_FALSE(client.resume(wire.now));
     }
 }
 

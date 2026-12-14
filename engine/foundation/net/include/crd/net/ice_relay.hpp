@@ -166,6 +166,13 @@ public:
     // The host's address under `base` is gone (S84): its allocations end at once, nothing more leaves them, and their
     // relayed candidates are reported Lost. False when no allocation was made from it.
     bool lose_base(const Endpoint& base) noexcept;
+    // The address is back under the same socket (S84), every allocation its loss ended made the relay's again, each
+    // user still gathering waiting for it as for a base added: one whose lifetime has not passed is resumed by a
+    // refresh at once while a user still gathers or checks (TurnClient::resume; the 5-tuple's allocation outlived the
+    // absence, so an Allocate would meet 437), its relayed candidates told anew once the server answers, or made anew
+    // after a 437 (the server holds none); any other the server may hold is deleted (a 437 to that as good, section
+    // 8.3) and made anew once that is answered; one with none is made anew. False when none was lost there.
+    bool restore_base(const Endpoint& base, u64 now_ns) noexcept;
 
     // IcePermits (section 7.2.1), for IceConfig::permits.
     [[nodiscard]] IcePermission permission(const Endpoint& relayed, const IpAddress& peer) const noexcept override;
@@ -234,7 +241,7 @@ private:
         Endpoint base;
         u8 server = 0U; // index in IceRelayConfig::servers
         Phase phase = Phase::Ended;
-        bool lost = false;     // its base is gone: never made again
+        bool lost = false;     // its base is gone: never made again unless restore_base resumes it
         bool released = false; // deleted by this relay or its client, never reported as lost by the server
         bool refused = false;  // its client reported a selected pair's ChannelBind refused since rebind() last ran
         u32 starter = 0U;      // the user whose Ta paid for its Allocate: its retries are that user's

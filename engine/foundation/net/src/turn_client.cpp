@@ -460,6 +460,7 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
         return;
     }
     m_end = end;
+    m_resuming = false;
     m_state = TurnClientState::Deleting;
     if (!unanswered)
     {
@@ -508,6 +509,44 @@ void TurnClient::release_family(AddressFamily family, u64 now_ns) noexcept
     request.deletes = true;
     request.family = (index == 0U) ? kFamilyIpv4 : kFamilyIpv6;
     static_cast<void>(open(request, TurnPace::New, now_ns));
+}
+
+bool TurnClient::resume(u64 now_ns) noexcept
+{
+    if (!m_ready || m_state != TurnClientState::Allocated || now_ns >= m_expiry_ns)
+    {
+        return false;
+    }
+    // What was on the wire when the 5-tuple stopped carrying went nowhere, and its answers would come to no one.
+    for (u32 slot = 0U; slot < m_config.transactions; ++slot)
+    {
+        const Pending& pending = m_slots[slot];
+        if (pending.kind == Kind::Permission)
+        {
+            m_permissions[pending.target].again = true;
+        }
+        else if (pending.kind == Kind::Channel)
+        {
+            m_channels[pending.target].again = true;
+        }
+        abandon(slot);
+    }
+    m_resuming = true;
+    m_refresh_ns = now_ns;
+    m_refresh_again = false;
+    settle(now_ns);
+    return true;
+}
+
+void TurnClient::resumed(u64 now_ns) noexcept
+{
+    if (!m_resuming)
+    {
+        return;
+    }
+    m_resuming = false;
+    settle(now_ns); // what waited for the answer: the permissions and channels due meanwhile
+    m_output.on_state(m_state);
 }
 
 void TurnClient::drop_family(u32 family, u64 now_ns) noexcept
@@ -565,6 +604,7 @@ void TurnClient::ended(TurnEnd end) noexcept
     m_expiry_ns = 0U;
     m_refresh_ns = kNeverNs;
     m_token_held = false;
+    m_resuming = false;
     m_end = end;
     m_state = TurnClientState::Idle;
     m_output.on_state(m_state);
@@ -724,7 +764,8 @@ u16 TurnClient::channel(const Endpoint& peer, u64 now_ns) const noexcept
 
 u16 TurnClient::channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
 {
-    const u32 index = live(now_ns) ? find_channel(peer) : kNone;
+    // Nothing while resumed and unanswered: a sender's hint is found again once the server answers.
+    const u32 index = (live(now_ns) && !m_resuming) ? find_channel(peer) : kNone;
     if (index == kNone || m_channels[index].expiry_ns <= now_ns)
     {
         return 0U;
@@ -777,9 +818,9 @@ usize TurnClient::indication_room(AddressFamily family, usize bytes) const noexc
 TurnSend TurnClient::send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, bool dont_fragment,
                           u64 now_ns) noexcept
 {
-    if (!live(now_ns))
+    if (!live(now_ns) || m_resuming)
     {
-        return TurnSend::NoAllocation;
+        return TurnSend::NoAllocation; // resumed and unanswered too: nothing is carried before the server answers
     }
     if (!relays(peer.address))
     {
@@ -995,7 +1036,7 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             on_allocated(done, message, now_ns);
             break;
         case Kind::Refresh:
-            on_refreshed(done, message);
+            on_refreshed(done, message, now_ns);
             break;
         case Kind::Permission:
         {
@@ -1070,9 +1111,13 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 return;
             }
             // Unanswered, it is asked again at once as a retry (the allocation still lives); refused, it runs to its
-            // expiry.
+            // expiry, and refused with an error code it is the server's still.
             m_refresh_ns = unanswered(error) ? now_ns : kNeverNs;
             m_refresh_again = unanswered(error);
+            if (error.code != 0U)
+            {
+                resumed(now_ns);
+            }
             return;
         case Kind::Permission:
         case Kind::Channel:
@@ -1257,7 +1302,7 @@ void TurnClient::on_allocated(const Pending& done, const StunMessage& message, u
     m_output.on_state(m_state);
 }
 
-void TurnClient::on_refreshed(const Pending& done, const StunMessage& message) noexcept
+void TurnClient::on_refreshed(const Pending& done, const StunMessage& message, u64 now_ns) noexcept
 {
     if (done.deletes)
     {
@@ -1273,11 +1318,14 @@ void TurnClient::on_refreshed(const Pending& done, const StunMessage& message) n
         lifetime_s == 0U)
     {
         m_refresh_ns = kNeverNs; // an answer without a lifetime grants nothing: the allocation runs to its expiry
-        return;
     }
-    const u64 lifetime_ns = u64{lifetime_s} * kNanosPerSecond;
-    m_expiry_ns = done.first_ns + lifetime_ns;
-    m_refresh_ns = refresh_at(done.first_ns, lifetime_ns);
+    else
+    {
+        const u64 lifetime_ns = u64{lifetime_s} * kNanosPerSecond;
+        m_expiry_ns = done.first_ns + lifetime_ns;
+        m_refresh_ns = refresh_at(done.first_ns, lifetime_ns);
+    }
+    resumed(now_ns);
 }
 
 // ---- Time ----
@@ -1329,7 +1377,7 @@ void TurnClient::settle(u64 now_ns) noexcept
         {
             permission = Permission{};
         }
-        else if (kept && permission.pending == kNone &&
+        else if (kept && !m_resuming && permission.pending == kNone &&
                  (permission.expiry_ns == 0U || now_ns + kRefreshLeadNs >= permission.expiry_ns))
         {
             Pending request;
@@ -1357,7 +1405,7 @@ void TurnClient::settle(u64 now_ns) noexcept
         {
             channel = Channel{};
         }
-        else if (channel.wanted && channel.pending == kNone &&
+        else if (channel.wanted && !m_resuming && channel.pending == kNone &&
                  (channel.expiry_ns == 0U || now_ns + kRefreshLeadNs >= channel.expiry_ns))
         {
             Pending request;

@@ -268,10 +268,10 @@ void IceRelay::leave(u32 user, u64 now_ns) noexcept
             shared = shared || (other != user && joined(other) && m_users[other].selected == leaving.selected &&
                                 m_users[other].remote == leaving.remote);
         }
-        Relay& relay = m_relays[static_cast<usize>(leaving.selected)];
-        if (!shared && relay.phase == Phase::Allocated)
+        // Whatever its phase: a channel a lost base's client still holds is no one's once it resumes.
+        if (!shared)
         {
-            relay.client->unbind(leaving.remote);
+            m_relays[static_cast<usize>(leaving.selected)].client->unbind(leaving.remote);
         }
     }
     leaving = User{};
@@ -764,6 +764,52 @@ bool IceRelay::lose_base(const Endpoint& base) noexcept
     return lost;
 }
 
+bool IceRelay::restore_base(const Endpoint& base, u64 now_ns) noexcept
+{
+    ++m_revision;
+    bool wanted = false; // section 8.3.1: a user still gathers or checks
+    for (u32 user = 0U; user < m_config.users; ++user)
+    {
+        wanted = wanted || (joined(user) && !m_users[user].settled);
+    }
+    bool restored = false;
+    for (usize index = 0U; index < m_relays.size(); ++index)
+    {
+        Relay& relay = m_relays[index];
+        if (!(relay.base == base) || !relay.lost || relay.client == nullptr || !relay.client->ready() ||
+            relay.held == nullptr || relay.asked == nullptr)
+        {
+            continue; // another base's, standing, or never made (no storage)
+        }
+        restored = true;
+        relay.lost = false;
+        for (u32 user = 0U; user < m_config.users; ++user)
+        {
+            if (joined(user) && !m_users[user].completed)
+            {
+                m_users[user].owed |= 1U << index; // every user still gathering waits for it, as for a base added
+            }
+        }
+        if (wanted && relay.client->resume(now_ns))
+        {
+            relay.phase = Phase::Allocating; // its candidates once the server answers (on_state)
+            timers(relay, now_ns);
+        }
+        else if (live(relay.client->state()))
+        {
+            // Wanted by none, its lifetime passed here (the server's copy may outlive it: a refresh it took whose
+            // answer was lost) or a request on the wire when it left: deleted, a 437 to the delete as good (section
+            // 8.3), and made anew for the users waiting once that is answered.
+            delete_allocation(relay, now_ns);
+        }
+        else
+        {
+            revive(index);
+        }
+    }
+    return restored;
+}
+
 IcePermission IceRelay::permission(const Endpoint& relayed, const IpAddress& peer) const noexcept
 {
     const isize index = find_relayed(relayed);
@@ -931,7 +977,15 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
     }
     if (relay.phase == Phase::Allocating)
     {
+        // A resumed allocation the server no longer holds (a 437 to restore_base's refresh, the one way an allocation
+        // ends Lost while the relay waits for it): made anew for the users waiting.
+        const bool anew = relay.client->end() == TurnEnd::Lost;
         relay.phase = Phase::Ended;
+        if (anew)
+        {
+            revive(index);
+            return;
+        }
         for (u32 user = 0U; user < m_config.users; ++user)
         {
             m_users[user].owed &= ~(1U << index); // its outcome, without a candidate
