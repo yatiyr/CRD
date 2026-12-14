@@ -1833,19 +1833,19 @@ struct TurnHere
     template <class Work> void operator()(const Work& work) const { work(); }
 };
 
-// S85's TURN server, relaying from its listener's address to `peers`, and an echoing server host and a client host on
-// one real UDP socket each, guarded by their ICE hosts and relaying through them. One side is relay-only through the
-// TURN server, signalling its relayed candidate alone, the other its host candidate. The case gives the sockets, the
-// listener, the peers and where the TURN server runs: `AtTurn` runs work there, and each socket the server opens (a
-// relayed one at each Allocate) opens there.
+// S85's TURN server, relaying from `relay` (its one relayed family) to `peers`, and an echoing server host and a client
+// host on one real UDP socket each, guarded by their ICE hosts and relaying through them. One side is relay-only
+// through the TURN server, signalling its relayed candidate alone, the other its host candidate. The case gives the
+// sockets, the listener, the relayed and peers' addresses and where the TURN server runs: `AtTurn` runs work there, and
+// each socket the server opens (a relayed one at each Allocate) opens there.
 template <class AtTurn> struct RelayedWorld
 {
-    RelayedWorld(UdpSocket& server_socket, UdpSocket& client_socket, const Endpoint& listener, const IpPrefix& peers,
-                 bool server_relays_in, bool dont_fragment, AtTurn at_turn = {})
+    RelayedWorld(UdpSocket& server_socket, UdpSocket& client_socket, const Endpoint& listener, const IpAddress& relay,
+                 const IpPrefix& peers, bool server_relays_in, bool dont_fragment, AtTurn at_turn = {})
         : server_relays(server_relays_in), m_listener(listener), m_peers(peers), m_at_turn(at_turn),
-          turn_config(turn_config_for(m_listener, m_peers)),
+          turn_config(turn_config_for(m_listener, relay, m_peers)),
           turn(open_turn(m_at_turn, turn_allocator, clock, turn_config)),
-          server_entry(entry_for(*turn, listener.address.family, dont_fragment)), server_sockets(server_socket),
+          server_entry(entry_for(*turn, relay.family, dont_fragment)), server_sockets(server_socket),
           client_sockets(client_socket), relaying(relaying_for(server_entry, clock)),
           server_ice(ice_allocator, server_sockets, server_events, server_relays ? relaying : IceHostConfig{}),
           client_ice(ice_allocator, client_sockets, client_events, server_relays ? IceHostConfig{} : relaying),
@@ -1928,13 +1928,13 @@ template <class AtTurn> struct RelayedWorld
     const bool server_relays;
 
 private:
-    static TurnHostConfig turn_config_for(const Endpoint& listener, const IpPrefix& peers)
+    static TurnHostConfig turn_config_for(const Endpoint& listener, const IpAddress& relay, const IpPrefix& peers)
     {
         TurnHostConfig config;
         config.server.auth = auth_config();
         config.server.peers.allow = ConstSpan<IpPrefix>(&peers, 1U);
         config.listeners = ConstSpan<Endpoint>(&listener, 1U);
-        (listener.address.family == AddressFamily::V6 ? config.relay_v6 : config.relay_v4) = listener.address;
+        (relay.family == AddressFamily::V6 ? config.relay_v6 : config.relay_v4) = relay;
         config.slot_bytes = 1500U;
         return config;
     }
@@ -2026,7 +2026,8 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
             1U);
     RelayedWorld<TurnHere> world(server_socket, client_socket, Endpoint{IpAddress::v4_loopback(), 0U},
-                                 IpPrefix{IpAddress::v4(127U, 0U, 0U, 0U), 8U}, server_relays, mode == 2U);
+                                 IpAddress::v4_loopback(), IpPrefix{IpAddress::v4(127U, 0U, 0U, 0U), 8U}, server_relays,
+                                 mode == 2U);
     HostClock& clock = world.clock;
     TurnServerHost& turn = *world.turn;
     RealHosts& hosts = world.hosts;
@@ -3652,21 +3653,29 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
           "relayed connection's, whose search ends at the largest probe that leg carries, in every family",
           "[.netns]")
 {
+    // The client relays from the near host through a TURN server on the far host, the router's hop toward it carrying
+    // kHopMtu bytes; QUIC's server is on the far host too, so the relay's leg to it and every datagram back cross
+    // links of 1500 bytes. Each arm: the client's leg to the TURN server, the relayed address's (and so QUIC's
+    // server's) family, and whether the server took DONT-FRAGMENT.
+    struct Arm
+    {
+        bool v6_leg;
+        bool v6_peer;
+        bool dont_fragment;
+    };
+    constexpr Arm kArms[] = {{false, false, true}, {false, true, true}, {true, true, true}, {true, true, false}};
+    const Arm arm = kArms[GENERATE(0U, 1U, 2U, 3U)];
+    INFO("IPv6 leg " << arm.v6_leg << ", IPv6 peer " << arm.v6_peer << ", DONT-FRAGMENT " << arm.dont_fragment);
     RouterPath& path = RouterPath::get();
-    const bool v6 = GENERATE(false, true);
-    INFO("IPv6 " << v6);
-    // The client relays from the near host through a TURN server on the far host that took DONT-FRAGMENT, the
-    // router's hop toward it carrying kHopMtu bytes; the server is on the far host too, so the relay's leg to it and
-    // every datagram back cross links of 1500 bytes.
-    UdpSocket server_socket = path.open(RouterPath::Far, v6);
-    UdpSocket client_socket = path.open(RouterPath::Near, v6);
-    const Endpoint listener = RouterPath::at(RouterPath::Far, v6, 0U);
-    const IpPrefix server_only{server_socket.local_endpoint().address, v6 ? u8{128U} : u8{32U}};
+    UdpSocket server_socket = path.open(RouterPath::Far, arm.v6_peer);
+    UdpSocket client_socket = path.open(RouterPath::Near, arm.v6_leg);
+    const IpAddress& server_address = server_socket.local_endpoint().address;
     const auto at_far = [&path](const auto& work)
     {
         path.inside(RouterPath::Far, work);
     };
-    RelayedWorld world(server_socket, client_socket, listener, server_only, false, true, at_far);
+    RelayedWorld world(server_socket, client_socket, RouterPath::at(RouterPath::Far, arm.v6_leg, 0U), server_address,
+                       IpPrefix{server_address, arm.v6_peer ? u8{128U} : u8{32U}}, false, arm.dont_fragment, at_far);
     RealHosts& hosts = world.hosts;
     Endpoint base;
     Endpoint remote;
@@ -3677,7 +3686,7 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
     REQUIRE(is_relayed_socket(static_cast<u32>(socket)));
     const TurnClient* const turn = world.client_ice.relay()->client(base);
     REQUIRE(turn != nullptr);
-    REQUIRE(turn->dont_fragment());
+    REQUIRE(turn->dont_fragment() == arm.dont_fragment);
 
     QuicClientConnect request;
     request.server = remote;
@@ -3690,6 +3699,7 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
     // indications then, and an IPv6 leg's 1280 bytes do not hold one of a 1200-byte Initial, which QUIC's PTO resends,
     // by then as ChannelData (S92 decision 1).
     u64 refused_unbound = 0U;
+    const QuicPmtuState settled = arm.dont_fragment ? QuicPmtuState::SearchComplete : QuicPmtuState::Disabled;
     const bool done = world.serve_until(
         [&]
         {
@@ -3698,8 +3708,7 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
                 refused_unbound = hosts.client.counters().too_big_refused;
             }
             connection = hosts.client.connection(handle);
-            return hosts.app.echoed(handle) && connection != nullptr &&
-                   connection->path_mtu().state() == QuicPmtuState::SearchComplete;
+            return hosts.app.echoed(handle) && connection != nullptr && connection->path_mtu().state() == settled;
         },
         30U);
     REQUIRE(connection != nullptr);
@@ -3709,34 +3718,45 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
                    << found.counters().hints_ignored << ", probes " << connection->counters().path_probes);
     REQUIRE(done);
     // The hop's reports quote the probes' Send indications, and each is the relayed connection's: its limit is the
-    // largest probe whose indication toward the server's family fits what the leg carries (the hop less the IP and UDP
-    // headers): 20 + 12 (IPv6: 24) + 4 + 4 bytes around DATA, padded to 4 bytes, no FINGERPRINT.
-    const usize leg = RouterPath::kHopMtu - (v6 ? 48U : 28U);
-    const usize room = (leg - (v6 ? 52U : 40U)) & ~usize{3U};
-    CHECK(turn->indication_room(server_socket.local_endpoint().address.family, leg) == room);
-    CHECK(hosts.client_loop.counters().relayed_too_big >= 1U);
+    // largest probe whose indication toward the peer's family fits what the leg carries (the hop less the IP and UDP
+    // headers): 20 + 12 (an IPv6 peer: 24) + 4 + 4 bytes around DATA, padded to 4 bytes, no FINGERPRINT.
+    const usize leg = RouterPath::kHopMtu - (arm.v6_leg ? 48U : 28U);
+    const usize room = (leg - (arm.v6_peer ? 52U : 40U)) & ~usize{3U};
+    CHECK(turn->indication_room(server_address.family, leg) == room);
     CHECK(hosts.client.counters().too_big + hosts.client.counters().too_big_refused ==
           hosts.client_loop.counters().relayed_too_big);
     // Once ChannelData carries the connection, every report quotes one of its packets on the path.
     CHECK(hosts.client.counters().too_big_refused == refused_unbound);
     CHECK(found.counters().black_holes == 0U);
-    if (v6)
+    CHECK(world.relaying_ice().counters().relayed_probes == connection->counters().path_probes);
+    if (!arm.v6_leg)
     {
-        // An IPv6 leg is sure of 1280 bytes, which no probe's indication above QUIC's floor fits: each report is
-        // under the floor and ignored, and the search ends there.
+        // An IPv4 leg's 1252 bytes hold every Send indication of the handshake. The first report from the hop sets
+        // the search's limit, at the peer's family's room (an IPv6 peer's at the base, where the search ends), which
+        // the next probe proves: no later probe draws a report.
+        CHECK(refused_unbound == 0U);
+        CHECK(found.counters().hints == 1U);
+        CHECK(found.counters().hints_ignored == 0U);
+        CHECK(found.size() == room);
+        CHECK(room == (arm.v6_peer ? kQuicPmtuFloor : 1212U));
+    }
+    else if (arm.dont_fragment)
+    {
+        // An IPv6 leg is sure of 1280 bytes, which no probe's indication above QUIC's floor fits: the search starts
+        // from the floor, each report is under it and ignored, and the search ends there.
         CHECK(room < kQuicPmtuFloor);
+        CHECK(hosts.client_loop.counters().relayed_too_big >= 1U);
         CHECK(found.counters().hints == 0U);
         CHECK(found.counters().hints_ignored >= 1U);
         CHECK(found.size() == kQuicPmtuFloor);
     }
     else
     {
-        // An IPv4 leg's 1252 bytes hold every Send indication of the handshake. The first report sets the search's
-        // limit, which the next probe proves.
-        CHECK(refused_unbound == 0U);
-        CHECK(found.counters().hints >= 1U);
-        CHECK(found.size() == room);
+        // Without DONT-FRAGMENT nothing is probed: the base is what both legs carry, ChannelData of 1228 bytes filling
+        // the IPv6 leg's 1232, and no datagram of the connection's draws a report once its channel is bound.
+        CHECK(connection->counters().path_probes == 0U);
+        CHECK(found.size() == kQuicIpv6BaseDatagram - kRelayHeaderBytes);
+        CHECK(hosts.client.counters().too_big == 0U);
     }
-    CHECK(world.relaying_ice().counters().relayed_probes == connection->counters().path_probes);
 }
 #endif
