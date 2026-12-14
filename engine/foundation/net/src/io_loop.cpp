@@ -614,10 +614,17 @@ void IoLoop::admit(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noe
         m_handler.on_early(decision, datagram, now_ns);
         break;
     case IngressAction::StatelessReset:
-        if (!m_handler.on_unrouted(decision, datagram, now_ns))
+        if (m_handler.on_unrouted(decision, datagram, now_ns))
         {
-            queue_answer(decision, datagram, now_ns, unix_seconds);
+            break;
         }
+        if (datagram.socket < kMaxSetSockets && ((m_config.multiplexed >> datagram.socket) & 1U) != 0U &&
+            m_multiplex->turn_server(datagram.peer))
+        {
+            ++m_counters.turn_unanswered;
+            break;
+        }
+        queue_answer(decision, datagram, now_ns, unix_seconds);
         break;
     case IngressAction::Retry:
     case IngressAction::NegotiateVersion:

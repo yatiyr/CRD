@@ -177,6 +177,8 @@ public:
     [[nodiscard]] const IcePacer& pacer() const noexcept { return m_own_pacer; }
     // Answers send() held for a permission in flight and sent once it was granted.
     [[nodiscard]] u64 held_answers() const noexcept { return m_held_answers; }
+    // Whether `address` is one of its TURN servers (IceRelayConfig::servers).
+    [[nodiscard]] bool is_server(const Endpoint& address) const noexcept;
     // The allocation behind relayed candidate `relayed`, for its counters and state; null when none is.
     [[nodiscard]] const TurnClient* client(const Endpoint& relayed) const noexcept;
     // Whether an allocation from host candidate `base` is made, or its delete is unanswered: its server's channel data

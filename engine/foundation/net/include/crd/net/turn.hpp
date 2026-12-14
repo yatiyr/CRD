@@ -606,9 +606,10 @@ public:
     [[nodiscard]] u64 hold_ns() const noexcept;
     // Whether the peer's address has a permission the client believes live.
     [[nodiscard]] bool permitted(const IpAddress& peer, u64 now_ns) const noexcept;
-    // The channel bound to `peer` (a success answered and not expired) while allocated; 0 for none.
+    // The channel bound to `peer` (a success answered and not expired) while allocated and unexpired; 0 for none.
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns) const noexcept;
-    // The same, with when that binding expires unless refreshed in `until_ns` (left alone for none).
+    // The same, with when that binding or the allocation expires unless refreshed, the earlier, in `until_ns` (left
+    // alone for none).
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;
     // The peer channel `number` holds (bound, being bound, or quiet after either), for what quotes it: false for none.
     [[nodiscard]] bool channel_peer(u16 number, Endpoint& out) const noexcept;
@@ -684,6 +685,7 @@ private:
     void on_data_indication(const StunMessage& message, Ecn ecn, u64 now_ns) noexcept;
     void on_channel_data(cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept;
     void settle(u64 now_ns) noexcept;
+    [[nodiscard]] bool live(u64 now_ns) const noexcept;
     [[nodiscard]] bool relays(const IpAddress& address) const noexcept;
     [[nodiscard]] u32 find_permission(const IpAddress& address) const noexcept;
     [[nodiscard]] u32 find_channel(const Endpoint& peer) const noexcept;

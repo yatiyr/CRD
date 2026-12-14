@@ -231,6 +231,7 @@ public:
         return (datagram.storage[0] & 1U) == 0U;
     }
     [[nodiscard]] u32 channel_sockets() const noexcept override { return channels; }
+    [[nodiscard]] bool turn_server(const Endpoint& peer) const noexcept override { return peer == server; }
 
     [[nodiscard]] u64 wait_handle() const noexcept override { return handle; }
     void on_wake() noexcept override { ++wakes; }
@@ -266,6 +267,7 @@ public:
     u32 relay_socket = kFirstRelayedSocket;
     ConstSpan<u8> relay_bytes;
     TestPathRelay* relay = nullptr;
+    Endpoint server; // its TURN server
 };
 
 // A loop over `socket`, or over `socket` and `second` with `sockets` 2.
@@ -2101,6 +2103,39 @@ TEST_CASE("A multiplexed socket hands STUN to the reachability layer before any 
     CHECK(reached() == before + 1U);
     CHECK(rig.handler.last_socket == 1U);
     CHECK(rig.second.sent_count == 1U);
+}
+
+TEST_CASE("A datagram of no connection from the multiplex handler's TURN server on a shared socket draws no stateless "
+          "reset, which anyone else's and one on a socket QUIC holds alone still do",
+          "[net][io-loop][ice-host][net-reach][relayed-quic]")
+{
+    // Channel data its server sent before an allocation ended reaches QUIC as a short header for no connection: a
+    // reset to the server is never a TURN server's to read, and its first byte may read as channel data there.
+    crd::crypto::QuicResetKey reset;
+    REQUIRE(reset.generate() == CryptoError::None);
+    RecordingMultiplex multiplex;
+    multiplex.server = Endpoint{IpAddress::v4(192, 0, 2, 20), 3478U};
+    IoLoopConfig config;
+    config.multiplexed = 1U;
+    Rig rig(config, HandshakeRules{}, &reset, 2U, &multiplex);
+    Datagram late = short_packet(view_of(kDcid, 8U), 64U);
+    late.bytes[0] = 0x40U; // channel 0x4000's first byte, a short header's too
+    rig.socket.deliver(late, multiplex.server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.handler.unrouted == 1U);
+    CHECK(rig.socket.sent_count == 0U);
+    CHECK(rig.loop.counters().turn_unanswered == 1U);
+    CHECK(rig.ingress.counters().resets == 0U);
+    // A peer's is answered on the shared socket, and the server's on the socket QUIC holds alone.
+    rig.socket.deliver(late, kClient);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.socket.sent_count == 1U);
+    rig.second.deliver(late, multiplex.server);
+    static_cast<void>(rig.loop.poll());
+    CHECK(rig.second.sent_count == 1U);
+    CHECK(rig.loop.counters().turn_unanswered == 1U);
+    CHECK(rig.handler.unrouted == 3U);
+    CHECK(rig.ingress.counters().resets == 2U);
 }
 
 TEST_CASE("Channel data is offered to the multiplex handler only on a socket it names, whole and 64 to 79, and is "

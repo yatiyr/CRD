@@ -571,6 +571,12 @@ void TurnClient::ended(TurnEnd end) noexcept
 
 // ---- Permissions and channels ----
 
+// Allocated, and its lifetime not yet passed: an expiry ends it only at the next on_timers.
+bool TurnClient::live(u64 now_ns) const noexcept
+{
+    return m_ready && m_state == TurnClientState::Allocated && now_ns < m_expiry_ns;
+}
+
 bool TurnClient::relays(const IpAddress& address) const noexcept
 {
     return m_state == TurnClientState::Allocated && m_relayed[family_index(address.family)].port != 0U &&
@@ -717,12 +723,13 @@ u16 TurnClient::channel(const Endpoint& peer, u64 now_ns) const noexcept
 
 u16 TurnClient::channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
 {
-    const u32 index = (m_ready && m_state == TurnClientState::Allocated) ? find_channel(peer) : kNone;
+    const u32 index = live(now_ns) ? find_channel(peer) : kNone;
     if (index == kNone || m_channels[index].expiry_ns <= now_ns)
     {
         return 0U;
     }
-    until_ns = m_channels[index].expiry_ns;
+    // A sender keeping the number keeps it no longer than the allocation lasts unrefreshed (RelayHint).
+    until_ns = (m_expiry_ns < m_channels[index].expiry_ns) ? m_expiry_ns : m_channels[index].expiry_ns;
     return static_cast<u16>(kTurnChannelFirst + index);
 }
 
@@ -769,7 +776,7 @@ usize TurnClient::indication_room(AddressFamily family, usize bytes) const noexc
 TurnSend TurnClient::send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, bool dont_fragment,
                           u64 now_ns) noexcept
 {
-    if (!m_ready || m_state != TurnClientState::Allocated)
+    if (!live(now_ns))
     {
         return TurnSend::NoAllocation;
     }

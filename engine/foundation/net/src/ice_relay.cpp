@@ -831,6 +831,12 @@ const TurnClient* IceRelay::client(const Endpoint& relayed) const noexcept
     return (index < 0) ? nullptr : m_relays[static_cast<usize>(index)].client;
 }
 
+bool IceRelay::is_server(const Endpoint& address) const noexcept
+{
+    return std::ranges::any_of(m_config.servers,
+                               [&](const TurnClientConfig& entry) { return entry.server == address; });
+}
+
 bool IceRelay::allocated_on(const Endpoint& base) const noexcept
 {
     // One being deleted is still the server's until its delete is answered, so what it relays meanwhile is taken.

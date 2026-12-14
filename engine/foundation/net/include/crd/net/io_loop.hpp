@@ -244,6 +244,14 @@ public:
         static_cast<void>(relayed);
         return 0U;
     }
+    // Whether `peer` is one of the handler's TURN servers: a datagram of no connection from it on a multiplexed socket
+    // (channel data its server sent before an allocation ended) draws no stateless reset, which is never a TURN
+    // server's to read (its first byte may even read as channel data there).
+    [[nodiscard]] virtual bool turn_server(const Endpoint& peer) const noexcept
+    {
+        static_cast<void>(peer);
+        return false;
+    }
     // The handler's relayed sockets, through which the loop's stateless answers to a relayed datagram go; null for
     // none.
     [[nodiscard]] virtual PathRelay* path_relay() noexcept { return nullptr; }
@@ -443,6 +451,7 @@ struct IoLoopCounters
     u64 channel_data = 0U;    // TURN channel data the MultiplexHandler took (on_channel)
     u64 relayed = 0U;         // peers' QUIC the MultiplexHandler took from a TURN server, handed on (RelayedDatagram)
     u64 relayed_too_big = 0U; // Packet Too Big reports on a server's leg handed on as their relayed socket's
+    u64 turn_unanswered = 0U; // datagrams of no connection from a TURN server of the MultiplexHandler: no reset sent
     u64 sockets_opened = 0U;  // free slots taken up once they opened
     u64 sockets_refused = 0U; // opened slots the loop holds no storage for (trains, lent or plain), or receive_bytes
 };

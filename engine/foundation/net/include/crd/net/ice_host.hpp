@@ -292,6 +292,11 @@ public:
     [[nodiscard]] RelayWrap probe(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn,
                                   u64 now_ns) noexcept override;
     [[nodiscard]] PathRelay* path_relay() noexcept override { return (m_relay != nullptr) ? this : nullptr; }
+    // One of the relay's TURN servers (IceHostConfig::relay).
+    [[nodiscard]] bool turn_server(const Endpoint& peer) const noexcept override
+    {
+        return m_relay != nullptr && m_relay->is_server(peer);
+    }
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept override;
     // Channel data from a TURN server the socket's base allocated on, taken by the relay; false for anything else.
@@ -367,6 +372,8 @@ private:
     // What the relay made of a TURN server's datagram: a peer's STUN it relayed goes to take_stun, a peer's QUIC on a
     // relayed socket into `quic` for the loop.
     void take_turn(IceRelayResult result, const IceRelayed& relayed, u64 now_ns, RelayedDatagram& quic) noexcept;
+    // After a send through the relay that changed its routes (an allocation it ended): read and polled.
+    void note_routes(u64 routes) noexcept;
     // Keeps channel_sockets() to the relay's allocations.
     void read_allocations() noexcept;
     // The base of `socket` joins the relay, which makes its allocations for the sessions still gathering.

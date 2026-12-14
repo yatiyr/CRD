@@ -372,14 +372,28 @@ RelayWrap IceHost::indicate(u32 socket, const Endpoint& peer, cont::ConstSpan<u8
     {
         return entry.relayed && entry.agent->carries(relayed, peer);
     };
-    if (base_of(socket, relayed) && std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), carried) &&
-        m_relay->send(relayed, peer, datagram, ecn, now_ns, dont_fragment) == TurnSend::Sent)
+    if (!base_of(socket, relayed) || !std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), carried))
     {
-        m_counters.relayed_indicated += dont_fragment ? 0U : 1U;
-        return RelayWrap::Sent;
+        ++m_counters.relayed_dropped;
+        return RelayWrap::Dropped;
     }
-    ++m_counters.relayed_dropped;
-    return RelayWrap::Dropped;
+    const u64 routes = m_relay->routes();
+    const TurnSend sent = m_relay->send(relayed, peer, datagram, ecn, now_ns, dont_fragment);
+    note_routes(routes);
+    m_counters.relayed_indicated += (sent == TurnSend::Sent && !dont_fragment) ? 1U : 0U;
+    m_counters.relayed_dropped += (sent == TurnSend::Sent) ? 0U : 1U;
+    return (sent == TurnSend::Sent) ? RelayWrap::Sent : RelayWrap::Dropped;
+}
+
+void IceHost::note_routes(u64 routes) noexcept
+{
+    // A send runs the allocation's timers, where its lifetime may pass: what ended reaches the sessions at this turn's
+    // timers, and its socket stops taking channel data at once.
+    if (m_relay->routes() != routes)
+    {
+        read_allocations();
+        m_relay_due = true;
+    }
 }
 
 void IceHost::on_addresses(cont::ConstSpan<HostAddress> addresses, bool complete, u64 now_ns) noexcept
@@ -908,7 +922,9 @@ void IceHost::send(const IceTransmit& transmit, u64 now_ns) noexcept
     // From a relayed base: through its allocation (a check waits there for its permission, section 7.2.1).
     if (m_relay != nullptr && m_relay->client(transmit.from) != nullptr)
     {
+        const u64 routes = m_relay->routes();
         const TurnSend sent = m_relay->send(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct, now_ns);
+        note_routes(routes);
         ++((sent == TurnSend::Sent) ? m_counters.relayed_sent : m_counters.send_dropped);
         return;
     }

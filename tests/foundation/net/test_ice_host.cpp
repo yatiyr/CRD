@@ -2755,23 +2755,25 @@ TEST_CASE("ICE host: an allocation that ends under its standing session, expired
             break;
     }
     // A sender at the loop's turns, as a QUIC host sends before the host's timers tell the sessions: its first
-    // datagram once the allocation ended, on the hint it kept.
+    // datagram once the allocation ended (at its expiry's turn, before the client's timers see it), on the hint it
+    // kept.
     struct Sender
     {
         IceHost* ice = nullptr;
         const TurnClient* client = nullptr;
         RelayHint hint;
         Endpoint peer;
+        u64 from_ns = kNeverNs; // an expiry's turn, where the host's timers have not yet ended it
         u8 bytes[kRelayHeaderBytes + 64U] = {};
         bool wrote = false;
         RelayWrap first = RelayWrap::Wrapped;
     };
-    Sender sender{&ice, client, hint, peer};
+    Sender sender{&ice, client, hint, peer, (cause == 0U) ? client->expiry_ns() : kNeverNs};
     wire->quic.context = &sender;
     wire->quic.at_timers = [](void* context, u64 now_ns)
     {
         Sender& each = *static_cast<Sender*>(context);
-        if (!each.wrote && each.client->state() != TurnClientState::Allocated)
+        if (!each.wrote && (now_ns >= each.from_ns || each.client->state() != TurnClientState::Allocated))
         {
             each.wrote = true;
             RelayRoute route;
@@ -2791,10 +2793,6 @@ TEST_CASE("ICE host: an allocation that ends under its standing session, expired
     CHECK(stood);
     CHECK(client->end() == expected);
     CHECK(client->state() == ((cause == 3U) ? TurnClientState::Deleting : TurnClientState::Idle));
-    if (!sender.wrote)
-    {
-        wire->tick(); // an expiry ends it at the host's timers, after the sender's turn: it writes at the next
-    }
     wire->quic.at_timers = nullptr;
     CHECK(sender.wrote);
     CHECK(sender.first == RelayWrap::Dropped);
