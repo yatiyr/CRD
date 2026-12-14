@@ -115,7 +115,8 @@ constexpr IpAddress kGained[] = {IpAddress::v4(10, 0, 0, 3), IpAddress::v4(10, 0
 constexpr Endpoint kTurn = at(192, 0, 2, 20, 3478);
 constexpr IpAddress kRelayed = IpAddress::v4(192, 0, 2, 21);
 constexpr const char* kRealm = "relay.example";
-// The relayed sockets a wrap names, kFirstRelayedSocket on: the first four allocations' IPv4 and IPv6 numbers.
+// The relayed sockets a wrap names, kFirstRelayedSocket on: the first four allocations' IPv4 and IPv6 numbers. The
+// oracles read every one (kIceRelayedSockets): under address churn a later allocation of the relay's table stands.
 constexpr u32 kRelayNumbers = 8U;
 // The largest limit a Packet Too Big report of the input's names.
 constexpr u32 kMostReported = 40U + 255U * 6U;
@@ -313,7 +314,7 @@ private:
 };
 
 // The sockets a host's consent is asked about: its own (three at most), then A's relayed sockets.
-constexpr usize kViewSockets = 3U + kRelayNumbers;
+constexpr usize kViewSockets = 3U + kIceRelayedSockets; // the bases, then every relayed socket
 
 // What a host's consent answers are a function of, by the world's own account: each socket's base and whether it is
 // served, the live sessions, and which of them consents to each peer from each base (bit i: session i).
@@ -637,7 +638,7 @@ void check_consent(const World& world, Host& host, usize side)
             host.pipes[socket].open && host.ice.socket_of(view.bases[count]) == static_cast<isize>(socket);
         sockets[count++] = socket;
     }
-    for (u32 number = 0U; side == 0U && number < kRelayNumbers; ++number)
+    for (u32 number = 0U; side == 0U && number < kIceRelayedSockets; ++number)
     {
         IceRelayRoute route;
         const bool standing = host.ice.relay() != nullptr && host.ice.relay()->relayed_route(number, route);
@@ -1005,7 +1006,7 @@ void check_orphans(World& world)
         Endpoint remote;
         bool orphan = agent != nullptr && agent->state() == IceState::Completed && agent->selected(base, remote) &&
                       base.address == kRelayed;
-        for (u32 number = 0U; orphan && relay != nullptr && number < kRelayNumbers; ++number)
+        for (u32 number = 0U; orphan && relay != nullptr && number < kIceRelayedSockets; ++number)
         {
             IceRelayRoute route;
             orphan = !(relay->relayed_route(number, route) && route.relayed == base);
