@@ -95,6 +95,14 @@ constexpr u32 kMaxTransactions = 64U;
     return first_ns + lifetime_ns - lead;
 }
 
+// The longest lifetime the server could grant this client's Allocate or Refresh (sections 7.2 and 8.2: the one asked
+// for, never below the default).
+[[nodiscard]] u64 longest_lifetime_ns(const TurnClientConfig& config) noexcept
+{
+    const u32 lifetime_s = (config.lifetime_s > kTurnDefaultLifetimeS) ? config.lifetime_s : kTurnDefaultLifetimeS;
+    return u64{lifetime_s} * kNanosPerSecond;
+}
+
 void earliest(u64& next, u64 at) noexcept
 {
     next = (at < next) ? at : next;
@@ -179,10 +187,12 @@ bool TurnClient::reset(const TurnClientConfig& config) noexcept
     {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
     };
-    if (m_kept_unknown &&
-        (!same(config.stun.username, m_config.stun.username) || !same(config.stun.password, m_config.stun.password)))
+    if (!same(config.stun.username, m_config.stun.username) || !same(config.stun.password, m_config.stun.password))
     {
-        m_kept_ns = 0U;
+        for (Kept& kept : m_kept)
+        {
+            kept.until_ns = kept.unknown ? 0U : kept.until_ns;
+        }
     }
     m_config = with_turn_stun(config);
     m_stun.reset(m_config.stun);
@@ -226,14 +236,14 @@ TurnStart TurnClient::refusal(u32 socket, u64 now_ns) const noexcept
     {
         return TurnStart::Waiting;
     }
-    for (u32 index = 0U; index < m_mismatches; ++index)
+    for (const Kept& kept : m_kept)
     {
-        if (m_mismatched[index] == socket)
+        if (kept.socket == socket && now_ns < kept.until_ns)
         {
             return TurnStart::SameTuple;
         }
     }
-    return (socket == m_kept_socket && now_ns < m_kept_ns) ? TurnStart::SameTuple : TurnStart::Started;
+    return TurnStart::Started;
 }
 
 u32 TurnClient::free_slot() const noexcept
@@ -448,6 +458,8 @@ TurnStart TurnClient::allocate(u32 socket, u64 now_ns) noexcept
     m_state = TurnClientState::Allocating; // before the request leaves: an Allocate is only ever sent allocating
     m_unknown = false;
     m_again = false;
+    m_cleared = false;
+    m_clearing = false;
     Pending request;
     request.kind = Kind::Allocate;
     request.dont_fragment = m_config.dont_fragment;
@@ -503,17 +515,16 @@ void TurnClient::send_delete(u64 now_ns) noexcept
     request.deletes = true;
     if (open(request, TurnPace::New, now_ns) == kNone)
     {
-        keep_tuple();
+        keep_tuple(now_ns);
         ended(m_end);
     }
 }
 
 void TurnClient::delete_unknown(bool again, u64 now_ns) noexcept
 {
-    // The longest lifetime the server could have granted (section 7.2: the one asked for, never below the default),
-    // counted from now, after every send: kept that long from an Allocate should the delete fail.
-    const u32 lifetime_s = (m_config.lifetime_s > kTurnDefaultLifetimeS) ? m_config.lifetime_s : kTurnDefaultLifetimeS;
-    m_expiry_ns = now_ns + u64{lifetime_s} * kNanosPerSecond;
+    // The longest lifetime the server could have granted, counted from now, after every send: kept that long from an
+    // Allocate should the delete fail.
+    m_expiry_ns = now_ns + longest_lifetime_ns(m_config);
     m_unknown = true;
     m_again = again && m_state == TurnClientState::Allocating; // still allocating, as the retry it replaces would be
     if (!m_again && m_state != TurnClientState::Deleting)
@@ -526,6 +537,7 @@ void TurnClient::delete_unknown(bool again, u64 now_ns) noexcept
 
 void TurnClient::deleted(u64 now_ns) noexcept
 {
+    m_clearing = false;
     if (!m_again)
     {
         ended(m_end);
@@ -534,6 +546,7 @@ void TurnClient::deleted(u64 now_ns) noexcept
     m_again = false;
     m_unknown = false;
     m_expiry_ns = 0U;
+    m_error = TurnError{}; // the Allocate's answer is the outcome now
     Pending request;
     request.kind = Kind::Allocate;
     request.dont_fragment = m_config.dont_fragment;
@@ -543,11 +556,34 @@ void TurnClient::deleted(u64 now_ns) noexcept
     }
 }
 
-void TurnClient::keep_tuple() noexcept
+void TurnClient::keep_tuple(u64 now_ns) noexcept
 {
-    m_kept_socket = m_socket;
-    m_kept_ns = m_expiry_ns;
-    m_kept_unknown = m_unknown;
+    // The socket's own entry, else the one that ends first (a lapsed one ends in the past).
+    Kept* entry = &m_kept[0];
+    for (Kept& kept : m_kept)
+    {
+        if (kept.socket == m_socket)
+        {
+            entry = &kept;
+            break;
+        }
+        entry = (kept.until_ns < entry->until_ns) ? &kept : entry;
+    }
+    *entry = Kept{m_socket, m_expiry_ns, m_unknown};
+    if (m_clearing)
+    {
+        m_clearing = false;
+        mismatched(now_ns); // the 437 its delete was to clear stands: this 5-tuple tried (section 7.4)
+    }
+}
+
+void TurnClient::mismatched(u64 now_ns) noexcept
+{
+    if (++m_mismatches == kMismatchTuples)
+    {
+        m_hold_ns = now_ns + kMismatchWaitNs;
+        m_mismatches = 0U;
+    }
 }
 
 void TurnClient::release(u64 now_ns) noexcept
@@ -1200,7 +1236,7 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 }
                 else if (done.family == 0U)
                 {
-                    keep_tuple();
+                    keep_tuple(now_ns);
                     ended(m_end);
                 }
                 else if (error.code == iana::kStunErrorAllocationMismatch)
@@ -1222,7 +1258,7 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 // Unanswered, or refused before the server looked the 5-tuple up (section 5 answers 441 and 443 only
                 // for an allocation it holds): whether it still does is unknown, so it ends here, and no Allocate goes
                 // on the 5-tuple before it would have expired.
-                keep_tuple();
+                keep_tuple(now_ns);
                 ended(TurnEnd::Expired);
                 return;
             }
@@ -1293,16 +1329,23 @@ void TurnClient::fail_allocate(const Pending& done, const TurnError& error, cons
     switch (error.code)
     {
         case iana::kStunErrorAllocationMismatch:
-            // Another client transport address; after three, two minutes before this server again.
-            if (m_mismatches < kMismatchTuples)
+            // Section 7.2: the server holds an allocation on the 5-tuple. One under these credentials is the client's
+            // own, whose answer it lost or that a replayed Allocate made (section 7.2's note): deleted, a 437 to that
+            // as good (section 8.3), and the Allocate asked again. Once: a 437 after that, or a delete that fails
+            // (another user's allocation, 441), leaves this 5-tuple for another until what stands there may expire,
+            // and counts toward section 7.4's three before two minutes away from this server.
+            if (!m_cleared)
             {
-                m_mismatched[m_mismatches++] = m_socket;
+                m_cleared = true;
+                m_clearing = true;
+                delete_unknown(true, now_ns);
+                return;
             }
-            if (m_mismatches == kMismatchTuples)
-            {
-                m_hold_ns = now_ns + kMismatchWaitNs;
-                m_mismatches = 0U;
-            }
+            m_expiry_ns = now_ns + longest_lifetime_ns(m_config);
+            m_unknown = false;
+            keep_tuple(now_ns);
+            m_expiry_ns = 0U;
+            mismatched(now_ns);
             break;
         case iana::kStunErrorAddressFamilyNotSupported:
             m_never = static_cast<u8>(m_never | asked(m_config));

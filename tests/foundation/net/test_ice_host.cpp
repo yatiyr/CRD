@@ -1996,6 +1996,11 @@ struct RelayWire
                                  stun_read_error_code(code, error) && error.code == 437U)
                                     ? 1U
                                     : 0U;
+            if (wire->drop_refresh_answers && parsed && message.method() == iana::kStunMethodRefresh)
+            {
+                ++wire->refresh_answers_dropped;
+                return;
+            }
             for (VirtualSocket& socket : wire->a_sockets)
             {
                 if (socket.open && socket.local == client)
@@ -2096,6 +2101,26 @@ struct RelayWire
         StunMessage message;
         return message.parse(bytes) == StunRefusal::None && message.method() == method &&
                message.klass() == StunClass::Request;
+    }
+
+    // Whether `bytes` is a STUN request of `method` carrying credentials (a NONCE: RFC 8489 section 9.2.3).
+    static bool sealed(ConstSpan<u8> bytes, crd::u16 method)
+    {
+        StunMessage message;
+        StunAttribute nonce;
+        return is_request(bytes, method) && message.parse(bytes) == StunRefusal::None &&
+               message.find(iana::kStunAttributeNonce, nonce);
+    }
+
+    // Session `index` made anew on both hosts (its first removed from each), unadded.
+    void renew(usize index)
+    {
+        make(as[index], IceRole::Controlling, index + 20U, a_ice->permits(), false, true);
+        make(bs[index], IceRole::Controlled, index + 120U, nullptr);
+        REQUIRE(
+            as[index].agent->set_remote_credentials(bs[index].agent->local_ufrag(), bs[index].agent->local_password()));
+        REQUIRE(
+            bs[index].agent->set_remote_credentials(as[index].agent->local_ufrag(), as[index].agent->local_password()));
     }
 
     // `gathers`: from turn_at() as its STUN server.
@@ -2208,6 +2233,10 @@ struct RelayWire
                     note_delete(out.datagram.view());
                     refresh_requests += is_request(out.datagram.view(), iana::kStunMethodRefresh) ? 1U : 0U;
                     channel_binds += is_request(out.datagram.view(), iana::kStunMethodChannelbind) ? 1U : 0U;
+                    if (sealed(out.datagram.view(), iana::kStunMethodAllocate))
+                    {
+                        allocate_request = out.datagram;
+                    }
                     if (drop_refresh && is_request(out.datagram.view(), iana::kStunMethodRefresh))
                     {
                         ++refreshes_dropped;
@@ -2296,8 +2325,9 @@ struct RelayWire
         REQUIRE(delete_ns.try_push_back(clock.now));
     }
 
-    // Session `index` completed on both hosts, A's selected pair from the relayed base to B's host.
-    void complete(usize index)
+    // Session `index` completed on both hosts, A's selected pair from the relayed base (the server's relay `relay`)
+    // to B's host.
+    void complete(usize index, u32 relay = 0U)
     {
         REQUIRE(run(10U * kSecond,
                     [&]
@@ -2310,7 +2340,7 @@ struct RelayWire
         Endpoint base;
         Endpoint remote;
         REQUIRE(as[index].agent->selected(base, remote));
-        CHECK(base == relay_at(0U));
+        CHECK(base == relay_at(relay));
         CHECK((remote == b_locals[0] || remote == b_locals[1]));
     }
 
@@ -2371,7 +2401,10 @@ struct RelayWire
     usize to_peer_bytes = 0U;  // the last one's size
     usize blocked = 0U;        // datagrams the firewall dropped
     usize stray = 0U;
-    bool drop_refresh = false; // A's Refresh requests are lost on the way to the server
+    bool drop_refresh = false;         // A's Refresh requests are lost on the way to the server
+    bool drop_refresh_answers = false; // the server's answers to them are lost on the way to A
+    usize refresh_answers_dropped = 0U;
+    Datagram allocate_request;   // A's last Allocate carrying credentials, for a case's replay
     usize refresh_requests = 0U; // A's Refresh requests, deletes and retransmissions included
     usize channel_binds = 0U;    // A's ChannelBind requests, retransmissions included
     usize refreshes_dropped = 0U;
@@ -2663,6 +2696,24 @@ TEST_CASE("ICE host: an allocation whose base leaves and returns within its life
         CHECK(wire->relayed_signals[2] == 0U);
         CHECK(wire->server->counters().allocated == allocated);
         CHECK(wire->mismatches == 0U);
+        // Its 5-tuple waits until the allocation would have expired: a session joining before then is told nothing,
+        // no Allocate sent; one joining after it is served, with no 437.
+        wire->drop_refresh = false;
+        const auto rejoin = [&](u64 at_ns)
+        {
+            REQUIRE_FALSE(wire->run(at_ns - wire->clock.now, [] { return false; }, 100U * kMs));
+            wire->a_ice->remove(0U);
+            RelayWire::make(late, IceRole::Controlling, 12U, wire->a_ice->permits());
+            join();
+        };
+        rejoin(wire->allocated_ns + 590U * kSecond);
+        REQUIRE(wire->run(1U * kSecond, [&] { return wire->late_ends == 3U; }));
+        CHECK(wire->relayed_signals[2] == 0U);
+        CHECK(wire->server->counters().allocated == allocated);
+        rejoin(wire->allocated_ns + 601U * kSecond);
+        REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
+        CHECK(wire->mismatches == 0U);
+        CHECK(wire->server->counters().allocated == allocated + 1U);
     }
     SECTION("the server restarted meanwhile: its 437 to the refresh, and the allocation made anew for the session")
     {
@@ -2698,6 +2749,53 @@ TEST_CASE("ICE host: an allocation whose base leaves and returns within its life
         CHECK(wire->mismatches == 1U);
         CHECK(wire->server->counters().allocated == allocated + 1U);
     }
+}
+
+TEST_CASE("ICE host: an allocation the relay does not know of on its base's 5-tuple draws a 437, is deleted under the "
+          "relay's credentials and made anew for the session waiting, which completes through it",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // Session 0 completed through the relay on its relayed candidate alone. The server then holds an allocation on
+    // A's 5-tuple that A's relay believes gone, and session 0 is made anew, with no host candidate, behind the
+    // firewall.
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    const auto again = [&]
+    {
+        wire->a_ice->remove(0U);
+        wire->b.ice.remove(0U);
+        return wire->server->counters().allocated;
+    };
+    u64 allocated = 0U;
+    SECTION("made by A's last Allocate, which the wire delivered again after the relay's delete")
+    {
+        REQUIRE(wire->allocate_request.size != 0U);
+        allocated = again();
+        REQUIRE(wire->run(1U * kSecond, [&] { return wire->server->allocations() == 0U; }));
+        wire->server->on_client(0U, wire->a_local, wire->allocate_request.view(), Ecn::NotEct, wire->clock.now);
+        REQUIRE(wire->server->allocations() == 1U); // its nonce still valid (RFC 8656 section 7.2)
+        ++allocated;
+        CHECK(wire->delete_ids.size() == 1U);
+    }
+    SECTION("kept by the refreshes whose answers were all lost, the relay's allocation expiring first")
+    {
+        wire->drop_refresh_answers = true;
+        REQUIRE(wire->run(700U * kSecond, [&] { return wire->as[0].agent->state() == IceState::Failed; }, 100U * kMs));
+        CHECK(wire->refresh_answers_dropped != 0U);
+        CHECK(wire->server->allocations() == 1U); // the server took them
+        wire->drop_refresh_answers = false;
+        allocated = again();
+        CHECK(wire->delete_ids.empty()); // the relay believes it expired
+    }
+    const usize deletes = wire->delete_ids.size();
+    wire->renew(0U);
+    wire->add(0U, false);
+    wire->complete(0U, wire->relays.next); // the server's next relay
+    CHECK(wire->mismatches == 1U);
+    CHECK(wire->delete_ids.size() == deletes + 1U);
+    CHECK(wire->server->allocations() == 1U);
+    CHECK(wire->server->counters().allocated == allocated + 1U);
 }
 
 TEST_CASE("ICE host: an allocation resumed after its base was away past its permissions' 300 s reads them asked, not "

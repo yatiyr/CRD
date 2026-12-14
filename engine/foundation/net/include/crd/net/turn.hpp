@@ -449,8 +449,9 @@ enum class TurnStart : u8
     Waiting,   // section 7.3's or 7.4's wait on this server, or on a family asked for: until hold_ns()
     Blocked,   // the server refused what only a new configuration fixes (400, 401, 403, 420, 441, 442, 300, or an
                // unusable answer): until reset()
-    SameTuple, // 437 met this socket's 5-tuple, or a delete there failed and what it was to delete may stand until
-               // its lifetime ends (section 7.2's one allocation per 5-tuple): another client transport address
+    SameTuple, // a delete on this socket's 5-tuple failed, so what it was to delete may stand until its lifetime ends
+               // (section 7.2's one allocation per 5-tuple; a 437 the client's delete could not clear included):
+               // another client transport address
     Family,    // 440 refused a family asked for: never again on this server (section 7.4)
     Failed,    // no free transaction, no entropy, or the request does not fit
 };
@@ -559,7 +560,11 @@ public:
 
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
 
-    // Sends the Allocate on `socket`'s 5-tuple toward the server.
+    // Sends the Allocate on `socket`'s 5-tuple toward the server. A 437 (section 7.2's one allocation per 5-tuple:
+    // one whose answer the client lost, or that a replayed Allocate made) is answered once per call by a delete under
+    // the client's credentials, and the Allocate is asked again once that is answered (a 437 to the delete as good,
+    // section 8.3); a delete refused (another user's allocation: 441) or unanswered leaves the 5-tuple SameTuple for
+    // the longest lifetime the server could have granted, as does a second 437.
     [[nodiscard]] TurnStart allocate(u32 socket, u64 now_ns) noexcept;
     // Targets new credentials or allocation options at the same server, clearing a Blocked refusal; false while not
     // Idle or for a configuration that changes the server, the table sizes or leaves its bounds. Waits, 440's
@@ -692,8 +697,10 @@ private:
     void delete_unknown(bool again, u64 now_ns) noexcept;
     // A delete answered or met by 437: the Allocate asked again (delete_unknown's retry), or the end.
     void deleted(u64 now_ns) noexcept;
-    // A delete failed: no Allocate on the 5-tuple before the allocation it was to delete expires.
-    void keep_tuple() noexcept;
+    // A delete failed: no Allocate on the 5-tuple before the allocation it was to delete expires (m_expiry_ns).
+    void keep_tuple(u64 now_ns) noexcept;
+    // Section 7.4: a 437 left on this 5-tuple, counted toward the three before the server's two-minute wait.
+    void mismatched(u64 now_ns) noexcept;
     void ended(TurnEnd end) noexcept;
     void drop_family(u32 family, u64 now_ns) noexcept;
     void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;
@@ -745,13 +752,19 @@ private:
     u8 m_never = 0U;              // families 440 refused: bit 0 IPv4, bit 1 IPv6
     u64 m_family_hold_ns[2] = {}; // section 7.3's 508 per family
     u64 m_hold_ns = 0U;
-    u32 m_mismatched[kMismatchTuples] = {};
-    u32 m_mismatches = 0U;
-    u32 m_kept_socket = 0U; // a delete on its 5-tuple failed: the server may hold that allocation until m_kept_ns
-    u64 m_kept_ns = 0U;
-    bool m_unknown = false;      // the allocation being deleted is one an Allocate may have made (delete_unknown)
-    bool m_kept_unknown = false; // and so is the kept 5-tuple's
-    bool m_again = false;        // the Allocate is asked again once that delete is answered
+    // A 5-tuple the server may hold an allocation on that no delete of the client's reached, until `until_ns`.
+    struct Kept
+    {
+        u32 socket = 0U;
+        u64 until_ns = 0U;
+        bool unknown = false; // one an Allocate under the credentials then may have made (delete_unknown)
+    };
+    Kept m_kept[kMismatchTuples] = {};
+    u32 m_mismatches = 0U;   // 5-tuples 437 left since the last allocation made (section 7.4's three)
+    bool m_unknown = false;  // the allocation being deleted is one an Allocate may have made (delete_unknown)
+    bool m_again = false;    // the Allocate is asked again once that delete is answered
+    bool m_cleared = false;  // this allocate()'s 437 was answered by a delete (fail_allocate): never twice
+    bool m_clearing = false; // and that delete is unanswered
     TurnError m_error;
     TurnEnd m_end = TurnEnd::None;
     TurnClientCounters m_counters;

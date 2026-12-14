@@ -2432,12 +2432,13 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
         TurnClient* holders[3] = {};
         for (u32 socket = 0U; socket < 3U; ++socket)
         {
-            holders[socket] = new TurnClient(*crd::memory::default_allocator(), Wire::client_config(), apps[socket]);
+            holders[socket] =
+                new TurnClient(*crd::memory::default_allocator(), Wire::client_config("bob", "builder"), apps[socket]);
             wire.attach(socket, *holders[socket], apps[socket]);
             REQUIRE(holders[socket]->allocate(socket, wire.now) == TurnStart::Started);
         }
         wire.run(wire.now + kSecond);
-        // A client that lost its state meets the allocations its 5-tuples still hold.
+        // Alice on the 5-tuples of Bob's allocations: her delete there meets 441 (another user's), so each 437 stands.
         Application app;
         TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
         for (u32 socket = 0U; socket < 3U; ++socket)
@@ -2451,8 +2452,11 @@ TEST_CASE("TURN client: section 7.4's errors and waits", "[net][turn][turn-clien
                 CHECK(client.allocate(socket, wire.now) == TurnStart::SameTuple);
             }
         }
+        CHECK(wire.requests[kStunMethodRefresh] == 3U); // one delete on each 5-tuple, none again
+        CHECK(wire.server->allocations() == 3U);
         CHECK(client.allocate(3U, wire.now) == TurnStart::Waiting);
-        CHECK(client.hold_ns() == wire.now - kSecond + 40'000'000U + TurnClient::kMismatchWaitNs);
+        // The third 437 stood once its delete's 441 came, a round trip after it.
+        CHECK(client.hold_ns() == wire.now - kSecond + 60'000'000U + TurnClient::kMismatchWaitNs);
         wire.run(client.hold_ns());
         wire.attach(3U, client, app);
         REQUIRE(client.allocate(3U, wire.now) == TurnStart::Started);
@@ -3377,6 +3381,100 @@ TEST_CASE("TURN client: resumed after its 5-tuple carried nothing, an allocation
         static_cast<void>(client.on_timers(wire.now));
         CHECK(client.end() == TurnEnd::Expired);
         CHECK_FALSE(client.resume(wire.now));
+    }
+}
+
+TEST_CASE("TURN client: an Allocate met by 437 deletes what its 5-tuple holds under the client's credentials and is "
+          "asked again; a delete refused, or a second 437, leaves the 5-tuple until what stands there may expire",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Application app;
+    SECTION("its own allocation, from a state it lost: deleted, then made again at once")
+    {
+        Allocated lost(wire);
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        const u32 allocates = wire.requests[kStunMethodAllocate];
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(client.error().code == 0U);
+        CHECK(wire.requests[kStunMethodRefresh] == 1U);              // the delete
+        CHECK(wire.requests[kStunMethodAllocate] == allocates + 3U); // the challenge's, 437's, and the one after
+        CHECK(wire.server->allocations() == 1U);
+    }
+    SECTION("an Allocate whose success was lost to it (forged into 437): what it made is deleted, then made again")
+    {
+        REQUIRE(wire.forge.arm(kStunMethodAllocate, 437U, 1U));
+        Allocated a(wire);
+        CHECK(wire.forge.forged == 1U);
+        CHECK(wire.requests[kStunMethodRefresh] == 1U);
+        CHECK(wire.server->allocations() == 1U);
+    }
+    SECTION("a second 437 in one allocate(): no second delete, and the 5-tuple waits the longest lifetime the server "
+            "could have granted")
+    {
+        TurnClientConfig config = Wire::client_config();
+        config.lifetime_s = 900U;
+        REQUIRE(wire.forge.arm(kStunMethodAllocate, 437U, 2U));
+        TurnClient client(*crd::memory::default_allocator(), config, app);
+        wire.attach(0U, client, app);
+        const u64 start = wire.now;
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 437U);
+        CHECK(wire.forge.forged == 2U);
+        CHECK(wire.requests[kStunMethodRefresh] == 1U);
+        CHECK(wire.server->allocations() == 1U); // the second success's, made at 70 ms for 900 s
+        // The second 437 came at 80 ms: kept for 900 s from then.
+        wire.run(start + 80'000'000U + 900U * kSecond - kMs);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        wire.run(start + 80'000'000U + 900U * kSecond);
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(wire.requests[kStunMethodRefresh] == 1U);
+    }
+    SECTION("another user's allocation: the delete meets 441, the 5-tuple waits, and is served once that one expired")
+    {
+        Allocated bob(wire, Wire::client_config("bob", "builder"));
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        const u64 start = wire.now;
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(start + kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.error().code == 437U);
+        CHECK(wire.requests[kStunMethodRefresh] == 1U);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        CHECK(client.hold_ns() == 0U); // one 5-tuple of section 7.4's three
+        // The delete went at 40 ms: kept for 600 s from then, by which Bob's, unrefreshed, expired.
+        wire.run(start + 40'000'000U + 600U * kSecond - kMs);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        CHECK(wire.server->allocations() == 0U);
+        wire.run(start + 40'000'000U + 600U * kSecond);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
+    SECTION("another user's allocation, then that user's credentials: the 5-tuple is tried at once, and deleted")
+    {
+        Allocated bob(wire, Wire::client_config("bob", "builder"));
+        TurnClient client(*crd::memory::default_allocator(), Wire::client_config(), app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        REQUIRE(client.reset(Wire::client_config("bob", "builder")));
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(wire.requests[kStunMethodRefresh] == 2U);
+        CHECK(wire.server->allocations() == 1U);
     }
 }
 

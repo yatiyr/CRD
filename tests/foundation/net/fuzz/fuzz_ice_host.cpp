@@ -605,6 +605,25 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
                             (u64{lifetime.value[2]} << 8U) | u64{lifetime.value[3]};
         static_cast<void>(replayed.try_push_back(Replayed{client, now + seconds * 1'000'000'000U}));
     }
+    // A delete the server answered (its success, LIFETIME 0, ends the whole of the single-family allocations here), or
+    // a 437 to any request but an Allocate, says the 5-tuple holds none now: a replay's allocation there excuses no
+    // later 437 (A's relay deletes one it meets, RFC 8656 section 7.2's note, and asks again).
+    StunAttribute code;
+    StunErrorCode answer;
+    const bool none_held =
+        parsed &&
+        ((message.method() == kStunMethodRefresh && message.klass() == StunClass::Success &&
+          message.find(kStunAttributeLifetime, lifetime) && lifetime.value.size() == 4U && lifetime.value[0] == 0U &&
+          lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U) ||
+         (message.method() != kStunMethodAllocate && message.klass() == StunClass::Error &&
+          message.find(kStunAttributeErrorCode, code) && stun_read_error_code(code, answer) && answer.code == 437U));
+    for (usize index = replayed.size(); none_held && index > 0U; --index)
+    {
+        if (replayed[index - 1U].client == client)
+        {
+            replayed.swap_remove(index - 1U);
+        }
+    }
     bool replay_made = false;
     for (const Replayed& made : replayed)
     {
