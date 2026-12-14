@@ -464,6 +464,7 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     {
         send_delete(now_ns);
     }
+    m_output.on_state(m_state); // nothing more reaches a peer from here, by a sender's channel either
 }
 
 void TurnClient::send_delete(u64 now_ns) noexcept
@@ -716,7 +717,7 @@ u16 TurnClient::channel(const Endpoint& peer, u64 now_ns) const noexcept
 
 u16 TurnClient::channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept
 {
-    const u32 index = m_ready ? find_channel(peer) : kNone;
+    const u32 index = (m_ready && m_state == TurnClientState::Allocated) ? find_channel(peer) : kNone;
     if (index == kNone || m_channels[index].expiry_ns <= now_ns)
     {
         return 0U;

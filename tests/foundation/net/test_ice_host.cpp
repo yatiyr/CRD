@@ -96,7 +96,14 @@ public:
         see(datagram);
         return true;
     }
-    [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
+    [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override
+    {
+        if (at_timers != nullptr)
+        {
+            at_timers(context, now_ns);
+        }
+        return kNeverNs;
+    }
     void on_too_big(const ReceivedDatagram& report, u64) noexcept override
     {
         ++too_big;
@@ -121,6 +128,10 @@ public:
     usize too_big = 0U; // Packet Too Big reports, and the last one's limit and quote
     u32 last_limit = 0U;
     usize last_quote = 0U;
+    // A case's work at each of the loop's turns, where a QUIC host sends: after the datagrams, before the shared
+    // handler's timers.
+    void (*at_timers)(void* context, crd::u64 now_ns) = nullptr;
+    void* context = nullptr;
 };
 
 class Events final : public IceHostEvents
@@ -1989,7 +2000,9 @@ struct RelayWire
             {
                 if (socket.open && socket.local == client)
                 {
-                    socket.deliver(datagram_of(bytes), turn_at());
+                    const ConstSpan<u8> answer =
+                        wire->forge_in_place ? wire->forge.rewrite(bytes, wire->forge_faults) : bytes;
+                    socket.deliver(datagram_of(answer), turn_at());
                     return;
                 }
             }
@@ -2019,12 +2032,11 @@ struct RelayWire
 
     // `dont_fragment`: A's Allocates carry DONT-FRAGMENT, which the server takes.
     explicit RelayWire(usize servers = 1U, bool dont_fragment = false)
-        : server(*crd::memory::default_allocator(), server_config(), relays, link), routes(allocator, 4U),
-          buckets(allocator, HandshakeRules{}), ingress(IngressConfig{}, routes, buckets, nullptr, nullptr),
-          b(clock, 2U, b_locals, 64U, nullptr)
+        : server(make_server(relays, link)), routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
+          ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), b(clock, 2U, b_locals, 64U, nullptr)
     {
         link.wire = this;
-        REQUIRE(server.ready());
+        REQUIRE(server->ready());
         turn.server = turn_at();
         turn.stun.mechanism = StunMechanism::LongTerm;
         turn.stun.username = text("alice");
@@ -2068,6 +2080,26 @@ struct RelayWire
         TurnServerConfig config;
         config.auth = auth_config();
         return config;
+    }
+
+    static std::unique_ptr<TurnServer> make_server(TestRelays& relays, ServerLink& link)
+    {
+        return std::make_unique<TurnServer>(*crd::memory::default_allocator(), server_config(), relays, link);
+    }
+
+    // The server restarted: it holds no allocation, and its nonces are new (RFC 8656 section 8.3's 437 next).
+    void restart_server()
+    {
+        server = make_server(relays, link);
+        REQUIRE(server->ready());
+    }
+
+    // Whether `bytes` is a STUN request of `method`.
+    static bool is_request(ConstSpan<u8> bytes, crd::u16 method)
+    {
+        StunMessage message;
+        return message.parse(bytes) == StunRefusal::None && message.method() == method &&
+               message.klass() == StunClass::Request;
     }
 
     // `gathers`: from turn_at() as its STUN server.
@@ -2159,8 +2191,8 @@ struct RelayWire
         from.signals.clear();
     }
 
-    // One millisecond: signalling, the wire through the server and the firewall, both loops' turns.
-    void tick()
+    // One millisecond (or `step_ns`): signalling, the wire through the server and the firewall, both loops' turns.
+    void tick(u64 step_ns = kMs)
     {
         signal(a_events, as, bs);
         signal(b.events, bs, as);
@@ -2174,7 +2206,19 @@ struct RelayWire
                     const u8 first = (out.datagram.size != 0U) ? out.datagram.bytes[0] : 0U;
                     channel_from_a += (first >= 64U && first <= 79U) ? 1U : 0U;
                     note_delete(out.datagram.view());
-                    server.on_client(0U, socket.local, out.datagram.view(), out.ecn, clock.now);
+                    if (drop_refresh && is_request(out.datagram.view(), iana::kStunMethodRefresh))
+                    {
+                        ++refreshes_dropped;
+                        continue;
+                    }
+                    const ConstSpan<u8> refused =
+                        forge_in_place ? ConstSpan<u8>() : forge.refuse(out.datagram.view(), forge_faults);
+                    if (!refused.empty())
+                    {
+                        socket.deliver(datagram_of(refused), turn_at()); // the server never sees it
+                        continue;
+                    }
+                    server->on_client(0U, socket.local, out.datagram.view(), out.ecn, clock.now);
                     continue;
                 }
                 blocked += (out.peer == b_locals[0]) ? 1U : 0U;
@@ -2190,8 +2234,8 @@ struct RelayWire
                 const VirtualSocket::Outbound& out = from.sent[index];
                 if (out.peer.address == relay_at(0U).address)
                 {
-                    server.on_peer(static_cast<u32>(out.peer.port - relay_at(0U).port), b_locals[socket],
-                                   out.datagram.view(), out.ecn, clock.now);
+                    server->on_peer(static_cast<u32>(out.peer.port - relay_at(0U).port), b_locals[socket],
+                                    out.datagram.view(), out.ecn, clock.now);
                     continue;
                 }
                 const bool to_a = out.peer.address.family == AddressFamily::V4 && out.peer.address.bytes[0] == 10U;
@@ -2200,16 +2244,16 @@ struct RelayWire
             }
             from.sent_count = 0U;
         }
-        static_cast<void>(server.on_timers(clock.now));
+        static_cast<void>(server->on_timers(clock.now));
         if (a_loop != nullptr)
         {
             static_cast<void>(a_loop->poll());
         }
         static_cast<void>(b.loop.poll());
-        clock.now += kMs;
+        clock.now += step_ns;
     }
 
-    template <class Done> bool run(u64 span_ns, Done done)
+    template <class Done> bool run(u64 span_ns, Done done, u64 step_ns = kMs)
     {
         const u64 end = clock.now + span_ns;
         while (!done())
@@ -2218,7 +2262,7 @@ struct RelayWire
             {
                 return false;
             }
-            tick();
+            tick(step_ns);
         }
         return true;
     }
@@ -2283,7 +2327,7 @@ struct RelayWire
     TurnClientConfig turns[kIceMaxServers + 1U];
     TestRelays relays;
     ServerLink link;
-    TurnServer server;
+    std::unique_ptr<TurnServer> server;
     CountingAllocator allocator;
     ConnectionIdTable routes;
     HandshakeBuckets buckets;
@@ -2317,6 +2361,11 @@ struct RelayWire
     usize to_peer_bytes = 0U;  // the last one's size
     usize blocked = 0U;        // datagrams the firewall dropped
     usize stray = 0U;
+    bool drop_refresh = false; // A's Refresh requests are lost on the way to the server
+    usize refreshes_dropped = 0U;
+    AnswerForge forge;           // the server's answers forged: in place of its success, or before it sees a request
+    bool forge_in_place = false; // rewrite (the server acted) rather than refuse (it saw nothing)
+    u32 forge_faults = 0U;
 };
 
 TEST_CASE("ICE host: behind a firewall a session completes through the host's relay, its relayed candidate signalled "
@@ -2342,12 +2391,12 @@ TEST_CASE("ICE host: behind a firewall a session completes through the host's re
     CHECK(wire->relayed_ns[0] - wire->allocated_ns <= kMs);
     // The server's Binding answers reached the gatherer, not the relay: gathering ended within a second, not after
     // the Binding transaction's 39.5 s of retransmissions.
-    CHECK(wire->server.counters().bindings != 0U);
+    CHECK(wire->server->counters().bindings != 0U);
     CHECK(wire->ended_ns[0] - wire->added_ns[0] < 1U * kSecond);
     // Only the relay joins them, and after completion its channel carries the checks both ways.
     CHECK(wire->blocked != 0U);
     CHECK(wire->stray == 0U);
-    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->server->allocations() == 1U);
     // RFC 7675: each side's consent request at most 6 s apart, each answered, so in 40 s A takes at least six
     // requests and six answers as channel data, and sends as many.
     CHECK(wire->a_loop->counters().channel_data >= 12U);
@@ -2393,7 +2442,7 @@ TEST_CASE("ICE host: channel data is told from QUIC only on a socket whose base 
     wire->a_ice->remove(0U);
     wire->b.ice.remove(0U);
     REQUIRE(wire->run(5U * kSecond,
-                      [&] { return wire->server.allocations() == 0U && wire->a_ice->channel_sockets() == 0U; }));
+                      [&] { return wire->server->allocations() == 0U && wire->a_ice->channel_sockets() == 0U; }));
     wire->inject(0x40U, 0x00U, server);
     CHECK(wire->quic.seen == 4U);
     CHECK(wire->a_loop->counters().channel_data == taken + 1U);
@@ -2408,8 +2457,8 @@ TEST_CASE("ICE host: two sessions share the host's one allocation, which outlive
     wire->add(1U);
     wire->complete(0U);
     wire->complete(1U);
-    CHECK(wire->server.counters().allocated == 1U); // one 5-tuple, one allocation (RFC 8656 section 7.2)
-    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->server->counters().allocated == 1U); // one 5-tuple, one allocation (RFC 8656 section 7.2)
+    CHECK(wire->server->allocations() == 1U);
     wire->a_ice->remove(0U);
     wire->b.ice.remove(0U);
     // A session added at once takes the freed index, a user of the relay again: it joins the allocation at once, its
@@ -2421,16 +2470,16 @@ TEST_CASE("ICE host: two sessions share the host's one allocation, which outlive
     wire->late = 0U;
     REQUIRE(wire->run(10U * kSecond, [] { return false; }) == false); // past section 8.3.1's release
     CHECK(wire->relayed_signals[2] == 1U);
-    CHECK(wire->server.counters().allocated == 1U);
+    CHECK(wire->server->counters().allocated == 1U);
     wire->a_ice->remove(0U);
     CHECK(wire->as[1].agent->state() == IceState::Completed);
     CHECK(wire->bs[1].agent->state() == IceState::Completed);
-    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->server->allocations() == 1U);
     CHECK(wire->a_ice->channel_sockets() == 1U);
     wire->a_ice->remove(1U);
     wire->b.ice.remove(1U);
-    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server.allocations() == 0U; }));
-    CHECK(wire->server.counters().ended == 1U);
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server->allocations() == 0U; }));
+    CHECK(wire->server->counters().ended == 1U);
 }
 
 TEST_CASE("ICE host: an address the host gains while a session gathers is a base of the relay too, its own allocation "
@@ -2451,7 +2500,7 @@ TEST_CASE("ICE host: an address the host gains while a session gathers is a base
     REQUIRE(
         wire->run(1U * kSecond, [&] { return wire->a_events.gathered[0] == 1U && wire->a_events.signals.empty(); }));
     // One allocation from each base (RFC 8656 section 7.2: one a 5-tuple), each a relayed candidate of the session.
-    CHECK(wire->server.counters().allocated == 2U);
+    CHECK(wire->server->counters().allocated == 2U);
     CHECK(wire->a_ice->counters().relay_bases_refused == 0U);
     CHECK(wire->a_ice->relay()->client(relay_at(1U)) != nullptr);
     CHECK(wire->relayed_signals[0] == 2U);
@@ -2471,7 +2520,7 @@ TEST_CASE("ICE host: an address the host gains while a session gathers is a base
     wire->b.ice.remove(0U);
     wire->tick(); // what the removal sent reaches the wire at once
     wire->clock.now += 10U * kMs;
-    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server.allocations() == 0U; }));
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->server->allocations() == 0U; }));
     REQUIRE(wire->delete_ns.size() == 2U);
     CHECK(wire->delete_ns[0] == removed);
     CHECK(wire->delete_ns[1] - wire->delete_ns[0] >= 5U * kMs);
@@ -2502,8 +2551,8 @@ TEST_CASE("ICE host: a session joining while its allocation's delete is unanswer
     REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>(&host, 1U)) == 0);
     wire->late = 0U;
     REQUIRE(wire->run(10U * kSecond, [&] { return wire->relayed_signals[2] == 1U; }));
-    CHECK(wire->server.counters().allocated == 2U);
-    CHECK(wire->server.allocations() == 1U);
+    CHECK(wire->server->counters().allocated == 2U);
+    CHECK(wire->server->allocations() == 1U);
     CHECK(wire->mismatches == 0U);
     wire->a_ice->remove(0U);
 }
@@ -2610,7 +2659,7 @@ TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, who
     // B's QUIC relayed to A goes to the loop as received on the relayed socket from B, whole and in place.
     u8 quic[64] = {0x41U};
     const usize seen = wire->quic.seen;
-    wire->server.on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
+    wire->server->on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
     wire->tick();
     CHECK(wire->quic.seen == seen + 1U);
     CHECK(wire->quic.last_socket == relayed);
@@ -2620,7 +2669,7 @@ TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, who
     CHECK(wire->a_loop->counters().relayed == 1U);
     // Neither STUN nor QUIC (RFC 9443 section 3's other ranges) is dropped as unrouted.
     quic[0] = 0x80U;
-    wire->server.on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
+    wire->server->on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
     wire->tick();
     CHECK(wire->quic.seen == seen + 1U);
     CHECK(ice.counters().relayed_unrouted == 1U);
@@ -2635,6 +2684,170 @@ TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, who
     CHECK(ice.socket_of(relay_at(0U)) == -1);
     CHECK_FALSE(ice.carries(relayed, peer));
     CHECK_FALSE(ice.granted(relayed, peer, wire->clock.now, hint));
+}
+
+TEST_CASE("ICE host: an allocation that ends under its standing session, expired, lost or deleted out of sync, takes "
+          "its relayed socket's route, consent and wrap at once, a sender's kept hint included, and the session fails "
+          "on its lost base",
+          "[net][ice-host][net-reach][ice-relay][relayed-quic]")
+{
+    // 0: A's refreshes are lost until the allocation expires (section 7.1's lifetime); 1: another session's permission
+    // meets 437 from the restarted server (section 8.3); 2: the same 437 forged before a server that still holds the
+    // allocation; 3: another session's ChannelBind meets 400, the server having bound it (section 12.3's delete).
+    const u32 cause = GENERATE(0U, 1U, 2U, 3U);
+    INFO("cause " << cause);
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const Endpoint peer = wire->b_locals[0];
+    const u32 relayed = kFirstRelayedSocket;
+    REQUIRE(ice.socket_of(relay_at(0U)) == static_cast<crd::isize>(relayed));
+    const TurnClient* const client = ice.relay()->client(relay_at(0U));
+    REQUIRE(client != nullptr);
+    u8 bytes[kRelayHeaderBytes + 64U] = {};
+    bytes[kRelayHeaderBytes] = 0x41U;
+    RelayHint hint;
+    RelayRoute out;
+    // What a sender holds while the pair's channel is bound: ChannelData written with no search.
+    const auto keep_hint = [&]
+    {
+        REQUIRE(wire->run(kSecond,
+                          [&]
+                          {
+                              u64 until = 0U;
+                              return ice.relay()->channel(0U, peer, wire->clock.now, until) != 0U;
+                          }));
+        REQUIRE(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, hint, out) ==
+                RelayWrap::Wrapped);
+    };
+    keep_hint();
+    const auto standing = [&]
+    {
+        u32 granted = 0U;
+        return wire->as[0].agent->state() == IceState::Completed &&
+               ice.granted(relayed, peer, wire->clock.now, granted) && client->state() == TurnClientState::Allocated;
+    };
+    TurnEnd expected = TurnEnd::Lost;
+    switch (cause)
+    {
+        case 0U:
+            // Consent, the permission and the channel hold past the refresh due at 540 s; nothing else ends it.
+            wire->drop_refresh = true;
+            REQUIRE_FALSE(wire->run(595U * kSecond, [&] { return !standing(); }, 100U * kMs));
+            CHECK(wire->refreshes_dropped != 0U);
+            keep_hint();
+            expected = TurnEnd::Expired;
+            break;
+        case 1U:
+            wire->restart_server();
+            wire->add(1U, false, 1U);
+            break;
+        case 2U:
+            REQUIRE(wire->forge.arm(iana::kStunMethodCreatepermission, 437U, 1U));
+            wire->add(1U, false, 1U);
+            break;
+        default:
+            wire->forge_in_place = true;
+            REQUIRE(wire->forge.arm(iana::kStunMethodChannelbind, 400U, 1U));
+            wire->add(1U, false, 1U);
+            expected = TurnEnd::OutOfSync;
+            break;
+    }
+    // A sender at the loop's turns, as a QUIC host sends before the host's timers tell the sessions: its first
+    // datagram once the allocation ended, on the hint it kept.
+    struct Sender
+    {
+        IceHost* ice = nullptr;
+        const TurnClient* client = nullptr;
+        RelayHint hint;
+        Endpoint peer;
+        u8 bytes[kRelayHeaderBytes + 64U] = {};
+        bool wrote = false;
+        RelayWrap first = RelayWrap::Wrapped;
+    };
+    Sender sender{&ice, client, hint, peer};
+    wire->quic.context = &sender;
+    wire->quic.at_timers = [](void* context, u64 now_ns)
+    {
+        Sender& each = *static_cast<Sender*>(context);
+        if (!each.wrote && each.client->state() != TurnClientState::Allocated)
+        {
+            each.wrote = true;
+            RelayRoute route;
+            each.first = each.ice->wrap(kFirstRelayedSocket, each.peer, Span<u8>(each.bytes), Ecn::NotEct, now_ns,
+                                        each.hint, route);
+        }
+    };
+    // The session stands until the turn the allocation ends.
+    bool stood = true;
+    REQUIRE(wire->run(60U * kSecond,
+                      [&]
+                      {
+                          const bool ended = client->state() != TurnClientState::Allocated;
+                          stood = stood && (ended || standing());
+                          return ended;
+                      }));
+    CHECK(stood);
+    CHECK(client->end() == expected);
+    CHECK(client->state() == ((cause == 3U) ? TurnClientState::Deleting : TurnClientState::Idle));
+    if (!sender.wrote)
+    {
+        wire->tick(); // an expiry ends it at the host's timers, after the sender's turn: it writes at the next
+    }
+    wire->quic.at_timers = nullptr;
+    CHECK(sender.wrote);
+    CHECK(sender.first == RelayWrap::Dropped);
+
+    // At once: the kept hint wraps nothing, nor does a search, and the socket names no base, route or consent.
+    const u64 dropped = ice.counters().relayed_dropped;
+    const usize channel_data = wire->channel_from_a;
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, hint, out) == RelayWrap::Dropped);
+    RelayHint fresh;
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, fresh, out) == RelayWrap::Dropped);
+    CHECK(ice.counters().relayed_dropped == dropped + 2U);
+    RelayRoute route;
+    CHECK_FALSE(ice.relayed_route(relayed, route));
+    CHECK(ice.socket_of(relay_at(0U)) == -1);
+    CHECK(ice.channel_sockets() == ((cause == 3U) ? 1U : 0U)); // the server's channel data taken until its delete
+    u32 granted = 0U;
+    CHECK_FALSE(ice.carries(relayed, peer));
+    CHECK_FALSE(ice.granted(relayed, peer, wire->clock.now, granted));
+    // B's QUIC to the relayed address, which a server still holding the allocation relays (its own expiry counts from
+    // its receipt of the Allocate; a 437 forged; a delete not yet arrived): the relay takes it while its delete is
+    // unanswered; after an expiry or a 437 the client holds none, so it reaches QUIC as the server's datagram of no
+    // connection on the base's socket, never as B's on the relayed socket.
+    const u64 relayed_quic = ice.counters().relayed_quic;
+    const usize seen = wire->quic.seen;
+    const u64 to_a = wire->server->counters().to_client;
+    const u8 quic[64] = {0x41U};
+    wire->server->on_peer(0U, peer, ConstSpan<u8>(quic), Ecn::NotEct, wire->clock.now);
+    CHECK(wire->server->counters().to_client == to_a + ((cause != 1U) ? 1U : 0U));
+
+    // The session fails at its next turn on the lost base, and nothing more of the connection crosses the relay.
+    REQUIRE(wire->run(kSecond, [&] { return wire->as[0].agent->state() == IceState::Failed; }));
+    CHECK(wire->as[0].agent->failure() == IceFailure::BaseLost);
+    CHECK(wire->a_events.failed[0] == 1U);
+    const usize to_b = wire->to_peer[0];
+    REQUIRE_FALSE(wire->run(5U * kSecond, [] { return false; }));
+    CHECK(ice.counters().relayed_quic == relayed_quic);
+    CHECK(wire->quic.seen == seen + ((cause == 0U || cause == 2U) ? 1U : 0U));
+    if (wire->quic.seen != seen)
+    {
+        CHECK(wire->quic.last_peer == turn_at());
+        CHECK(wire->quic.last_socket == 0U);
+    }
+    CHECK(wire->channel_from_a == channel_data);
+    CHECK(wire->to_peer[0] == to_b);
+    // The delete of section 12.3 is answered (the client's, the relay passing its answer on), and no session wants
+    // another allocation; a 437 leaves the server's allocation to expire there (cause 2).
+    CHECK(client->state() == TurnClientState::Idle);
+    CHECK(ice.channel_sockets() == 0U);
+    CHECK(wire->server->allocations() == ((cause == 2U) ? 1U : 0U));
+    CHECK(wire->server->counters().allocated == ((cause == 1U) ? 0U : 1U));
+    CHECK(wire->forge.count == 0U);
+    CHECK(wire->forge_faults == 0U);
+    CHECK(wire->stray == 0U);
 }
 
 TEST_CASE("ICE host: a relayed socket's path MTU probe is a Send indication carrying DONT-FRAGMENT through a server "
@@ -2877,7 +3090,7 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
     REQUIRE(index == 0);
     REQUIRE(wire->run(2U * kSecond, [] { return false; }) == false);
     CHECK_FALSE(wire->a_ice->relay()->done(0U)); // never a user: no Allocate made for it
-    CHECK(wire->server.counters().allocated == 0U);
+    CHECK(wire->server->counters().allocated == 0U);
     CHECK(wire->a_events.gathered[0] == 0U);
     wire->a_ice->remove(0U);
     // An agent that already failed (no pair: section 6.1.3's end of both candidate lists) is served without the relay.
@@ -2892,7 +3105,7 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
     REQUIRE(wire->a_ice->add(IceSession{failed.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
     REQUIRE(wire->run(2U * kSecond, [] { return false; }) == false);
     CHECK_FALSE(wire->a_ice->relay()->done(0U));
-    CHECK(wire->server.counters().allocated == 0U);
+    CHECK(wire->server->counters().allocated == 0U);
     wire->a_ice->remove(0U);
     // More servers than a relay takes.
     auto refused = std::make_unique<RelayWire>(kIceMaxServers + 1U);

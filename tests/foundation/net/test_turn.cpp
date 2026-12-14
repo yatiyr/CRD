@@ -2918,6 +2918,34 @@ TEST_CASE("TURN client: an allocation expires unrefreshed, is lost to a restarte
         CHECK(wire.server->allocations() == 0U);
         CHECK(a.client.allocate(0U, wire.now) == TurnStart::Started);
     }
+    {
+        // The client reports Deleting as the 400 arrives, before its delete is answered: from then on no channel it
+        // bound is a sender's route (a sender writing ChannelData in place asks channel()), and nothing is sent.
+        Wire wire;
+        Allocated a(wire);
+        const u16 bound = a.client.bind(kPeer1, wire.now);
+        REQUIRE(bound != 0U);
+        wire.run(wire.now + kSecond);
+        REQUIRE(a.client.channel(kPeer1, wire.now) == bound);
+        REQUIRE(wire.forge.arm(kStunMethodChannelbind, 400U, 1U));
+        const u32 states = a.application.state_count;
+        CHECK(a.client.bind(kPeer2, wire.now) != 0U);
+        for (u32 step = 0U; step < 1000U && a.client.state() == TurnClientState::Allocated; ++step)
+        {
+            wire.run(wire.now + kMs);
+        }
+        REQUIRE(a.client.state() == TurnClientState::Deleting);
+        CHECK(a.application.last_state == TurnClientState::Deleting);
+        CHECK(a.application.state_count == states + 1U);
+        CHECK(a.client.channel(kPeer1, wire.now) == 0U);
+        const u8 data[8] = {};
+        CHECK(a.client.send(kPeer1, ConstSpan<u8>(data), Ecn::NotEct, false, wire.now) == TurnSend::NoAllocation);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::OutOfSync);
+        CHECK(a.application.state_count == states + 2U);
+        CHECK(wire.server->allocations() == 0U);
+    }
 }
 
 TEST_CASE("TURN client: allocations, permissions, channels and data over a lossy, duplicating, reordering wire",

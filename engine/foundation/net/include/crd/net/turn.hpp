@@ -517,7 +517,9 @@ public:
         static_cast<void>(pace);
         return 0U;
     }
-    // The client's state changed: Allocated (relayed(), mapped(), lifetime), or Idle (error(), end()).
+    // The client's state changed: Allocated (relayed(), mapped(), lifetime), Deleting (end(): release(), or a delete
+    // of the client's own, section 12.3's out-of-sync ChannelBind or section 7.3's unusable answer), or Idle (error(),
+    // end()).
     virtual void on_state(TurnClientState state) noexcept { static_cast<void>(state); }
     // A permission was installed (error.code 0 and outcome Answered), or a request for it failed: no longer kept.
     virtual void on_permission(const IpAddress& peer, const TurnError& error) noexcept
@@ -604,7 +606,7 @@ public:
     [[nodiscard]] u64 hold_ns() const noexcept;
     // Whether the peer's address has a permission the client believes live.
     [[nodiscard]] bool permitted(const IpAddress& peer, u64 now_ns) const noexcept;
-    // The channel bound to `peer` (a success answered and not expired); 0 for none.
+    // The channel bound to `peer` (a success answered and not expired) while allocated; 0 for none.
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns) const noexcept;
     // The same, with when that binding expires unless refreshed in `until_ns` (left alone for none).
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;

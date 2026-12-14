@@ -833,8 +833,14 @@ const TurnClient* IceRelay::client(const Endpoint& relayed) const noexcept
 
 bool IceRelay::allocated_on(const Endpoint& base) const noexcept
 {
-    return std::ranges::any_of(m_relays, [&](const Relay& relay)
-                               { return relay.base == base && relay.phase == Phase::Allocated; });
+    // One being deleted is still the server's until its delete is answered, so what it relays meanwhile is taken.
+    return std::ranges::any_of(m_relays,
+                               [&](const Relay& relay)
+                               {
+                                   return relay.base == base &&
+                                          (relay.phase == Phase::Allocated ||
+                                           (relay.released && relay.client != nullptr && live(relay.client->state())));
+                               });
 }
 
 isize IceRelay::relayed_socket(const Endpoint& relayed) const noexcept
@@ -903,6 +909,14 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
     {
         relay.phase = Phase::Allocated;
         on_allocated(relay);
+        return;
+    }
+    if (state == TurnClientState::Deleting && relay.phase == Phase::Allocated && !relay.released)
+    {
+        // A delete of the client's own (section 12.3's out-of-sync ChannelBind): its routes and candidates go now,
+        // and its answer still reaches the client.
+        relay.released = true;
+        end(relay);
         return;
     }
     if (state != TurnClientState::Idle)
