@@ -14,7 +14,7 @@ Design: [S91](../design/network-foundation.md#ice-turn-host) decision 5.
 - **Other reds:** every other finished red in 49220329508 and 49240238187 is the register's Sudan entry. S/RES/2841
   (2026) is still in neither the UN library nor ODS.
 - **Still queued:** 49272743562, 49256667001 and 49240238187.
-- **Dispatched:** complete run 49295810620, on 07b2eb621.
+- **Dispatched:** one complete run on this batch's last commit (its ID is in the batch summary).
 
 ## What landed
 
@@ -61,5 +61,5 @@ Design: [S91](../design/network-foundation.md#ice-turn-host) decision 5.
 ## Next
 
 - Fix `crash-9de5c1c0…`, commit it to the corpus, and search again until a search ends clean.
-- Audit 49295810620 and the three queued runs, including macOS's first-refusal line.
+- Audit the dispatched complete run and the three queued runs, including macOS's first-refusal line.
 - The `[.netns]` restore case with a TURN arm. Then NET-REACH's Remaining items, in row order.
