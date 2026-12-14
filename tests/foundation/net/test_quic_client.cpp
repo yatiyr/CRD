@@ -1694,14 +1694,16 @@ TEST_CASE("QUIC client: a client host is served over the host's loopback through
 class SignalledIce final : public IceHostEvents
 {
 public:
-    void on_candidate(u32, const IceCandidate& candidate, const Endpoint*) noexcept override
+    void on_candidate(u32 session, const IceCandidate& candidate, const Endpoint*) noexcept override
     {
         REQUIRE(signalled.try_push_back(candidate));
+        REQUIRE(sessions.try_push_back(session));
     }
     void on_gathered(u32) noexcept override { ++gathered; }
     void on_state(u32, IceState state) noexcept override { last = state; }
 
     crd::containers::FixedArray<IceCandidate, 8> signalled;
+    crd::containers::FixedArray<u32, 8> sessions; // each candidate's session
     usize gathered = 0U;
     IceState last = IceState::Running;
 };
@@ -1900,6 +1902,10 @@ template <class AtTurn> struct RelayedWorld
     RelayedWorld& operator=(const RelayedWorld&) = delete;
 
     IceAgent& relaying_agent() { return server_relays ? *server_agent : *client_agent; }
+    const IceCandidate& direct_candidate() const
+    {
+        return (server_relays ? client_events : server_events).signalled[0];
+    }
     IceAgent& direct_agent() { return server_relays ? *client_agent : *server_agent; }
     IceHost& relaying_ice() { return server_relays ? server_ice : client_ice; }
 
@@ -1914,13 +1920,20 @@ template <class AtTurn> struct RelayedWorld
             {
                 return false;
             }
+            // Session 0's candidates: a later session of the relaying side has no peer here.
             for (; m_client_told < client_events.signalled.size(); ++m_client_told)
             {
-                REQUIRE(server_agent->add_remote(client_events.signalled[m_client_told]));
+                if (client_events.sessions[m_client_told] == 0U)
+                {
+                    REQUIRE(server_agent->add_remote(client_events.signalled[m_client_told]));
+                }
             }
             for (; m_server_told < server_events.signalled.size(); ++m_server_told)
             {
-                REQUIRE(client_agent->add_remote(server_events.signalled[m_server_told]));
+                if (server_events.sessions[m_server_told] == 0U)
+                {
+                    REQUIRE(client_agent->add_remote(server_events.signalled[m_server_told]));
+                }
             }
             if (!m_direct_ended)
             {
@@ -1940,6 +1953,27 @@ template <class AtTurn> struct RelayedWorld
             static_cast<void>(client_sockets.wait_readable(kMs / 4U));
         }
         return true;
+    }
+
+    // The TURN server restarted on its listener's port: a server that holds none of the allocations before it.
+    void restart_turn()
+    {
+        m_listener = turn->listener(0U);
+        m_at_turn([&] { turn.reset(); });
+        turn = open_turn(m_at_turn, turn_allocator, clock, turn_config);
+        REQUIRE(turn->listener(0U) == m_listener);
+    }
+
+    // A second session of the relaying side on its allocation, relay-only, whose one remote candidate is `peer`: a
+    // permission its TURN client asks for at once. Its index.
+    crd::isize add_unpeered(const IceCandidate& peer)
+    {
+        IceHost& ice = relaying_ice();
+        late_agent = agent(relaying_agent().role(), ice);
+        REQUIRE(late_agent->set_remote_credentials(direct_agent().local_ufrag(), direct_agent().local_password()));
+        const crd::isize index = ice.add(IceSession{late_agent.get(), nullptr}, ConstSpan<IceGathered>());
+        REQUIRE(late_agent->add_remote(peer));
+        return index;
     }
 
     const bool server_relays;
@@ -2013,6 +2047,7 @@ public:
     // The agents before the hosts: a host outlives none of its sessions.
     std::unique_ptr<IceAgent> client_agent;
     std::unique_ptr<IceAgent> server_agent;
+    std::unique_ptr<IceAgent> late_agent;
     CountingAllocator ice_allocator;
     SignalledIce server_events;
     SignalledIce client_events;
@@ -2164,6 +2199,128 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
     CHECK(relayed.relayed_wrapped == wrapped);
     CHECK(relayed.relayed_indicated == indicated);
+}
+
+TEST_CASE("QUIC hosts: a live relayed connection whose TURN server restarted loses its allocation at the 437 a second "
+          "session's permission meets, its relayed socket's route and consent at once, and its session fails on the "
+          "lost base, over real UDP sockets",
+          "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic]")
+{
+    const bool server_relays = GENERATE(false, true);
+    INFO("the server relays: " << server_relays);
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4_loopback(), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    RelayedWorld<TurnHere> world(server_socket, client_socket, Endpoint{IpAddress::v4_loopback(), 0U},
+                                 IpAddress::v4_loopback(), IpPrefix{IpAddress::v4(127U, 0U, 0U, 0U), 8U}, server_relays,
+                                 false);
+    RealHosts& hosts = world.hosts;
+    IceHost& relaying_ice = world.relaying_ice();
+    IceAgent& relaying_agent = world.relaying_agent();
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(world.client_agent->selected(base, remote));
+    Endpoint relaying_base;
+    Endpoint relaying_remote;
+    REQUIRE(relaying_agent.selected(relaying_base, relaying_remote));
+    REQUIRE(relaying_ice.socket_of(relaying_base) == static_cast<crd::isize>(kFirstRelayedSocket));
+    const TurnClient* const turn_client = relaying_ice.relay()->client(relaying_base);
+    REQUIRE(turn_client != nullptr);
+
+    QuicClientConnect request;
+    request.server = remote;
+    request.socket = static_cast<u32>(world.client_ice.socket_of(base));
+    const QuicHandle handle = hosts.client.connect(request, world.clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    REQUIRE(world.serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    QuicConnection* const connection = hosts.client.connection(handle);
+    REQUIRE(connection != nullptr);
+    // A second later the relaying side's channel is bound, and a ping crosses as ChannelData.
+    REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
+    const IceHostCounters& relayed = relaying_ice.counters();
+    u64 wrapped = relayed.relayed_wrapped;
+    connection->ping();
+    hosts.client.wake(handle);
+    REQUIRE(world.serve_until([&] { return relayed.relayed_wrapped > wrapped; }, 2U));
+    const auto relaying_quic = [&](u64 QuicHostCounters::* field)
+    {
+        return server_relays ? hosts.server.counters().*field : hosts.client.counters().*field;
+    };
+
+    // The TURN server restarts on its port. Nothing tells the client: a relaying client's ChannelData reaches the new
+    // server, which holds no allocation for it, and the session stands with its relayed socket.
+    world.restart_turn();
+    const TurnServer& restarted = world.turn->server();
+    if (!server_relays)
+    {
+        wrapped = relayed.relayed_wrapped;
+        connection->ping();
+        hosts.client.wake(handle);
+        CHECK(world.serve_until([&] { return restarted.counters().no_allocation != 0U; }, 2U));
+        CHECK(relayed.relayed_wrapped > wrapped);
+    }
+    CHECK(relaying_agent.state() == IceState::Completed);
+    CHECK(turn_client->state() == TurnClientState::Allocated);
+    CHECK(relaying_ice.socket_of(relaying_base) == static_cast<crd::isize>(kFirstRelayedSocket));
+
+    // A second session on the allocation asks a permission for a new peer: the new server answers 437 (RFC 8656
+    // section 8.3), the allocation ends, and with it the relayed socket's route, channel and consent, at once.
+    IceCandidate stranger = world.direct_candidate();
+    stranger.address.address = IpAddress::v4(127U, 0U, 0U, 2U);
+    REQUIRE(world.add_unpeered(stranger) == 1);
+    bool stood = true;
+    REQUIRE(world.serve_until(
+        [&]
+        {
+            const bool ended = turn_client->state() != TurnClientState::Allocated;
+            stood = stood && (ended || relaying_agent.state() == IceState::Completed);
+            return ended;
+        },
+        5U));
+    CHECK(stood);
+    CHECK(turn_client->end() == TurnEnd::Lost);
+    CHECK(turn_client->state() == TurnClientState::Idle);
+    CHECK(restarted.counters().refused != 0U);
+    CHECK(restarted.counters().allocated == 0U);
+    CHECK(restarted.allocations() == 0U);
+    CHECK(relaying_ice.socket_of(relaying_base) == -1);
+    CHECK(relaying_ice.channel_sockets() == 0U);
+    RelayRoute route;
+    CHECK_FALSE(relaying_ice.relayed_route(kFirstRelayedSocket, route));
+    u32 granted = 0U;
+    CHECK_FALSE(relaying_ice.granted(kFirstRelayedSocket, relaying_remote, world.clock.monotonic_ns(), granted));
+
+    // The session fails at its next turn on the lost base; the relaying side's connection sends nothing more through
+    // the relay (a relaying client's ping is refused at once), and nothing reaches either loop from the old relay.
+    REQUIRE(world.serve_until([&] { return relaying_agent.state() == IceState::Failed; }, 2U));
+    CHECK(relaying_agent.failure() == IceFailure::BaseLost);
+    CHECK(world.late_agent->state() != IceState::Completed);
+    wrapped = relayed.relayed_wrapped;
+    const u64 indicated = relayed.relayed_indicated;
+    const u64 relayed_quic = relayed.relayed_quic;
+    const u64 refused = relaying_quic(&QuicHostCounters::consent_refused);
+    connection->ping();
+    hosts.client.wake(handle);
+    if (!server_relays)
+    {
+        CHECK(world.serve_until([&] { return relaying_quic(&QuicHostCounters::consent_refused) > refused; }, 2U));
+    }
+    REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
+    CHECK(relayed.relayed_wrapped == wrapped);
+    CHECK(relayed.relayed_indicated == indicated);
+    CHECK(relayed.relayed_quic == relayed_quic);
+    CHECK(restarted.counters().to_peer == 0U);
+    CHECK(restarted.counters().to_client == 0U);
+    CHECK(hosts.client_loop.counters().foreign == 0U);
+    CHECK(hosts.server_loop.counters().foreign == 0U);
 }
 
 TEST_CASE("QUIC hosts: a relay-only server's answers to Initials go back through its TURN server over real UDP "

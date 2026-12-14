@@ -15,7 +15,9 @@
 // from its last call or (bit 7) a new one, as a QUIC connection on the relayed path does; send a path MTU probe of the
 // input's on a relayed socket of A toward a peer (IceHost::probe, S92 decision 2); or (bit 7) report Packet Too Big to
 // a socket of A, from the TURN server or the attacker, quoting a datagram the wire holds from A to its server, cut
-// where the input says, under a limit of its choosing (IoLoop's report on a server's leg, S92).
+// where the input says, under a limit of its choosing (IoLoop's report on a server's leg, S92); restart the TURN server
+// (one that holds none of the allocations before it, so A's next request on one meets 437), or (bit 7) jump the clock
+// 1 to 256 seconds (refreshes the wire loses let an allocation expire).
 //
 // Host A has two sockets and a free slot it opens for a gained address (S84 decision 7), B two sockets, every socket
 // shared by QUIC and the host's IceHost (RFC 9443), each session of A controlling a session of B over their host
@@ -44,6 +46,7 @@
 // family, its limit the largest probe whose Send indication toward that family fits what the report left
 // (TurnClient::indication_room); the loop counts each. A restart is refused exactly when the session is gone or
 // A's base for it is lost, and leaves its previous generation live exactly when that had completed.
+// A session of A selected on a relayed address whose allocation ended is Completed at the end of one turn at most.
 // A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
 // closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
 // the loop's count of slots taken up the host's; host_candidates() lists served bases only, under unique descending
@@ -520,8 +523,9 @@ TurnClientConfig turn_config(bool dont_fragment)
 
 struct World
 {
-    World(crd::memory::IAllocator& heap, bool relayed, bool dont_fragment)
-        : turn(turn_config(dont_fragment)), server(heap, server_config(), relays, link),
+    World(crd::memory::IAllocator& heap_in, bool relayed, bool dont_fragment)
+        : heap(heap_in), turn(turn_config(dont_fragment)),
+          server(std::make_unique<TurnServer>(heap, server_config(), relays, link)),
           a(heap, clock, 2U, &kEndpoints[0], &slots, 1U,
             relayed ? ConstSpan<TurnClientConfig>(&turn, 1U) : ConstSpan<TurnClientConfig>()),
           b(heap, clock, 2U, kB)
@@ -529,12 +533,23 @@ struct World
         link.world = this;
     }
 
+    // The TURN server restarted: one that holds none of the allocations before it, its relayed ports new (a peer's
+    // datagram to an old one reaches no allocation). The Allocate IDs it was given stay known: a copy the wire still
+    // holds, delivered to the new server, is a replay whose allocation may meet A's next Allocate with 437.
+    void restart_server()
+    {
+        server.reset();
+        server = std::make_unique<TurnServer>(heap, server_config(), relays, link);
+        link.replayed.clear();
+    }
+
+    crd::memory::IAllocator& heap;
     Clock clock;
     PipeSlots slots;
     TurnClientConfig turn; // A's relay's server, which outlives A
     Relays relays;
     ServerLink link;
-    TurnServer server;
+    std::unique_ptr<TurnServer> server;
     FixedArray<StunId, 64> allocates;                // the Allocate IDs the server was given
     StunId latest_allocate[3];                       // each A socket's latest Allocate on the wire
     bool allocate_sent[3] = {};
@@ -552,6 +567,7 @@ struct World
     usize server_reports = 0U;                      // Packet Too Big reports injected from the TURN server
     bool direct_blocked = false;                    // the wire drops what each host sends to the other's
     RelayHint hints[kRelayNumbers][kWrapPeerCount]; // each sender's on A's relayed sockets (wrap)
+    const IceAgent* orphaned[kMaxAgents] = {};      // A's sessions selected on a relayed address no allocation holds
 };
 
 void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept
@@ -830,14 +846,14 @@ void deliver(World& world, const Packet& packet)
         }
         world.link.fresh_allocate = fresh;
         world.link.replayed_allocate = allocate && !fresh;
-        world.server.on_client(0U, packet.from, bytes, Ecn::NotEct, world.clock.now);
+        world.server->on_client(0U, packet.from, bytes, Ecn::NotEct, world.clock.now);
         world.link.fresh_allocate = false;
         world.link.replayed_allocate = false;
         return;
     }
     if (packet.to.address == kRelayed && packet.to.port >= 49152U)
     {
-        world.server.on_peer(packet.to.port - 49152U, packet.from, bytes, Ecn::NotEct, world.clock.now);
+        world.server->on_peer(packet.to.port - 49152U, packet.from, bytes, Ecn::NotEct, world.clock.now);
         return;
     }
     Pipe* const pipe = pipe_at(world, packet.to);
@@ -977,10 +993,32 @@ u32 lost_of(const Host& host)
     return lost;
 }
 
+// A session of A selected on a relayed address whose allocation ended (expired, lost to a 437, deleted out of sync)
+// is Completed there at the end of one turn at most: the next fails it on the lost base (S92 decision 7).
+void check_orphans(World& world)
+{
+    const IceRelay* const relay = world.a.ice.relay();
+    for (usize index = 0U; index < kMaxAgents; ++index)
+    {
+        const IceAgent* const agent = world.live[0][index];
+        Endpoint base;
+        Endpoint remote;
+        bool orphan = agent != nullptr && agent->state() == IceState::Completed && agent->selected(base, remote) &&
+                      base.address == kRelayed;
+        for (u32 number = 0U; orphan && relay != nullptr && number < kRelayNumbers; ++number)
+        {
+            IceRelayRoute route;
+            orphan = !(relay->relayed_route(number, route) && route.relayed == base);
+        }
+        CRD_FUZZ_REQUIRE(!orphan || world.orphaned[index] != agent);
+        world.orphaned[index] = orphan ? agent : nullptr;
+    }
+}
+
 void turn(World& world)
 {
     trickle(world);
-    static_cast<void>(world.server.on_timers(world.clock.now));
+    static_cast<void>(world.server->on_timers(world.clock.now));
     const u32 lost = lost_of(world.a);
     for (Host* host : {&world.a, &world.b})
     {
@@ -997,6 +1035,7 @@ void turn(World& world)
     check_consent(world, world.a, 0U);
     check_consent(world, world.b, 1U);
     check_hosts(world.a);
+    check_orphans(world);
     // The relay's counts, and only served bases relaying.
     const IceHostCounters& counted = world.a.ice.counters();
     CRD_FUZZ_REQUIRE(counted.relayed_received + counted.relayed_unrouted <= counted.turn_received);
@@ -1212,7 +1251,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const usize sessions = 1U + (control & 0x7FU) % kMaxSessions;
     World world(heap, (control & 0x80U) != 0U, (control & 0x40U) != 0U);
     world.sessions = sessions;
-    CRD_FUZZ_REQUIRE(world.server.ready() && world.a.ice.ready() && world.a.loop.ready() && world.b.ice.ready() &&
+    CRD_FUZZ_REQUIRE(world.server->ready() && world.a.ice.ready() && world.a.loop.ready() && world.b.ice.ready() &&
                      world.b.loop.ready());
     IceGathered a_hosts[2];
     for (usize index = 0U; index < 2U; ++index)
@@ -1301,9 +1340,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 const u8 flip = input.byte();
                 if (!world.wire.empty())
                 {
+                    // An empty datagram (a Send indication's empty DATA, relayed) has no byte to flip: replayed as is.
                     Packet packet = world.wire[pick % world.wire.size()];
-                    const usize at = place % packet.size;
-                    packet.bytes[at] = static_cast<u8>(packet.bytes[at] ^ (1U + flip));
+                    if (packet.size != 0U)
+                    {
+                        const usize at = place % packet.size;
+                        packet.bytes[at] = static_cast<u8>(packet.bytes[at] ^ (1U + flip));
+                    }
                     packet.from = ((operation & 0x08U) != 0U) ? kEndpoints[3] : packet.from;
                     deliver(world, packet);
                 }
@@ -1357,6 +1400,17 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                         probe(world, input);
                         sent_between_turns(world);
                     }
+                    break;
+                }
+                if ((operation & 0x08U) != 0U) // the TURN server restarts, or (bit 7) the clock jumps seconds
+                {
+                    if ((operation & 0x80U) != 0U)
+                    {
+                        world.clock.now += (1U + u64{input.byte()}) * 1000U * kMs;
+                        turn(world);
+                        break;
+                    }
+                    world.restart_server();
                     break;
                 }
                 world.clock.now += 1U;
@@ -1642,4 +1696,55 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         }
     }
     sink.add("probed", probed, length);
+    // The two sessions through the relay, complete by 1.8 s; then the clock jumps 25 s nine times, 80 ms of turns
+    // after each keeping consent; at 228 s the TURN server restarts, and the clock jumps 16 s: the permissions'
+    // refreshes, due a minute before their 300 s end, meet the new server's 437 well inside consent's 30 s, the
+    // allocation ends and both sessions, selected on its relayed address, fail at the next turn; then wraps on both
+    // relayed sockets toward every wrap peer under the hints kept from before the end and under new ones.
+    u8 ended[kMaxInput] = {0x81U};
+    length = 1U;
+    ended[length++] = 0x67U; // the direct path blocked
+    const auto turns = [&](usize count)
+    {
+        for (usize step = 0U; step < count; ++step)
+        {
+            ended[length++] = 0x00U; // advance 10 ms and turn
+            ended[length++] = 9U;
+            for (usize datagram = 0U; datagram < 6U; ++datagram)
+            {
+                ended[length++] = 0x01U; // deliver the first datagram of the wire
+                ended[length++] = 0x00U;
+            }
+        }
+    };
+    turns(120U);
+    for (usize jump = 0U; jump < 9U; ++jump)
+    {
+        ended[length++] = 0x8FU; // the clock jumps 25 s
+        ended[length++] = 24U;
+        turns(8U);
+    }
+    const auto ended_wraps = [&](u8 operation)
+    {
+        for (const u8 number : {u8{0U}, u8{2U}})
+        {
+            for (u8 peer = 0U; peer < kWrapPeerCount; ++peer)
+            {
+                const u8 bytes[] = {operation, number, peer, 8U, 0x40U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+                for (const u8 byte : bytes)
+                {
+                    ended[length++] = byte;
+                }
+            }
+        }
+    };
+    ended_wraps(0xA7U);      // hints taken while the allocation stands
+    ended[length++] = 0x0FU; // the TURN server restarts
+    ended[length++] = 0x8FU; // the clock jumps 16 s
+    ended[length++] = 15U;
+    turns(20U);
+    ended_wraps(0x27U); // under the hints kept
+    ended_wraps(0xA7U); // under new ones
+    turns(2U);
+    sink.add("allocation-ended", ended, length);
 }
