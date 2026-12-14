@@ -598,6 +598,28 @@ cont::Span<u8> ring_reports(UdpRing& ring) noexcept
     return cont::Span<u8>(ring.reports, usize{kRingReports} * kRingReportBytes);
 }
 
+#if CRD_ENABLE_ASSERTS
+bool ring_test_refused_receive(UdpRing& ring) noexcept
+{
+    // The current requests replaced (their ends then read as a replaced generation's) and the watch armed again as it
+    // was, then the refused receive in that generation, standing for the ring's receive.
+    if (!arm(ring, true, false, ring.watching))
+    {
+        return false;
+    }
+    io_uring_sqe& entry = next_entry(ring, 0U);
+    receive_entry(ring, entry, ring.generation);
+    entry.flags = 0U; // no IOSQE_BUFFER_SELECT: the host refuses a multishot recvmsg without its buffer group
+    if (!submit(ring, 1U))
+    {
+        return false;
+    }
+    ring.armed = true;
+    ++ring.requests;
+    return true;
+}
+#endif
+
 #if CRD_NET_SEND_RING
 // ---- the zero-copy send ----
 

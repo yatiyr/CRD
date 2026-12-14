@@ -822,6 +822,51 @@ TEST_CASE("a ring socket's wait wakes for a datagram that arrives after a receiv
     CHECK_FALSE(set.wait_readable(0U));
 }
 
+#if CRD_ENABLE_ASSERTS && CRD_OS_LINUX
+TEST_CASE("a ring receive the host ends with a real error wakes a wait and reaches receive after what came before it",
+          "[net][udp][net-path]")
+{
+    // A wait and the end of a receive read the ring's ends that carry nothing (settle) and stop at the first datagram
+    // or error, which stays for receive(). The seam's receive is one the host refuses (EINVAL), as no host here ends
+    // one of itself.
+    UdpSocket sender = open_with(UdpOptions{});
+    UdpSocket receiver = open_ring();
+    UdpSocket other = open_ring();
+    crd::net::DatagramSocket* both[] = {&receiver, &other};
+    const SocketSet set{ConstSpan<crd::net::DatagramSocket*>(both, 2U)};
+    ReceivedDatagram slot;
+    u32 number = 0U;
+    for (const bool in_set : {false, true})
+    {
+        INFO("the wait of " << (in_set ? "a set of two" : "the socket"));
+        REQUIRE(receiver.test_refuse_receive());
+        for (int look = 0; look < 2; ++look) // a wait that says readable leaves the error where it was
+        {
+            CHECK((in_set ? set.wait_readable(kPatience) : receiver.wait_readable(kPatience)));
+        }
+        const BatchResult ended = receiver.receive(Span<ReceivedDatagram>(&slot, 1U));
+        CHECK(ended.count == 0U);
+        CHECK(ended.error == SocketError::Failed);
+        CHECK_FALSE((in_set ? set.wait_readable(0U) : receiver.wait_readable(0U)));
+        REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U, number));
+        CHECK(take_lent(receiver, sender.local_endpoint(), 1U, 1U, number) == 1U); // armed again by that receive
+        ++number;
+    }
+
+    // Behind a datagram: a receive that fills its one slot with it leaves the error for the next.
+    REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U, number));
+    REQUIRE(receiver.wait_readable(kPatience));
+    REQUIRE(receiver.test_refuse_receive());
+    CHECK(take_lent(receiver, sender.local_endpoint(), 1U, 1U, number) == 1U);
+    const BatchResult after = receiver.receive(Span<ReceivedDatagram>(&slot, 1U));
+    CHECK(after.count == 0U);
+    CHECK(after.error == SocketError::Failed);
+    ++number;
+    REQUIRE(send_burst(sender, receiver.local_endpoint(), 1U, number));
+    CHECK(take_lent(receiver, sender.local_endpoint(), 1U, 1U, number) == 1U);
+}
+#endif
+
 TEST_CASE("a ring socket moves, and closes from another thread while the thread that armed it waits",
           "[net][udp][net-path]")
 {

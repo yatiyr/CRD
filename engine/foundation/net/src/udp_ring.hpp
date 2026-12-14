@@ -109,6 +109,12 @@ using RingQuietError = bool (*)(int code) noexcept;
 void ring_recycle(UdpRing& ring) noexcept;
 // The kRingReports report buffers of kRingReportBytes each, end to end, for the ICMP reports lent slots hold.
 [[nodiscard]] cont::Span<u8> ring_reports(UdpRing& ring) noexcept;
+#if CRD_ENABLE_ASSERTS
+// Test seam (UdpSocket::test_refuse_receive): the receive replaced by a multishot recvmsg on the socket that the host
+// refuses (EINVAL), so the ring's receive ends with a real error, which no host produces of itself. False where the
+// host took no request.
+[[nodiscard]] bool ring_test_refused_receive(UdpRing& ring) noexcept;
+#endif
 
 #if CRD_NET_SEND_RING
 // The zero-copy send, a ring of its own beside the receive's so its completions never wake a wait on that one. A

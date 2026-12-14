@@ -1490,6 +1490,17 @@ bool UdpSocket::settle() noexcept
 #endif
 }
 
+#if CRD_ENABLE_ASSERTS
+bool UdpSocket::test_refuse_receive() noexcept
+{
+#if CRD_NET_RING
+    return m_ring != nullptr && ring_test_refused_receive(*m_ring);
+#else
+    return false;
+#endif
+}
+#endif
+
 bool UdpSocket::wait_ring([[maybe_unused]] u64 timeout_ns) noexcept
 {
 #if CRD_NET_RING

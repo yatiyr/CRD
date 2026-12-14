@@ -6,6 +6,7 @@
 // NET-DEBUG's link conditioner stand where a UdpSocket stands, and the transport cannot tell them apart.
 
 #include <crd/containers/span.hpp>
+#include <crd/core/build_config.hpp>
 #include <crd/core/platform.hpp>
 #include <crd/core/types.hpp>
 #include <crd/net/ecn.hpp>
@@ -362,6 +363,12 @@ public:
     // DONT-FRAGMENT (RFC 8656 section 14; turn_host.hpp). False, nothing changed, where the host refuses (macOS until
     // MAC.1).
     [[nodiscard]] bool forbid_fragments(bool forbid) noexcept override;
+#if CRD_ENABLE_ASSERTS && CRD_OS_LINUX
+    // Test seam, compiled only where asserts are (never in a shipping build): the ring's receive ends with a real error
+    // of the host's (EINVAL), which a wait reports readable for and receive() returns after what came before it.
+    // False for a socket without the ring.
+    [[nodiscard]] bool test_refuse_receive() noexcept;
+#endif
 
 private:
     friend class UdpPoller; // watches m_handle in its ready set
