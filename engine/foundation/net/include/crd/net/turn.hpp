@@ -685,8 +685,11 @@ private:
     void abandon(u32 slot) noexcept;
     void remove(TurnEnd end, u64 now_ns) noexcept;
     void send_delete(u64 now_ns) noexcept;
-    // An Allocate failed without saying whether one of its sends made the allocation: deleted all the same.
-    void delete_unknown(u64 now_ns) noexcept;
+    // An Allocate ended without saying whether one of its sends made the allocation: deleted all the same, then
+    // reported (Deleting, then Idle) or, for a retry's challenge, asked again once the delete is answered.
+    void delete_unknown(bool again, u64 now_ns) noexcept;
+    // A delete answered or met by 437: the Allocate asked again (delete_unknown's retry), or the end.
+    void deleted(u64 now_ns) noexcept;
     // A delete failed: no Allocate on the 5-tuple before the allocation it was to delete expires.
     void keep_tuple() noexcept;
     void ended(TurnEnd end) noexcept;
@@ -741,6 +744,9 @@ private:
     u32 m_mismatches = 0U;
     u32 m_kept_socket = 0U; // a delete on its 5-tuple failed: the server may hold that allocation until m_kept_ns
     u64 m_kept_ns = 0U;
+    bool m_unknown = false;      // the allocation being deleted is one an Allocate may have made (delete_unknown)
+    bool m_kept_unknown = false; // and so is the kept 5-tuple's
+    bool m_again = false;        // the Allocate is asked again once that delete is answered
     TurnError m_error;
     TurnEnd m_end = TurnEnd::None;
     TurnClientCounters m_counters;

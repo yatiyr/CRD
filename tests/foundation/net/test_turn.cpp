@@ -2814,8 +2814,9 @@ TEST_CASE("TURN client: a release while its Allocate is on the wire sends no del
     }
 }
 
-TEST_CASE("TURN client: an authenticated Allocate that fails leaving unknown whether it made the allocation deletes "
-          "it before reporting the failure; a 438 to one sent once is retried at once (S91 decision 4)",
+TEST_CASE("TURN client: an authenticated Allocate that ends leaving unknown whether it made the allocation deletes "
+          "it before reporting the failure, or before asking again after a challenge; a 438 to one sent once is "
+          "retried at once (S91 decision 4)",
           "[net][turn][turn-client][net-reach]")
 {
     // The nonce lives 1 s, so an Allocate retransmitted past it meets 438 while an earlier send made the allocation.
@@ -2857,7 +2858,7 @@ TEST_CASE("TURN client: an authenticated Allocate that fails leaving unknown whe
         wire.run(wire.now + kSecond);
         CHECK(client.state() == TurnClientState::Allocated);
     }
-    SECTION("a 438 to a retransmission after its earlier sends' successes were lost")
+    SECTION("a 438 to a retransmission after its earlier sends' successes were lost: deleted, then asked again")
     {
         wire.drop_to_clients = true;
         wire.run(start + 2500U * kMs);
@@ -2865,14 +2866,38 @@ TEST_CASE("TURN client: an authenticated Allocate that fails leaving unknown whe
         REQUIRE(client.state() == TurnClientState::Allocating);
         REQUIRE(client.counters().retransmissions >= 1U);
         wire.drop_to_clients = false;
+        const u32 states = app.state_count;
         wire.run(start + 45U * kSecond);
         CHECK(deletes() == 1U);
-        CHECK(client.state() == TurnClientState::Idle);
-        CHECK(client.error().code == 438U);
-        CHECK(wire.server->allocations() == 0U);
-        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
-        wire.run(wire.now + kSecond);
         CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(app.state_count == states + 1U); // Allocated alone: no failure was reported
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(client.error().code == 0U);
+    }
+    SECTION("a 438 from a restarted server to a retransmission: the delete meets 437, then it is asked again")
+    {
+        // The server forgot the allocation the first send made, and its new secret makes the nonce stale.
+        wire.drop_to_clients = true;
+        wire.run(start + 100U * kMs);
+        REQUIRE(wire.server->allocations() == 1U);
+        wire.restart_server();
+        wire.drop_to_clients = false;
+        wire.run(start + 45U * kSecond);
+        CHECK(deletes() == 1U);
+        CHECK(client.state() == TurnClientState::Allocated);
+        CHECK(wire.server->allocations() == 1U);
+    }
+    SECTION("a 5-tuple kept for an allocation the client held stays kept under new credentials")
+    {
+        wire.run(start + 100U * kMs);
+        REQUIRE(client.state() == TurnClientState::Allocated);
+        wire.drop_to_server = true;
+        client.release(wire.now);
+        wire.run(wire.now + 45U * kSecond);
+        REQUIRE(client.state() == TurnClientState::Idle);
+        REQUIRE(wire.server->allocations() == 1U);
+        REQUIRE(client.reset(Wire::client_config("bob", "builder")));
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
     }
     SECTION("a 438 to an Allocate sent once, its nonce gone stale since, is retried under the new one")
     {

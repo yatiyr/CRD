@@ -172,13 +172,15 @@ bool TurnClient::reset(const TurnClientConfig& config) noexcept
     {
         return false;
     }
-    // A 5-tuple kept from an Allocate guards what these credentials may have made there (keep_tuple). New ones are
-    // the application's answer to their refusal and start afresh: what the old ones made meets their Allocate as 437.
+    // A 5-tuple kept because an Allocate under these credentials may have made an allocation there that no delete
+    // reached (delete_unknown) guards nothing under new ones, the application's answer to their refusal: what the
+    // old ones may have made meets their Allocate as 437. One kept for an allocation the client held stays.
     const auto same = [](cont::ConstSpan<u8> a, cont::ConstSpan<u8> b)
     {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
     };
-    if (!same(config.stun.username, m_config.stun.username) || !same(config.stun.password, m_config.stun.password))
+    if (m_kept_unknown &&
+        (!same(config.stun.username, m_config.stun.username) || !same(config.stun.password, m_config.stun.password)))
     {
         m_kept_ns = 0U;
     }
@@ -444,6 +446,8 @@ TurnStart TurnClient::allocate(u32 socket, u64 now_ns) noexcept
     m_error = TurnError{};
     m_end = TurnEnd::None;
     m_state = TurnClientState::Allocating; // before the request leaves: an Allocate is only ever sent allocating
+    m_unknown = false;
+    m_again = false;
     Pending request;
     request.kind = Kind::Allocate;
     request.dont_fragment = m_config.dont_fragment;
@@ -481,6 +485,7 @@ void TurnClient::remove(TurnEnd end, u64 now_ns) noexcept
     }
     m_end = end;
     m_resuming = false;
+    m_again = false;
     m_state = TurnClientState::Deleting;
     if (!unanswered)
     {
@@ -503,13 +508,15 @@ void TurnClient::send_delete(u64 now_ns) noexcept
     }
 }
 
-void TurnClient::delete_unknown(u64 now_ns) noexcept
+void TurnClient::delete_unknown(bool again, u64 now_ns) noexcept
 {
     // The longest lifetime the server could have granted (section 7.2: the one asked for, never below the default),
     // counted from now, after every send: kept that long from an Allocate should the delete fail.
     const u32 lifetime_s = (m_config.lifetime_s > kTurnDefaultLifetimeS) ? m_config.lifetime_s : kTurnDefaultLifetimeS;
     m_expiry_ns = now_ns + u64{lifetime_s} * kNanosPerSecond;
-    if (m_state != TurnClientState::Deleting)
+    m_unknown = true;
+    m_again = again && m_state == TurnClientState::Allocating; // still allocating, as the retry it replaces would be
+    if (!m_again && m_state != TurnClientState::Deleting)
     {
         m_state = TurnClientState::Deleting;
         m_output.on_state(m_state);
@@ -517,10 +524,30 @@ void TurnClient::delete_unknown(u64 now_ns) noexcept
     send_delete(now_ns);
 }
 
+void TurnClient::deleted(u64 now_ns) noexcept
+{
+    if (!m_again)
+    {
+        ended(m_end);
+        return;
+    }
+    m_again = false;
+    m_unknown = false;
+    m_expiry_ns = 0U;
+    Pending request;
+    request.kind = Kind::Allocate;
+    request.dont_fragment = m_config.dont_fragment;
+    if (open(request, TurnPace::Retry, now_ns) == kNone)
+    {
+        ended(m_end);
+    }
+}
+
 void TurnClient::keep_tuple() noexcept
 {
     m_kept_socket = m_socket;
     m_kept_ns = m_expiry_ns;
+    m_kept_unknown = m_unknown;
 }
 
 void TurnClient::release(u64 now_ns) noexcept
@@ -646,6 +673,7 @@ void TurnClient::ended(TurnEnd end) noexcept
     m_refresh_ns = kNeverNs;
     m_token_held = false;
     m_resuming = false;
+    m_again = false;
     m_end = end;
     m_state = TurnClientState::Idle;
     m_output.on_state(m_state);
@@ -1050,13 +1078,18 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             return;
         case StunReplyKind::Retry:
             // A challenge or a 5xx is sent again as a new transaction, paced as one; 508 never is (section 7.4,
-            // decision S85.7), nor an Allocate released while it went, nor one that may have made the allocation the
-            // retry would meet as another's (437).
+            // decision S85.7), nor an Allocate released while it went. One that may have made the allocation the retry
+            // would meet as another's (437) deletes it first and is asked again once that is answered.
+            if (pending.kind == Kind::Allocate && m_state == TurnClientState::Allocating &&
+                allocation_unknown(pending.attempt.sent, pending.transaction.sent(),
+                                   TurnError{reply.error, reply.failure, StunOutcome::Answered}))
+            {
+                abandon(slot);
+                delete_unknown(true, now_ns);
+                return;
+            }
             if (reply.error == iana::kStunErrorInsufficientCapacity ||
-                (pending.kind == Kind::Allocate &&
-                 (m_state == TurnClientState::Deleting ||
-                  allocation_unknown(pending.attempt.sent, pending.transaction.sent(),
-                                     TurnError{reply.error, reply.failure, StunOutcome::Answered}))) ||
+                (pending.kind == Kind::Allocate && m_state == TurnClientState::Deleting) ||
                 !launch(slot, TurnPace::Retry, now_ns))
             {
                 on_failed(slot, TurnError{reply.error, reply.failure, StunOutcome::Answered}, &message, now_ns);
@@ -1142,7 +1175,7 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
             }
             else if (unknown)
             {
-                delete_unknown(now_ns); // released while it went, and what it made unknown
+                delete_unknown(false, now_ns); // released while it went, and what it made unknown
             }
             else
             {
@@ -1156,12 +1189,13 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
                 // Section 8.3: a delete that met 437 succeeded; one that failed otherwise leaves the server's copy to
                 // expire, and an Allocate on the 5-tuple before then would meet 437. A family's delete only ends the
                 // allocation when the server holds none.
-                if (done.family == 0U)
+                if (done.family == 0U && error.code == iana::kStunErrorAllocationMismatch)
                 {
-                    if (error.code != iana::kStunErrorAllocationMismatch)
-                    {
-                        keep_tuple();
-                    }
+                    deleted(now_ns);
+                }
+                else if (done.family == 0U)
+                {
+                    keep_tuple();
                     ended(m_end);
                 }
                 else if (error.code == iana::kStunErrorAllocationMismatch)
@@ -1296,7 +1330,7 @@ void TurnClient::fail_allocate(const Pending& done, const TurnError& error, cons
     }
     if (unknown)
     {
-        delete_unknown(now_ns); // Idle once the delete is answered, with this error
+        delete_unknown(false, now_ns); // Idle once the delete is answered, with this error
         return;
     }
     m_state = TurnClientState::Idle;
@@ -1387,7 +1421,7 @@ void TurnClient::on_refreshed(const Pending& done, const StunMessage& message, u
     {
         if (done.family == 0U)
         {
-            ended(m_end);
+            deleted(now_ns);
         }
         return;
     }
