@@ -15,47 +15,39 @@ TP-5, with two exceptions:
 
 ## What landed
 
-- **Relayed path MTU search.** A relayed path searches only when two things hold: its server took DONT-FRAGMENT, and
-  the host's sockets set DF.
-  - Each probe is a Send indication carrying DONT-FRAGMENT (`QuicConnection::sent_probe`, `PathRelay::probe`).
-  - A probe is at most `RelayRoute::probe_bytes`, which is the queue slot less `kTurnSendIndicationBytes`.
-  - A probe is never ChannelData and is never held for a permission. Data then goes as ChannelData.
-- **Packet Too Big on the server's leg.** The report must come from an allocation's server and quote ChannelData of one
-  of its channels or a Send indication; `turn_read_quote` reads either, cut anywhere. It goes to the relayed socket of
-  the peer's family, under the report's limit less `kTurnSendIndicationBytes`, and QUIC matches the quoted packet. Any
-  other report goes on as it came.
-- **Fuzz targets.**
-  - `crd-fuzz-net-stun` checks the quote reader against whole messages and against their cuts.
-  - `crd-fuzz-net-ice-host` adds probes and Packet Too Big reports from the server and from the attacker, and a
-    control bit that has A's Allocates carry DONT-FRAGMENT.
-  - Its `probed` seed sends four probes and has three reports handed on as a relayed socket's.
+- **Relayed path MTU search**, only through a server that took DONT-FRAGMENT and from sockets that set DF: each probe
+  is a Send indication carrying it (`QuicConnection::sent_probe`, `PathRelay::probe`), at most
+  `RelayRoute::probe_bytes`, never ChannelData and never held for a permission.
+- **Packet Too Big on the server's leg**: a report from an allocation's server quoting ChannelData of its channel or a
+  Send indication (`turn_read_quote`, cut anywhere) goes to the relayed socket of the peer's family, its limit less
+  `kTurnSendIndicationBytes`, for QUIC to match. Any other report goes on as it came.
+- **Fuzzing**: `crd-fuzz-net-stun` checks the quote reader on whole and cut messages; `crd-fuzz-net-ice-host` adds
+  probes, server and attacker reports and DONT-FRAGMENT allocations (its `probed` seed: four probes sent, three
+  reports handed on).
 
 ## Evidence
 
-- **Unit tests.** linux-gcc-debug passes `[ice-host],[ice-relay],[turn],[relayed-quic],[client-migration],[stun]`:
-  135 of 137 cases. The other two are the netns cases, which need root (CI runs them).
-- **Repeats.** Both DONT-FRAGMENT cases pass 15 of 15 on debug and on release.
-- **Mutants.** Nine mutants each fail a case:
-  - path MTU discovery off on relayed paths, or on without the host's DF;
-  - no family match, a probe held for a permission, no size bound;
-  - a probe sent as data, in two forms;
-  - no floor under the report's limit;
-  - probe room through a server that did not take DONT-FRAGMENT.
-- **Fuzzing.** Both corpora replay clean. libFuzzer for 600 s each (seed 482) found nothing: `crd-fuzz-net-stun` ran
+- linux-gcc-debug: `[ice-host],[ice-relay],[turn],[relayed-quic],[client-migration],[stun]` pass 135 of 137 (the two
+  netns cases need root; CI runs them); the CTest guards pass but the register's Sudan entry. Both DONT-FRAGMENT cases
+  pass 15 of 15 on debug and release.
+- Nine mutants each fail a case: discovery off on relayed paths or on without the host's DF, no family match, a probe
+  held for a permission, no size bound, a probe sent as data (two forms), no floor under the report's limit, probe room
+  through a server that did not take DONT-FRAGMENT.
+- Both corpora replay clean. libFuzzer for 600 s each (seed 482) found nothing: `crd-fuzz-net-stun` ran
   27.7 million inputs, `crd-fuzz-net-ice-host` 6,907 (its known slow rate, a Remaining item).
 - **Loopback board.** linux-gcc-release, MiB per CPU-second at both ends, best of five interleaved rounds,
-  `--guarded 64 --baseline-guarded --relay-paths`, two runs. Each cell is HEAD / the other program.
+  `--guarded 64 --baseline-guarded --relay-paths`, two runs with the programs swapped. Cells are HEAD / e0660c18e.
+  - First build: the 1 MiB guarded row cost 3.4% and 2.3%. An A/A run of e0660c18e against itself read within 0.1% on
+    that row, so the cost was real. GCC had inlined `report_too_big` into `IoLoop::deliver`, and `deliver` then left
+    the receive loop as a call per datagram (`nm`: an out-of-line `deliver`).
+  - Fix: `report_too_big` is `CRD_NOINLINE`. `deliver` is inlined again, and every row is within 2% in both runs:
 
-| row | against e0660c18e | against a control (HEAD without the per-send `m_sent_probe` store) |
+| row | run 1 | run 2 (swapped) |
 |---|---|---|
-| 1 MiB, plain | 846/851, 856/869, 858/863, 858/892 | 867/870, 855/879 |
-| 1 MiB, guarded, relay attached | 836/865, 843/863, 867/863, 855/882 | 861/867, 849/853 |
-| fixed 64 KiB, plain / guarded | 508/515, 522/516 / 507/517, 509/515 | |
-
-  - The 64 KiB rows are within 2% in both runs.
-  - The 1 MiB rows swing by up to 3.8%. Against the control the swing is the same (−0.3% and −2.7% plain), and the
-    control differs only by the one store a direct path executes. So the swing is layout plus the best round's window
-    reductions (0 to 5), not the change.
+| 1 MiB, plain | 843 / 851 | 857 / 857 |
+| 1 MiB, guarded, relay attached | 840 / 845 | 851 / 861 |
+| fixed 64 KiB, plain | 504 / 501 | 504 / 506 |
+| fixed 64 KiB, guarded, relay attached | 494 / 499 | 492 / 499 |
 
 ## Next
 

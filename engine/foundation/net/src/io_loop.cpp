@@ -1,5 +1,6 @@
 // crd-net -- the transport's I/O loop (4.2a; docs/design/network-foundation.md#ingress).
 
+#include <crd/core/platform.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
 #include <crd/net/ice.hpp>
@@ -720,7 +721,9 @@ bool IoLoop::unwrap(const ReceivedDatagram& datagram, const RelayedDatagram& rel
     return true;
 }
 
-void IoLoop::report_too_big(const ReceivedDatagram& report, u64 now_ns) noexcept
+// Never inlined: reports are rare, and inlined they made deliver() too large for GCC to inline into the receive
+// loop, a call per datagram (2026-12-14).
+CRD_NOINLINE void IoLoop::report_too_big(const ReceivedDatagram& report, u64 now_ns) noexcept
 {
     // Only a socket holding an allocation hears from a TURN server (S92).
     RelayedDatagram relayed;
