@@ -7,44 +7,30 @@ Rows: [SIMD-PERF](../ROADMAP.md#slice-simd-perf) (the TSan fault), [NET-REACH](.
 
 ## CI
 
-- 49181019986 (9a2b7e52f): its newly finished reds (android, linux-gcc-relwithdebinfo, the four arm64 lanes) fail only
-  `crd-repository-tools`, `crd-check-registers` and `crd-comply-sanctions-import`: the register's Sudan entry
-  (resolution 2830 ended on 2026-12-11). 49200743697 (8c41ef47f) is still queued; 49192866498 was cancelled.
+- 49181019986 (9a2b7e52f): every finished red (android, relwithdebinfo, the arm64 lanes, win-asan 1, linux-gcc-asan 2,
+  win-clang-cl-shipping) fails only the register's Sudan entry tests; linux-clang-tsan was still running.
 
 ## The TSan SEGV in `crd-hesap-tensor-permute-kernels-at-sse2` "permute board arms"
 
-- **The hosted fault (job 151200083632, 2f0b20e15):** after 104 s, a WRITE to 0x563b8636a695 in the executable's own
-  image (0.88 MiB above the pc), bp 0x1000000000000000; TSan's report faulted again and aborted as a "nested bug in
-  the same thread" before printing any frame.
-- **Reproduction, bounded:** on WSL's linux-clang-tsan tree (HEAD e686c5f5a), `CRD_CPU_LEVEL=sse2`, the preset's
-  `TSAN_OPTIONS`, `setarch -R`: 200 runs, 8 copies at once (each case runs at 16 workers), 25 rounds, under `nice` and
-  part of the time beside an ASan build: 0 failures. linux-gcc-asan (ASan and UBSan, halt on error): 20 runs, 4 at a
-  time, 0 failures. No jobs or tensor source changed between the passing run (49115212829) and the failing one.
-- **The cause is unproven.** My reading, not tested: the faulting code used rbp as a general register (the sanitizer
-  runtime, or an interceptor such as memcpy, whose odd address suits a byte store), not as an instrumented frame's.
-- **Diagnostics now in place:** the TSan test preset (and `tsan-host-check.py`, held equal by its test) adds
-  `fast_unwind_on_fatal=1 dump_instruction_bytes=1`. A toy that smashes rbp to 0x1000000000000000 and writes into
-  read-only data reproduces the hosted output exactly under the old options (nested bug, no frame); with the new ones
-  it prints `#0 wild(char volatile*) segv.cpp:6:10`, the code bytes at the pc and a summary. The next hosted fault
-  names its function and line.
+- **Hosted fault (job 151200083632, 2f0b20e15):** after 104 s, a WRITE into the executable's image, bp
+  0x1000000000000000; the report faulted again ("nested bug") before any frame.
+- **Bounded reproduction, none:** linux-clang-tsan, `CRD_CPU_LEVEL=sse2`, the preset's options: 200 runs, 8 copies at
+  once of 16 workers, partly beside a build (23 s a run here, not the hosted 104 s on 4 CPUs); gcc ASan and UBSan: 20
+  runs. No jobs or tensor source changed between the passing and failing hosted runs. **The cause is unproven.**
+- **Diagnostics:** the TSan preset (and `tsan-host-check.py`) add `fast_unwind_on_fatal=1 dump_instruction_bytes=1`.
+  On a toy that smashes rbp and writes into read-only data, the old options print the hosted output exactly; the new
+  ones print `#0 wild(char volatile*) segv.cpp:6:10` and the code bytes. Shown on the toy only.
 
 ## NET-REACH: the TURN host reads and sends trains (S87 decision 5)
 
-- **Coalesced receives:** every listener and relayed socket asks for UDP GRO (URO on Windows) by default
-  (`TurnHostConfig::coalesce_receive`, `train_slots`); trains are split in place by `detail::split_train`, now the one
-  helper IoLoop uses too. A turn counts datagrams (`batch` x `batches_per_poll`), so a sender that does not segment
-  keeps its share. The send stage holds two longest trains end to end (128 datagrams, 144 KiB, against 2 MiB of
-  `batch` slots), so a train read whole leaves in one segmented send.
-- **Board:** `crd-quic-board --role turn --coalesce 0|1` and a `trains` count; `quic_board.py --turn` adds the control
-  arm `relayed without trains`, which must join no train.
-- **Tests:** `[turn-host]` 10 cases. Trains both ways, cut past `slot_bytes` in three shapes; 16, 16, 8 datagrams per turn
-  of an unsegmented sender, coalescing or not (HEAD's count); a 64-datagram train relayed is read by a coalescing
-  peer in one receive. Mutants, each failing its case: no train reads; no train count; no `slot_bytes` cut; a
-  budget counting receives (8, 8, 8); a 32-datagram stage (two reads). Release and debug, `[turn-host],[relayed-quic],
-  [turn],[io-loop]` 87 cases 3 and 1 times; win-debug `[turn-host],[relayed-quic]` twice in each ready-set arm.
-  `[.netns]` under `unshare -Urn` (debug): 20 cases pass. `crd-net-quic-board-guarded-check`'s command on the
-  public-checks tree, now four TURN arms: 6 s and 3 s against its 300 s timeout.
-
+- Every socket asks for UDP GRO or URO (`coalesce_receive`, `train_slots`); `detail::split_train` splits trains for
+  both IoLoop and the host; a turn counts datagrams; the stage holds two whole trains (128 datagrams, 144 KiB).
+- Board: `--role turn --coalesce 0|1`, a `trains` count, and the control arm `relayed without trains`.
+- Tests: `[turn-host]` 10 cases (trains both ways and cut three ways; 16, 16, 8 datagrams a turn of an unsegmented
+  sender, HEAD's count; a 64-datagram train relayed in one read). Five mutants on the final code each fail a case: no
+  train reads, no train count, no `slot_bytes` cut, a receive-counted budget (8, 8, 8), a 32-datagram stage. Linux
+  release and debug, win-debug in all three ready-set arms, `[.netns]` (20 cases), the guarded board check on
+  public-checks in 6 s, and the debug lane's 19 guard CTests (only the register's red).
 ## Evidence (linux-gcc-release, best of 5 interleaved rounds, MiB per CPU-second at both ends, two runs)
 
 HEAD (6690fad31) beside this tree in each run for the plain rows; the TURN arms of HEAD's tree with its own driver,
@@ -64,3 +50,10 @@ in runs alternating with this tree's.
   control arm differs only in the server's GRO and doubles the client's system time again (290, 284 us per MiB).
 - **Nothing regressed:** the plain and guarded rows are within 2% of HEAD in both runs, IoLoop's split now shared.
 - **Left:** the server's end reads 32.7 and 31.6 datagrams per receive on the relayed arm against 39.7 direct.
+
+## Next
+
+1. CI: audit 49200743697 (8c41ef47f), the rest of 49181019986 (its linux-clang-tsan permute case), and the first run
+   covering 2eb2a1149 (URO on Windows, macOS, ARM64, sanitizers, win-tidy on `split_train`).
+2. A macOS red in the move case: read its first-refusal message.
+3. The server-relays board arm, then the relayed server end's 32.7 datagrams per receive.
