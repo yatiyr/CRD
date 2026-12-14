@@ -1976,7 +1976,7 @@ template <class AtTurn> struct RelayedWorld
         return index;
     }
 
-    const bool server_relays;
+    bool server_relays; // the server relays (its host has the relay), else the client
 
 private:
     static TurnHostConfig turn_config_for(const Endpoint& listener, const IpAddress& relay, const IpPrefix& peers)
@@ -4034,8 +4034,8 @@ TEST_CASE("QUIC hosts: a router's real Packet Too Big on the leg from a relaying
         bool v6_peer;
         bool dont_fragment;
     };
-    constexpr Arm kArms[] = {{false, false, true}, {false, true, true}, {true, true, true}, {true, true, false}};
-    const Arm arm = kArms[GENERATE(0U, 1U, 2U, 3U)];
+    constexpr Arm arms[] = {{false, false, true}, {false, true, true}, {true, true, true}, {true, true, false}};
+    const Arm arm = arms[GENERATE(0U, 1U, 2U, 3U)];
     INFO("IPv6 leg " << arm.v6_leg << ", IPv6 peer " << arm.v6_peer << ", DONT-FRAGMENT " << arm.dont_fragment);
     RouterPath& path = RouterPath::get();
     UdpSocket server_socket = path.open(RouterPath::Far, arm.v6_peer);

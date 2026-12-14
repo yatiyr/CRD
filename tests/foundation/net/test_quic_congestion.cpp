@@ -2977,8 +2977,8 @@ TEST_CASE("QUIC client migration: a path MTU probe in flight across a move prove
     net.filter = &watch;
     // The client's datagrams over 1,400 bytes are lost: the first path's search, from the ceiling down, still runs
     // once the second socket is proven.
-    constexpr usize kCarried = 1400U;
-    net.path[0].mtu = kCarried;
+    constexpr usize carried = 1400U;
+    net.path[0].mtu = carried;
     REQUIRE(net.run_until([&] { return pair.client.confirmed() && pair.server.confirmed(); }));
     REQUIRE(pair.client.probe_path(pair.socket(1U), net.now) == QuicMigration::Started);
     const usize probed = pair.client.paths().find(pair.socket(1U));
@@ -2990,7 +2990,7 @@ TEST_CASE("QUIC client migration: a path MTU probe in flight across a move prove
         return number != kQuicNoPacket && recovery.unacknowledged_sent_ns(QuicSpace::Application, number) != kNeverNs;
     };
     // The first path's search sends a probe; the move leaves while it is in flight.
-    REQUIRE(net.run_until([&] { return outstanding(watch.probe) && watch.probe_bytes <= kCarried; }));
+    REQUIRE(net.run_until([&] { return outstanding(watch.probe) && watch.probe_bytes <= carried; }));
     REQUIRE(pair.client.path_mtu().state() == QuicPmtuState::Searching);
     const u64 probe = watch.probe;
     REQUIRE(pair.client.migrate(pair.socket(1U), net.now) == QuicMigration::Started);
