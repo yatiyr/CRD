@@ -249,8 +249,8 @@ TurnFrame turn_frame(cont::ConstSpan<u8> stream) noexcept
     {
         return TurnFrame{TurnFrameKind::Partial, kTurnChannelHeaderBytes};
     }
-    // Section 12's first byte: 64 to 79 ChannelData, 0 to 63 STUN; the rest (the reserved range, and DTLS, RTP or
-    // anything else a datagram's demultiplexing would take) frames nothing.
+    // Section 12's first byte: 64 to 79 ChannelData, 0 to 63 STUN, the rest (the reserved range, RTP and anything
+    // else past it) nothing. A TLS or DTLS record (20 to 63) takes the STUN branch and fails its length or cookie.
     if ((stream[0] & 0xF0U) == 0x40U)
     {
         if (stream.size() < kTurnChannelHeaderBytes)
@@ -1447,7 +1447,7 @@ void TurnServer::on_closed(u16 listener, const Endpoint& client, u64 now_ns) noe
         return;
     }
     m_now_ns = now_ns;
-    const u32 index = find(listener, client);
+    const u32 index = find_live(listener, client, now_ns); // one past its lifetime ends as expired, not closed
     if (index != kNoConnection)
     {
         end(index, now_ns);

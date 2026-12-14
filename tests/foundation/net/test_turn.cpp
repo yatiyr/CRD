@@ -469,15 +469,23 @@ TEST_CASE("TURN: messages framed on a stream, ChannelData padded (RFC 8489 6.2.2
     // length that is no whole of fours; another cookie (RFC 3489's header, or bytes out of step).
     const u8 reserved[1] = {0x50U};
     const u8 high[1] = {0xFFU};
-    const u8 dtls[1] = {0x16U + 0x80U};
+    const u8 rtp[1] = {0x80U};
     CHECK((frame(reserved, TurnFrameKind::Invalid, 0U) && frame(high, TurnFrameKind::Invalid, 0U) &&
+           frame(rtp, TurnFrameKind::Invalid, 0U)));
+    // A TLS record (a ClientHello of 512 bytes) takes the STUN branch and fails its length; a DTLS 1.2 one (epoch 0)
+    // passes the length and fails the cookie.
+    const u8 tls[5] = {0x16U, 0x03U, 0x01U, 0x02U, 0x00U};
+    const u8 dtls[8] = {0x16U, 0xFEU, 0xFDU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+    CHECK((frame(ConstSpan<u8>(tls, 3U), TurnFrameKind::Partial, kStunHeaderBytes) &&
+           frame(tls, TurnFrameKind::Invalid, 0U)));
+    CHECK((frame(ConstSpan<u8>(dtls, 7U), TurnFrameKind::Partial, kStunHeaderBytes + 0xFD00U) &&
            frame(dtls, TurnFrameKind::Invalid, 0U)));
     const u8 odd[4] = {0x00U, 0x01U, 0x00U, 0x06U};
     CHECK(frame(odd, TurnFrameKind::Invalid, 0U));
     const u8 cookie[8] = {0x00U, 0x01U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x43U};
     CHECK(frame(ConstSpan<u8>(cookie, 7U), TurnFrameKind::Partial, kStunHeaderBytes));
     CHECK(frame(cookie, TurnFrameKind::Invalid, 0U));
-    // The first two bits are all a STUN message's first byte is judged by (0 to 63; the type's checks are the reader's).
+    // A STUN message's first byte is judged by its first two bits alone (the type's checks are the reader's).
     const u8 type[8] = {0x3FU, 0xFFU, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U};
     CHECK(frame(type, TurnFrameKind::Partial, kStunHeaderBytes));
 }
@@ -1583,7 +1591,8 @@ TEST_CASE("TURN server: a stream connection's close ends its allocation, and pad
     const usize answers = harness.output.client_count;
     harness.server->on_closed(0U, kClientA, now);
     CHECK((harness.server->allocations() == 0U && counters.closed == 1U && counters.ended == 1U));
-    CHECK((harness.output.ends == 1U && harness.output.ended.ended_ns == now && harness.output.ended.to_peer_bytes == 3U));
+    CHECK((harness.output.ends == 1U && harness.output.ended.ended_ns == now &&
+           harness.output.ended.to_peer_bytes == 3U));
     CHECK((harness.relays.opened == 1U && harness.relays.closed == 1U && harness.relays.last_closed == 100U));
     harness.server->on_client(0U, kClientA, ConstSpan<u8>(message, 8U), Ecn::NotEct, now);
     harness.server->on_peer(100U, kPeer1, data, Ecn::NotEct, now);
@@ -1596,6 +1605,11 @@ TEST_CASE("TURN server: a stream connection's close ends its allocation, and pad
             StunReplyKind::Accepted);
     CHECK(bind() == 0U);
     CHECK(harness.server->allocations() == 1U);
+    // Closed past its lifetime before the timers ran, it ends as expired: no close counted.
+    const u64 expiry = now + (kTurnDefaultLifetimeS * kSecond);
+    harness.server->on_closed(0U, kClientA, expiry + kSecond);
+    CHECK((harness.server->allocations() == 0U && harness.output.ends == 2U && counters.closed == 1U &&
+           counters.ended == 2U));
 }
 
 TEST_CASE("TURN server: an allocation past its lifetime is gone to requests before the timers run",
