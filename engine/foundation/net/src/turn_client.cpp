@@ -819,6 +819,18 @@ void TurnClient::unbind(const Endpoint& peer) noexcept
     }
 }
 
+void TurnClient::install(u32 index, u64 until_ns, bool report, u64 now_ns) noexcept
+{
+    Permission& permission = m_permissions[index];
+    const bool fresh = permission.expiry_ns <= now_ns;
+    permission.expiry_ns = (permission.expiry_ns > until_ns) ? permission.expiry_ns : until_ns;
+    // An answer later than its request's lifetime (the client not run meanwhile) installs nothing the client believes.
+    if (fresh && report && permission.expiry_ns > now_ns)
+    {
+        m_output.on_permission(permission.address, TurnError{0U, StunFailure::None, StunOutcome::Answered});
+    }
+}
+
 bool TurnClient::permitted(const IpAddress& peer, u64 now_ns) const noexcept
 {
     const u32 index = m_ready ? find_permission(peer) : kNone;
@@ -1125,28 +1137,21 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
             on_refreshed(done, message, now_ns);
             break;
         case Kind::Permission:
-        {
-            Permission& permission = m_permissions[done.target];
-            const bool fresh = permission.expiry_ns <= now_ns;
-            permission.pending = kNone;
-            permission.expiry_ns = done.first_ns + kPermissionNs;
-            if (fresh)
-            {
-                m_output.on_permission(permission.address, TurnError{0U, StunFailure::None, StunOutcome::Answered});
-            }
+            m_permissions[done.target].pending = kNone;
+            install(done.target, done.first_ns + kPermissionNs, true, now_ns);
             break;
-        }
         case Kind::Channel:
         {
             Channel& channel = m_channels[done.target];
             const bool fresh = channel.expiry_ns <= now_ns;
             channel.pending = kNone;
             channel.expiry_ns = done.first_ns + kChannelNs;
-            // Section 12.3: the binding installed or refreshed the peer's permission too.
+            // Section 12.3: the binding installed or refreshed the peer's permission too, which a wanted one that had
+            // lapsed is reported by (its CreatePermission's answer, coming later, finds it live).
             const u32 permission = find_permission(channel.peer.address);
-            if (permission != kNone && m_permissions[permission].expiry_ns < done.first_ns + kPermissionNs)
+            if (permission != kNone)
             {
-                m_permissions[permission].expiry_ns = done.first_ns + kPermissionNs;
+                install(permission, done.first_ns + kPermissionNs, m_permissions[permission].wanted, now_ns);
             }
             if (fresh)
             {
@@ -1483,7 +1488,13 @@ void TurnClient::settle(u64 now_ns) noexcept
         }
         if (permission.expiry_ns != 0U && now_ns >= permission.expiry_ns)
         {
+            // Its refreshes went unanswered, or nothing ran the client (resume): no longer believed live, and asked
+            // again below while wanted, which the application hears before it sends there again.
             permission.expiry_ns = 0U;
+            if (permission.wanted)
+            {
+                m_output.on_permission(permission.address, TurnError{0U, StunFailure::None, StunOutcome::Pending});
+            }
         }
         const bool kept = permission.wanted || permission.holds != 0U;
         if (!kept && permission.expiry_ns == 0U && permission.pending == kNone)

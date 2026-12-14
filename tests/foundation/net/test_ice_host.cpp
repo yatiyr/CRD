@@ -2213,6 +2213,11 @@ struct RelayWire
                         ++refreshes_dropped;
                         continue;
                     }
+                    if (drop_permissions && is_request(out.datagram.view(), iana::kStunMethodCreatepermission))
+                    {
+                        ++permissions_dropped;
+                        continue;
+                    }
                     const ConstSpan<u8> refused =
                         forge_in_place ? ConstSpan<u8>() : forge.refuse(out.datagram.view(), forge_faults);
                     if (!refused.empty())
@@ -2370,6 +2375,8 @@ struct RelayWire
     usize refresh_requests = 0U; // A's Refresh requests, deletes and retransmissions included
     usize channel_binds = 0U;    // A's ChannelBind requests, retransmissions included
     usize refreshes_dropped = 0U;
+    bool drop_permissions = false; // A's CreatePermission requests are lost on the way to the server
+    usize permissions_dropped = 0U;
     AnswerForge forge;           // the server's answers forged: in place of its success, or before it sees a request
     bool forge_in_place = false; // rewrite (the server acted) rather than refuse (it saw nothing)
     u32 forge_faults = 0U;
@@ -2691,6 +2698,81 @@ TEST_CASE("ICE host: an allocation whose base leaves and returns within its life
         CHECK(wire->mismatches == 1U);
         CHECK(wire->server->counters().allocated == allocated + 1U);
     }
+}
+
+TEST_CASE("ICE host: an allocation resumed after its base was away past its permissions' 300 s reads them asked, not "
+          "granted, until its client has them again, and a session then completes through it with no check refused",
+          "[net][ice-host][net-reach][ice-relay]")
+{
+    // Session 0 completed through the relay on its relayed candidate alone; then A's address leaves the host for 320 s
+    // (inside the allocation's 600 s, past the permission toward B's address), session 0 fails on its lost relayed base
+    // and is removed on A, and `late`, a session with no peer, is still gathering at the return, so the allocation is
+    // resumed by a refresh. The server sees none of A's CreatePermissions for 2 s after that: a check from session 1's
+    // relayed candidate to B's same address would go into a permission the server no longer holds.
+    Session late; // outlives the hosts
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    Endpoint relayed;
+    Endpoint remote;
+    REQUIRE(wire->as[0].agent->selected(relayed, remote));
+    const IceRelay* const relay = wire->a_ice->relay();
+    const TurnClient* const client = relay->client(relayed);
+    REQUIRE(client != nullptr);
+    REQUIRE(wire->run(1U * kSecond, [&] { return client->channel(remote, wire->clock.now) != 0U; }));
+    wire->a_ice->on_addresses(ConstSpan<HostAddress>(), true, wire->clock.now);
+    REQUIRE(wire->run(1U * kMs, [&] { return wire->as[0].agent->state() == IceState::Failed; }));
+    wire->a_ice->remove(0U);
+    RelayWire::make(late, IceRole::Controlling, 11U, wire->a_ice->permits());
+    REQUIRE(wire->a_ice->add(IceSession{late.agent.get(), nullptr}, ConstSpan<IceGathered>()) == 0);
+    wire->late = 0U;
+    // At every turn: the relay reads Granted toward B's address only while the allocation's client holds it.
+    usize granted_unheld = 0U;
+    const auto held = [&]
+    {
+        const bool granted = relay->permission(relayed, remote.address) == IcePermission::Granted;
+        granted_unheld += (granted && !client->permitted(remote.address, wire->clock.now)) ? 1U : 0U;
+        return false;
+    };
+    REQUIRE_FALSE(wire->run(320U * kSecond, held, 100U * kMs));
+    CHECK_FALSE(client->permitted(remote.address, wire->clock.now));
+    CHECK(client->state() == TurnClientState::Allocated);
+    const u64 allocated = wire->server->counters().allocated;
+    wire->drop_permissions = true;
+    Reading reading;
+    reading.add(wire->a_local.address, 1U);
+    wire->a_ice->on_addresses(reading.read(), true, wire->clock.now);
+    REQUIRE(wire->run(1U * kSecond,
+                      [&]
+                      {
+                          static_cast<void>(held());
+                          return wire->relayed_signals[2] == 1U;
+                      }));
+    CHECK(relay->relayed_socket(relayed) >= 0); // the same relayed address, resumed
+    CHECK(relay->permission(relayed, remote.address) == IcePermission::Asked);
+    const u64 dropped = wire->a_ice->counters().send_dropped;
+    wire->add(1U, false, 0U);
+    REQUIRE_FALSE(wire->run(2U * kSecond, held));
+    CHECK(wire->permissions_dropped != 0U);
+    CHECK(relay->permission(relayed, remote.address) == IcePermission::Asked);
+    wire->drop_permissions = false;
+    REQUIRE(wire->run(10U * kSecond,
+                      [&]
+                      {
+                          static_cast<void>(held());
+                          return wire->as[1].agent->state() != IceState::Running &&
+                                 wire->bs[1].agent->state() != IceState::Running;
+                      }));
+    CHECK(wire->as[1].agent->state() == IceState::Completed);
+    CHECK(wire->bs[1].agent->state() == IceState::Completed);
+    Endpoint base;
+    REQUIRE(wire->as[1].agent->selected(base, remote));
+    CHECK(base == relayed);
+    CHECK(relay->permission(relayed, remote.address) == IcePermission::Granted);
+    CHECK(granted_unheld == 0U);
+    CHECK(wire->a_ice->counters().send_dropped == dropped); // no check went into a permission the client lacked
+    CHECK(wire->server->counters().allocated == allocated);  // no Allocate: the server's allocation resumed
+    CHECK(wire->mismatches == 0U);
 }
 
 TEST_CASE("ICE host: a base lost with no allocation standing has one made at its return for the session that joined "

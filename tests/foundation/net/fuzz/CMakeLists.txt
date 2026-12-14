@@ -93,7 +93,7 @@ crd_fuzz_target(crd-fuzz-net-host-watch
 #                           message or ChannelData), new transactions 5 ms apart across sessions and the relay, no
 #                           437 to a new Allocate but after a replay, no busy-loop deadline, and a QUIC path granted
 #                           exactly when a live session's agent consents there and only where a live session's pair
-#                           carries it.
+#                           carries it, and a relayed permission Granted only while its allocation's client holds it.
 crd_fuzz_target(crd-fuzz-net-ice-host
     SOURCES fuzz_ice_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-ice-host")
 

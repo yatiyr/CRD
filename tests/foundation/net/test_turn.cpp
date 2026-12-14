@@ -1606,6 +1606,11 @@ public:
     {
         last_permission = peer;
         last_error = error;
+        if (error.code == 0U && error.outcome == StunOutcome::Pending)
+        {
+            ++lapsed_permissions;
+            return;
+        }
         ++((error.code == 0U && error.outcome == StunOutcome::Answered) ? permissions : refused_permissions);
     }
 
@@ -1641,6 +1646,7 @@ public:
     u16 last_channel = 0U;
     u32 permissions = 0U;
     u32 refused_permissions = 0U;
+    u32 lapsed_permissions = 0U; // a wanted one's lifetime passed unrefreshed: asked again
     u32 channels = 0U;
     u32 refused_channels = 0U;
     u64 ta_ns = 0U;
@@ -2141,6 +2147,67 @@ TEST_CASE("TURN client: SHA-256 whenever the server offers it beside MD5 (sectio
     StunMessage sealed;
     REQUIRE(sealed.parse(second.bytes()) == StunRefusal::None);
     CHECK(password_algorithm(sealed) == kStunPasswordMd5);
+}
+
+TEST_CASE("TURN client: a wanted permission whose refreshes go unanswered is reported lapsed at its end, asked again "
+          "and reported installed by the answer that comes, a ChannelBind's included",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    Allocated a(wire);
+    TurnClient& client = a.client;
+    Application& app = a.application;
+    const u8 hello[] = {1U, 2U, 3U};
+    SECTION("its CreatePermission's answers lost from just before its refresh to past its end")
+    {
+        const u64 asked = wire.now;
+        REQUIRE(client.permit(kPeer1.address, wire.now));
+        wire.run(wire.now + kSecond);
+        REQUIRE(app.permissions == 1U);
+        wire.run(asked + 239U * kSecond);
+        wire.drop_to_clients = true;
+        wire.run(asked + 299U * kSecond);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        CHECK(app.lapsed_permissions == 0U);
+        wire.run(asked + 301U * kSecond);
+        CHECK_FALSE(client.permitted(kPeer1.address, wire.now));
+        CHECK(app.lapsed_permissions == 1U);
+        CHECK(app.last_permission == kPeer1.address);
+        CHECK(app.refused_permissions == 0U);
+        CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::NoPermission);
+        // Still asked for: the next answer installs it, reported once; the lapse once.
+        wire.drop_to_clients = false;
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        CHECK(app.permissions == 2U);
+        CHECK(app.lapsed_permissions == 1U);
+        CHECK(client.send(kPeer1, hello, Ecn::NotEct, false, wire.now) == TurnSend::Sent);
+        CHECK(client.state() == TurnClientState::Allocated);
+    }
+    SECTION("forgotten, it runs out unreported: no one wants it")
+    {
+        REQUIRE(client.permit(kPeer1.address, wire.now));
+        wire.run(wire.now + kSecond);
+        client.forget(kPeer1.address);
+        wire.run(wire.now + 301U * kSecond);
+        CHECK_FALSE(client.permitted(kPeer1.address, wire.now));
+        CHECK(app.lapsed_permissions == 0U);
+        CHECK(app.permissions == 1U);
+    }
+    SECTION("its CreatePermission's answer lost and its peer's ChannelBind answered: installed by that (section "
+            "12.3), reported once")
+    {
+        wire.drop_answer_to = kStunMethodCreatepermission;
+        REQUIRE(client.permit(kPeer1.address, wire.now));
+        REQUIRE(client.bind(kPeer1, wire.now) != 0U);
+        wire.run(wire.now + 100U * kMs); // both answers due in 20 ms; the CreatePermission's next send in 500 ms
+        CHECK(app.channels == 1U);
+        CHECK(client.permitted(kPeer1.address, wire.now));
+        CHECK(app.permissions == 1U);
+        wire.run(wire.now + kSecond);
+        CHECK(app.permissions == 1U);
+        CHECK(app.lapsed_permissions == 0U);
+    }
 }
 
 TEST_CASE("TURN client: permissions kept while wanted, Send out, Data in from permitted peers only",
@@ -3421,6 +3488,7 @@ TEST_CASE("TURN client: allocations, permissions, channels and data over a lossy
         CHECK(client.permitted(kPeer1.address, wire.now));
         CHECK(client.channel(kPeer2, wire.now) == number);
         CHECK(app.refused_permissions == 0U);
+        CHECK(app.lapsed_permissions == 0U);
         CHECK(app.refused_channels == 0U);
         CHECK(wire.server->allocations() == 1U);
         CHECK(sent == 2U * 720U);

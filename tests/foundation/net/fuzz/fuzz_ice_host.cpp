@@ -48,6 +48,8 @@
 // (TurnClient::indication_room); the loop counts each. A restart is refused exactly when the session is gone or
 // A's base for it is lost, and leaves its previous generation live exactly when that had completed.
 // A session of A selected on a relayed address whose allocation ended is Completed at the end of one turn at most.
+// The relay reads a permission Granted only while the allocation's client believes it live (a check goes through an
+// allocation only under a permission its client holds: none of an ended allocation's, none lapsed unrefreshed).
 // A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
 // closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
 // the loop's count of slots taken up the host's; host_candidates() lists served bases only, under unique descending
@@ -1040,6 +1042,28 @@ void check_orphans(World& world)
     }
 }
 
+// A check goes through an allocation only under a permission its client holds (RFC 8656 section 9: a permission is
+// its allocation's, and lapses unrefreshed): the relay reads Granted toward a peer only while the allocation's client
+// believes that permission live.
+void check_permissions(const World& world)
+{
+    const IceRelay* const relay = world.a.ice.relay();
+    for (u32 number = 0U; relay != nullptr && number < kIceRelayedSockets; ++number)
+    {
+        IceRelayRoute route;
+        if (!relay->relayed_route(number, route))
+        {
+            continue;
+        }
+        const TurnClient* const client = relay->client(route.relayed);
+        for (const Endpoint& peer : kPeers)
+        {
+            CRD_FUZZ_REQUIRE(relay->permission(route.relayed, peer.address) != IcePermission::Granted ||
+                             (client != nullptr && client->permitted(peer.address, world.clock.now)));
+        }
+    }
+}
+
 void turn(World& world)
 {
     trickle(world);
@@ -1061,6 +1085,7 @@ void turn(World& world)
     check_consent(world, world.b, 1U);
     check_hosts(world.a);
     check_orphans(world);
+    check_permissions(world);
     // The relay's counts, and only served bases relaying.
     const IceHostCounters& counted = world.a.ice.counters();
     CRD_FUZZ_REQUIRE(counted.relayed_received + counted.relayed_unrouted <= counted.turn_received);
@@ -1772,4 +1797,41 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     ended_wraps(0xA7U); // under new ones
     turns(2U);
     sink.add("allocation-ended", ended, length);
+    // The two sessions through the relay, complete by 1.2 s; then socket 0's address leaves for 320 s, past the
+    // permissions' 300 s and within its allocation's lifetime; both sessions restart on socket 1, gathering again when
+    // the address returns, so socket 0's allocation is resumed by a refresh. Its client asks again for the permissions
+    // that lapsed while nothing ran it, and the relay reads them Asked, not Granted, until the server answers.
+    u8 resumed[kMaxInput] = {0x81U, 0x67U};
+    length = 2U;
+    const auto resumed_turns = [&](usize count)
+    {
+        for (usize step = 0U; step < count; ++step)
+        {
+            resumed[length++] = 0x00U; // advance 10 ms and turn
+            resumed[length++] = 9U;
+            for (usize datagram = 0U; datagram < 6U; ++datagram)
+            {
+                resumed[length++] = 0x01U; // deliver the first datagram of the wire
+                resumed[length++] = 0x00U;
+            }
+        }
+    };
+    resumed_turns(120U);
+    const u8 away[] = {0x17U, 0x02U}; // A's addresses without socket 0's
+    for (const u8 byte : away)
+    {
+        resumed[length++] = byte;
+    }
+    resumed_turns(2U);
+    // The clock jumps 256 s and 64 s; both sessions restart, A on socket 1 (host_candidates()' first); both addresses.
+    const u8 restarted_away[] = {0x8FU, 255U, 0x8FU, 63U, 0x0EU, 0x00U, 0x00U, 0x0EU, 0x01U, 0x00U};
+    for (const u8 byte : restarted_away)
+    {
+        resumed[length++] = byte;
+    }
+    resumed_turns(3U);
+    resumed[length++] = 0x17U;
+    resumed[length++] = 0x03U;
+    resumed_turns(80U);
+    sink.add("resumed-past-permissions", resumed, length);
 }

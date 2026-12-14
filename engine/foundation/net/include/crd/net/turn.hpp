@@ -522,7 +522,9 @@ public:
     // of the client's own, section 12.3's out-of-sync ChannelBind or section 7.3's unusable answer), or Idle (error(),
     // end()).
     virtual void on_state(TurnClientState state) noexcept { static_cast<void>(state); }
-    // A permission was installed (error.code 0 and outcome Answered), or a request for it failed: no longer kept.
+    // A permission was installed (error.code 0 and outcome Answered), a wanted one's lifetime passed unrefreshed and
+    // it is asked for again (error.code 0 and outcome Pending: not believed live until an Answered), or a request for
+    // it failed: no longer kept.
     virtual void on_permission(const IpAddress& peer, const TurnError& error) noexcept
     {
         static_cast<void>(peer);
@@ -711,6 +713,9 @@ private:
     [[nodiscard]] u32 find_channel(const Endpoint& peer) const noexcept;
     // The address's permission entry, taken when it has none; ~0U for a full table.
     [[nodiscard]] u32 hold_permission(const IpAddress& address) noexcept;
+    // Permission `index` installed until `until_ns` by a success sent at its time (a CreatePermission's, or a
+    // ChannelBind's, section 12.3): reported when it was not believed live, is now, and `report`.
+    void install(u32 index, u64 until_ns, bool report, u64 now_ns) noexcept;
     [[nodiscard]] bool hears(const IpAddress& address, u64 now_ns) const noexcept;
 
     memory::IAllocator& m_allocator;

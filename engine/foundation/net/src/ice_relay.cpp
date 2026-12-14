@@ -85,15 +85,26 @@ void IceRelay::Output::on_state(TurnClientState state) noexcept
     relay->on_state(relay->m_relays[index], state);
 }
 
+// A permission installed is Granted; one whose lifetime passed unrefreshed (a refresh's answers lost, or a base away
+// past it, restore_base) is Asked while its client asks again, so no check goes through it before the server holds
+// it again; a refusal fails its pairs.
 void IceRelay::Output::on_permission(const IpAddress& peer, const TurnError& error) noexcept
 {
     Relay& owner = relay->m_relays[index];
-    const bool granted = error.code == 0U && error.outcome == StunOutcome::Answered;
+    IcePermission state = IcePermission::Refused;
+    if (error.code == 0U && error.outcome == StunOutcome::Answered)
+    {
+        state = IcePermission::Granted;
+    }
+    else if (error.code == 0U && error.outcome == StunOutcome::Pending)
+    {
+        state = IcePermission::Asked;
+    }
     for (u32 entry = 0U; entry < owner.asked_count; ++entry)
     {
         if (owner.asked[entry].peer == peer)
         {
-            owner.asked[entry].state = granted ? IcePermission::Granted : IcePermission::Refused;
+            owner.asked[entry].state = state;
         }
     }
     ++relay->m_revision;
