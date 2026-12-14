@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstring>
+#include <thread>
 
 #if CRD_OS_LINUX
 #include "router_namespace_fixture.hpp"
@@ -266,6 +267,276 @@ TEST_CASE("TURN server host: an allocation on a drawn port relays both ways over
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.client.state() == TurnClientState::Idle; }));
     CHECK(host.relays_open() == 0U);
     CHECK(port_free(relayed.port));
+}
+
+namespace
+{
+// A client's segmented send of 16 ChannelData messages of `size` data bytes on its channel, and a peer's of as many
+// datagrams to the relayed address, each relayed whole and in order by a host that coalesces or not; what was cut
+// past `slot_bytes` is counted and never relayed.
+void relay_trains(bool coalesce, u32 slot_bytes, usize size)
+{
+    constexpr usize kTrain = 16U;
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener{IpAddress::v4_loopback(), 0U};
+    TurnHostConfig config = host_config(&listener);
+    config.coalesce_receive = coalesce;
+    config.slot_bytes = slot_bytes;
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    ClientEnd end(allocator, host.listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    const Endpoint relayed = end.client.relayed(AddressFamily::V4);
+    UdpSocket peer = open_loopback();
+    REQUIRE(peer.is_open());
+    const Endpoint peer_address = peer.local_endpoint();
+    const u16 channel = end.client.bind(peer_address, clock.now);
+    REQUIRE(channel != 0U);
+    ClientEnd* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.bound; }));
+    const bool cut = size + 4U > slot_bytes; // the client's ChannelData; the peer's datagram is 4 bytes shorter
+
+    // The client's train: each message carries its index in its first data byte.
+    u8 messages[kTrain][kBytes] = {};
+    OutgoingDatagram train[kTrain];
+    for (usize index = 0U; index < kTrain; ++index)
+    {
+        u8 data[kBytes] = {};
+        std::memset(data, 0xA5, size);
+        data[0] = static_cast<u8>(index);
+        const usize written = turn_write_channel_data(channel, ConstSpan<u8>(data, size), Span<u8>(messages[index]));
+        REQUIRE(written == size + 4U);
+        train[index] = OutgoingDatagram{ConstSpan<u8>(messages[index], written), host.listener(0U), Ecn::NotEct};
+    }
+    REQUIRE(end.socket.send(ConstSpan<OutgoingDatagram>(train, kTrain)).count == kTrain);
+    u8 got[kBytes] = {};
+    Endpoint from;
+    if (cut)
+    {
+        // Nothing reaches the peer, and the host counts each of the client's datagrams cut.
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return host.counters().truncated == kTrain; }));
+        CHECK(host.server().counters().to_peer == 0U);
+    }
+    else
+    {
+        for (usize index = 0U; index < kTrain; ++index)
+        {
+            REQUIRE(receive_one(host, peer, got, from) == size);
+            CHECK((from == relayed && got[0] == static_cast<u8>(index) && got[size - 1U] == 0xA5U));
+        }
+        CHECK(host.counters().truncated == 0U);
+    }
+
+    // The peer's train to the relayed address: as many datagrams of the same size back to the client as ChannelData.
+    for (usize index = 0U; index < kTrain; ++index)
+    {
+        std::memset(messages[index], 0x5A, size);
+        messages[index][0] = static_cast<u8>(index);
+        train[index] = OutgoingDatagram{ConstSpan<u8>(messages[index], size), relayed, Ecn::NotEct};
+    }
+    REQUIRE(peer.send(ConstSpan<OutgoingDatagram>(train, kTrain)).count == kTrain);
+    const u64 truncated = host.counters().truncated;
+    if (size > slot_bytes)
+    {
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return host.counters().truncated == truncated + kTrain; }));
+        CHECK(end.data_count == 0U);
+    }
+    else
+    {
+        u32 in_order = 0U;
+        const auto all = [&]
+        {
+            // on_data keeps the last datagram; each one is checked as it arrives.
+            const bool next = end.data_count == in_order + 1U && end.received == size &&
+                              end.last[0] == static_cast<u8>(in_order) && end.last_peer == peer_address;
+            in_order += next ? 1U : 0U;
+            return in_order == kTrain || end.data_count > in_order;
+        };
+        // One datagram a pump: the client's socket reads them one by one.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!all() && std::chrono::steady_clock::now() < deadline)
+        {
+            static_cast<void>(host.poll());
+            u8 storage[kBytes];
+            ReceivedDatagram slot;
+            slot.storage = Span<u8>(storage, sizeof(storage));
+            if (end.socket.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U)
+            {
+                end.client.on_datagram(0U, slot.peer, ConstSpan<u8>(storage, slot.size), slot.ecn, clock.now);
+            }
+            else
+            {
+                static_cast<void>(end.socket.wait_readable(1'000'000U));
+            }
+        }
+        CHECK(in_order == kTrain);
+        CHECK(end.data_count == kTrain);
+    }
+    if (!coalesce)
+    {
+        CHECK(host.counters().trains == 0U);
+    }
+#if CRD_OS_LINUX
+    else if (end.socket.features().segmented_send && peer.features().segmented_send)
+    {
+        // Each train reached its socket whole: UDP_GRO joins a loopback train that UDP_SEGMENT sent.
+        CHECK(host.counters().trains >= 2U);
+    }
+#endif
+}
+} // namespace
+
+TEST_CASE("TURN server host: a client's and a peer's trains are read whole where the host coalesces, each of their "
+          "datagrams relayed in order, and one past slot_bytes cut",
+          "[net][turn-host][net-reach]")
+{
+    SECTION("coalescing")
+    {
+        relay_trains(true, 1500U, 1000U);
+    }
+    SECTION("one datagram a slot")
+    {
+        relay_trains(false, 1500U, 1000U);
+    }
+    SECTION("coalescing, every datagram past slot_bytes")
+    {
+        relay_trains(true, 1280U, 1300U);
+    }
+    SECTION("one datagram a slot, every datagram past slot_bytes")
+    {
+        relay_trains(false, 1280U, 1300U);
+    }
+    SECTION("coalescing, the client's ChannelData alone past slot_bytes")
+    {
+        relay_trains(true, 1280U, 1278U);
+    }
+}
+
+TEST_CASE("TURN server host: a turn hands on batch times batches_per_poll datagrams of a sender that does not "
+          "segment, whether its socket coalesces or not",
+          "[net][turn-host][net-reach]")
+{
+    // HEAD before coalescing read batches_per_poll receives of `batch` slots a turn: 8 x 2 = 16 datagrams here. A
+    // coalescing socket's train slot holds one datagram of such a sender, so counting receives would hand on 4 x 2.
+    bool coalesce = true;
+    SECTION("coalescing")
+    {
+        coalesce = true;
+    }
+    SECTION("one datagram a slot")
+    {
+        coalesce = false;
+    }
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener{IpAddress::v4_loopback(), 0U};
+    TurnHostConfig config = host_config(&listener);
+    config.coalesce_receive = coalesce;
+    config.batch = 8U;
+    config.batches_per_poll = 2U;
+    config.train_slots = 4U;
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    ClientEnd end(allocator, host.listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    UdpOptions options;
+    options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
+    options.segment_send = false; // a datagram a message
+    SocketError error = SocketError::None;
+    UdpSocket peer = UdpSocket::open(options, error);
+    REQUIRE(peer.is_open());
+    constexpr usize kSent = 40U;
+    u8 data[100] = {};
+    OutgoingDatagram datagrams[kSent];
+    for (OutgoingDatagram& datagram : datagrams)
+    {
+        datagram =
+            OutgoingDatagram{ConstSpan<u8>(data, sizeof(data)), end.client.relayed(AddressFamily::V4), Ecn::NotEct};
+    }
+    REQUIRE(peer.send(ConstSpan<OutgoingDatagram>(datagrams, kSent)).count == kSent);
+    // Every datagram waits at the relayed socket before the turns (a loopback datagram may land after its send).
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    u64 taken[3] = {};
+    for (u64& turn : taken)
+    {
+        const u64 before = host.counters().received;
+        static_cast<void>(host.poll());
+        turn = host.counters().received - before;
+    }
+    INFO("coalescing " << coalesce << ": " << taken[0] << ", " << taken[1] << ", " << taken[2]);
+    CHECK((taken[0] == 16U && taken[1] == 16U && taken[2] == 8U));
+    CHECK(host.counters().trains == 0U);
+}
+
+TEST_CASE("TURN server host: a train relayed to one peer leaves in one segmented send, whole",
+          "[net][turn-host][net-reach]")
+{
+    // 64 ChannelData messages of 1,000 bytes (the most one train holds) from the client's segmenting socket: HEAD's
+    // stage held `batch` (32) datagrams, so the peer's coalescing socket read the train relayed as two.
+    constexpr usize kTrain = kMaxTrainDatagrams;
+    constexpr usize kSize = 1000U;
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener{IpAddress::v4_loopback(), 0U};
+    TurnServerHost host(allocator, clock, host_config(&listener));
+    REQUIRE(host.ready());
+    ClientEnd end(allocator, host.listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    UdpOptions options;
+    options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
+    options.coalesce_receive = true;
+    SocketError error = SocketError::None;
+    UdpSocket peer = UdpSocket::open(options, error);
+    REQUIRE(peer.is_open());
+    const u16 channel = end.client.bind(peer.local_endpoint(), clock.now);
+    REQUIRE(channel != 0U);
+    ClientEnd* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.bound; }));
+    u8 messages[kTrain][kSize + 4U] = {};
+    OutgoingDatagram train[kTrain];
+    for (usize index = 0U; index < kTrain; ++index)
+    {
+        u8 data[kSize] = {};
+        data[0] = static_cast<u8>(index);
+        REQUIRE(turn_write_channel_data(channel, ConstSpan<u8>(data, kSize), Span<u8>(messages[index])) == kSize + 4U);
+        train[index] = OutgoingDatagram{ConstSpan<u8>(messages[index], kSize + 4U), host.listener(0U), Ecn::NotEct};
+    }
+    REQUIRE(end.socket.send(ConstSpan<OutgoingDatagram>(train, kTrain)).count == kTrain);
+    // The peer reads what arrives, a train a slot where its socket coalesces, until every datagram is in.
+    u8 storage[kMaxTrainBytes] = {};
+    usize datagrams = 0U;
+    usize reads = 0U;
+    bool ordered = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (datagrams < kTrain && std::chrono::steady_clock::now() < deadline)
+    {
+        static_cast<void>(host.poll());
+        ReceivedDatagram slot;
+        slot.storage = Span<u8>(storage, sizeof(storage));
+        if (peer.receive(Span<ReceivedDatagram>(&slot, 1U)).count != 1U)
+        {
+            static_cast<void>(peer.wait_readable(1'000'000U));
+            continue;
+        }
+        ++reads;
+        const usize segment = (slot.segment != 0U) ? slot.segment : slot.size;
+        for (usize at = 0U; at < slot.size; at += segment)
+        {
+            ordered = ordered && storage[at] == static_cast<u8>(datagrams);
+            ++datagrams;
+        }
+    }
+    CHECK(datagrams == kTrain);
+    CHECK(ordered);
+#if CRD_OS_LINUX
+    if (end.socket.features().segmented_send && peer.features().coalesced_receive)
+    {
+        // Read whole at the listener, staged whole and sent as one train: the peer's socket joins it in one read.
+        CHECK(host.counters().trains >= 1U);
+        CHECK(reads == 1U);
+    }
+#endif
 }
 
 TEST_CASE("TURN server host: relayed ports are drawn at random from the range, even and paired as asked",
@@ -543,6 +814,10 @@ TEST_CASE("TURN server host: its configuration's bounds", "[net][turn-host][net-
     CHECK(refused([](TurnHostConfig& config) { config.port_draws = 0U; }));
     CHECK(refused([](TurnHostConfig& config) { config.slot_bytes = 1279U; }));
     CHECK(refused([](TurnHostConfig& config) { config.batch = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.train_slots = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.train_slots = 65U; }));
+    CHECK(!refused([](TurnHostConfig& config) { config.train_slots = 64U; }));
+    CHECK(!refused([](TurnHostConfig& config) { config.coalesce_receive = false, config.train_slots = 0U; }));
     // A listener another socket holds.
     UdpSocket holder = open_loopback();
     const Endpoint held = holder.local_endpoint();

@@ -76,7 +76,9 @@ arms whose QUIC hosts take their IceHost as their relay, each with a TURN server
 role, S85's server on the loopback, a third process whose CPU the relay table reads per MiB), its client relaying
 through it: `relayed`, a relay-only client whose allocation the server lets send with DF, whose connection runs on the
 relayed pair as ChannelData and searches its path MTU by Send indications carrying DONT-FRAGMENT; `relayed without
-DF`, the same without DONT-FRAGMENT, its path held unprobed at the size both legs carry; and `allocated`, a client
+DF`, the same without DONT-FRAGMENT, its path held unprobed at the size both legs carry; `relayed without trains`,
+`relayed` through a server whose sockets read a datagram a slot (`--coalesce 0`, the control of its coalesced
+receives, which must join no train; 2026-12-14); and `allocated`, a client
 that offers its host candidate too, whose connection runs on the direct pair beside the allocation (each run proves
 which: the path's socket, the datagrams wrapped and unwrapped, the probes, none dropped, a relay opened and nothing
 truncated; NET-REACH, 2026-12-14); `--workload` runs one workload alone. The arms run
@@ -114,10 +116,11 @@ LEVELS = ('host_turn_ns', 'train_cap', 'window', 'slow_start_threshold', 'reduct
 # reports `reductions`, `window` and `smoothed_rtt_ns`: levels, counted where an end reports them
 SENDER = ('lost', 'spurious')
 # A TURN arm's server (crd-quic-board's `turn` role): its datagrams received, sent and dropped, truncated, its relays
-TURN_COUNTS = ('received', 'sent', 'send_dropped', 'truncated', 'relays_opened')
-# A TURN arm's client: relay-only with DONT-FRAGMENT, relay-only without, or offering its host candidate beside the
+TURN_COUNTS = ('received', 'sent', 'send_dropped', 'truncated', 'trains', 'relays_opened')
+# A TURN arm's client: relay-only with DONT-FRAGMENT, the same through a server whose sockets join no trains (the
+# control of its coalesced receives), relay-only without DONT-FRAGMENT, or offering its host candidate beside the
 # allocation
-TURNS = ('relayed', 'relayed without DF', 'allocated')
+TURNS = ('relayed', 'relayed without trains', 'relayed without DF', 'allocated')
 MAX_WINDOW = 1 << 32  # kCongestionMaxWindow: a slow start threshold that slow start has not set
 NETNS = 'CRD_QUIC_BOARD_NETNS'  # set in the network namespace --netem runs the board in
 
@@ -303,8 +306,9 @@ class Arm:
         return command
 
     def turn_command(self):
-        """The arm's TURN server, on any port."""
-        return [self.program, '--role', 'turn', '--port', '0']
+        """The arm's TURN server, on any port, its sockets joining trains but in the control arm."""
+        return [self.program, '--role', 'turn', '--port', '0'] + \
+            (['--coalesce', '0'] if self.turn == 'relayed without trains' else [])
 
 
 def report_of(text):
@@ -417,7 +421,9 @@ def check_turn(arm, status, report, client, detail):
     if int(report['relays_opened']) < 1 or int(report['truncated']) != 0:
         raise AssertionError(f'{arm.name}: the TURN server opened {report["relays_opened"]} relayed sockets and '
                              f'truncated {report["truncated"]} datagrams')
-    relayed, probed = arm.turn != 'allocated', arm.turn == 'relayed'
+    if arm.turn == 'relayed without trains' and int(report['trains']) != 0:
+        raise AssertionError(f'{arm.name}: the TURN server joined {report["trains"]} trains with its coalescing off')
+    relayed, probed = arm.turn != 'allocated', arm.turn in ('relayed', 'relayed without trains')
     if client.get('relay_df') != str(int(probed)):
         # The server answers DONT-FRAGMENT with 420 where its host cannot set DF (TurnServerConfig::dont_fragment).
         raise AssertionError(f'{arm.name}: the client reported relay_df={client.get("relay_df")}: its allocation '
@@ -679,12 +685,12 @@ def table(arms, results, sizes, link=None):
 
 def relay_table(arms, results):
     """The TURN arms' servers at their best round (both ends' CPU least), per MiB: the relay's own MiB per CPU-second,
-    the three processes' together, and the datagrams it received, sent and dropped."""
+    the three processes' together, the datagrams it received, sent and dropped, and the trains its sockets joined."""
     turned = [arm for arm in arms if arm.turn]
     if not turned:
         return []
     lines = ['| arm (best round) | relay MiB per CPU-second | ends and relay MiB per CPU-second | relay datagrams '
-             'received per MiB | sent per MiB | dropped per MiB |', '|---|---|---|---|---|---|']
+             'received per MiB | sent per MiB | dropped per MiB | trains per MiB |', '|---|---|---|---|---|---|---|']
     for arm in turned:
         best = min(results[(arm.name, 'bytes')], key=lambda r: r[0])
         counts = best[4]
@@ -692,7 +698,8 @@ def relay_table(arms, results):
         relay = rate(counts[("turn", "cpu")], MIB) if counts[("turn", "received")] * MIB >= 1 else 'idle'
         lines.append(f'| {arm.name} | {relay} | '
                      f'{rate(best[0] + counts[("turn", "cpu")], MIB)} | {counts[("turn", "received")] * MIB:,.0f} | '
-                     f'{counts[("turn", "sent")] * MIB:,.0f} | {counts[("turn", "send_dropped")] * MIB:,.1f} |')
+                     f'{counts[("turn", "sent")] * MIB:,.0f} | {counts[("turn", "send_dropped")] * MIB:,.1f} | '
+                     f'{counts[("turn", "trains")] * MIB:,.1f} |')
     return lines + ['']
 
 

@@ -480,11 +480,14 @@ class Crossed(unittest.TestCase):
 
     def test_turn_arms_relay_their_clients_through_their_own_server(self):
         arms = self.arms_of('--workload', 'bytes', '--guarded', '2', '--turn')
-        turned = ('crd-net, relayed', 'crd-net, relayed without DF', 'crd-net, allocated')
+        turned = ('crd-net, relayed', 'crd-net, relayed without trains', 'crd-net, relayed without DF',
+                  'crd-net, allocated')
         self.assertEqual(list(arms), ['crd-net', 'crd-net, guarded', *turned, 'crd-net, no offload'])
-        for name, only, df in zip(turned, ('1', '1', '0'), ('1', '0', '1')):
+        for name, only, df in zip(turned, ('1', '1', '1', '0'), ('1', '1', '0', '1')):
             arm = arms[name]
-            self.assertEqual(arm.turn_command(), ['crd', '--role', 'turn', '--port', '0'])
+            # The control arm's server reads a datagram a slot; every other joins trains.
+            self.assertEqual(arm.turn_command(), ['crd', '--role', 'turn', '--port', '0'] +
+                             (['--coalesce', '0'] if name == 'crd-net, relayed without trains' else []))
             client = arm.command('client', 4433, 1, 1, 4096, 65536, False, turn_port=3478)
             server = arm.command('server', 0, 1, 1, 4096, 65536, False, turn_port=3478)
             with self.subTest(arm=name):
@@ -502,8 +505,11 @@ class Crossed(unittest.TestCase):
             self.arms_of('--workload', 'bytes', '--turn')
 
     def test_turn_runs_proven_where_their_arm_says(self):
-        turn = {'received': '90', 'sent': '88', 'send_dropped': '0', 'truncated': '0', 'relays_opened': '1'}
+        turn = {'received': '90', 'sent': '88', 'send_dropped': '0', 'truncated': '0', 'trains': '6',
+                'relays_opened': '1'}
         relayed = quic_board.Arm('crd-net, relayed', 'crd', offload=True, guarded=2, relay_paths=True, turn='relayed')
+        control = quic_board.Arm('crd-net, relayed without trains', 'crd', offload=True, guarded=2, relay_paths=True,
+                                 turn='relayed without trains')
         unprobed = quic_board.Arm('crd-net, relayed without DF', 'crd', offload=True, guarded=2, relay_paths=True,
                                   turn='relayed without DF')
         allocated = quic_board.Arm('crd-net, allocated', 'crd', offload=True, guarded=2, relay_paths=True,
@@ -514,7 +520,11 @@ class Crossed(unittest.TestCase):
         beside = {'relay_df': '0', 'relayed_path': '0', 'relayed_wrapped': '0', 'relayed_indicated': '0', 'relayed_probes': '0',
                   'relayed_dropped': '0', 'relayed_quic': '0'}
         quic_board.check_turn(relayed, 0, turn, through, '')
+        quic_board.check_turn(control, 0, dict(turn, trains='0'), through, '')
         quic_board.check_turn(unprobed, 0, turn, held, '')
+        # The control's server joined a train with its coalescing off.
+        with self.assertRaisesRegex(AssertionError, 'joined 6 trains with its coalescing off'):
+            quic_board.check_turn(control, 0, turn, through, '')
         quic_board.check_turn(allocated, 0, turn, beside, '')
         # A relayed run that went direct, sent nothing as ChannelData, heard nothing through the relay, dropped a
         # datagram, or probed where its arm says it may not or never where it should; a direct one that relayed
@@ -524,6 +534,7 @@ class Crossed(unittest.TestCase):
                                         (relayed, through, 'relayed_quic', '0'),
                                         (relayed, through, 'relayed_dropped', '1'),
                                         (relayed, through, 'relayed_probes', '0'),
+                                        (control, through, 'relayed_probes', '0'),
                                         (unprobed, held, 'relayed_probes', '3'),
                                         (unprobed, held, 'relayed_wrapped', '0'),
                                         (allocated, beside, 'relayed_path', '1'),
@@ -536,7 +547,7 @@ class Crossed(unittest.TestCase):
                 del changed[key]
             with self.subTest(arm=arm.name, key=key, value=value), \
                     self.assertRaisesRegex(AssertionError, f'the client reported {key}='):
-                quic_board.check_turn(arm, 0, turn, changed, '')
+                quic_board.check_turn(arm, 0, dict(turn, trains='0') if arm is control else turn, changed, '')
         # An allocation whose DONT-FRAGMENT went otherwise than its arm asked: refused (a host that cannot set DF) or
         # taken without DF, or not reported.
         for arm, client, value in ((relayed, through, '0'), (unprobed, held, '1'), (relayed, through, None)):
@@ -548,7 +559,8 @@ class Crossed(unittest.TestCase):
         # A TURN server that failed, opened no relay, truncated a datagram or reported none of its counters.
         for changed, pattern in (({'relays_opened': '0'}, 'opened 0 relayed sockets'),
                                  ({'truncated': '1'}, 'truncated 1 datagrams'),
-                                 ({'sent': 'x'}, 'the TURN server reported sent=x')):
+                                 ({'sent': 'x'}, 'the TURN server reported sent=x'),
+                                 ({'trains': ''}, 'the TURN server reported trains=')):
             with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, pattern):
                 quic_board.check_turn(relayed, 0, dict(turn, **changed), through, '')
         with self.assertRaisesRegex(AssertionError, 'the TURN server failed'):
@@ -557,16 +569,17 @@ class Crossed(unittest.TestCase):
     def test_relay_table_reads_the_turn_arms_alone(self):
         relayed = quic_board.Arm('crd-net, relayed', 'crd', offload=True, guarded=2, relay_paths=True, turn='relayed')
         counts = {('turn', 'cpu'): 0.5 / quic_board.MIB, ('turn', 'received'): 800 / quic_board.MIB,
-                  ('turn', 'sent'): 790 / quic_board.MIB, ('turn', 'send_dropped'): 0.0}
+                  ('turn', 'sent'): 790 / quic_board.MIB, ('turn', 'send_dropped'): 0.0,
+                  ('turn', 'trains'): 25 / quic_board.MIB}
         results = {('crd-net, relayed', 'bytes'): [(1.5 / quic_board.MIB, 0, 0, 0, counts)]}
         self.assertEqual(quic_board.relay_table([self.cerid], results), [])
         lines = quic_board.relay_table([self.cerid, relayed], results)
-        self.assertEqual(lines[2], '| crd-net, relayed | 2.0 | 0.5 | 800 | 790 | 0.0 |')
+        self.assertEqual(lines[2], '| crd-net, relayed | 2.0 | 0.5 | 800 | 790 | 0.0 | 25.0 |')
         # A relay that carried nothing reads idle, not its CPU slope's noise.
-        idle = {**counts, ('turn', 'received'): 0.0, ('turn', 'sent'): 0.0}
+        idle = {**counts, ('turn', 'received'): 0.0, ('turn', 'sent'): 0.0, ('turn', 'trains'): 0.0}
         lines = quic_board.relay_table([relayed], {('crd-net, relayed', 'bytes'): [(1.5 / quic_board.MIB, 0, 0, 0,
                                                                                   idle)]})
-        self.assertEqual(lines[2], '| crd-net, relayed | idle | 0.5 | 0 | 0 | 0.0 |')
+        self.assertEqual(lines[2], '| crd-net, relayed | idle | 0.5 | 0 | 0 | 0.0 | 0.0 |')
 
     def test_open_sockets_on_every_cerid_arm_the_baseline_included(self):
         arms = self.arms_of('--workload', 'bytes', '--baseline', 'old', '--baseline-plain', '--open-sockets', '1',

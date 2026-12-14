@@ -7,7 +7,7 @@
 //                       [--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N]
 //                       [--open-sockets N] [--free-slots N] [--relay-paths 0|1]
 //                       [--turn N [--relay-only 0|1] [--relay-df 0|1]]
-//        crd-quic-board --role turn --port N
+//        crd-quic-board --role turn --port N [--coalesce 0|1]
 //
 //   port         a server's to bind on 127.0.0.1 (0: any, printed as `port=N`), a client's to reach; a TURN server's
 //                listener, as a server's
@@ -64,7 +64,9 @@
 //   role turn    S85's TURN server (TurnServerHost) on 127.0.0.1:port, relaying between loopback addresses for
 //                turn_users.hpp's users, until its standard input closes; it prints `port=N` once bound, then its
 //                counters: datagrams `received` (listener and relayed sockets), `sent` and `send_dropped`, those it
-//                `truncated`, and the relayed sockets it opened (`relays_opened`)
+//                `truncated`, the `trains` its sockets joined, and the relayed sockets it opened (`relays_opened`)
+//   coalesce     with role turn, 1 (the default): the server's sockets join each sender's datagrams into trains where
+//                the host can (TurnHostConfig::coalesce_receive); 0: they read a datagram a slot
 //
 // The report, one `name=value` per line on standard output once the run has ended: `connections` that closed,
 // `established` among them, `bytes_received` and `bytes_sent` on the streams, the `exchanges` done (a client's answers
@@ -151,7 +153,8 @@ constexpr u8 kFill[kChunkBytes] = {};
 struct Options
 {
     bool client = false;
-    bool turn = false; // the TURN server's role
+    bool turn = false;         // the TURN server's role
+    bool turn_coalesce = true; // with it: its sockets join trains (TurnHostConfig::coalesce_receive)
     u64 port = 0U;
     u8 seed[32] = {};
     AlgorithmId group = AlgorithmId::X25519;
@@ -1013,6 +1016,7 @@ int run_turn(crd::memory::IAllocator& allocator, const Options& options)
     config.server.peers.allow = ConstSpan<IpPrefix>(&loopback, 1U);
     config.listeners = ConstSpan<Endpoint>(&listener, 1U);
     config.relay_v4 = IpAddress::v4_loopback();
+    config.coalesce_receive = options.turn_coalesce;
     TurnServerHost turn(allocator, clock, config);
     if (!turn.ready())
     {
@@ -1033,10 +1037,10 @@ int run_turn(crd::memory::IAllocator& allocator, const Options& options)
     turn.run(stop);
     input.join();
     const TurnHostCounters& counters = turn.counters();
-    std::printf("received=%llu\nsent=%llu\nsend_dropped=%llu\ntruncated=%llu\nrelays_opened=%llu\n",
+    std::printf("received=%llu\nsent=%llu\nsend_dropped=%llu\ntruncated=%llu\ntrains=%llu\nrelays_opened=%llu\n",
                 static_cast<unsigned long long>(counters.received), static_cast<unsigned long long>(counters.sent),
                 static_cast<unsigned long long>(counters.send_dropped),
-                static_cast<unsigned long long>(counters.truncated),
+                static_cast<unsigned long long>(counters.truncated), static_cast<unsigned long long>(counters.trains),
                 static_cast<unsigned long long>(counters.relays_opened));
     return 0;
 }
@@ -1048,7 +1052,7 @@ int usage()
                "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
                "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--turn N [--relay-only 0|1] "
                "[--relay-df 0|1]]\n"
-               "       crd-quic-board --role turn --port N\n",
+               "       crd-quic-board --role turn --port N [--coalesce 0|1]\n",
                stderr);
     return 2;
 }
@@ -1158,6 +1162,10 @@ bool parse(int argc, char** argv, Options& options)
         else if (std::strcmp(name, "--relay-df") == 0)
         {
             options.relay_df = number != 0U;
+        }
+        else if (std::strcmp(name, "--coalesce") == 0)
+        {
+            options.turn_coalesce = number != 0U;
         }
         else if (std::strcmp(name, "--gap") == 0)
         {

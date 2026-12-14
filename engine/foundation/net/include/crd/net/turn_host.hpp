@@ -11,7 +11,13 @@
 //   relaying  a listener's datagram goes to TurnServer::on_client, a relayed socket's to on_peer, a Packet Too Big
 //             report about a relayed datagram (where the socket reads them) to on_icmp. What the server sends is
 //             staged per socket and sent once a socket changes or the stage fills, so a turn of peer datagrams leaves a
-//             listener in batches; a datagram the host cannot take now is dropped and counted, as the path would.
+//             listener in batches; the stage holds two of the host's longest trains, so a train read whole leaves
+//             whole. A datagram the host cannot take now is dropped and counted, as the path would.
+//   trains    with coalesce_receive, every socket takes UDP GRO (URO on Windows) where the host has it, and its trains
+//             are read into train_slots slots of kMaxTrainBytes and split in place, each datagram handed on as its own
+//             (IoLoop's way): a client's or a peer's segmented sends reach the server whole, where a socket that takes
+//             none makes the kernel segment them on the sender's time. What the server sends leaves segmented where
+//             consecutive datagrams to one peer make a train (UdpOptions::segment_send).
 //   DF        RFC 8656 section 14: a relayed socket sends with DF set for a Send indication carrying DONT-FRAGMENT
 //             (IPv4 to IPv4, as the server decides: section 13 ignores it elsewhere) and with fragmentation allowed
 //             otherwise, the incoming DF taken as 0 (section 14's alternate: a socket reports no DF); listeners send
@@ -57,10 +63,12 @@ struct TurnHostConfig
     u16 last_port = 65535U;
     u32 port_draws = 64U;      // draws a relayed address makes at most, 1 to 65536
     u32 relays = 0U;           // relayed sockets at once; 0 for every allocation dual and every reservation held
-    u32 batch = 32U;           // datagrams per receive, and per send at most
+    u32 batch = 32U;           // datagrams per receive; batches_per_poll of them a readable socket's turn
     u32 batches_per_poll = 4U; // per readable socket a turn
     u32 slot_bytes = static_cast<u32>(kMaxUdpPayloadV6); // the largest datagram read whole, 1280 and up
-    u64 max_wait_ns = 100000000U;                        // the longest run() waits without a turn
+    bool coalesce_receive = true; // sockets join each sender's datagrams into trains where the host can
+    u32 train_slots = 4U;         // trains per receive of a coalescing socket, kMaxTrainBytes each: 1 to 64
+    u64 max_wait_ns = 100000000U; // the longest run() waits without a turn
 };
 
 struct TurnHostCounters
@@ -68,6 +76,7 @@ struct TurnHostCounters
     u64 polls = 0U;
     u64 received = 0U;  // datagrams read from listeners and relayed sockets
     u64 truncated = 0U; // of them, longer than slot_bytes: dropped
+    u64 trains = 0U;    // the trains coalescing sockets joined, each of their datagrams in `received`
     u64 receive_errors = 0U;
     u64 sent = 0U;           // datagrams the host took
     u64 send_dropped = 0U;   // datagrams the host refused or could not take now
@@ -123,6 +132,8 @@ private:
     [[nodiscard]] bool port_range(TurnPorts ports, u32& base, u32& step, u32& count) const noexcept;
     // Reads what slot `slot` holds this turn and hands it to the server.
     void serve(u32 slot, u64 now_ns) noexcept;
+    // One datagram read on `slot` (a slot's, or one of a train's) to the server.
+    void hand(u32 slot, const ReceivedDatagram& datagram, u64 now_ns) noexcept;
     // Stages a datagram for `slot`, sending what is staged first when the stage is another socket's or full.
     void stage(u32 slot, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept;
     void flush() noexcept;
@@ -143,9 +154,12 @@ private:
     bool m_switches_df = false;
     ReceivedDatagram* m_received = nullptr; // `batch` slots of slot_bytes
     u8* m_receive_bytes = nullptr;
-    OutgoingDatagram* m_staged = nullptr; // `batch` datagrams for one socket, their bytes in m_stage_bytes
+    ReceivedDatagram* m_trains = nullptr; // with coalesce_receive, `train_slots` slots of kMaxTrainBytes
+    u8* m_train_bytes = nullptr;
+    OutgoingDatagram* m_staged = nullptr; // datagrams for one socket, their bytes end to end in m_stage_bytes
     u8* m_stage_bytes = nullptr;
     u32 m_staged_count = 0U;
+    usize m_staged_bytes = 0U;
     u32 m_staged_slot = 0U;
     u32* m_readable = nullptr; // slots wait() found readable, served by the next poll()
     u32 m_readable_count = 0U;

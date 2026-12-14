@@ -1,5 +1,7 @@
 // crd-net -- the transport's I/O loop (4.2a; docs/design/network-foundation.md#ingress).
 
+#include "train_split.hpp"
+
 #include <crd/core/platform.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
@@ -569,24 +571,14 @@ bool IoLoop::receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult
             deliver(slot, now_ns, unix_seconds);
             continue;
         }
-        // A train slot holds a train or one datagram: each datagram in place, one past slot_bytes truncated as a slot
-        // of that size would have made it, and a truncated slot's cut last datagram truncated (a shorter datagram
-        // only ever ends a train).
-        const usize segment = (slot.segment != 0U) ? slot.segment : slot.size;
+        // A train slot holds a train or one datagram, each handed on as its own.
         m_counters.trains += (slot.segment != 0U) ? 1U : 0U;
-        usize at = 0U;
-        do
-        {
-            const usize size = (slot.size - at < segment) ? slot.size - at : segment;
-            ReceivedDatagram one = slot;
-            one.storage = slot.storage.subspan(at, size);
-            one.size = (size < m_config.slot_bytes) ? size : m_config.slot_bytes;
-            one.truncated = size > m_config.slot_bytes || (slot.truncated && (slot.segment == 0U || size < segment));
-            one.segment = 0U;
-            ++m_counters.received;
-            deliver(one, now_ns, unix_seconds);
-            at += segment;
-        } while (at < slot.size);
+        detail::split_train(slot, m_config.slot_bytes,
+                            [&](ReceivedDatagram& one)
+                            {
+                                ++m_counters.received;
+                                deliver(one, now_ns, unix_seconds);
+                            });
     }
     return result.count == count;
 }

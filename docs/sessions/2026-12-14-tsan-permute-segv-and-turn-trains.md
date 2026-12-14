@@ -27,3 +27,40 @@ Rows: [SIMD-PERF](../ROADMAP.md#slice-simd-perf) (the TSan fault), [NET-REACH](.
   read-only data reproduces the hosted output exactly under the old options (nested bug, no frame); with the new ones
   it prints `#0 wild(char volatile*) segv.cpp:6:10`, the code bytes at the pc and a summary. The next hosted fault
   names its function and line.
+
+## NET-REACH: the TURN host reads and sends trains (S87 decision 5)
+
+- **Coalesced receives:** every listener and relayed socket asks for UDP GRO (URO on Windows) by default
+  (`TurnHostConfig::coalesce_receive`, `train_slots`); trains are split in place by `detail::split_train`, now the one
+  helper IoLoop uses too. A turn counts datagrams (`batch` x `batches_per_poll`), so a sender that does not segment
+  keeps its share. The send stage holds two longest trains end to end (128 datagrams, 144 KiB, against 2 MiB of
+  `batch` slots), so a train read whole leaves in one segmented send.
+- **Board:** `crd-quic-board --role turn --coalesce 0|1` and a `trains` count; `quic_board.py --turn` adds the control
+  arm `relayed without trains`, which must join no train.
+- **Tests:** `[turn-host]` 10 cases. Trains both ways, cut past `slot_bytes` in three shapes; 16, 16, 8 datagrams per turn
+  of an unsegmented sender, coalescing or not (HEAD's count); a 64-datagram train relayed is read by a coalescing
+  peer in one receive. Mutants, each failing its case: no train reads; no train count; no `slot_bytes` cut; a
+  budget counting receives (8, 8, 8); a 32-datagram stage (two reads). Release and debug, `[turn-host],[relayed-quic],
+  [turn],[io-loop]` 87 cases 3 and 1 times; win-debug `[turn-host],[relayed-quic]` twice in each ready-set arm.
+  `[.netns]` under `unshare -Urn` (debug): 20 cases pass. `crd-net-quic-board-guarded-check`'s command on the
+  public-checks tree, now four TURN arms: 6 s and 3 s against its 300 s timeout.
+
+## Evidence (linux-gcc-release, best of 5 interleaved rounds, MiB per CPU-second at both ends, two runs)
+
+HEAD (6690fad31) beside this tree in each run for the plain rows; the TURN arms of HEAD's tree with its own driver,
+in runs alternating with this tree's.
+
+| row | 1 MiB windows, HEAD | this tree | fixed 64 KiB, HEAD | this tree |
+|---|---|---|---|---|
+| crd-net (baseline arm) | 863, 869 | 874, 869 | 518, 524 | 524, 527 |
+| guarded (baseline arm) | 853, 856 | 869, 869 | 522, 524 | 520, 530 |
+| relayed | 682, 676 | 806, 819 | 376, 382 | 418, 419 |
+| relayed, no trains (control) | | 701, 715 | | 383, 385 |
+| relayed without DF | 595, 600 | 725, 743 | 352, 354 | 389, 393 |
+| relay alone (relayed) | 1,648, 1,636 | 3,352, 3,372 | 773, 762 | 1,002, 977 |
+| relayed client system us per MiB | 329, 333 | 189, 138 | 731, 607 | 540, 529 |
+
+- **Cause proven by the control, not a kernel profile:** `perf_event_paranoid` is 2 here, so no kernel samples. The
+  control arm differs only in the server's GRO and doubles the client's system time again (290, 284 us per MiB).
+- **Nothing regressed:** the plain and guarded rows are within 2% of HEAD in both runs, IoLoop's split now shared.
+- **Left:** the server's end reads 32.7 and 31.6 datagrams per receive on the relayed arm against 39.7 direct.

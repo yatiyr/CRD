@@ -1,5 +1,7 @@
 // crd-net -- TURN's server on the host's sockets (NET-REACH; docs/design/network-foundation.md#turn-host).
 
+#include "train_split.hpp"
+
 #include <crd/crypto/provider.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
@@ -15,8 +17,13 @@ namespace
 // The slots one wait() reports at most; the rest are reported by the next.
 constexpr u32 kReadableSlots = 64U;
 // What a Data indication or ChannelData message adds to a peer's datagram at most, beside room for the server's
-// answers: a stage slot holds slot_bytes and this.
+// answers: a staged datagram holds at most slot_bytes and this.
 constexpr usize kStageHeadroom = 128U;
+// The stage holds two of the host's longest trains, each datagram with its headroom (IoLoop's send queue holds as
+// many): a train read whole and relayed to one peer leaves in one segmented send, never cut where a smaller stage
+// fills. Its datagrams lie end to end in kStageBytes.
+constexpr usize kStageDatagrams = 2U * kMaxTrainDatagrams;
+constexpr usize kStageBytes = 2U * (kMaxTrainBytes + kMaxTrainDatagrams * kStageHeadroom);
 // The IP and UDP headers beside a UDP payload: a Packet Too Big report's payload bytes as the next hop's MTU.
 constexpr u32 kV4Headers = 28U;
 constexpr u32 kV6Headers = 48U;
@@ -48,6 +55,7 @@ constexpr u8 kIcmp4FragmentationNeeded = 4U;
            config.first_port <= config.last_port && config.port_draws >= 1U && config.port_draws <= 65536U &&
            config.batch >= 1U && config.batch <= 1024U && config.batches_per_poll >= 1U && config.slot_bytes >= 1280U &&
            config.slot_bytes <= kMaxUdpPayloadV6 && config.max_wait_ns != 0U &&
+           (!config.coalesce_receive || (config.train_slots >= 1U && config.train_slots <= kMaxTrainDatagrams)) &&
            (relayed(config, AddressFamily::V4) || relayed(config, AddressFamily::V6));
 }
 
@@ -80,18 +88,23 @@ TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClo
     m_config.server.dont_fragment = m_switches_df;
     m_relays = (config.relays != 0U) ? config.relays : 2U * config.server.allocations + config.server.reservations;
     const u32 slots = m_listeners + m_relays;
-    const usize stage_bytes = config.slot_bytes + kStageHeadroom;
     m_free = memory::try_construct_array<u32>(allocator, m_relays);
     m_forbids = memory::try_construct_array<u8>(allocator, m_relays);
     m_received = memory::try_construct_array<ReceivedDatagram>(allocator, config.batch);
     m_receive_bytes = memory::try_construct_array<u8>(allocator, usize{config.batch} * config.slot_bytes);
-    m_staged = memory::try_construct_array<OutgoingDatagram>(allocator, config.batch);
-    m_stage_bytes = memory::try_construct_array<u8>(allocator, usize{config.batch} * stage_bytes);
+    m_staged = memory::try_construct_array<OutgoingDatagram>(allocator, kStageDatagrams);
+    m_stage_bytes = memory::try_construct_array<u8>(allocator, kStageBytes);
     m_readable = memory::try_construct_array<u32>(allocator, kReadableSlots);
+    const usize trains = config.coalesce_receive ? config.train_slots : 0U;
+    if (trains != 0U)
+    {
+        m_trains = memory::try_construct_array<ReceivedDatagram>(allocator, trains);
+        m_train_bytes = memory::try_construct_array<u8>(allocator, trains * kMaxTrainBytes);
+    }
     m_poller = memory::construct<UdpPoller>(allocator, allocator, slots);
     if (m_relays == 0U || m_poller == nullptr || !m_poller->ready() || m_free == nullptr || m_forbids == nullptr ||
         m_received == nullptr || m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr ||
-        m_readable == nullptr)
+        m_readable == nullptr || (trains != 0U && (m_trains == nullptr || m_train_bytes == nullptr)))
     {
         release();
         return;
@@ -106,6 +119,7 @@ TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClo
         UdpOptions options;
         options.bind = config.listeners[index];
         options.dual_stack = config.dual_stack;
+        options.coalesce_receive = config.coalesce_receive;
         SocketError error = SocketError::None;
         UdpSocket* socket = m_poller->open(index, options, error);
         if (socket == nullptr)
@@ -142,9 +156,12 @@ void TurnServerHost::release() noexcept
     memory::destroy_array(m_allocator, m_forbids, m_relays);
     memory::destroy_array(m_allocator, m_received, m_config.batch);
     memory::destroy_array(m_allocator, m_receive_bytes, usize{m_config.batch} * m_config.slot_bytes);
-    memory::destroy_array(m_allocator, m_staged, m_config.batch);
-    memory::destroy_array(m_allocator, m_stage_bytes, usize{m_config.batch} * (m_config.slot_bytes + kStageHeadroom));
+    memory::destroy_array(m_allocator, m_staged, kStageDatagrams);
+    memory::destroy_array(m_allocator, m_stage_bytes, kStageBytes);
     memory::destroy_array(m_allocator, m_readable, kReadableSlots);
+    const usize trains = m_config.coalesce_receive ? m_config.train_slots : 0U;
+    memory::destroy_array(m_allocator, m_trains, trains);
+    memory::destroy_array(m_allocator, m_train_bytes, trains * kMaxTrainBytes);
     m_poller = nullptr;
     m_free = nullptr;
     m_forbids = nullptr;
@@ -153,6 +170,8 @@ void TurnServerHost::release() noexcept
     m_staged = nullptr;
     m_stage_bytes = nullptr;
     m_readable = nullptr;
+    m_trains = nullptr;
+    m_train_bytes = nullptr;
 }
 
 Endpoint TurnServerHost::listener(u32 index) const noexcept
@@ -192,6 +211,7 @@ u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noex
     UdpOptions options;
     options.bind = Endpoint{relay_address(m_config, family), port};
     options.dual_stack = false;
+    options.coalesce_receive = m_config.coalesce_receive;
     SocketError error = SocketError::None;
     UdpSocket* socket = m_poller->open(slot, options, error);
     if (socket == nullptr)
@@ -314,22 +334,23 @@ void TurnServerHost::to_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8
 
 void TurnServerHost::stage(u32 slot, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
 {
-    const usize stage_bytes = m_config.slot_bytes + kStageHeadroom;
-    if (bytes.size() > stage_bytes)
+    if (bytes.size() > m_config.slot_bytes + kStageHeadroom)
     {
         ++m_counters.send_dropped;
         return;
     }
-    if (m_staged_count != 0U && (m_staged_slot != slot || m_staged_count == m_config.batch))
+    if (m_staged_count != 0U &&
+        (m_staged_slot != slot || m_staged_count == kStageDatagrams || bytes.size() > kStageBytes - m_staged_bytes))
     {
         flush();
     }
-    u8* place = m_stage_bytes + usize{m_staged_count} * stage_bytes;
+    u8* place = m_stage_bytes + m_staged_bytes;
     if (!bytes.empty())
     {
         std::memcpy(place, bytes.data(), bytes.size());
     }
     m_staged[m_staged_count++] = OutgoingDatagram{cont::ConstSpan<u8>(place, bytes.size()), peer, ecn};
+    m_staged_bytes += bytes.size();
     m_staged_slot = slot;
 }
 
@@ -361,60 +382,83 @@ void TurnServerHost::flush() noexcept
     }
     m_counters.send_dropped += m_staged_count - sent;
     m_staged_count = 0U;
+    m_staged_bytes = 0U;
 }
 
 // ---- The turn ----
 
 void TurnServerHost::serve(u32 slot, u64 now_ns) noexcept
 {
-    const bool listener = slot < m_listeners;
-    for (u32 round = 0U; round < m_config.batches_per_poll; ++round)
+    // A coalescing socket reads into the train slots, each train split in place; any other into the batch. Either is
+    // read until it has handed on batches_per_poll batches of datagrams this turn (the receive that reaches the bound
+    // may end inside a train): a train slot holds one datagram of a peer that does not segment, so counting receives
+    // would cut a coalescing socket's turn to train_slots datagrams each (IoLoop's rule).
+    const bool trains = m_trains != nullptr && m_poller->socket(slot)->features().coalesced_receive;
+    ReceivedDatagram* const slots = trains ? m_trains : m_received;
+    const u32 count = trains ? m_config.train_slots : m_config.batch;
+    const usize slot_bytes = trains ? kMaxTrainBytes : m_config.slot_bytes;
+    u8* const bytes = trains ? m_train_bytes : m_receive_bytes;
+    const u64 budget = u64{m_config.batch} * m_config.batches_per_poll;
+    const u64 start = m_counters.received;
+    while (m_counters.received - start < budget)
     {
-        for (u32 index = 0U; index < m_config.batch; ++index)
+        for (u32 index = 0U; index < count; ++index)
         {
-            m_received[index] = ReceivedDatagram{};
-            m_received[index].storage =
-                cont::Span<u8>(m_receive_bytes + usize{index} * m_config.slot_bytes, m_config.slot_bytes);
+            slots[index] = ReceivedDatagram{};
+            slots[index].storage = cont::Span<u8>(bytes + usize{index} * slot_bytes, slot_bytes);
         }
-        const BatchResult result = m_poller->receive(slot, cont::Span<ReceivedDatagram>(m_received, m_config.batch));
+        const BatchResult result = m_poller->receive(slot, cont::Span<ReceivedDatagram>(slots, count));
         if (result.error != SocketError::None && result.error != SocketError::Busy)
         {
             ++m_counters.receive_errors;
         }
         for (usize index = 0U; index < result.count; ++index)
         {
-            const ReceivedDatagram& datagram = m_received[index];
-            ++m_counters.received;
-            const cont::ConstSpan<u8> bytes(datagram.storage.data(), datagram.size);
-            if (datagram.too_big != 0U)
+            const ReceivedDatagram& read = slots[index];
+            if (!trains || read.too_big != 0U)
             {
-                if (!listener)
-                {
-                    const bool v4 = datagram.peer.address.family == AddressFamily::V4;
-                    const TurnIcmp icmp{v4 ? kIcmp4Unreachable : kIcmp6TooBig, v4 ? kIcmp4FragmentationNeeded : u8{0U},
-                                        datagram.too_big + (v4 ? kV4Headers : kV6Headers)};
-                    m_server->on_icmp(slot, datagram.peer, icmp, now_ns);
-                }
+                hand(slot, read, now_ns);
                 continue;
             }
-            if (datagram.truncated)
-            {
-                ++m_counters.truncated;
-                continue;
-            }
-            if (listener)
-            {
-                m_server->on_client(static_cast<u16>(slot), datagram.peer, bytes, datagram.ecn, now_ns);
-            }
-            else
-            {
-                m_server->on_peer(slot, datagram.peer, bytes, datagram.ecn, now_ns);
-            }
+            m_counters.trains += (read.segment != 0U) ? 1U : 0U;
+            detail::split_train(read, m_config.slot_bytes,
+                                [&](const ReceivedDatagram& one) { hand(slot, one, now_ns); });
         }
-        if (result.count < m_config.batch)
+        if (result.count < count)
         {
             return;
         }
+    }
+}
+
+void TurnServerHost::hand(u32 slot, const ReceivedDatagram& datagram, u64 now_ns) noexcept
+{
+    ++m_counters.received;
+    const bool listener = slot < m_listeners;
+    if (datagram.too_big != 0U)
+    {
+        if (!listener)
+        {
+            const bool v4 = datagram.peer.address.family == AddressFamily::V4;
+            const TurnIcmp icmp{v4 ? kIcmp4Unreachable : kIcmp6TooBig, v4 ? kIcmp4FragmentationNeeded : u8{0U},
+                                datagram.too_big + (v4 ? kV4Headers : kV6Headers)};
+            m_server->on_icmp(slot, datagram.peer, icmp, now_ns);
+        }
+        return;
+    }
+    if (datagram.truncated)
+    {
+        ++m_counters.truncated;
+        return;
+    }
+    const cont::ConstSpan<u8> bytes(datagram.storage.data(), datagram.size);
+    if (listener)
+    {
+        m_server->on_client(static_cast<u16>(slot), datagram.peer, bytes, datagram.ecn, now_ns);
+    }
+    else
+    {
+        m_server->on_peer(slot, datagram.peer, bytes, datagram.ecn, now_ns);
     }
 }
 
