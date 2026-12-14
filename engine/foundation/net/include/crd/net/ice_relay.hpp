@@ -188,9 +188,10 @@ public:
     [[nodiscard]] bool is_server(const Endpoint& address) const noexcept;
     // The allocation behind relayed candidate `relayed`, for its counters and state; null when none is.
     [[nodiscard]] const TurnClient* client(const Endpoint& relayed) const noexcept;
-    // Whether an allocation from host candidate `base` is made, or its delete is unanswered: its server's channel data
-    // may arrive there (RFC 9443 section 3, MultiplexHandler::channel_sockets). An allocation that expired or met 437
-    // is none: what its server sent before then reaches QUIC as a datagram of no connection.
+    // Whether an allocation from host candidate `base` is made, or one that stood has its delete unanswered: its
+    // server's channel data may arrive there (RFC 9443 section 3, MultiplexHandler::channel_sockets). An allocation
+    // that expired or met 437, or is deleted before its Allocate's answer or after its base was lost, is none: what its
+    // server sends then reaches QUIC as a datagram of no connection.
     [[nodiscard]] bool allocated_on(const Endpoint& base) const noexcept;
 
     // Relayed sockets (S92): each relayed address a standing allocation holds is numbered 2 x its index + its family's
@@ -242,6 +243,7 @@ private:
         u8 server = 0U; // index in IceRelayConfig::servers
         Phase phase = Phase::Ended;
         bool lost = false;     // its base is gone: never made again unless restore_base resumes it
+        bool carried = false;  // released while allocated: what its server relays until the delete's answer is taken
         bool released = false; // deleted by this relay or its client, never reported as lost by the server
         bool refused = false;  // its client reported a selected pair's ChannelBind refused since rebind() last ran
         u32 starter = 0U;      // the user whose Ta paid for its Allocate: its retries are that user's

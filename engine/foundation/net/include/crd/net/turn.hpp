@@ -449,7 +449,8 @@ enum class TurnStart : u8
     Waiting,   // section 7.3's or 7.4's wait on this server, or on a family asked for: until hold_ns()
     Blocked,   // the server refused what only a new configuration fixes (400, 401, 403, 420, 441, 442, 300, or an
                // unusable answer): until reset()
-    SameTuple, // 437 met this socket's 5-tuple: another client transport address (section 7.4)
+    SameTuple, // 437 met this socket's 5-tuple, or a delete there failed and what it was to delete may stand until
+               // its lifetime ends (section 7.2's one allocation per 5-tuple): another client transport address
     Family,    // 440 refused a family asked for: never again on this server (section 7.4)
     Failed,    // no free transaction, no entropy, or the request does not fit
 };
@@ -683,6 +684,8 @@ private:
     void abandon(u32 slot) noexcept;
     void remove(TurnEnd end, u64 now_ns) noexcept;
     void send_delete(u64 now_ns) noexcept;
+    // A delete failed: no Allocate on the 5-tuple before the allocation it was to delete expires.
+    void keep_tuple() noexcept;
     void ended(TurnEnd end) noexcept;
     void drop_family(u32 family, u64 now_ns) noexcept;
     void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;
@@ -732,6 +735,8 @@ private:
     u64 m_hold_ns = 0U;
     u32 m_mismatched[kMismatchTuples] = {};
     u32 m_mismatches = 0U;
+    u32 m_kept_socket = 0U; // a delete on its 5-tuple failed: the server may hold that allocation until m_kept_ns
+    u64 m_kept_ns = 0U;
     TurnError m_error;
     TurnEnd m_end = TurnEnd::None;
     TurnClientCounters m_counters;

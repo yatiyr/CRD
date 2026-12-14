@@ -715,6 +715,7 @@ void IceRelay::prune(u64 now_ns) noexcept
 void IceRelay::delete_allocation(Relay& relay, u64 now_ns) noexcept
 {
     relay.released = true;
+    relay.carried = relay.phase == Phase::Allocated;
     relay.client->release(now_ns);
     end(relay);
     timers(relay, now_ns);
@@ -885,14 +886,18 @@ bool IceRelay::is_server(const Endpoint& address) const noexcept
 
 bool IceRelay::allocated_on(const Endpoint& base) const noexcept
 {
-    // One being deleted is still the server's until its delete is answered, so what it relays meanwhile is taken.
-    return std::ranges::any_of(m_relays,
-                               [&](const Relay& relay)
-                               {
-                                   return relay.base == base &&
-                                          (relay.phase == Phase::Allocated ||
-                                           (relay.released && relay.client != nullptr && live(relay.client->state())));
-                               });
+    // One being deleted that stood is still the server's until its delete is answered, so what it relays meanwhile is
+    // taken. One whose Allocate was unanswered or whose base was lost meanwhile is none: the relay never named it to
+    // the loop, and a release names nothing more (the application's remove and address read are no calls of the
+    // loop's, which reads MultiplexHandler::channel_sockets() only after its own).
+    return std::ranges::any_of(
+        m_relays,
+        [&](const Relay& relay)
+        {
+            return relay.base == base &&
+                   (relay.phase == Phase::Allocated ||
+                    (relay.released && relay.carried && relay.client != nullptr && live(relay.client->state())));
+        });
 }
 
 isize IceRelay::relayed_socket(const Endpoint& relayed) const noexcept
@@ -968,6 +973,7 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
         // A delete of the client's own (section 12.3's out-of-sync ChannelBind): its routes and candidates go now,
         // and its answer still reaches the client.
         relay.released = true;
+        relay.carried = true;
         end(relay);
         return;
     }

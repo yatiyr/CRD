@@ -211,7 +211,7 @@ TurnStart TurnClient::refusal(u32 socket, u64 now_ns) const noexcept
             return TurnStart::SameTuple;
         }
     }
-    return TurnStart::Started;
+    return (socket == m_kept_socket && now_ns < m_kept_ns) ? TurnStart::SameTuple : TurnStart::Started;
 }
 
 u32 TurnClient::free_slot() const noexcept
@@ -478,8 +478,15 @@ void TurnClient::send_delete(u64 now_ns) noexcept
     request.deletes = true;
     if (open(request, TurnPace::New, now_ns) == kNone)
     {
+        keep_tuple();
         ended(m_end);
     }
+}
+
+void TurnClient::keep_tuple() noexcept
+{
+    m_kept_socket = m_socket;
+    m_kept_ns = m_expiry_ns;
 }
 
 void TurnClient::release(u64 now_ns) noexcept
@@ -1030,7 +1037,15 @@ void TurnClient::on_response(u32 slot, const StunMessage& message, u64 now_ns) n
         case Kind::Allocate:
             if (m_state == TurnClientState::Deleting)
             {
-                send_delete(now_ns); // released while it went: the allocation it made goes at once
+                // Released while it went: the allocation it made goes at once, kept until its lifetime ends should
+                // the delete fail.
+                StunAttribute lifetime;
+                u32 lifetime_s = 0U;
+                m_expiry_ns = (message.find(iana::kStunAttributeLifetime, lifetime) &&
+                               turn_read_lifetime(lifetime, lifetime_s))
+                                  ? done.first_ns + u64{lifetime_s} * kNanosPerSecond
+                                  : done.first_ns + u64{kTurnDefaultLifetimeS} * kNanosPerSecond;
+                send_delete(now_ns);
                 break;
             }
             on_allocated(done, message, now_ns);
@@ -1092,9 +1107,14 @@ void TurnClient::on_failed(u32 slot, const TurnError& error, const StunMessage* 
             if (done.deletes)
             {
                 // Section 8.3: a delete that met 437 succeeded; one that failed otherwise leaves the server's copy to
-                // expire. A family's delete only ends the allocation when the server holds none.
+                // expire, and an Allocate on the 5-tuple before then would meet 437. A family's delete only ends the
+                // allocation when the server holds none.
                 if (done.family == 0U)
                 {
+                    if (error.code != iana::kStunErrorAllocationMismatch)
+                    {
+                        keep_tuple();
+                    }
                     ended(m_end);
                 }
                 else if (error.code == iana::kStunErrorAllocationMismatch)

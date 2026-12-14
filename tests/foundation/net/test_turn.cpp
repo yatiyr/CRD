@@ -3131,6 +3131,73 @@ TEST_CASE("TURN client: resumed after its 5-tuple carried nothing, an allocation
     }
 }
 
+TEST_CASE("TURN client: a delete that fails keeps its 5-tuple from an Allocate until what it was to delete expires",
+          "[net][turn][turn-client][net-reach]")
+{
+    TurnClientConfig config = Wire::client_config();
+    config.lifetime_s = 900U;
+    Wire wire;
+    SECTION("unanswered, then the server's copy expires")
+    {
+        Allocated a(wire, config);
+        wire.drop_to_server = true;
+        a.client.release(wire.now);
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::Deleted);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::SameTuple); // it would meet 437 (section 7.2)
+        wire.drop_to_server = false;
+        wire.run(a.start_ns + 899U * kSecond);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        CHECK(wire.server->allocations() == 1U);
+        wire.run(a.start_ns + 901U * kSecond);
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(a.client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+    }
+    SECTION("refused with an answer")
+    {
+        Allocated a(wire, config);
+        REQUIRE(wire.forge.arm(kStunMethodRefresh, 403U, 1U));
+        a.client.release(wire.now);
+        wire.run(wire.now + kSecond);
+        CHECK(wire.forge.forged == 1U);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::SameTuple);
+    }
+    SECTION("met by 437 (section 8.3: done): nothing is kept")
+    {
+        Allocated a(wire, config);
+        wire.restart_server();
+        a.client.release(wire.now);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+    SECTION("an Allocate's success deleted on release, unanswered: kept for the lifetime that success granted")
+    {
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), config, app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        // The challenge answered, the authenticated Allocate on the wire: released, its success to be deleted.
+        wire.run(wire.now + 25U * kMs);
+        REQUIRE(client.counters().requests == 2U);
+        REQUIRE(client.state() == TurnClientState::Allocating);
+        const u64 sent = wire.now;
+        client.release(wire.now);
+        wire.drop_to_server = true;
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(wire.server->allocations() == 1U);
+        wire.run(sent + 800U * kSecond);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        wire.run(sent + 901U * kSecond);
+        CHECK(client.allocate(0U, wire.now) == TurnStart::Started);
+    }
+}
+
 TEST_CASE("TURN client: allocations, permissions, channels and data over a lossy, duplicating, reordering wire",
           "[net][turn][turn-client][net-reach]")
 {
