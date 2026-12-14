@@ -275,7 +275,9 @@ bool IceHost::relayed_route(u32 socket, RelayRoute& out) const noexcept
     {
         return false;
     }
-    out = RelayRoute{static_cast<u32>(under), route.server};
+    // A probe's Send indication must fit the host's queue slot beside its STUN.
+    out = RelayRoute{static_cast<u32>(under), route.server,
+                     route.dont_fragment ? static_cast<u32>(kIceHostSlotBytes - kTurnSendIndicationBytes) : 0U};
     return true;
 }
 
@@ -292,10 +294,9 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
         return RelayWrap::Wrapped;
     }
     hint = RelayHint{};
-    Endpoint relayed;
     RelayRoute route;
     u64 until = 0U;
-    if (datagram.size() < kRelayHeaderBytes || !relayed_route(socket, route) || !base_of(socket, relayed))
+    if (datagram.size() < kRelayHeaderBytes || !relayed_route(socket, route))
     {
         ++m_counters.relayed_dropped;
         return RelayWrap::Dropped;
@@ -308,17 +309,71 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
         ++m_counters.relayed_wrapped;
         return RelayWrap::Wrapped;
     }
-    // Before the channel is bound (RFC 8656 section 11): a Send indication of the relay's, queued on the floor-free
-    // path of the host's own datagrams, toward a pair a session still using the relay carries. The relay's own check
-    // is per address (a permission's), and it keeps a leaver's while another session checks (S89's prune).
+    // Before the channel is bound (RFC 8656 section 11).
+    return indicate(socket, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns, false);
+}
+
+u32 IceHost::relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept
+{
+    TurnQuote quote;
+    if (m_relay == nullptr || report.too_big <= kTurnSendIndicationBytes ||
+        !turn_read_quote(report.storage.first(report.size), quote))
+    {
+        return 0U;
+    }
+    // The allocation whose 5-tuple the report came back on: its server, from the set's socket under it. ChannelData
+    // names its peer by the channel that allocation holds.
+    for (u32 number = 0U; number < kIceRelayedSockets; ++number)
+    {
+        IceRelayRoute route;
+        if (!m_relay->relayed_route(number, route) || !(route.server == report.peer) ||
+            socket_of(route.base) != static_cast<isize>(report.socket))
+        {
+            continue;
+        }
+        Endpoint peer = quote.peer;
+        const TurnClient* const client = m_relay->client(route.relayed);
+        if (quote.channel != 0U && (client == nullptr || !client->channel_peer(quote.channel, peer)))
+        {
+            return 0U;
+        }
+        if (route.relayed.address.family == peer.address.family)
+        {
+            relayed = RelayedDatagram{quote.data, peer, kFirstRelayedSocket + number, Ecn::NotEct};
+            return report.too_big - static_cast<u32>(kTurnSendIndicationBytes);
+        }
+    }
+    return 0U;
+}
+
+RelayWrap IceHost::probe(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept
+{
+    RelayRoute route;
+    if (!relayed_route(socket, route) || datagram.size() > route.probe_bytes)
+    {
+        ++m_counters.relayed_dropped;
+        return RelayWrap::Dropped;
+    }
+    const RelayWrap sent = indicate(socket, peer, datagram, ecn, now_ns, true);
+    m_counters.relayed_probes += (sent == RelayWrap::Sent) ? 1U : 0U;
+    return sent;
+}
+
+RelayWrap IceHost::indicate(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns,
+                            bool dont_fragment) noexcept
+{
+    // Queued on the floor-free path of the host's own datagrams, toward a pair a session still using the relay
+    // carries. The relay's own check is per address (a permission's), and it keeps a leaver's while another session
+    // checks (S89's prune).
+    Endpoint relayed;
     const auto carried = [&](const Entry& entry)
     {
         return entry.relayed && entry.agent->carries(relayed, peer);
     };
-    if (std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), carried) &&
-        m_relay->send(relayed, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns) == TurnSend::Sent)
+    if (base_of(socket, relayed) && std::ranges::any_of(cont::ConstSpan<Entry>(m_sessions, m_session_end), carried) &&
+        m_relay->send(relayed, peer, datagram, ecn, now_ns, dont_fragment) == TurnSend::Sent)
     {
-        ++m_counters.relayed_indicated;
+        m_counters.relayed_indicated += dont_fragment ? 0U : 1U;
         return RelayWrap::Sent;
     }
     ++m_counters.relayed_dropped;

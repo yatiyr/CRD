@@ -161,6 +161,62 @@ bool turn_read_channel_data(cont::ConstSpan<u8> datagram, TurnChannelData& out) 
     return true;
 }
 
+bool turn_read_quote(cont::ConstSpan<u8> quote, TurnQuote& out) noexcept
+{
+    if (quote.size() <= kTurnChannelHeaderBytes)
+    {
+        return false;
+    }
+    const u16 first = wire_load<u16>(quote, 0U);
+    if (first >= kTurnChannelFirst && first <= kTurnChannelLast)
+    {
+        const usize length = wire_load<u16>(quote, 2U);
+        const usize held = quote.size() - kTurnChannelHeaderBytes;
+        if (length == 0U)
+        {
+            return false;
+        }
+        out = TurnQuote{first, Endpoint{}, quote.subspan(kTurnChannelHeaderBytes, (length < held) ? length : held)};
+        return true;
+    }
+    if (quote.size() <= kStunHeaderBytes || first != stun_type(iana::kStunMethodSend, StunClass::Indication) ||
+        wire_load<u32>(quote, 4U) != kStunMagicCookie)
+    {
+        return false;
+    }
+    // Each attribute's first occurrence (RFC 8489 section 14), as much of it as the quote holds.
+    TurnQuote read;
+    bool addressed = false;
+    bool carried = false;
+    for (usize at = kStunHeaderBytes; at + 4U <= quote.size();)
+    {
+        const u16 type = wire_load<u16>(quote, at);
+        const usize length = wire_load<u16>(quote, at + 2U);
+        const usize held = quote.size() - (at + 4U);
+        const StunAttribute attribute{type, quote.subspan(at + 4U, (length < held) ? length : held)};
+        if (type == iana::kStunAttributeXorPeerAddress && !addressed)
+        {
+            addressed = true;
+            if (length > held || !stun_read_address(quote, attribute, true, read.peer))
+            {
+                return false;
+            }
+        }
+        else if (type == iana::kStunAttributeData && !carried)
+        {
+            carried = true;
+            read.data = attribute.value;
+        }
+        at += 4U + ((length + 3U) & ~usize{3U});
+    }
+    if (!addressed || read.data.empty())
+    {
+        return false;
+    }
+    out = read;
+    return true;
+}
+
 usize turn_write_channel_data(u16 channel, cont::ConstSpan<u8> data, cont::Span<u8> out) noexcept
 {
     const usize size = kTurnChannelHeaderBytes + data.size();

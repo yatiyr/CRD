@@ -68,8 +68,9 @@ struct QuicPathSizes
 };
 
 // What a path's socket allows of the sizes the connection would take on it (QuicHost: a relayed socket's datagrams
-// carry ChannelData's header to their TURN server and keep their base, S92), asked as each path starts, so a move
-// between a direct and a relayed socket takes the sizes of the socket it moves to. Called on the connection's thread.
+// carry ChannelData's header to their TURN server and keep their base unless that server took DONT-FRAGMENT, S92),
+// asked as each path starts, so a move between a direct and a relayed socket takes the sizes of the socket it moves
+// to. Called on the connection's thread.
 class QuicPathLimits
 {
 public:

@@ -39,6 +39,9 @@ namespace crd::net
 inline constexpr u16 kTurnChannelFirst = 0x4000U;
 inline constexpr u16 kTurnChannelLast = 0x4FFFU;
 inline constexpr usize kTurnChannelHeaderBytes = 4U;
+// The most a Send indication puts around its DATA (section 11.1): the header, an IPv6 XOR-PEER-ADDRESS, DATA's own
+// header and padding, DONT-FRAGMENT and FINGERPRINT.
+inline constexpr usize kTurnSendIndicationBytes = kStunHeaderBytes + (4U + 20U) + (4U + 3U) + 4U + (4U + 4U);
 inline constexpr u8 kTurnProtocolUdp = 17U; // REQUESTED-TRANSPORT's only value (section 18.8)
 inline constexpr u32 kTurnDefaultLifetimeS = 600U;
 inline constexpr u32 kTurnMaxLifetimeS = 3600U; // section 7.2 recommends no more
@@ -73,6 +76,21 @@ struct TurnChannelData
 // False, writing nothing, when `message` is shorter than the header, its data longer than a message carries, or the
 // channel is not one.
 [[nodiscard]] bool turn_wrap_channel_data(u16 channel, cont::Span<u8> message) noexcept;
+
+// What an ICMP error quotes of a datagram a client sent its server, which may be cut anywhere (RFC 8656 sections 11 and
+// 12): ChannelData's channel (peer unset), or a Send indication's XOR-PEER-ADDRESS (channel 0); `data` the start of
+// the peer's datagram it carried, as much of it as the quote holds.
+struct TurnQuote
+{
+    u16 channel = 0U;
+    Endpoint peer;
+    cont::ConstSpan<u8> data;
+};
+
+// Reads `quote`: ChannelData of a channel number, or a Send indication whose header (RFC 8489's cookie) and
+// XOR-PEER-ADDRESS are whole and whose DATA starts inside the quote, the attributes walked as far as they are.
+// False for anything else, or no byte of the peer's datagram.
+[[nodiscard]] bool turn_read_quote(cont::ConstSpan<u8> quote, TurnQuote& out) noexcept;
 
 struct TurnIcmp
 {
@@ -586,6 +604,8 @@ public:
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns) const noexcept;
     // The same, with when that binding expires unless refreshed in `until_ns` (left alone for none).
     [[nodiscard]] u16 channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const noexcept;
+    // The peer channel `number` holds (bound, being bound, or quiet after either), for what quotes it: false for none.
+    [[nodiscard]] bool channel_peer(u16 number, Endpoint& out) const noexcept;
     [[nodiscard]] const TurnClientCounters& counters() const noexcept { return m_counters; }
 
 private:

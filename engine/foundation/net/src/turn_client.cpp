@@ -725,6 +725,17 @@ u16 TurnClient::channel(const Endpoint& peer, u64 now_ns, u64& until_ns) const n
     return static_cast<u16>(kTurnChannelFirst + index);
 }
 
+bool TurnClient::channel_peer(u16 number, Endpoint& out) const noexcept
+{
+    const u32 index = u32{number} - kTurnChannelFirst;
+    if (!m_ready || number < kTurnChannelFirst || index >= m_config.channels || !m_channels[index].used)
+    {
+        return false;
+    }
+    out = m_channels[index].peer;
+    return true;
+}
+
 // Whether data from `address` is taken: a permission the client believes live, or one being asked for (the server
 // may relay as soon as it installs it, before its answer arrives).
 bool TurnClient::hears(const IpAddress& address, u64 now_ns) const noexcept

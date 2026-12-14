@@ -199,6 +199,7 @@ struct IceHostCounters
     u64 relayed_wrapped = 0U;     // QUIC datagrams on a relayed socket wrapped as ChannelData in place (PathRelay)
     u64 relayed_indicated = 0U;   // and those sent as Send indications, before their channel was bound
     u64 relayed_dropped = 0U;     // and those neither took: no allocation stands, or the relay refused them
+    u64 relayed_probes = 0U;      // path MTU probes on a relayed socket sent as Send indications carrying DONT-FRAGMENT
     u64 relay_bases_refused = 0U; // bases the relay could not take (its table of allocations full)
 };
 
@@ -283,15 +284,22 @@ public:
     // The relayed sockets (S92), for QuicHost::relay_paths: ChannelData once the relayed pair's channel is bound, a
     // Send indication through the relay before; only toward a pair of a session still using the relay (a removed or
     // failed session's peer is never sent to, whether or not its server still holds the permission or channel).
+    // A path MTU probe goes as a Send indication carrying DONT-FRAGMENT through a server that took it, whose Send
+    // indication the host's queue slot holds (RelayRoute::probe_bytes), under the same rule.
     [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override;
     [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns,
                                  RelayHint& hint, RelayRoute& out) noexcept override;
+    [[nodiscard]] RelayWrap probe(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn,
+                                  u64 now_ns) noexcept override;
     [[nodiscard]] PathRelay* path_relay() noexcept override { return (m_relay != nullptr) ? this : nullptr; }
 
     void on_stun(const ReceivedDatagram& datagram, u64 now_ns, RelayedDatagram& relayed) noexcept override;
     // Channel data from a TURN server the socket's base allocated on, taken by the relay; false for anything else.
     [[nodiscard]] bool on_channel(const ReceivedDatagram& datagram, u64 now_ns,
                                   RelayedDatagram& relayed) noexcept override;
+    // A Packet Too Big report from the TURN server of an allocation on the report's socket, quoting ChannelData of one
+    // of its channels or a Send indication: the relayed socket of the peer's family on that allocation (S92).
+    [[nodiscard]] u32 relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept override;
     // The sockets whose base holds an allocation, kept as the relay changes.
     [[nodiscard]] u32 channel_sockets() const noexcept override { return m_channels; }
     // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
@@ -330,6 +338,10 @@ private:
     [[nodiscard]] bool serves(u32 socket) const noexcept;
     // The base of `socket`: a served socket of the set's, or a relayed socket's relayed address; false for neither.
     [[nodiscard]] bool base_of(u32 socket, Endpoint& out) const noexcept;
+    // A relayed socket's datagram to `peer` as a Send indication of the relay's, toward a pair a session still using
+    // the relay carries; carrying DONT-FRAGMENT when `dont_fragment`.
+    [[nodiscard]] RelayWrap indicate(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn,
+                                     u64 now_ns, bool dont_fragment) noexcept;
     // Every session's agent and gatherer lose the base of `socket`, and nothing more leaves by it.
     void lose(u32 socket, u64 now_ns) noexcept;
     // Opens free slots for the wanted addresses, best first, reclaiming a socket whose address is gone if none is free.

@@ -420,8 +420,8 @@ IceRelayResult IceRelay::on_datagram(const Endpoint& base, const Endpoint& sourc
     return IceRelayResult::Ignored;
 }
 
-TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn,
-                        u64 now_ns) noexcept
+TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, u64 now_ns,
+                        bool dont_fragment) noexcept
 {
     const isize index = find_relayed(relayed);
     if (index < 0)
@@ -440,8 +440,9 @@ TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::Con
     {
         return TurnSend::NoPermission;
     }
-    const TurnSend sent = relay.client->send(peer, data, ecn, false, now_ns);
-    if (sent == TurnSend::NoPermission && data.size() <= kIceMaxHeldBytes && permitted == IcePermission::Asked)
+    const TurnSend sent = relay.client->send(peer, data, ecn, dont_fragment, now_ns);
+    if (sent == TurnSend::NoPermission && !dont_fragment && data.size() <= kIceMaxHeldBytes &&
+        permitted == IcePermission::Asked)
     {
         if (!data.empty())
         {
@@ -847,7 +848,8 @@ bool IceRelay::relayed_route(u32 number, IceRelayRoute& out) const noexcept
         return false;
     }
     const Relay& relay = m_relays[index];
-    out = IceRelayRoute{relay.relayed[number % 2U], relay.base, m_config.servers[relay.server].server};
+    out = IceRelayRoute{relay.relayed[number % 2U], relay.base, m_config.servers[relay.server].server,
+                        relay.client->dont_fragment()};
     return true;
 }
 

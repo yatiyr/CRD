@@ -64,7 +64,9 @@ Endpoint server_at(usize index)
 
 // What IceHost is to a QUIC host for S92, without ICE: an allocation on the client's second socket at kTurnAt whose
 // channel is bound to server 0, the relayed socket kFirstRelayedSocket's route; ChannelData from kTurnAt is a peer's
-// QUIC from server 0 on that relayed socket.
+// QUIC from server 0 on that relayed socket. With `probe_bytes` set its server took DONT-FRAGMENT: a probe is kept in
+// `last_probe` and lost on the way. A Packet Too Big report from kTurnAt on the second socket quoting the channel or a
+// Send indication to server 0 is the relayed socket's.
 class TurnStandIn final : public MultiplexHandler, public PathRelay
 {
 public:
@@ -83,9 +85,22 @@ public:
     [[nodiscard]] u32 channel_sockets() const noexcept override { return 1U << 1U; }
     [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
 
+    [[nodiscard]] u32 relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept override
+    {
+        TurnQuote quote;
+        if (report.socket != 1U || !(report.peer == kTurnAt) || report.too_big <= kTurnSendIndicationBytes ||
+            !turn_read_quote(report.storage.first(report.size), quote) ||
+            !(quote.channel == kTurnChannelFirst || (quote.channel == 0U && quote.peer == server_at(0U))))
+        {
+            return 0U;
+        }
+        relayed = RelayedDatagram{quote.data, server_at(0U), kFirstRelayedSocket, Ecn::NotEct};
+        return report.too_big - static_cast<u32>(kTurnSendIndicationBytes);
+    }
+
     [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override
     {
-        out = RelayRoute{1U, kTurnAt};
+        out = RelayRoute{1U, kTurnAt, probe_bytes};
         return socket == kFirstRelayedSocket;
     }
     [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, Span<u8> datagram, Ecn, u64, RelayHint&,
@@ -100,9 +115,25 @@ public:
         ++wrapped;
         return RelayWrap::Wrapped;
     }
+    [[nodiscard]] RelayWrap probe(u32 socket, const Endpoint& peer, ConstSpan<u8> datagram, Ecn, u64) noexcept override
+    {
+        RelayRoute route;
+        if (!relayed_route(socket, route) || !(peer == server_at(0U)) || datagram.size() > probe_bytes)
+        {
+            ++dropped;
+            return RelayWrap::Dropped;
+        }
+        std::memcpy(last_probe.bytes, datagram.data(), datagram.size());
+        last_probe.size = datagram.size();
+        ++probes;
+        return RelayWrap::Sent;
+    }
 
+    u32 probe_bytes = 0U;
     usize wrapped = 0U;
     usize dropped = 0U;
+    usize probes = 0U;
+    Datagram last_probe;
 };
 
 // The client's application: per slot it opens four streams, writes a seeded size of pattern `stream` on each and
@@ -1944,13 +1975,31 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
         // What the relayed server reads whole holds the header too.
         CHECK(connection->peer_parameters().max_udp_payload_size == 1500U - kRelayHeaderBytes);
     }
+    else if (mode == 0U || !client_ice.relay()->client(relaying_base)->dont_fragment())
+    {
+        // ChannelData carries no DF, so its server may fragment it on the peer's leg (RFC 8656 section 13): through a
+        // server that did not take DONT-FRAGMENT no probe would prove a size, so the relayed client sends none, and
+        // its largest datagram is the queue's slot less the header.
+        CHECK(connection->counters().path_probes == 0U);
+        CHECK(connection->path_mtu().state() == QuicPmtuState::Disabled);
+        CHECK(connection->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        CHECK(client_ice.counters().relayed_probes == 0U);
+    }
     else
     {
-        // ChannelData carries no DF, so its server may fragment it on the peer's leg whatever DONT-FRAGMENT it took
-        // (RFC 8656 section 13): no probe through it would prove a size, so the relayed client sends none, and its
-        // largest datagram is the queue's slot less the header.
-        CHECK(connection->counters().path_probes == 0U);
-        CHECK(connection->path_mtu().ceiling() <= kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        // Through a server that took it, each probe is a Send indication carrying DONT-FRAGMENT (decision S92.2), at
+        // most what the host's queue slot holds beside it (above the slot less ChannelData's header here); the
+        // server's 1500-byte slot cuts every indication above it, so the search ends where an IPv4 peer's indication
+        // (40 bytes of STUN and DATA's padding) still fits.
+        CHECK(serve_until([&] { return connection->path_mtu().state() == QuicPmtuState::SearchComplete; }, 20U));
+        CHECK(connection->counters().path_probes != 0U);
+        CHECK(client_ice.counters().relayed_probes == connection->counters().path_probes);
+        CHECK(kIceHostSlotBytes - kTurnSendIndicationBytes > kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        CHECK(connection->path_mtu().ceiling() == kQuicDefaultMaxDatagram - kRelayHeaderBytes);
+        const u32 found = connection->path_mtu().size();
+        CHECK(found > kQuicPmtuFloor);
+        CHECK(found + 40U + ((4U - (found % 4U)) % 4U) <= 1500U);
+        CHECK(turn.counters().truncated != 0U);
     }
     // QuicClient and QuicServer give their counters by value: a field of the server's or the client's, read afresh.
     const auto counted = [&](bool server, u64 QuicHostCounters::* field)
@@ -3157,6 +3206,115 @@ TEST_CASE("QUIC client: a connection moves from a direct path to a relayed one a
     CHECK(network->stray == 0U);
     CHECK(network->live(handle).counters().path_failures == 0U);
     CHECK_FALSE(network->app.state(handle).closed);
+}
+
+TEST_CASE("QUIC client: a relayed path searches by probes its relay sends apart through a server that took "
+          "DONT-FRAGMENT, and a Packet Too Big report on the server's leg quoting one, or ChannelData, is its "
+          "connection's",
+          "[net][net-reach][quic-client][relayed-quic][net-path]")
+{
+    // Sockets that cannot set DF: a probe the client's own leg may fragment proves nothing (RFC 8899 section 3).
+    const bool host_df = GENERATE(true, false);
+    INFO("the host's sockets set DF: " << host_df);
+    Identity identity;
+    TurnStandIn relay;
+    relay.probe_bytes = 1400U;
+    QuicClientConfig config = sharing(client_config(identity, QuicVersion::V1, {}), &relay);
+    auto network = std::make_unique<Network>(identity, Setup{}, config, 1U, 2U, &relay);
+    network->client.relay_paths(relay);
+    network->client_socket.offers.dont_fragment = host_df;
+    network->moved_socket.offers.dont_fragment = host_df;
+    QuicClientConnect request;
+    request.server = server_at(0U);
+    request.socket = kFirstRelayedSocket;
+    const QuicHandle handle = network->client.connect(request, network->now);
+    REQUIRE(handle.valid());
+    network->app.begin(handle, 9U);
+    network->wake(handle);
+    if (!host_df)
+    {
+        REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
+        const QuicConnection& connection = network->live(handle);
+        CHECK(connection.path().socket == kFirstRelayedSocket);
+        CHECK(connection.path_mtu().state() == QuicPmtuState::Disabled);
+        CHECK(connection.counters().path_probes == 0U);
+        CHECK(relay.probes == 0U);
+        CHECK(relay.wrapped != 0U);
+        return;
+    }
+    // The first probe tries the most a probe through the relay may carry (RelayRoute::probe_bytes), and is lost.
+    REQUIRE(network->run_until([&] { return relay.probes == 1U; }));
+    QuicConnection& connection = network->live(handle);
+    CHECK(connection.path().socket == kFirstRelayedSocket);
+    CHECK(connection.path_mtu().ceiling() == 1400U);
+    CHECK(relay.last_probe.size == 1400U);
+    CHECK(relay.wrapped != 0U); // its data is ChannelData
+
+    // The hop under the server's leg carries 1420 bytes: the report quotes the probe's Send indication (1440 bytes
+    // and more), cut after the packet's first bytes as an ICMP message may be.
+    u8 indication[1536] = {};
+    StunWriter writer(Span<u8>(indication), crd::net::iana::kStunMethodSend, StunClass::Indication, StunId{});
+    static_cast<void>(writer.add_address(crd::net::iana::kStunAttributeXorPeerAddress, server_at(0U), true));
+    static_cast<void>(writer.add(crd::net::iana::kStunAttributeData, relay.last_probe.view()));
+    static_cast<void>(writer.add(crd::net::iana::kStunAttributeDontFragment, {}));
+    REQUIRE(writer.ok());
+    const usize header = 20U + 12U + 4U; // the STUN header, an IPv4 XOR-PEER-ADDRESS, DATA's header
+    const usize cid = connection.peer_cid().size();
+    Datagram quote;
+    quote.size = header + 1U + cid + 4U;
+    std::memcpy(quote.bytes, writer.bytes().data(), quote.size);
+    const auto report = [&](VirtualSocket& socket, const Datagram& quoted, const Endpoint& from, u32 limit)
+    {
+        socket.deliver(quoted, from, Ecn::NotEct, limit);
+        static_cast<void>(network->client_loop.poll());
+    };
+    // From another address than the 5-tuple's server, and on the socket holding no allocation: as they came, which no
+    // connection takes. Under what a Send indication puts around a datagram: no limit is left.
+    report(network->moved_socket, quote, server_at(0U), 1420U);
+    report(network->client_socket, quote, kTurnAt, 1420U);
+    report(network->moved_socket, quote, kTurnAt, static_cast<u32>(kTurnSendIndicationBytes));
+    CHECK(network->client_loop.counters().relayed_too_big == 0U);
+    CHECK(network->client.counters().too_big_refused == 3U);
+    report(network->moved_socket, quote, kTurnAt, 1420U);
+    CHECK(network->client_loop.counters().relayed_too_big == 1U);
+    CHECK(network->client.counters().too_big == 1U);
+    CHECK(connection.path_mtu().counters().hints == 1U);
+    // The search goes on under the limit less a Send indication's most.
+    REQUIRE(network->run_until([&] { return relay.probes == 2U; }));
+    CHECK(relay.last_probe.size <= 1420U - kTurnSendIndicationBytes);
+    CHECK(relay.last_probe.size > kQuicPmtuFloor);
+
+    // A datagram of the connection's as ChannelData, quoted whole; then with its tag guessed wrong.
+    REQUIRE(network->run_until([&] { return network->app.echoed(handle); }));
+    connection.ping();
+    network->client.wake(handle);
+    static_cast<void>(network->client_loop.poll());
+    Datagram channel;
+    for (usize index = 0U; index < network->moved_socket.sent_count; ++index)
+    {
+        const VirtualSocket::Outbound& out = network->moved_socket.sent[index];
+        TurnChannelData data;
+        if (out.peer == kTurnAt && turn_read_channel_data(out.datagram.view(), data) && data.data.size() > 1U + cid &&
+            (data.data[0] & 0x80U) == 0U)
+        {
+            channel = out.datagram;
+        }
+    }
+    network->moved_socket.sent_count = 0U; // lost: it stays unacknowledged
+    REQUIRE(channel.size != 0U);
+    Datagram forged = channel;
+    forged.bytes[kRelayHeaderBytes + 1U + cid] ^= 0x01U;
+    report(network->moved_socket, forged, kTurnAt, 1200U);
+    CHECK(network->client_loop.counters().relayed_too_big == 2U);
+    CHECK(network->client.counters().too_big == 1U);
+    CHECK(network->client.counters().too_big_refused == 4U);
+    report(network->moved_socket, channel, kTurnAt, 1200U);
+    CHECK(network->client_loop.counters().relayed_too_big == 3U);
+    CHECK(network->client.counters().too_big == 2U);
+    // A ping fits any limit QUIC takes: matched, and the search finds the report inconsistent.
+    CHECK(connection.path_mtu().counters().hints_ignored == 1U);
+    CHECK(network->client.counters().relay_dropped == 0U);
+    CHECK(relay.dropped == 0U);
 }
 
 TEST_CASE("QUIC client: serial moves among the host's sockets each reach the server, back to the first",

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -96,6 +97,14 @@ public:
         return true;
     }
     [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
+    void on_too_big(const ReceivedDatagram& report, u64) noexcept override
+    {
+        ++too_big;
+        last_limit = report.too_big;
+        last_quote = report.size;
+        last_socket = report.socket;
+        last_peer = report.peer;
+    }
 
     void see(const ReceivedDatagram& datagram) noexcept
     {
@@ -109,6 +118,9 @@ public:
     u32 last_socket = ~0U;
     Endpoint last_peer;
     usize last_size = 0U;
+    usize too_big = 0U; // Packet Too Big reports, and the last one's limit and quote
+    u32 last_limit = 0U;
+    usize last_quote = 0U;
 };
 
 class Events final : public IceHostEvents
@@ -1985,10 +1997,12 @@ struct RelayWire
         }
 
         // To B's socket; to another port of B's addresses (no socket there: a case's stray), counted alone.
-        void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool) noexcept override
+        void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn, bool dont_fragment) noexcept override
         {
             CHECK((peer.address == wire->b_locals[0].address || peer.address == wire->b_locals[1].address));
             ++wire->to_peer[(peer.address == wire->b_locals[1].address) ? 1U : 0U];
+            wire->to_peer_df += dont_fragment ? 1U : 0U;
+            wire->to_peer_bytes = bytes.size();
             for (usize index = 0U; index < 2U; ++index)
             {
                 if (peer == wire->b_locals[index])
@@ -2003,7 +2017,8 @@ struct RelayWire
         RelayWire* wire = nullptr;
     };
 
-    explicit RelayWire(usize servers = 1U)
+    // `dont_fragment`: A's Allocates carry DONT-FRAGMENT, which the server takes.
+    explicit RelayWire(usize servers = 1U, bool dont_fragment = false)
         : server(*crd::memory::default_allocator(), server_config(), relays, link), routes(allocator, 4U),
           buckets(allocator, HandshakeRules{}), ingress(IngressConfig{}, routes, buckets, nullptr, nullptr),
           b(clock, 2U, b_locals, 64U, nullptr)
@@ -2014,6 +2029,7 @@ struct RelayWire
         turn.stun.mechanism = StunMechanism::LongTerm;
         turn.stun.username = text("alice");
         turn.stun.password = text("wonderland");
+        turn.dont_fragment = dont_fragment;
         for (TurnClientConfig& each : turns)
         {
             each = turn;
@@ -2297,6 +2313,8 @@ struct RelayWire
     usize channel_from_a = 0U; // ChannelData A sent its server
     usize to_other_port = 0U;  // datagrams the server relayed to B's address on a port B has no socket on
     usize to_peer[2] = {};     // datagrams the server relayed to each of B's addresses
+    usize to_peer_df = 0U;     // of them, those sent with DF set
+    usize to_peer_bytes = 0U;  // the last one's size
     usize blocked = 0U;        // datagrams the firewall dropped
     usize stray = 0U;
 };
@@ -2617,6 +2635,160 @@ TEST_CASE("ICE host: a selected relayed base is a relayed socket of its own, who
     CHECK(ice.socket_of(relay_at(0U)) == -1);
     CHECK_FALSE(ice.carries(relayed, peer));
     CHECK_FALSE(ice.granted(relayed, peer, wire->clock.now, hint));
+}
+
+TEST_CASE("ICE host: a relayed socket's path MTU probe is a Send indication carrying DONT-FRAGMENT through a server "
+          "that took it, at most what the host's queue slot holds beside its STUN, none through one that did not",
+          "[net][ice-host][net-reach][ice-relay][relayed-quic]")
+{
+    const bool took = GENERATE(false, true);
+    INFO("server took DONT-FRAGMENT: " << took);
+    auto wire = std::make_unique<RelayWire>(1U, took);
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const Endpoint peer = wire->b_locals[0];
+    REQUIRE(ice.socket_of(relay_at(0U)) == static_cast<crd::isize>(kFirstRelayedSocket));
+    RelayRoute route;
+    REQUIRE(ice.relayed_route(kFirstRelayedSocket, route));
+    CHECK(ice.relay()->client(relay_at(0U))->dont_fragment() == took);
+    CHECK(route.probe_bytes == (took ? kIceHostSlotBytes - kTurnSendIndicationBytes : 0U));
+    // 1400 bytes: the wire's datagrams hold 1500 bytes, the indication around it 40 and its padding.
+    u8 probe[kIceHostSlotBytes] = {};
+    probe[0] = 0x41U;
+    const auto send = [&](u32 socket, const Endpoint& to, usize size)
+    {
+        return ice.probe(socket, to, ConstSpan<u8>(probe, size), Ecn::NotEct, wire->clock.now);
+    };
+    const usize to_b = wire->to_peer[0];
+    CHECK(send(kFirstRelayedSocket, peer, 1400U) == (took ? RelayWrap::Sent : RelayWrap::Dropped));
+    CHECK(ice.counters().relayed_probes == (took ? 1U : 0U));
+    CHECK(ice.counters().relayed_indicated == 0U);
+    wire->tick(); // queued on socket 0 at this turn, the server reads it at the next
+    wire->tick();
+    CHECK(wire->to_peer[0] == to_b + (took ? 1U : 0U));
+    CHECK(wire->to_peer_df == (took ? 1U : 0U));
+    if (!took)
+    {
+        return;
+    }
+    CHECK(wire->to_peer_bytes == 1400U);
+    // One byte past what the slot holds, a port of B's no session's pair carries, the set's socket and the absent
+    // IPv6 relayed socket: nothing leaves.
+    CHECK(send(kFirstRelayedSocket, peer, route.probe_bytes + 1U) == RelayWrap::Dropped);
+    const Endpoint other{peer.address, static_cast<crd::u16>(peer.port + 1U)};
+    CHECK(send(kFirstRelayedSocket, other, 1400U) == RelayWrap::Dropped);
+    CHECK(send(0U, peer, 1400U) == RelayWrap::Dropped);
+    CHECK(send(kFirstRelayedSocket + 1U, peer, 1400U) == RelayWrap::Dropped);
+    CHECK(ice.counters().relayed_probes == 1U);
+    // Once the channel is bound a probe is still a Send indication carrying DONT-FRAGMENT, never ChannelData.
+    REQUIRE(wire->run(1U * kSecond,
+                      [&]
+                      {
+                          u64 until = 0U;
+                          return ice.relay()->channel(0U, peer, wire->clock.now, until) != 0U;
+                      }));
+    CHECK(send(kFirstRelayedSocket, peer, 1300U) == RelayWrap::Sent);
+    wire->tick();
+    wire->tick();
+    CHECK(wire->to_peer_df == 2U);
+    CHECK(wire->to_peer_bytes == 1300U);
+    // The session ends: its pair is no route, so no probe leaves.
+    ice.remove(0U);
+    CHECK(send(kFirstRelayedSocket, peer, 1300U) == RelayWrap::Dropped);
+    CHECK(ice.counters().relayed_probes == 2U);
+}
+
+TEST_CASE("ICE host: a Packet Too Big report from an allocation's server quoting its channel's ChannelData or a Send "
+          "indication is the relayed socket's, toward the peer the quote names",
+          "[net][ice-host][net-reach][ice-relay][relayed-quic]")
+{
+    auto wire = std::make_unique<RelayWire>();
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const Endpoint peer = wire->b_locals[0];
+    crd::u16 channel = 0U;
+    REQUIRE(wire->run(1U * kSecond,
+                      [&]
+                      {
+                          u64 until = 0U;
+                          channel = ice.relay()->channel(0U, peer, wire->clock.now, until);
+                          return channel != 0U;
+                      }));
+    // ChannelData of the bound channel, quoted cut after 40 of its 1300 bytes.
+    Datagram quote;
+    quote.size = kRelayHeaderBytes + 40U;
+    quote.bytes[0] = static_cast<u8>(channel >> 8U);
+    quote.bytes[1] = static_cast<u8>(channel & 0xFFU);
+    quote.bytes[2] = static_cast<u8>(1300U >> 8U);
+    quote.bytes[3] = static_cast<u8>(1300U & 0xFFU);
+    quote.bytes[kRelayHeaderBytes] = 0x41U;
+    const auto report = [&](const Datagram& quoted, const Endpoint& from, u32 limit)
+    {
+        wire->a_sockets[0].deliver(quoted, from, Ecn::NotEct, limit);
+        wire->tick();
+    };
+    report(quote, turn_at(), 1280U);
+    CHECK(wire->quic.too_big == 1U);
+    CHECK(wire->quic.last_socket == kFirstRelayedSocket);
+    CHECK(wire->quic.last_peer == peer);
+    CHECK(wire->quic.last_quote == 40U);
+    CHECK(wire->quic.last_limit == 1280U - kTurnSendIndicationBytes);
+    CHECK(wire->a_loop->counters().relayed_too_big == 1U);
+
+    // A Send indication to B, cut inside its DATA.
+    u8 bytes[256] = {};
+    StunWriter writer(Span<u8>(bytes), iana::kStunMethodSend, StunClass::Indication, StunId{});
+    u8 data[64] = {0x41U};
+    static_cast<void>(writer.add_address(iana::kStunAttributeXorPeerAddress, peer, true));
+    static_cast<void>(writer.add(iana::kStunAttributeData, ConstSpan<u8>(data)));
+    REQUIRE(writer.ok());
+    Datagram indication;
+    indication.size = 20U + 12U + 4U + 10U;
+    std::memcpy(indication.bytes, writer.bytes().data(), indication.size);
+    report(indication, turn_at(), 1300U);
+    CHECK(wire->quic.too_big == 2U);
+    CHECK(wire->quic.last_socket == kFirstRelayedSocket);
+    CHECK(wire->quic.last_peer == peer);
+    CHECK(wire->quic.last_quote == 10U);
+    CHECK(wire->quic.last_limit == 1300U - kTurnSendIndicationBytes);
+
+    // As they came: a channel the allocation does not hold, a quote cut inside XOR-PEER-ADDRESS, a Send indication to
+    // an IPv6 peer (the allocation holds no IPv6 relayed address), another sender than the server, and a limit under
+    // what a Send indication puts around a datagram.
+    Datagram unbound = quote;
+    unbound.bytes[1] = static_cast<u8>(unbound.bytes[1] + 1U);
+    Datagram cut = indication;
+    cut.size = 20U + 8U;
+    RelayRoute v6_route;
+    REQUIRE_FALSE(ice.relayed_route(kFirstRelayedSocket + 1U, v6_route));
+    StunWriter v6_writer(Span<u8>(bytes), iana::kStunMethodSend, StunClass::Indication, StunId{});
+    Endpoint v6_peer;
+    v6_peer.address = IpAddress::v6_loopback();
+    v6_peer.port = peer.port;
+    static_cast<void>(v6_writer.add_address(iana::kStunAttributeXorPeerAddress, v6_peer, true));
+    static_cast<void>(v6_writer.add(iana::kStunAttributeData, ConstSpan<u8>(data)));
+    REQUIRE(v6_writer.ok());
+    Datagram v6;
+    v6.size = 20U + 24U + 4U + 10U;
+    std::memcpy(v6.bytes, v6_writer.bytes().data(), v6.size);
+    const auto as_came = [&](const Datagram& quoted, const Endpoint& from, u32 limit)
+    {
+        report(quoted, from, limit);
+        CHECK(wire->quic.last_socket == 0U);
+        CHECK(wire->quic.last_peer == from);
+        CHECK(wire->quic.last_limit == limit);
+    };
+    as_came(unbound, turn_at(), 1280U);
+    as_came(cut, turn_at(), 1280U);
+    as_came(v6, turn_at(), 1280U);
+    as_came(quote, peer, 1280U);
+    as_came(quote, turn_at(), static_cast<u32>(kTurnSendIndicationBytes));
+    as_came(quote, turn_at(), 40U);
+    CHECK(wire->quic.too_big == 8U);
+    CHECK(wire->a_loop->counters().relayed_too_big == 2U);
+    CHECK(wire->a_loop->counters().foreign == 0U);
 }
 
 TEST_CASE("ICE host: a session removed from a shared allocation is no route to its peer, from a hint found before or "

@@ -343,8 +343,13 @@ StunVerdict StunMessage::verify(StunIntegrity which, cont::ConstSpan<u8> key, us
 bool stun_read_address(const StunMessage& message, const StunAttribute& attribute, bool xored,
                        Endpoint& out) noexcept
 {
+    return stun_read_address(message.bytes(), attribute, xored, out);
+}
+
+bool stun_read_address(cont::ConstSpan<u8> header, const StunAttribute& attribute, bool xored, Endpoint& out) noexcept
+{
     const cont::ConstSpan<u8> value = attribute.value;
-    if (value.size() < 4U)
+    if (value.size() < 4U || header.size() < kStunHeaderBytes)
     {
         return false;
     }
@@ -356,7 +361,7 @@ bool stun_read_address(const StunMessage& message, const StunAttribute& attribut
         return false;
     }
     // The cookie and transaction ID as the header holds them, the mask of X-Port and X-Address.
-    const cont::ConstSpan<u8> mask = message.bytes().subspan(4U, 16U);
+    const cont::ConstSpan<u8> mask = header.subspan(4U, 16U);
     Endpoint endpoint;
     endpoint.address.family = v4 ? AddressFamily::V4 : AddressFamily::V6;
     endpoint.port = static_cast<u16>(wire_load<u16>(value, 2U) ^ (xored ? (kStunMagicCookie >> 16U) : 0U));

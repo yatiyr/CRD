@@ -280,6 +280,11 @@ struct Net
     u64 turn_due = kNeverNs;
     u32 refused_sends = 0U;  // sends from a relayed base the relay did not send
     u16 drop_answer_to = 0U; // the TURN server's next success to a request of this method is lost
+    // Before each send from a relayed base whose permission is still asked, the same bytes as a path MTU probe
+    // (DONT-FRAGMENT), which the relay never holds: those it refused, and those it took.
+    bool probe_asked = false;
+    u32 probes_refused = 0U;
+    u32 probes_taken = 0U;
 
     Net(u8 seed_a, u8 seed_b, IceRole role_a = IceRole::Controlling, IceRole role_b = IceRole::Controlled)
     {
@@ -609,6 +614,13 @@ struct Net
         if (side.relay != nullptr && side.relay->client(transmit.from) != nullptr)
         {
             // From a relayed base: through the TURN server (section 7.2.1 holds the check until its permission).
+            if (probe_asked && side.relay->permission(transmit.from, transmit.to.address) == IcePermission::Asked)
+            {
+                const TurnSend probe =
+                    side.relay->send(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct, now, true);
+                probes_refused += (probe == TurnSend::NoPermission) ? 1U : 0U;
+                probes_taken += (probe == TurnSend::Sent) ? 1U : 0U;
+            }
             const TurnSend result = side.relay->send(transmit.from, transmit.to, transmit.bytes, Ecn::NotEct, now);
             refused_sends += (result == TurnSend::Sent) ? 0U : 1U;
             return;
@@ -1525,8 +1537,10 @@ TEST_CASE("ICE relay: an answer to a check the server let through before the cli
     // A's CreatePermission is installed on the server, but its success is lost: until the retransmission's answer,
     // the client does not believe in the permission (decision S89.2), while B's checks already come through to A's
     // relayed base. A's answer to them is held and sent on the grant.
+    // A path MTU probe meanwhile is refused, never held: what is held is sent without DONT-FRAGMENT.
     auto net = relayed_net(76U, true, false);
     net->drop_answer_to = kStunMethodCreatepermission;
+    net->probe_asked = true;
     net->connect();
     net->run(60U * kSecond, [&] { return net->completed(); });
     REQUIRE(net->completed());
@@ -1534,6 +1548,8 @@ TEST_CASE("ICE relay: an answer to a check the server let through before the cli
     CHECK(net->via_relay());
     CHECK(net->drop_answer_to == 0U);
     CHECK(net->sides[0].relay->held_answers() >= 1U);
+    CHECK(net->probes_refused >= 1U);
+    CHECK(net->probes_taken == 0U);
     CHECK(net->refused_sends == 0U);
     CHECK(net->sides[0].unpaced == 0U);
 }

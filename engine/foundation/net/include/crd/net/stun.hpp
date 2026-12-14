@@ -173,6 +173,9 @@ private:
 // a client ignore.
 [[nodiscard]] bool stun_read_address(const StunMessage& message, const StunAttribute& attribute, bool xored,
                                      Endpoint& out) noexcept;
+// The same against `header`, a message's first kStunHeaderBytes bytes (a quoted message that does not parse whole).
+[[nodiscard]] bool stun_read_address(cont::ConstSpan<u8> header, const StunAttribute& attribute, bool xored,
+                                     Endpoint& out) noexcept;
 
 struct StunErrorCode
 {

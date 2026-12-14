@@ -3796,6 +3796,7 @@ usize QuicConnection::send_closing(cont::Span<u8> out, u64 now_ns) noexcept
 usize QuicConnection::send(cont::Span<u8> out, u64 now_ns, u32 held_sockets) noexcept
 {
     m_held_back = false;
+    m_sent_probe = false;
     if (out.size() < kQuicMinInitialDatagram || m_state == QuicConnectionState::Idle ||
         m_state == QuicConnectionState::Draining || m_state == QuicConnectionState::Closed)
     {
@@ -3880,6 +3881,7 @@ usize QuicConnection::send_on_slot(cont::Span<u8> out, u64 now_ns, u32 held_sock
         used = send_path_probe(out, now_ns);
         if (used != 0U)
         {
+            m_sent_probe = true;
             ++m_counters.datagrams_sent;
             m_counters.bytes_sent += used;
             ++m_counters.path_probes;

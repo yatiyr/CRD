@@ -595,7 +595,7 @@ void IoLoop::deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) n
     if (datagram.too_big != 0U)
     {
         ++m_counters.too_big;
-        m_handler.on_too_big(datagram, now_ns);
+        report_too_big(datagram, now_ns);
         return;
     }
     if ((m_config.multiplexed & (1U << datagram.socket)) != 0U && demultiplex(datagram, now_ns, unix_seconds))
@@ -691,6 +691,17 @@ void IoLoop::admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagr
     {
         return;
     }
+    ReceivedDatagram unwrapped;
+    if (unwrap(datagram, relayed, unwrapped))
+    {
+        unwrapped.ecn = relayed.ecn;
+        ++m_counters.relayed;
+        admit(unwrapped, now_ns, unix_seconds);
+    }
+}
+
+bool IoLoop::unwrap(const ReceivedDatagram& datagram, const RelayedDatagram& relayed, ReceivedDatagram& out) noexcept
+{
     // Only bytes of the datagram itself (the loop's, which a connection may decrypt in place) on a relayed socket: what
     // else a handler named is dropped as foreign.
     const auto start = reinterpret_cast<std::uintptr_t>(datagram.storage.data());
@@ -699,16 +710,33 @@ void IoLoop::admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagr
         inner < start || relayed.bytes.size() > datagram.size || inner - start > datagram.size - relayed.bytes.size())
     {
         ++m_counters.foreign;
+        return false;
+    }
+    out = ReceivedDatagram{};
+    out.storage = datagram.storage.subspan(static_cast<usize>(inner - start), relayed.bytes.size());
+    out.size = relayed.bytes.size();
+    out.peer = relayed.peer;
+    out.socket = relayed.socket;
+    return true;
+}
+
+void IoLoop::report_too_big(const ReceivedDatagram& report, u64 now_ns) noexcept
+{
+    // Only a socket holding an allocation hears from a TURN server (S92).
+    RelayedDatagram relayed;
+    const u32 limit = (((m_channels >> report.socket) & 1U) != 0U) ? m_multiplex->relayed_too_big(report, relayed) : 0U;
+    if (limit == 0U)
+    {
+        m_handler.on_too_big(report, now_ns);
         return;
     }
     ReceivedDatagram unwrapped;
-    unwrapped.storage = datagram.storage.subspan(static_cast<usize>(inner - start), relayed.bytes.size());
-    unwrapped.size = relayed.bytes.size();
-    unwrapped.ecn = relayed.ecn;
-    unwrapped.peer = relayed.peer;
-    unwrapped.socket = relayed.socket;
-    ++m_counters.relayed;
-    admit(unwrapped, now_ns, unix_seconds);
+    if (unwrap(report, relayed, unwrapped))
+    {
+        unwrapped.too_big = limit;
+        ++m_counters.relayed_too_big;
+        m_handler.on_too_big(unwrapped, now_ns);
+    }
 }
 
 void IoLoop::queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns,

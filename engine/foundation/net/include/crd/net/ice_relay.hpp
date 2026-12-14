@@ -87,6 +87,7 @@ struct IceRelayRoute
     Endpoint relayed;
     Endpoint base;
     Endpoint server;
+    bool dont_fragment = false; // the server took DONT-FRAGMENT (TurnClient::dont_fragment)
 };
 
 enum class IceRelayResult : u8
@@ -142,8 +143,9 @@ public:
     // selected relayed pair (ChannelData once complete() bound its channel). The peer's check can arrive once the
     // server installed the permission and before its answer reaches the client: the agent's answer to it (at most
     // kIceMaxHeldBytes, the latest one) is held and sent when the permission is granted, counted as Sent.
+    // `dont_fragment`: a Send indication carrying DONT-FRAGMENT, never ChannelData and never held (a path MTU probe).
     [[nodiscard]] TurnSend send(const Endpoint& relayed, const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn,
-                                u64 now_ns) noexcept;
+                                u64 now_ns, bool dont_fragment = false) noexcept;
 
     // The next candidate of `user` found or lost since its last call; false when none is.
     bool next(u32 user, IceRelayEvent& out) noexcept;

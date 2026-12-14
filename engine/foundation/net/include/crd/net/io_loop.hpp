@@ -154,6 +154,9 @@ struct RelayRoute
 {
     u32 socket = 0U;
     Endpoint server;
+    // The largest datagram a path MTU probe from the relayed socket may carry (PathRelay::probe); 0 when its server did
+    // not take DONT-FRAGMENT, so nothing sent through it can prove a size (S92 decision 2).
+    u32 probe_bytes = 0U;
 };
 
 // What a PathRelay remembers between one sender's datagrams (one per connection, value-initialised at first): the
@@ -188,6 +191,19 @@ public:
     // `hint` is the sender's own (RelayHint).
     [[nodiscard]] virtual RelayWrap wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagram, Ecn ecn, u64 now_ns,
                                          RelayHint& hint, RelayRoute& out) noexcept = 0;
+    // A path MTU probe on relayed socket `socket` to `peer`, at most RelayRoute::probe_bytes: a Send indication of the
+    // relay's own carrying DONT-FRAGMENT, so the server relays it with DF set (RFC 8656 section 11.2) and only a size
+    // both legs carry whole arrives. Sent or Dropped.
+    [[nodiscard]] virtual RelayWrap probe(u32 socket, const Endpoint& peer, cont::ConstSpan<u8> datagram, Ecn ecn,
+                                          u64 now_ns) noexcept
+    {
+        static_cast<void>(socket);
+        static_cast<void>(peer);
+        static_cast<void>(datagram);
+        static_cast<void>(ecn);
+        static_cast<void>(now_ns);
+        return RelayWrap::Dropped;
+    }
 
 protected:
     PathRelay() = default;
@@ -215,6 +231,17 @@ public:
         static_cast<void>(now_ns);
         static_cast<void>(relayed);
         return false;
+    }
+    // A Packet Too Big report (ReceivedDatagram::too_big) on a socket of channel_sockets() from a TURN server the
+    // socket allocated on, quoting ChannelData or a Send indication one of the handler's relayed sockets sent there
+    // (turn_read_quote): fills `relayed` with that relayed socket, the peer and the quoted start of the peer's
+    // datagram (inside the report), and returns the limit left for such a datagram, the report's less what a probe's
+    // Send indication puts around it (kTurnSendIndicationBytes). 0 for any other report, which goes on as it came.
+    [[nodiscard]] virtual u32 relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept
+    {
+        static_cast<void>(report);
+        static_cast<void>(relayed);
+        return 0U;
     }
     // The handler's relayed sockets, through which the loop's stateless answers to a relayed datagram go; null for
     // none.
@@ -414,6 +441,7 @@ struct IoLoopCounters
     u64 stun_cut = 0U;        // STUN longer than slot_bytes, read cut short: dropped
     u64 channel_data = 0U;    // TURN channel data the MultiplexHandler took (on_channel)
     u64 relayed = 0U;         // peers' QUIC the MultiplexHandler took from a TURN server, handed on (RelayedDatagram)
+    u64 relayed_too_big = 0U; // Packet Too Big reports on a server's leg handed on as their relayed socket's
     u64 sockets_opened = 0U;  // free slots taken up once they opened
     u64 sockets_refused = 0U; // opened slots the loop holds no storage for (trains, lent or plain), or receive_bytes
 };
@@ -457,6 +485,13 @@ private:
     // One receive from `socket`; true when it filled every slot, so the host may hold more.
     [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
+    // A Packet Too Big report to the ingress handler: one on a TURN server's leg quoting a relayed socket's datagram
+    // as that relayed socket's (MultiplexHandler::relayed_too_big).
+    void report_too_big(const ReceivedDatagram& report, u64 now_ns) noexcept;
+    // The part of `datagram` the multiplex handler named in `relayed`, on its relayed socket; false (counted foreign)
+    // for bytes outside the datagram or a socket that is no relayed one.
+    [[nodiscard]] bool unwrap(const ReceivedDatagram& datagram, const RelayedDatagram& relayed,
+                              ReceivedDatagram& out) noexcept;
     // S1 to S3 and the handler: a datagram that is QUIC.
     void admit(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
     // A datagram on a multiplexed socket: true when it was not QUIC for the ingress as it came (handed to the

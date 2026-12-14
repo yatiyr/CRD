@@ -12,9 +12,13 @@
 // times sends at most Rc requests, never moves its deadline back and ends once. A client of the control's mechanism
 // takes the datagram as the response to its own requests again and again: every request it seals reads back, carries
 // what the attempt records and verifies under the key its credentials make; each verdict moves the transaction as it
-// says; retries stop within the attempt's limits (4 server errors, 4 challenges) and a request ends.
+// says; retries stop within the attempt's limits (4 server errors, 4 challenges) and a request ends. The TURN quote
+// reader (turn_read_quote, an ICMP error's quote of a client's datagram) names only bytes of what it reads: the
+// channel data a whole ChannelData carries, the peer and DATA of a whole Send indication, and of a cut quote a prefix
+// of what the whole datagram names.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/stun.hpp>
+#include <crd/net/turn.hpp>
 
 #include <cstring>
 
@@ -199,6 +203,45 @@ void check_server(ConstSpan<u8> datagram, const StunMessage* request, u8 control
     }
 }
 
+// turn_read_quote on the datagram and on its first `cut` bytes.
+void check_quote(ConstSpan<u8> datagram, const StunMessage* message, usize cut)
+{
+    const auto inside = [](ConstSpan<u8> part, ConstSpan<u8> whole)
+    {
+        return !part.empty() && part.data() >= whole.data() && part.size() <= whole.size() &&
+               static_cast<usize>(part.data() - whole.data()) <= whole.size() - part.size();
+    };
+    TurnQuote whole;
+    const bool read = turn_read_quote(datagram, whole);
+    CRD_FUZZ_REQUIRE(!read || inside(whole.data, datagram));
+    TurnChannelData channel;
+    if (turn_read_channel_data(datagram, channel) && !channel.data.empty())
+    {
+        CRD_FUZZ_REQUIRE(read && whole.channel == channel.channel && whole.data.data() == channel.data.data() &&
+                         whole.data.size() == channel.data.size());
+    }
+    StunAttribute peer_attribute;
+    StunAttribute data_attribute;
+    Endpoint peer;
+    if (message != nullptr && message->method() == kStunMethodSend && message->klass() == StunClass::Indication &&
+        message->find(kStunAttributeXorPeerAddress, peer_attribute) &&
+        message->find(kStunAttributeData, data_attribute) && !data_attribute.value.empty() &&
+        stun_read_address(*message, peer_attribute, true, peer))
+    {
+        CRD_FUZZ_REQUIRE(read && whole.channel == 0U && whole.peer == peer &&
+                         whole.data.data() == data_attribute.value.data() &&
+                         whole.data.size() == data_attribute.value.size());
+    }
+    TurnQuote part;
+    const ConstSpan<u8> prefix = datagram.first(cut);
+    if (turn_read_quote(prefix, part))
+    {
+        CRD_FUZZ_REQUIRE(read && inside(part.data, prefix) && part.channel == whole.channel &&
+                         part.peer == whole.peer && part.data.data() == whole.data.data() &&
+                         part.data.size() <= whole.data.size());
+    }
+}
+
 void check_transaction(ConstSpan<u8> times)
 {
     StunTimers timers;
@@ -344,6 +387,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         check_client(message, control);
     }
     check_server(datagram, (refusal == StunRefusal::None) ? &message : nullptr, control);
+    check_quote(datagram, (refusal == StunRefusal::None) ? &message : nullptr, (datagram.size() * control) / 255U);
     check_transaction(datagram);
     return 0;
 }
@@ -426,4 +470,21 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         bytes[0] = 0x00U;
         sink.add("server-error", bytes, 1U + writer.bytes().size());
     }
+    // What an ICMP error quotes of a TURN client's datagram: a Send indication carrying DONT-FRAGMENT to an IPv6 peer
+    // (cut inside DATA by the control byte), and ChannelData.
+    const u8 packet[] = {0x41U, 0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU};
+    {
+        StunWriter writer(body, kStunMethodSend, StunClass::Indication, id);
+        Endpoint peer;
+        peer.address = IpAddress::v6_loopback();
+        peer.port = 4433U;
+        static_cast<void>(writer.add_address(kStunAttributeXorPeerAddress, peer, true));
+        static_cast<void>(writer.add(kStunAttributeData, ConstSpan<u8>(packet)));
+        static_cast<void>(writer.add(kStunAttributeDontFragment, {}));
+        bytes[0] = 0xD0U;
+        sink.add("send-indication-quote", bytes, 1U + writer.bytes().size());
+    }
+    bytes[0] = 0x80U;
+    const usize channel = turn_write_channel_data(kTurnChannelFirst, ConstSpan<u8>(packet), body);
+    sink.add("channel-data-quote", bytes, 1U + channel);
 }

@@ -568,6 +568,8 @@ public:
     // The codepoint the datagram the last send() wrote is sent with, and the path it goes on.
     [[nodiscard]] Ecn marking() const noexcept { return m_marking; }
     [[nodiscard]] const QuicPath& sent_path() const noexcept { return tuples(send_slot()).path(m_send_path); }
+    // Whether the datagram the last send() wrote is a path MTU probe (a relayed path sends it apart, S92 decision 2).
+    [[nodiscard]] bool sent_probe() const noexcept { return m_sent_probe; }
     // The path datagrams go on, and every 4-tuple path slot `slot` knows (each path ID has its own: RFC 10069
     // section 3.1.2). Without a slot, the leading one's: the handshake's until path ID 0 is abandoned, then the
     // lowest slot still sending.
@@ -1507,6 +1509,7 @@ private:
     u8 m_answer_owed = 0U;
     bool m_confirmed = false;
     bool m_held_back = false; // the last send() skipped a path whose socket was held back
+    bool m_sent_probe = false; // the last send() wrote a path MTU probe
     bool m_peer_greases = false;
     bool m_sent_since_receive = false;
 

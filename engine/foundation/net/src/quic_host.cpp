@@ -462,13 +462,15 @@ QuicPathSizes QuicHost::limit(const QuicPath& path, const QuicPathSizes& own) co
     // ChannelData's header rides the server's leg (S92): the largest datagram is the host's less it (socket_open()
     // opens no relayed socket where that is under 1200 bytes), the base what both legs carry (the peer's in `own`; an
     // IPv6 server leg's 1280 bytes less the header, an IPv4 one's what QUIC takes of any IPv4 path: the peer's own
-    // over IPv4, 1200 bytes beside an IPv6 peer; with no route standing, the IPv6 leg's), and nothing is probed: a
-    // server may fragment ChannelData on the peer's leg (decision S92.2).
+    // over IPv4, 1200 bytes beside an IPv6 peer; with no route standing, the IPv6 leg's). A server may fragment
+    // ChannelData on the peer's leg, so the path searches only through a server that took DONT-FRAGMENT, by probes
+    // the relay sends as Send indications carrying it, up to the largest such a probe holds (decision S92.2).
     RelayRoute route;
-    const bool v4_leg = m_relay != nullptr && m_relay->relayed_route(path.socket, route) &&
-                        route.server.address.unmapped().family == AddressFamily::V4;
+    const bool routed = m_relay != nullptr && m_relay->relayed_route(path.socket, route);
+    const bool v4_leg = routed && route.server.address.unmapped().family == AddressFamily::V4;
     QuicPathSizes sizes = own;
-    const u32 most = static_cast<u32>(m_limits.datagram_bytes - kRelayHeaderBytes);
+    u32 most = static_cast<u32>(m_limits.datagram_bytes - kRelayHeaderBytes);
+    most = (route.probe_bytes != 0U && route.probe_bytes < most) ? route.probe_bytes : most;
     sizes.max_datagram_bytes = (most < own.max_datagram_bytes) ? most : own.max_datagram_bytes;
     const bool v6_peer = path.peer.address.unmapped().family == AddressFamily::V6;
     u32 server_leg = static_cast<u32>(kQuicIpv6BaseDatagram - kRelayHeaderBytes);
@@ -478,7 +480,7 @@ QuicPathSizes QuicHost::limit(const QuicPath& path, const QuicPathSizes& own) co
     }
     const u32 base = (server_leg < own.base_datagram_bytes) ? server_leg : own.base_datagram_bytes;
     sizes.base_datagram_bytes = (base < sizes.max_datagram_bytes) ? base : sizes.max_datagram_bytes;
-    sizes.path_mtu_discovery = false;
+    sizes.path_mtu_discovery = own.path_mtu_discovery && route.probe_bytes != 0U;
     return sizes;
 }
 
@@ -529,8 +531,8 @@ void QuicHost::push(usize bytes, const Endpoint& peer, u32 socket, u64 now_ns) n
     RelayRoute route;
     RelayHint hint;
     static_cast<void>(m_relay->relayed_route(socket, route));
-    queue_relayed(m_queue.room(route.socket), kRelayHeaderBytes, bytes, QuicPath{socket, peer}, Ecn::NotEct, hint,
-                  now_ns);
+    queue_relayed(m_queue.room(route.socket), kRelayHeaderBytes, bytes, QuicPath{socket, peer}, Ecn::NotEct, false,
+                  hint, now_ns);
 }
 
 // ---- Serving ----
@@ -607,7 +609,8 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
             }
             if (is_relayed_socket(path.socket))
             {
-                queue_relayed(room, headroom, written, path, connection.marking(), slot.relay_hint, now_ns);
+                queue_relayed(room, headroom, written, path, connection.marking(), connection.sent_probe(),
+                              slot.relay_hint, now_ns);
             }
             else if (!m_queue.push(written, path.peer, connection.marking(), path.socket, headroom))
             {
@@ -628,16 +631,20 @@ bool QuicHost::drain(Slot& slot, u64 now_ns) noexcept
     }
 }
 
-void QuicHost::queue_relayed(cont::Span<u8> room, usize at, usize written, const QuicPath& path, Ecn ecn,
+void QuicHost::queue_relayed(cont::Span<u8> room, usize at, usize written, const QuicPath& path, Ecn ecn, bool probe,
                              RelayHint& hint, u64 now_ns) noexcept
 {
-    // ChannelData's header goes in the room's last 4 bytes, just before the datagram.
+    // ChannelData's header goes in the room's last 4 bytes, just before the datagram; a probe leaves apart, carrying
+    // DONT-FRAGMENT (decision S92.2).
     const usize header = at - kRelayHeaderBytes;
     RelayRoute route;
-    const RelayWrap wrapped =
-        (m_relay != nullptr) ? m_relay->wrap(path.socket, path.peer, room.subspan(header, kRelayHeaderBytes + written),
-                                             ecn, now_ns, hint, route)
-                             : RelayWrap::Dropped;
+    RelayWrap wrapped = RelayWrap::Dropped;
+    if (m_relay != nullptr)
+    {
+        wrapped = probe ? m_relay->probe(path.socket, path.peer, room.subspan(at, written), ecn, now_ns)
+                        : m_relay->wrap(path.socket, path.peer, room.subspan(header, kRelayHeaderBytes + written), ecn,
+                                        now_ns, hint, route);
+    }
     if (wrapped == RelayWrap::Wrapped)
     {
         // The room was the queue's next free slot, which is the route's socket's while it admits it.

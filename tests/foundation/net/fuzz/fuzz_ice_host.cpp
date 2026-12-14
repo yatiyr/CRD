@@ -1,7 +1,8 @@
 // crd-fuzz-net-ice-host: ICE on the host's sockets of crd-net (NET-REACH; docs/design/network-foundation.md#ice-host)
 // under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
-// Input: one control byte (sessions per host, 1 to 3; bit 7: A holds a TURN relay), then operations, one byte each with
+// Input: one control byte (sessions per host, 1 to 3; bit 7: A holds a TURN relay; bit 6: its Allocates carry
+// DONT-FRAGMENT, which the server takes), then operations, one byte each with
 // their arguments: advance the clock and turn both I/O loops, the datagrams they sent joining the wire; deliver,
 // duplicate or drop a datagram of the wire; inject one into a socket of either host, or (bit 7) to a relayed address of
 // A at the TURN server, from any source (the TURN server's address among them) with a first byte, length and bytes of
@@ -11,7 +12,10 @@
 // its slot opener failing or its slots refused by the loop as the input says; block or unblock the direct path between
 // the hosts (the wire drops what either sends to the other's host addresses, so only the relay connects them); wrap a
 // datagram of the input's on a relayed socket of A toward a peer (IceHost::wrap, S92), with that sender's hint kept
-// from its last call or (bit 7) a new one, as a QUIC connection on the relayed path does.
+// from its last call or (bit 7) a new one, as a QUIC connection on the relayed path does; send a path MTU probe of the
+// input's on a relayed socket of A toward a peer (IceHost::probe, S92 decision 2); or (bit 7) report Packet Too Big to
+// a socket of A, from the TURN server or the attacker, quoting a datagram the wire holds from A to its server, cut
+// where the input says, under a limit of its choosing (IoLoop's report on a server's leg, S92).
 //
 // Host A has two sockets and a free slot it opens for a gained address (S84 decision 7), B two sockets, every socket
 // shared by QUIC and the host's IceHost (RFC 9443), each session of A controlling a session of B over their host
@@ -33,7 +37,12 @@
 // moves exactly its result's counter: ChannelData only toward the peer a live, completed session of A selected from
 // that relayed address, under the channel the relay names for it now, leaving by a served base toward the server; a
 // Send indication only toward a pair a live session of A that has not failed carries; nothing where no allocation
-// stands (S92 decision 6: the relay sends to no peer no live session asked for). A restart is refused exactly when the
+// stands (S92 decision 6: the relay sends to no peer no live session asked for). A probe moves only relayed_probes
+// when sent, else relayed_dropped, and is sent only through an allocation whose server took DONT-FRAGMENT, no larger
+// than RelayRoute::probe_bytes, toward a pair a live session of A that has not failed carries. QUIC hears a Packet Too
+// Big report on a relayed socket only from the TURN server, while that socket's allocation stands, from a peer of its
+// family, its limit what the report left less kTurnSendIndicationBytes; the loop counts each. A restart is refused
+// exactly when the
 // session is gone or A's base for it is lost, and leaves its previous generation live exactly when that had completed.
 // A read loses a base lost exactly while its address is absent; a socket that is no base (lost, a free slot, opening or
 // closing for a gained address) is never granted and sends nothing; a slot is a base exactly when the loop took it up,
@@ -105,6 +114,8 @@ constexpr IpAddress kRelayed = IpAddress::v4(192, 0, 2, 21);
 constexpr const char* kRealm = "relay.example";
 // The relayed sockets a wrap names, kFirstRelayedSocket on: the first four allocations' IPv4 and IPv6 numbers.
 constexpr u32 kRelayNumbers = 8U;
+// The largest limit a Packet Too Big report of the input's names.
+constexpr u32 kMostReported = 40U + 255U * 6U;
 // The peers a wrap sends toward: B's sockets, B's first address at another port (a permission is per address, a pair
 // per transport address) and the attacker.
 constexpr usize kWrapPeerCount = 4U;
@@ -172,6 +183,7 @@ struct Packet
     Endpoint to;
     u8 bytes[kIceHostDatagram] = {};
     usize size = 0U;
+    u32 too_big = 0U; // a Packet Too Big report quoting `bytes`, under this limit
 };
 
 // A socket of fixed queues: what the wire delivers is read, what the host sends is kept for the wire.
@@ -202,6 +214,7 @@ public:
             slot.size = size;
             slot.truncated = size < packet.size;
             slot.peer = packet.from;
+            slot.too_big = packet.too_big;
         }
         inbound.clear();
         return result;
@@ -257,8 +270,23 @@ public:
         return true; // answered by nothing
     }
     [[nodiscard]] u64 on_timers(u64) noexcept override { return kNeverNs; }
+    void on_too_big(const ReceivedDatagram& report, u64) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(report.too_big != 0U && report.size != 0U);
+        if (!is_relayed_socket(report.socket))
+        {
+            return;
+        }
+        ++relayed_reports;
+        IceRelayRoute route;
+        CRD_FUZZ_REQUIRE(ice->relay() != nullptr &&
+                         ice->relay()->relayed_route(report.socket - kFirstRelayedSocket, route));
+        CRD_FUZZ_REQUIRE(report.peer.address.family == route.relayed.address.family);
+        CRD_FUZZ_REQUIRE(report.too_big + kTurnSendIndicationBytes <= kMostReported);
+    }
 
     const IceHost* ice = nullptr;
+    usize relayed_reports = 0U; // Packet Too Big reports handed on as a relayed socket's
 
 private:
     void seen(const ReceivedDatagram& datagram) const
@@ -476,10 +504,11 @@ TurnServerConfig server_config()
     return config;
 }
 
-TurnClientConfig turn_config()
+TurnClientConfig turn_config(bool dont_fragment)
 {
     TurnClientConfig config;
     config.server = kTurn;
+    config.dont_fragment = dont_fragment;
     config.stun.mechanism = StunMechanism::LongTerm;
     config.stun.username = text("alice");
     config.stun.password = text("wonderland");
@@ -488,8 +517,8 @@ TurnClientConfig turn_config()
 
 struct World
 {
-    World(crd::memory::IAllocator& heap, bool relayed)
-        : turn(turn_config()), server(heap, server_config(), relays, link),
+    World(crd::memory::IAllocator& heap, bool relayed, bool dont_fragment)
+        : turn(turn_config(dont_fragment)), server(heap, server_config(), relays, link),
           a(heap, clock, 2U, &kEndpoints[0], &slots, 1U,
             relayed ? ConstSpan<TurnClientConfig>(&turn, 1U) : ConstSpan<TurnClientConfig>()),
           b(heap, clock, 2U, kB)
@@ -517,6 +546,7 @@ struct World
     IceAgent* peer_of[kMaxAgents] = {}; // the B agent each A session index was paired with
     u32 current[2][kMaxSessions] = {};  // each session's latest generation's index on each host
     usize sessions = 0U;
+    usize server_reports = 0U;                      // Packet Too Big reports injected from the TURN server
     bool direct_blocked = false;                    // the wire drops what each host sends to the other's
     RelayHint hints[kRelayNumbers][kWrapPeerCount]; // each sender's on A's relayed sockets (wrap)
 };
@@ -970,6 +1000,9 @@ void turn(World& world)
     CRD_FUZZ_REQUIRE(world.a.loop.counters().channel_data <= counted.turn_received);
     CRD_FUZZ_REQUIRE((world.a.ice.channel_sockets() & idle_of(world.a)) == 0U);
     CRD_FUZZ_REQUIRE(world.a.ice.channel_sockets() == 0U || world.a.signals.relayed);
+    CRD_FUZZ_REQUIRE(world.a.loop.counters().relayed_too_big == world.a.quic.relayed_reports);
+    CRD_FUZZ_REQUIRE(world.a.quic.relayed_reports <= world.server_reports);
+    CRD_FUZZ_REQUIRE(world.b.quic.relayed_reports == 0U);
 }
 
 // What the application's calls between turns sent (a session leaving the relay: its deletes), at their time.
@@ -1041,6 +1074,83 @@ void wrap(World& world, Reader& input, bool fresh)
     put(world, packet);
 }
 
+// A path MTU probe of the input's on relayed socket kFirstRelayedSocket + `number` of A toward one of kWrapPeers
+// (IceHost::probe, S92 decision 2), at a size the wire's datagrams carry inside its Send indication or above what the
+// relay may send (RelayRoute::probe_bytes). Exactly the result's counter moves; a probe leaves only through an
+// allocation whose server took DONT-FRAGMENT, no larger than probe_bytes, toward a pair a live session of A that has
+// not failed carries.
+void probe(World& world, Reader& input)
+{
+    const u32 number = input.byte() % kRelayNumbers;
+    const Endpoint& peer = kWrapPeers[input.byte() % kWrapPeerCount];
+    const u8 size_byte = input.byte();
+    u8 bytes[kIceHostSlotBytes + 64U] = {};
+    bytes[0] = input.byte();
+    const usize most = kIceHostSlotBytes - kTurnSendIndicationBytes;
+    const usize size = (size_byte < 192U) ? usize{size_byte} * 6U : most + 1U + (size_byte - 192U);
+    static_assert(191U * 6U + kTurnSendIndicationBytes <= kIceHostDatagram, "a probe sent fits the wire's datagrams");
+    const IceHostCounters before = world.a.ice.counters();
+    const RelayWrap result =
+        world.a.ice.probe(kFirstRelayedSocket + number, peer, ConstSpan<u8>(bytes, size), Ecn::NotEct, world.clock.now);
+    const IceHostCounters& after = world.a.ice.counters();
+    CRD_FUZZ_REQUIRE(result != RelayWrap::Wrapped);
+    CRD_FUZZ_REQUIRE(after.relayed_probes - before.relayed_probes == ((result == RelayWrap::Sent) ? 1U : 0U));
+    CRD_FUZZ_REQUIRE(after.relayed_dropped - before.relayed_dropped == ((result == RelayWrap::Dropped) ? 1U : 0U));
+    CRD_FUZZ_REQUIRE(after.relayed_wrapped == before.relayed_wrapped &&
+                     after.relayed_indicated == before.relayed_indicated);
+    if (result != RelayWrap::Sent)
+    {
+        return;
+    }
+    IceRelayRoute under;
+    const IceRelay* const relay = world.a.ice.relay();
+    CRD_FUZZ_REQUIRE(relay != nullptr && relay->relayed_route(number, under) && under.dont_fragment && size <= most);
+    bool carried = false;
+    for (const IceAgent* agent : world.live[0])
+    {
+        carried =
+            carried || (agent != nullptr && agent->state() != IceState::Failed && agent->carries(under.relayed, peer));
+    }
+    CRD_FUZZ_REQUIRE(carried);
+}
+
+// A Packet Too Big report to A's socket `socket % 2`, from the TURN server or the `attacker`, quoting the `pick`th
+// datagram the wire holds from A to its server, cut after `cut` x 5 + 1 bytes, under a limit of 40 + `limit` x 6
+// bytes (to kMostReported). With no such datagram on the wire, nothing (the input's bytes are read all the same).
+void report(World& world, Reader& input, bool attacker)
+{
+    const u8 pick = input.byte();
+    const u8 cut = input.byte();
+    const u8 limit = input.byte();
+    const u8 socket = input.byte();
+    usize count = 0U;
+    for (const Packet& packet : world.wire)
+    {
+        count += (packet.to == kTurn) ? 1U : 0U;
+    }
+    if (count == 0U)
+    {
+        return;
+    }
+    usize skip = pick % count;
+    for (const Packet& packet : world.wire)
+    {
+        if (!(packet.to == kTurn) || skip-- != 0U)
+        {
+            continue;
+        }
+        Packet quote = packet;
+        const usize kept = usize{cut} * 5U + 1U;
+        quote.size = (kept < packet.size) ? kept : packet.size;
+        quote.from = attacker ? kEndpoints[3] : kTurn;
+        quote.to = kEndpoints[socket % 2U];
+        quote.too_big = 40U + u32{limit} * 6U;
+        world.server_reports += attacker ? 0U : 1U;
+        deliver(world, quote);
+        return;
+    }
+}
+
 // A's addresses read (IceHost::on_addresses): bit i of `mask` holds A's socket i's (0 and 1), bits 2 and 3 the gained
 // ones; bit 4 fails the slot opener's opens, bit 5 has the loop refuse the slots it opens. A socket open on an address
 // is a lost base exactly when the read lacks it; a base it serves is one the read holds.
@@ -1097,7 +1207,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     Reader input{data, size};
     const u8 control = input.byte();
     const usize sessions = 1U + (control & 0x7FU) % kMaxSessions;
-    World world(heap, (control & 0x80U) != 0U);
+    World world(heap, (control & 0x80U) != 0U, (control & 0x40U) != 0U);
     world.sessions = sessions;
     CRD_FUZZ_REQUIRE(world.server.ready() && world.a.ice.ready() && world.a.loop.ready() && world.b.ice.ready() &&
                      world.b.loop.ready());
@@ -1231,6 +1341,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 {
                     wrap(world, input, (operation & 0x80U) != 0U);
                     sent_between_turns(world);
+                    break;
+                }
+                if ((operation & 0x40U) != 0U) // a probe, or (bit 7) a Packet Too Big report from the attacker on bit 3
+                {
+                    if ((operation & 0x80U) != 0U)
+                    {
+                        report(world, input, (operation & 0x08U) != 0U);
+                    }
+                    else
+                    {
+                        probe(world, input);
+                        sent_between_turns(world);
+                    }
                     break;
                 }
                 world.clock.now += 1U;
@@ -1468,4 +1591,52 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     wraps(0x27U);
     wraps(0xA7U);
     sink.add("through-relay", through, length);
+    // The same two sessions through the relay, A's Allocates carrying DONT-FRAGMENT: at 1.9 s path MTU probes on both
+    // allocations toward every wrap peer, at 600 bytes and above what the relay may send, then Packet Too Big reports
+    // to both of A's sockets quoting what the wire holds from A to its server (whole, then cut after 11 bytes under a
+    // limit that leaves nothing), from the server and from the attacker; the reports again after each of the next
+    // turns.
+    u8 probed[kMaxInput] = {0xC0U};
+    length = 1U;
+    const auto reports = [&]
+    {
+        for (u8 pick = 0U; pick < 3U; ++pick)
+        {
+            const u8 bytes[] = {0xC7U, pick, 255U, 200U, pick, 0xC7U, pick, 2U, 5U, 0U, 0xCFU, pick, 255U, 200U, 0U};
+            for (const u8 byte : bytes)
+            {
+                probed[length++] = byte;
+            }
+        }
+    };
+    probed[length++] = 0x67U; // the direct path blocked
+    for (usize step = 0U; step < 230U; ++step)
+    {
+        if (step == 190U)
+        {
+            for (const u8 number : {u8{0U}, u8{2U}})
+            {
+                for (u8 peer = 0U; peer < kWrapPeerCount; ++peer)
+                {
+                    const u8 bytes[] = {0x47U, number, peer, 100U, 0x41U, 0x47U, number, peer, 200U, 0x41U};
+                    for (const u8 byte : bytes)
+                    {
+                        probed[length++] = byte;
+                    }
+                }
+            }
+        }
+        if (step >= 191U && step < 196U)
+        {
+            reports();
+        }
+        probed[length++] = 0x00U; // advance 10 ms and turn
+        probed[length++] = 9U;
+        for (usize datagram = 0U; datagram < 6U; ++datagram)
+        {
+            probed[length++] = 0x01U; // deliver the first datagram of the wire
+            probed[length++] = 0x00U;
+        }
+    }
+    sink.add("probed", probed, length);
 }
