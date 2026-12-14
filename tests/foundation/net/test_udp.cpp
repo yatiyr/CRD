@@ -577,6 +577,101 @@ TEST_CASE("an unreachable peer's ICMP reports fail no send or receive and leave 
     CHECK_FALSE(server.wait_readable(0U));
 }
 
+TEST_CASE("a UDP socket that asks for every ICMP error reads a closed port's as a report quoting the datagram, and a "
+          "flood of them 64 a call, holding no datagram back",
+          "[net][udp][net-reach]")
+{
+    // Every report reaches receive() on Linux alone, and only for a socket that asked (UdpOptions::icmp_reports).
+    CHECK_FALSE(open_on(IpAddress::v4_loopback()).features().icmp_reports);
+    for (const bool v6 : {false, true})
+    {
+        INFO("IPv6 " << v6);
+        UdpOptions options;
+        options.bind = Endpoint{v6 ? IpAddress::v6_loopback() : IpAddress::v4_loopback(), 0U};
+        options.dual_stack = false;
+        options.icmp_reports = true;
+        SocketError error = SocketError::Failed;
+        UdpSocket asking = UdpSocket::open(options, error);
+        if (v6 && (error == SocketError::FamilyUnsupported || error == SocketError::AddressUnavailable))
+        {
+            SKIP("the host has no IPv6 loopback");
+        }
+        REQUIRE(error == SocketError::None);
+        CHECK(asking.features().icmp_reports == (CRD_OS_LINUX != 0));
+        if (!asking.features().icmp_reports)
+        {
+            return;
+        }
+        Endpoint gone;
+        {
+            const UdpSocket closed = v6 ? UdpSocket::open(options, error) : open_on(IpAddress::v4_loopback());
+            REQUIRE(closed.is_open());
+            gone = closed.local_endpoint();
+        }
+        // The host's port unreachable (ICMPv4 3/3, ICMPv6 1/4) quotes the datagram whole.
+        static u8 payload[24];
+        pattern(payload, 21U);
+        const OutgoingDatagram to_gone[] = {{ConstSpan<u8>(payload, sizeof(payload)), gone}};
+        REQUIRE(asking.send(to_gone).count == 1U);
+        static Slots slots;
+        REQUIRE(receive_all(asking, Span<ReceivedDatagram>(slots.slots, 1U), 1U) == 1U);
+        const ReceivedDatagram& report = slots.slots[0];
+        CHECK(report.icmp_type == (v6 ? 1U : 3U));
+        CHECK(report.icmp_code == (v6 ? 4U : 3U));
+        CHECK(report.too_big == 0U);
+        CHECK(report.peer == gone);
+        CHECK(report.size == sizeof(payload));
+        CHECK(matches(ConstSpan<u8>(report.storage.data(), report.size), 21U));
+        CHECK(asking.receive(slots.slots).count == 0U);
+        CHECK_FALSE(asking.wait_readable(0U));
+        // A datagram read into the report's slot is no report.
+        UdpSocket peer = v6 ? UdpSocket::open(options, error) : open_on(IpAddress::v4_loopback());
+        const OutgoingDatagram hello[] = {{ConstSpan<u8>(payload, 16U), asking.local_endpoint()}};
+        REQUIRE(peer.send(hello).count == 1U);
+        REQUIRE(receive_all(asking, Span<ReceivedDatagram>(slots.slots, 1U), 1U) == 1U);
+        CHECK(report.icmp_type == 0U);
+        CHECK(report.icmp_code == 0U);
+        CHECK(report.size == 16U);
+        CHECK(report.peer == peer.local_endpoint());
+        if (v6)
+        {
+            break;
+        }
+        // 80 more, each 2 ms after the last so the host's global ICMP budget (a burst of 50, 1000 a second) sends them
+        // all, then a datagram behind them: the first receive takes 64 reports and the datagram, the next the rest.
+        constexpr usize flood_size = 80U;
+        for (usize sent = 0U; sent < flood_size; ++sent)
+        {
+            const BatchResult result = asking.send(to_gone);
+            REQUIRE(result.error == SocketError::None); // a report's error met by a send goes again once
+            REQUIRE(result.count == 1U);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            while (std::chrono::steady_clock::now() < until)
+            {
+            }
+        }
+        REQUIRE(peer.send(hello).count == 1U);
+        REQUIRE(asking.wait_readable(kPatience));
+        const BatchResult first = asking.receive(slots.slots);
+        REQUIRE(first.error == SocketError::None);
+        usize reports = 0U;
+        usize datagrams = 0U;
+        for (usize index = 0U; index < first.count; ++index)
+        {
+            const bool is_report = slots.slots[index].icmp_type != 0U;
+            reports += is_report ? 1U : 0U;
+            datagrams += is_report ? 0U : 1U;
+            CHECK(slots.slots[index].peer == (is_report ? gone : peer.local_endpoint()));
+        }
+        CHECK(reports == 64U);
+        CHECK(datagrams == 1U);
+        const BatchResult rest = asking.receive(slots.slots);
+        CHECK(rest.error == SocketError::None);
+        CHECK(reports + rest.count == flood_size);
+        CHECK_FALSE(asking.wait_readable(0U));
+    }
+}
+
 TEST_CASE("a UDP socket waits until a datagram arrives or its time passes", "[net][udp]")
 {
     UdpSocket sender = open_on(IpAddress::v4_loopback());
@@ -1386,6 +1481,100 @@ TEST_CASE("a UDP socket drops the host's other reports: an unreachable port past
     const OutgoingDatagram large[] = {{ConstSpan<u8>(payload, 1400U), far.local_endpoint()}};
     REQUIRE(near.send(large).count == 1U);
     CHECK(one_report(near, slots, Slots::kBytes).too_big == hop_payload(v6));
+}
+
+TEST_CASE("a UDP socket that asks for every ICMP error reads each one the path sends, in both families, and still "
+          "drops its own host's",
+          "[.netns]")
+{
+    RouterPath& path = RouterPath::get();
+    const bool v6 = GENERATE(false, true);
+    INFO("IPv6 " << v6);
+    UdpOptions options;
+    options.bind = RouterPath::at(RouterPath::Near, v6, 0U);
+    options.icmp_reports = true;
+    SocketError error = SocketError::Failed;
+    UdpSocket near = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(near.features().icmp_reports);
+    UdpSocket plain = path.open(RouterPath::Near, v6);
+    UdpSocket far = path.open(RouterPath::Far, v6);
+    Endpoint gone;
+    {
+        const UdpSocket closed = path.open(RouterPath::Far, v6);
+        gone = closed.local_endpoint();
+    }
+    path.fates(true);
+    struct Expected
+    {
+        Endpoint to;
+        u32 type = 0U;
+        u32 code = 0U;
+    };
+    // ICMPv4's and ICMPv6's codes for the far host's closed port, the router's prohibited and unreachable routes, and
+    // the hop limit a loop ends (RFC 792, RFC 1812 section 5.2.7.1, RFC 4443).
+    const Expected errors[] = {
+        {gone, v6 ? 1U : 3U, v6 ? 4U : 3U},
+        {RouterPath::fated(RouterPath::Prohibited, v6), v6 ? 1U : 3U, v6 ? 1U : 13U},
+        {RouterPath::fated(RouterPath::Unroutable, v6), v6 ? 1U : 3U, v6 ? 0U : 1U},
+        {RouterPath::fated(RouterPath::Looped, v6), v6 ? 3U : 11U, 0U},
+    };
+    static u8 payload[1500];
+    static Slots slots;
+    u32 index = 30U;
+    for (const Expected& expected : errors)
+    {
+        INFO("datagram " << index);
+        pattern(Span<u8>(payload, 32U), index);
+        const OutgoingDatagram datagram[] = {{ConstSpan<u8>(payload, 32U), expected.to}};
+        path.pace(expected.to);
+        REQUIRE(near.send(datagram).count == 1U);
+        const ReceivedDatagram& report = one_report(near, slots, Slots::kBytes);
+        CHECK(report.icmp_type == expected.type);
+        CHECK(report.icmp_code == expected.code);
+        CHECK(report.too_big == 0U);
+        CHECK(report.peer == expected.to);
+        CHECK(report.size == 32U);
+        CHECK(matches(ConstSpan<u8>(report.storage.data(), report.size), index));
+        // A socket that did not ask is woken by the same error and reads nothing of it.
+        path.pace(expected.to);
+        REQUIRE(plain.send(datagram).count == 1U);
+        CHECK(plain.wait_readable(kPatience));
+        CHECK(plain.receive(slots.slots).count == 0U);
+        CHECK_FALSE(plain.wait_readable(0U));
+        ++index;
+    }
+    // A Packet Too Big comes as it does to any socket, its type and code beside its limit.
+    pattern(Span<u8>(payload, 1400U), index);
+    const OutgoingDatagram large[] = {{ConstSpan<u8>(payload, 1400U), far.local_endpoint()}};
+    REQUIRE(near.send(large).count == 1U);
+    const ReceivedDatagram& too_big = one_report(near, slots, Slots::kBytes);
+    CHECK(too_big.too_big == hop_payload(v6));
+    CHECK(too_big.icmp_type == (v6 ? 2U : 3U));
+    CHECK(too_big.icmp_code == (v6 ? 0U : 4U));
+    // The host's own report of a send over the near link's MTU is no hop's: the send fails as its own, and the report
+    // the host queues for it (IPv4's) is dropped, never read as a datagram.
+    const OutgoingDatagram oversized[] = {{ConstSpan<u8>(payload, link_payload(v6) + 1U), far.local_endpoint()}};
+    CHECK(near.send(oversized).error == SocketError::MessageTooLarge);
+    if (!v6)
+    {
+        CHECK(near.wait_readable(0U));
+    }
+    CHECK(near.receive(slots.slots).count == 0U);
+    CHECK_FALSE(near.wait_readable(0U));
+    path.fates(false);
+    if (v6)
+    {
+        // A forged ICMPv6 error of type 0, which the host passes up as one of unknown type, is dropped: its slot would
+        // read as a datagram from the peer it quotes. One of type 1 forged the same way is read, so the forgery lands.
+        path.forge_icmp6(0U, 0U, near.local_endpoint(), far.local_endpoint());
+        path.forge_icmp6(1U, 4U, near.local_endpoint(), far.local_endpoint());
+        const ReceivedDatagram& forged = one_report(near, slots, Slots::kBytes);
+        CHECK(forged.icmp_type == 1U);
+        CHECK(forged.peer == far.local_endpoint());
+        CHECK(forged.size == 8U);
+        CHECK(near.receive(slots.slots).count == 0U);
+    }
 }
 
 TEST_CASE("a datagram the host drops past the socket is lost on the way, and the batch goes on", "[.netns]")

@@ -8,8 +8,8 @@
 //             default, never below 1024) as RFC 6056's Algorithm 2 chooses it: drawn from the CSPRNG, and drawn
 //             again while the host holds or refuses it, at most port_draws times before the Allocate meets 508;
 //             EVEN-PORT draws even ports only, and its R bit binds N + 1 beside N, both or neither.
-//   relaying  a listener's datagram goes to TurnServer::on_client, a relayed socket's to on_peer, a Packet Too Big
-//             report about a relayed datagram (where the socket reads them) to on_icmp. What the server sends is
+//   relaying  a listener's datagram goes to TurnServer::on_client, a relayed socket's to on_peer, and every ICMP
+//             error about a relayed datagram (where the socket reads them: Linux) to on_icmp. What the server sends is
 //             staged per socket and sent once a socket changes or the stage fills, so a turn of peer datagrams leaves a
 //             listener in batches; the stage holds two of the host's longest trains, so a train read whole leaves
 //             whole. A datagram the host cannot take now is dropped and counted, as the path would.

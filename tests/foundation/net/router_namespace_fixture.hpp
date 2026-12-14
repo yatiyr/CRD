@@ -17,11 +17,16 @@
 #include <crd/net/udp.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sched.h>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace crd::net::testing
@@ -65,6 +70,91 @@ public:
     {
         constexpr u8 address_v6[16] = {0xFDU, 0x71U, 0U, 3U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 2U};
         return Endpoint{v6 ? IpAddress::v6(address_v6) : IpAddress::v4(10U, 71U, 3U, 2U), 9U};
+    }
+
+    // What the hops do with the near host's datagrams toward fated() while fates() holds: the router refuses them by
+    // an administratively prohibited route, finds no route for them by an unreachable one, or hands them to the far
+    // host, which hands them back, until their TTL or hop limit ends. Each draws its ICMP error.
+    enum Fate : u8
+    {
+        Prohibited,
+        Unroutable,
+        Looped,
+    };
+
+    [[nodiscard]] static Endpoint fated(Fate fate, bool v6)
+    {
+        const u8 subnet = static_cast<u8>(4U + fate);
+        if (v6)
+        {
+            u8 bytes[16] = {0xFDU, 0x71U, 0U, subnet};
+            bytes[15] = 2U;
+            return Endpoint{IpAddress::v6(bytes), 9U};
+        }
+        return Endpoint{IpAddress::v4(10U, 71U, subnet, 2U), 9U};
+    }
+
+    void fates(bool on)
+    {
+        const char* const verb = on ? "replace" : "del";
+        run(Router,
+            "ip route %s prohibit 10.71.4.0/24 && ip -6 route %s prohibit fd71:4::/64 && "
+            "ip route %s unreachable 10.71.5.0/24 && ip -6 route %s unreachable fd71:5::/64 && "
+            "ip route %s 10.71.6.0/24 via 10.71.2.2 && ip -6 route %s fd71:6::/64 via fd71:2::2",
+            verb, verb, verb, verb, verb, verb);
+        run(Far, "sysctl -qw net.ipv4.ip_forward=%d net.ipv6.conf.all.forwarding=%d", on ? 1 : 0, on ? 1 : 0);
+    }
+
+    // Sends, from the far host, an ICMPv6 error of `type` and `code` quoting a datagram `from` sent `to` (8 bytes of
+    // 0xAB), as a router would, or as anyone who can name both ends can forge one.
+    void forge_icmp6(u8 type, u8 code, const Endpoint& from, const Endpoint& to)
+    {
+        enter(Far);
+        const int raw = ::socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+        enter(Near);
+        REQUIRE(raw >= 0);
+        u8 packet[8U + 40U + 8U + 8U] = {type, code};
+        u8* const inner = packet + 8U;
+        inner[0] = 0x60U;
+        inner[5] = 16U; // the UDP header and its payload
+        inner[6] = IPPROTO_UDP;
+        inner[7] = 64U;
+        std::memcpy(inner + 8U, from.address.bytes, 16U);
+        std::memcpy(inner + 24U, to.address.bytes, 16U);
+        u8* const udp = inner + 40U;
+        udp[0] = static_cast<u8>(from.port >> 8U);
+        udp[1] = static_cast<u8>(from.port);
+        udp[2] = static_cast<u8>(to.port >> 8U);
+        udp[3] = static_cast<u8>(to.port);
+        udp[5] = 16U;
+        std::memset(udp + 8U, 0xAB, 8U);
+        sockaddr_in6 target{};
+        target.sin6_family = AF_INET6;
+        std::memcpy(&target.sin6_addr, from.address.bytes, 16U);
+        // The host computes an ICMPv6 raw socket's checksum (RFC 3542 section 3.1).
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        const ssize_t sent =
+            ::sendto(raw, packet, sizeof(packet), 0, reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+        ::close(raw);
+        REQUIRE(sent == static_cast<ssize_t>(sizeof(packet)));
+    }
+
+    // Waits, before a datagram toward an IPv4 fate, until the router answers one again: Linux's router sends a source
+    // at most one error a second for a route that refuses it (ip_error's net.ipv4.route.error_cost, a host-wide
+    // setting), as every ICMP error it sends that source, a loop's Time Exceeded too, empties the source's tokens
+    // under its own rate limit (0 here).
+    void pace(const Endpoint& to)
+    {
+        if (!(to == fated(Prohibited, false) || to == fated(Unroutable, false) || to == fated(Looped, false)))
+        {
+            return;
+        }
+        const auto next = m_refused + std::chrono::milliseconds(1200);
+        if (m_refused.time_since_epoch().count() != 0)
+        {
+            std::this_thread::sleep_until(next);
+        }
+        m_refused = std::chrono::steady_clock::now();
     }
 
     [[nodiscard]] static Endpoint at(Host host, bool v6, u16 port)
@@ -258,6 +348,7 @@ private:
 
     int m_ns[kHosts] = {-1, -1, -1};
     char m_path[64] = {};
+    std::chrono::steady_clock::time_point m_refused; // pace()'s last
 };
 
 } // namespace crd::net::testing

@@ -280,6 +280,19 @@ public:
                              stun_read_address(message, attribute, true, peer));
             const u32 family = (peer.address.family == AddressFamily::V4) ? 0U : 1U;
             CRD_FUZZ_REQUIRE(model.live(family, now) && model.permits(family, peer.address, now));
+            // It carries DATA or ICMP. An ICMP error is one section 11.5 relays for the peer's family (ICMPv4's
+            // types 3 and 11, ICMPv6's 1 to 3), its data the hop's MTU for Packet Too Big alone (section 18.13).
+            TurnIcmp icmp;
+            const bool data = message.find(kStunAttributeData, attribute);
+            const bool error = message.find(kStunAttributeIcmp, attribute) && turn_read_icmp(attribute, icmp);
+            CRD_FUZZ_REQUIRE(data != error);
+            if (error)
+            {
+                const bool v4 = family == 0U;
+                const bool mtu = v4 ? (icmp.type == 3U && icmp.code == 4U) : icmp.type == 2U;
+                CRD_FUZZ_REQUIRE(v4 ? (icmp.type == 3U || icmp.type == 11U) : (icmp.type >= 1U && icmp.type <= 3U));
+                CRD_FUZZ_REQUIRE(icmp.data == (mtu ? 1280U : 0U));
+            }
             return;
         }
         CRD_FUZZ_REQUIRE(message.klass() == StunClass::Success || message.klass() == StunClass::Error);
@@ -671,6 +684,13 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
          {0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x02U, 0x00U, 0x01U, 0x02U, 0x00U, 0x04U,
           0xAAU, 0xBBU, 0xCCU, 0xDDU, 0x04U, 0x01U, 0x00U, 0x03U, 0x11U, 0x22U, 0x33U},
          23U},
+        // relay-both-ways, then ICMP errors about peer 0's datagrams: Source Quench (section 11.5 relays none), Time
+        // Exceeded, host unreachable and fragmentation needed (data 1280, the only one carrying it).
+        {"icmp-errors",
+         {0x00U, 0x01U, 0x00U, 0x00U, 0x00U, 0x01U, 0x02U, 0x00U, 0x01U, 0x02U, 0x00U, 0x04U, 0xAAU,
+          0xBBU, 0xCCU, 0xDDU, 0x04U, 0x01U, 0x00U, 0x03U, 0x11U, 0x22U, 0x33U, 0x05U, 0x01U, 0x04U,
+          0x00U, 0x05U, 0x01U, 0x0BU, 0x00U, 0x05U, 0x01U, 0x03U, 0x01U, 0x05U, 0x01U, 0x03U, 0x04U},
+         39U},
         // A dual allocation (FINGERPRINT on); channel 0x4001 to peer 0; ChannelData out; peer 0 back; an ICMP error.
         {"dual-channel",
          {0x01U, 0x01U, 0x00U, 0x10U, 0x08U, 0x01U, 0x03U, 0x01U, 0x05U, 0x03U, 0x01U, 0x02U,

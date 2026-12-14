@@ -758,6 +758,74 @@ TEST_CASE("TURN server host: IPv6 relays, a dual allocation, an advertised addre
     CHECK(host.counters().df_switches == (host.switches_df() ? 1U : 0U));
 }
 
+TEST_CASE("TURN server host: a peer's closed port reaches the client as an ICMP error in each family (section 11.5)",
+          "[net][turn-host][net-reach]")
+{
+    const bool v6 = open_loopback(0U, IpAddress::v6_loopback()).is_open();
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener{IpAddress::v4_loopback(), 0U};
+    const IpPrefix loopbacks[2] = {kLoopback, {IpAddress::v6_loopback(), 128U}};
+    TurnHostConfig config = host_config(&listener);
+    config.server.peers.allow = ConstSpan<IpPrefix>(loopbacks, v6 ? 2U : 1U);
+    if (v6)
+    {
+        config.relay_v6 = IpAddress::v6_loopback();
+    }
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    ClientEnd end(allocator, host.listener(0U), TurnPorts::Any, {}, IpAddress::v4_loopback(),
+                  v6 ? TurnFamilies::Dual : TurnFamilies::Default);
+    REQUIRE(allocate(host, clock, end));
+    ClientEnd* const clients[] = {&end};
+    // Only a host whose sockets read ICMP errors relays them (UdpOptions::icmp_reports: Linux).
+    UdpOptions probe;
+    probe.bind = listener;
+    probe.icmp_reports = true;
+    SocketError error = SocketError::None;
+    const bool reads = UdpSocket::open(probe, error).features().icmp_reports;
+    u32 errors = 0U;
+    for (const bool six : {false, true})
+    {
+        if (six && !v6)
+        {
+            break;
+        }
+        INFO("IPv6 " << six);
+        const IpAddress address = six ? IpAddress::v6_loopback() : IpAddress::v4_loopback();
+        Endpoint gone;
+        {
+            const UdpSocket closed = open_loopback(0U, address);
+            gone = closed.local_endpoint();
+        }
+        REQUIRE(end.client.permit(address, clock.now));
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.client.permitted(address, clock.now); }));
+        const u8 data[8] = {8U, 7U, 6U, 5U, 4U, 3U, 2U, 1U};
+        REQUIRE(end.client.send(gone, ConstSpan<u8>(data, sizeof(data)), Ecn::NotEct, false, clock.now) ==
+                TurnSend::Sent);
+        if (!reads)
+        {
+            continue;
+        }
+        ++errors;
+        REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.icmp_count == errors; }));
+        CHECK(end.icmp_peer == gone);
+        CHECK(end.icmp.type == (six ? 1U : 3U)); // destination unreachable: port
+        CHECK(end.icmp.code == (six ? 4U : 3U));
+        CHECK(end.icmp.data == 0U);
+    }
+    // Nothing more reached the client, as a peer's data or an error: a host that reads none relayed none.
+    for (u32 turn = 0U; turn < 50U; ++turn)
+    {
+        static_cast<void>(host.poll());
+        end.pump(clock.now);
+        host.wait(clock.now + 1'000'000U);
+    }
+    CHECK(end.data_count == 0U);
+    CHECK(end.icmp_count == errors);
+    CHECK(host.server().counters().icmp == errors);
+}
+
 TEST_CASE("TURN server host: an allocation past its lifetime closes its relayed socket, as the host's end does",
           "[net][turn-host][net-reach]")
 {
@@ -879,6 +947,87 @@ TEST_CASE("TURN server host: a Send without DONT-FRAGMENT fragments past a narro
     CHECK((end.icmp.type == 3U && end.icmp.code == 4U && end.icmp.data == RouterPath::kHopMtu));
     CHECK(host.server().counters().icmp == 1U);
     CHECK(!far.wait_readable(100'000'000U));
+}
+
+TEST_CASE("TURN server host: every ICMP error the path sends a relayed datagram reaches the client, in both families "
+          "(section 11.5)",
+          "[.netns]")
+{
+    using crd::net::testing::RouterPath;
+    RouterPath& path = RouterPath::get();
+    CountingAllocator allocator;
+    TestClock clock;
+    const Endpoint listener = RouterPath::at(RouterPath::Near, false, 0U);
+    constexpr u8 unique_local[16] = {0xFDU, 0x71U};
+    const IpPrefix private_ranges[2] = {{IpAddress::v4(10U, 0U, 0U, 0U), 8U}, {IpAddress::v6(unique_local), 16U}};
+    TurnHostConfig config = host_config(&listener);
+    config.server.peers.allow = ConstSpan<IpPrefix>(private_ranges, 2U);
+    config.relay_v4 = listener.address;
+    config.relay_v6 = RouterPath::at(RouterPath::Near, true, 0U).address;
+    TurnServerHost host(allocator, clock, config);
+    REQUIRE(host.ready());
+    ClientEnd end(allocator, host.listener(0U), TurnPorts::Any, {}, listener.address, TurnFamilies::Dual);
+    REQUIRE(allocate(host, clock, end));
+    ClientEnd* const clients[] = {&end};
+    path.fates(true);
+    u32 errors = 0U;
+    for (const bool v6 : {false, true})
+    {
+        Endpoint gone;
+        {
+            const UdpSocket closed = path.open(RouterPath::Far, v6);
+            gone = closed.local_endpoint();
+        }
+        struct Expected
+        {
+            Endpoint to;
+            u32 type = 0U;
+            u32 code = 0U;
+        };
+        // The far host's closed port, the router's prohibited and unreachable routes, and a loop's hop limit.
+        const Expected expected[] = {
+            {gone, v6 ? 1U : 3U, v6 ? 4U : 3U},
+            {RouterPath::fated(RouterPath::Prohibited, v6), v6 ? 1U : 3U, v6 ? 1U : 13U},
+            {RouterPath::fated(RouterPath::Unroutable, v6), v6 ? 1U : 3U, v6 ? 0U : 1U},
+            {RouterPath::fated(RouterPath::Looped, v6), v6 ? 3U : 11U, 0U},
+        };
+        for (const Expected& error : expected)
+        {
+            INFO("IPv6 " << v6 << ", error " << errors);
+            REQUIRE(end.client.permit(error.to.address, clock.now));
+            REQUIRE(turn_until(host, clock, clients, 1U,
+                               [&] { return end.client.permitted(error.to.address, clock.now); }));
+            const u8 data[32] = {};
+            path.pace(error.to);
+            REQUIRE(end.client.send(error.to, ConstSpan<u8>(data, sizeof(data)), Ecn::NotEct, false, clock.now) ==
+                    TurnSend::Sent);
+            ++errors;
+            REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.icmp_count == errors; }));
+            CHECK(end.icmp_peer == error.to);
+            CHECK(end.icmp.type == error.type);
+            CHECK(end.icmp.code == error.code);
+            CHECK(end.icmp.data == 0U);
+        }
+    }
+    path.fates(false);
+    // An ICMPv6 error forged off the path, quoting a datagram the relayed socket could have sent a permitted peer: one
+    // of a relayed type reaches the client as any error does (section 11.5 trusts the quote), and one of type 0, which
+    // the host passes up as an error of unknown type, reaches it as nothing, never as that peer's data.
+    const Endpoint far = path.open(RouterPath::Far, true).local_endpoint();
+    path.forge_icmp6(1U, 4U, end.client.relayed(AddressFamily::V6), far);
+    ++errors;
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.icmp_count == errors; }));
+    CHECK((end.icmp_peer == far && end.icmp.type == 1U && end.icmp.code == 4U));
+    path.forge_icmp6(0U, 0U, end.client.relayed(AddressFamily::V6), far);
+    for (u32 turn = 0U; turn < 50U; ++turn)
+    {
+        static_cast<void>(host.poll());
+        end.pump(clock.now);
+        host.wait(clock.now + 1'000'000U);
+    }
+    CHECK(end.data_count == 0U);
+    CHECK(end.icmp_count == errors);
+    CHECK(host.server().counters().icmp == errors);
 }
 
 namespace

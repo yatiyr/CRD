@@ -211,6 +211,8 @@ void fill_slot(ReceivedDatagram& slot, usize size, bool truncated, const sockadd
     slot.size = size < slot.storage.size() ? size : slot.storage.size();
     slot.truncated = truncated;
     slot.ecn = Ecn::NotEct;
+    slot.icmp_type = 0U;
+    slot.icmp_code = 0U;
     slot.peer = from_native(peer);
     slot.too_big = 0U;
     slot.segment = 0U;
@@ -360,9 +362,8 @@ void read_controls(msghdr& message, ReceivedDatagram& slot) noexcept
     }
 }
 
-// The UDP payload a Packet Too Big report says its hop carries (IPv4's Fragmentation Needed or ICMPv6's Packet Too
-// Big), or 0 for any other report: another ICMP error, the host's own (a send over the interface's MTU, which that
-// send already failed) or a hop MTU that leaves no payload.
+// The UDP payload an ICMP error from a hop says that hop carries: Packet Too Big's (IPv4's Fragmentation Needed or
+// ICMPv6's Packet Too Big), or 0 for any other error or a hop MTU that leaves no payload.
 [[nodiscard]] u32 too_big_limit(const sock_extended_err& error) noexcept
 {
     u32 overhead = 0U;
@@ -380,13 +381,16 @@ void read_controls(msghdr& message, ReceivedDatagram& slot) noexcept
 enum class Report : u8
 {
     None,    // the error queue is empty
-    Dropped, // a report the transport has no use for
-    TooBig,  // a Packet Too Big report, in the slot
+    Dropped, // a report the socket has no use for
+    Kept,    // an ICMP error the socket reports, in the slot
 };
 
 // Reads the oldest report off the socket's error queue: the quoted start of the datagram into the slot's storage, and
-// the peer it was sent to.
-[[nodiscard]] Report read_report(NativeSocket handle, ReceivedDatagram& slot) noexcept
+// the peer it was sent to. Only an ICMP error from a hop is kept, never one the host made itself (a send over the
+// interface's MTU, which that send already failed), and with `every` false only a Packet Too Big leaving a payload.
+// Nor one of type 0, which Linux passes up as an ICMPv6 error of unknown type: its slot would read as a datagram, the
+// quote's bytes from the peer, which anyone who can name the socket's port could forge.
+[[nodiscard]] Report read_report(NativeSocket handle, ReceivedDatagram& slot, bool every) noexcept
 {
     sockaddr_storage peer{};
     iovec vector{slot.storage.data(), slot.storage.size()};
@@ -407,33 +411,35 @@ enum class Report : u8
     {
         return Report::None;
     }
-    u32 limit = 0U;
+    sock_extended_err error{};
     for (cmsghdr* header = CMSG_FIRSTHDR(&message); header != nullptr; header = CMSG_NXTHDR(&message, header))
     {
         const bool extended = (header->cmsg_level == IPPROTO_IP && header->cmsg_type == IP_RECVERR) ||
                               (header->cmsg_level == IPPROTO_IPV6 && header->cmsg_type == IPV6_RECVERR);
         if (extended && header->cmsg_len >= CMSG_LEN(sizeof(sock_extended_err)))
         {
-            sock_extended_err error{};
             std::memcpy(&error, CMSG_DATA(header), sizeof(error));
-            limit = too_big_limit(error);
             break;
         }
     }
-    if (limit == 0U)
+    const bool hop = error.ee_origin == SO_EE_ORIGIN_ICMP || error.ee_origin == SO_EE_ORIGIN_ICMP6;
+    const u32 limit = too_big_limit(error);
+    if (!hop || error.ee_type == 0U || (!every && limit == 0U))
     {
         return Report::Dropped;
     }
     fill_slot(slot, static_cast<usize>(got), (message.msg_flags & MSG_TRUNC) != 0, peer);
+    slot.icmp_type = error.ee_type;
+    slot.icmp_code = error.ee_code;
     slot.too_big = limit;
-    return Report::TooBig;
+    return Report::Kept;
 }
 
-// Reads reports into the slots from `count` on while `budget` lasts, Packet Too Big reports taking slots and the rest
-// dropped; `waiting` ends once the queue is seen empty. A lent slot (empty storage) takes its report in `spare`, cut
-// into kReportsPerReceive buffers, one per read of the budget.
-void read_reports(NativeSocket handle, cont::Span<ReceivedDatagram> slots, usize& count, usize& budget,
-                  bool& waiting, cont::Span<u8> spare = {}) noexcept
+// Reads reports into the slots from `count` on while `budget` lasts, those read_report keeps (`every` as there) taking
+// slots and the rest dropped; `waiting` ends once the queue is seen empty. A lent slot (empty storage) takes its report
+// in `spare`, cut into kReportsPerReceive buffers, one per read of the budget.
+void read_reports(NativeSocket handle, cont::Span<ReceivedDatagram> slots, usize& count, usize& budget, bool& waiting,
+                  bool every, cont::Span<u8> spare = {}) noexcept
 {
     const usize spare_bytes = spare.size() / kReportsPerReceive;
     while (budget != 0U && count < slots.size())
@@ -445,8 +451,8 @@ void read_reports(NativeSocket handle, cont::Span<ReceivedDatagram> slots, usize
         {
             slot.storage = spare.subspan((kReportsPerReceive - budget - 1U) * spare_bytes, spare_bytes);
         }
-        const Report report = read_report(handle, slot);
-        if (report == Report::TooBig)
+        const Report report = read_report(handle, slot, every);
+        if (report == Report::Kept)
         {
             ++count;
             continue;
@@ -714,6 +720,7 @@ UdpSocket UdpSocket::open(const UdpOptions& options, SocketError& error) noexcep
         socket.m_features.dont_fragment = forbid_fragmentation(handle, v6, socket.m_dual_stack);
 #if CRD_OS_LINUX
         socket.m_features.too_big_reports = queue_reports(handle, v6, socket.m_dual_stack);
+        socket.m_features.icmp_reports = options.icmp_reports && socket.m_features.too_big_reports;
         socket.m_features.coalesced_receive = options.coalesce_receive && set_option(handle, SOL_UDP, UDP_GRO, 1);
 #else
         // The host joins trains of at most one IPv6 UDP payload (msquic's bound), so a kMaxTrainBytes slot holds any.
@@ -917,7 +924,7 @@ BatchResult UdpSocket::receive(cont::Span<ReceivedDatagram> slots) noexcept
     usize stale_left = kReportsPerReceive;
     if (m_reports_waiting)
     {
-        read_reports(handle, slots, result.count, report_budget, m_reports_waiting);
+        read_reports(handle, slots, result.count, report_budget, m_reports_waiting, m_features.icmp_reports);
     }
     while (result.count < slots.size())
     {
@@ -957,7 +964,7 @@ BatchResult UdpSocket::receive(cont::Span<ReceivedDatagram> slots) noexcept
                     return result;
                 }
                 --stale_left;
-                read_reports(handle, slots, result.count, report_budget, m_reports_waiting);
+                read_reports(handle, slots, result.count, report_budget, m_reports_waiting, m_features.icmp_reports);
                 continue;
             }
             if (!would_block(code))
@@ -1377,7 +1384,7 @@ void UdpSocket::receive_ring([[maybe_unused]] cont::Span<ReceivedDatagram> slots
     usize report_budget = kReportsPerReceive;
     if (m_reports_waiting)
     {
-        read_reports(handle, slots, result.count, report_budget, m_reports_waiting, reports);
+        read_reports(handle, slots, result.count, report_budget, m_reports_waiting, m_features.icmp_reports, reports);
     }
     // An ended receive is armed again at most twice a call, so a host that keeps ending it cannot hold the call.
     u32 arms_left = 2U;
@@ -1400,7 +1407,8 @@ void UdpSocket::receive_ring([[maybe_unused]] cont::Span<ReceivedDatagram> slots
         if (completion.report)
         {
             m_reports_waiting = true;
-            read_reports(handle, slots, result.count, report_budget, m_reports_waiting, reports);
+            read_reports(handle, slots, result.count, report_budget, m_reports_waiting, m_features.icmp_reports,
+                         reports);
             continue;
         }
         if (completion.datagram)
@@ -1434,7 +1442,8 @@ void UdpSocket::receive_ring([[maybe_unused]] cont::Span<ReceivedDatagram> slots
         {
             // A report's error, which ended the receive in place of a datagram: the report is queued.
             m_reports_waiting = true;
-            read_reports(handle, slots, result.count, report_budget, m_reports_waiting, reports);
+            read_reports(handle, slots, result.count, report_budget, m_reports_waiting, m_features.icmp_reports,
+                         reports);
             continue;
         }
         result.error = map_error(completion.error, false);
@@ -1711,6 +1720,7 @@ SocketFeatures SocketSet::features() const noexcept
     all.ecn_marking = true;
     all.dont_fragment = true;
     all.too_big_reports = true;
+    all.icmp_reports = true;
     for (u32 index = 0U; index < m_count; ++index)
     {
         if (!m_sockets[index]->is_open())
@@ -1723,6 +1733,7 @@ SocketFeatures SocketSet::features() const noexcept
         all.ecn_marking = all.ecn_marking && one.ecn_marking;
         all.dont_fragment = all.dont_fragment && one.dont_fragment;
         all.too_big_reports = all.too_big_reports && one.too_big_reports;
+        all.icmp_reports = all.icmp_reports && one.icmp_reports;
     }
     return any ? all : SocketFeatures{};
 }

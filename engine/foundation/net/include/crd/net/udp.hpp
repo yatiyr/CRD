@@ -121,6 +121,11 @@ struct UdpOptions
     // board measured zero-copy at 1.4 to 2.9 times a copy's sender CPU at every size (S33's zero-copy send), so a
     // host turns it on where its own board shows it gains (a NIC that segments and sends in place).
     u32 zero_copy_bytes = 0U;
+    // Every ICMP error the host reports about a sent datagram reaches receive() as a report
+    // (ReceivedDatagram::icmp_type), not only Packet Too Big: a TURN server relays them to its client (RFC 8656
+    // section 11.5; turn_host.hpp). A caller that asks reads every slot's icmp_type before its bytes. Linux only
+    // (SocketFeatures::icmp_reports).
+    bool icmp_reports = false;
 };
 
 // One receive slot: the caller points `storage` at its buffer before receive(), which fills the rest. A slot left
@@ -132,10 +137,14 @@ struct ReceivedDatagram
     usize size = 0U;        // bytes of the datagram in storage
     bool truncated = false; // the datagram was longer than storage and its rest is lost
     Ecn ecn = Ecn::NotEct;  // its IP header's codepoint; Not-ECT where the socket cannot read it (ecn_reading)
+    // Nonzero for no datagram but the host's report of an ICMP error that one this socket sent to `peer` met: its
+    // type and code, ICMPv4's for an IPv4 peer and ICMPv6's for an IPv6 one; storage then holds as much of that
+    // datagram's start as the message quoted. A socket reports Packet Too Big alone unless UdpOptions::icmp_reports.
+    u8 icmp_type = 0U;
+    u8 icmp_code = 0U;
     Endpoint peer;
-    // Nonzero for no datagram but the host's report, an ICMP Packet Too Big message (RFC 8899 section 4.6), that one
-    // this socket sent to `peer` met a hop carrying this many bytes of UDP payload; storage then holds as much of
-    // that datagram's start as the message quoted.
+    // Nonzero for a Packet Too Big report (RFC 8899 section 4.6): the hop it met carries this many bytes of UDP
+    // payload. A socket that reports Packet Too Big alone sets it on every report it makes.
     u32 too_big = 0U;
     // The index of the socket it arrived on in its loop's SocketSet: the loop sets it, a socket leaves it.
     u32 socket = 0U;
@@ -163,8 +172,10 @@ struct SocketFeatures
     // (RFC 8899 section 3), and one larger than the host's interface fails with MessageTooLarge.
     bool dont_fragment = false;
     // The host's ICMP Packet Too Big messages about sent datagrams reach receive() as reports
-    // (ReceivedDatagram::too_big); its other ICMP errors are read and dropped without failing a receive or a send.
+    // (ReceivedDatagram::too_big); its other ICMP errors are read and dropped without failing a receive or a send,
+    // unless the socket asked for them too (icmp_reports).
     bool too_big_reports = false;
+    bool icmp_reports = false;
     // Offloads, each the socket's own (a SocketSet reports none of them): a send hands the host a train in one call
     // (segment_train), and a host that later refuses one has it sent again a datagram a call, turning this off for good
     // where it cannot segment at all; a receive may fill a slot with a train (ReceivedDatagram::segment).

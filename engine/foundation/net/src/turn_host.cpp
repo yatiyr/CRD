@@ -27,10 +27,6 @@ constexpr usize kStageBytes = 2U * (kMaxTrainBytes + kMaxTrainDatagrams * kStage
 // The IP and UDP headers beside a UDP payload: a Packet Too Big report's payload bytes as the next hop's MTU.
 constexpr u32 kV4Headers = 28U;
 constexpr u32 kV6Headers = 48U;
-// ICMP's Packet Too Big (RFC 4443) and fragmentation needed (RFC 792).
-constexpr u8 kIcmp6TooBig = 2U;
-constexpr u8 kIcmp4Unreachable = 3U;
-constexpr u8 kIcmp4FragmentationNeeded = 4U;
 
 [[nodiscard]] const IpAddress& relay_address(const TurnHostConfig& config, AddressFamily family) noexcept
 {
@@ -212,6 +208,7 @@ u32 TurnServerHost::bind_relay(AddressFamily family, u16 port, bool& taken) noex
     options.bind = Endpoint{relay_address(m_config, family), port};
     options.dual_stack = false;
     options.coalesce_receive = m_config.coalesce_receive;
+    options.icmp_reports = true;
     SocketError error = SocketError::None;
     UdpSocket* socket = m_poller->open(slot, options, error);
     if (socket == nullptr)
@@ -415,7 +412,7 @@ void TurnServerHost::serve(u32 slot, u64 now_ns) noexcept
         for (usize index = 0U; index < result.count; ++index)
         {
             const ReceivedDatagram& read = slots[index];
-            if (!trains || read.too_big != 0U)
+            if (!trains || read.icmp_type != 0U)
             {
                 hand(slot, read, now_ns);
                 continue;
@@ -435,13 +432,15 @@ void TurnServerHost::hand(u32 slot, const ReceivedDatagram& datagram, u64 now_ns
 {
     ++m_counters.received;
     const bool listener = slot < m_listeners;
-    if (datagram.too_big != 0U)
+    if (datagram.icmp_type != 0U)
     {
+        // A relayed socket reads every ICMP error (UdpOptions::icmp_reports), which the server judges (section
+        // 11.5); a listener's are about what the server sent its clients, and go nowhere.
         if (!listener)
         {
-            const bool v4 = datagram.peer.address.family == AddressFamily::V4;
-            const TurnIcmp icmp{v4 ? kIcmp4Unreachable : kIcmp6TooBig, v4 ? kIcmp4FragmentationNeeded : u8{0U},
-                                datagram.too_big + (v4 ? kV4Headers : kV6Headers)};
+            const u32 headers = (datagram.peer.address.family == AddressFamily::V4) ? kV4Headers : kV6Headers;
+            const TurnIcmp icmp{datagram.icmp_type, datagram.icmp_code,
+                                datagram.too_big != 0U ? datagram.too_big + headers : 0U};
             m_server->on_icmp(slot, datagram.peer, icmp, now_ns);
         }
         return;
