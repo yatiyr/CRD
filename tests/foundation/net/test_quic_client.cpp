@@ -738,12 +738,27 @@ IoLoopConfig shared_loop(const SocketSet& sockets, const MultiplexHandler* share
 // An echoing server host and a client host, each behind its own loop on real UDP sockets and the host's clock: the
 // server's are `server_sockets` (its second at `preferred`, its preferred address, when that has a port), the
 // client's `client_sockets`; a loop given a MultiplexHandler shares all its sockets with it (ICE beside QUIC).
+// What a case's server admits: its handshake rules and its live connections at most (0 for the configuration's own).
+struct ServerTerms
+{
+    HandshakeRules rules;
+    u32 connections = 0U;
+};
+
+QuicServerConfig with_terms(QuicServerConfig config, const ServerTerms& terms)
+{
+    config.connections = (terms.connections != 0U) ? terms.connections : config.connections;
+    return config;
+}
+
 struct RealHosts : HostKeys
 {
     RealHosts(const SocketSet& server_sockets, const SocketSet& client_sockets, const Endpoint& preferred = {},
-              MultiplexHandler* server_shared = nullptr, MultiplexHandler* client_shared = nullptr)
-        : server(allocator, server_sockets, clock, ingress, routes, reset, &tokens, echo,
-                 sharing(echo_server_config(identity, preferred), server_shared)),
+              MultiplexHandler* server_shared = nullptr, MultiplexHandler* client_shared = nullptr,
+              const ServerTerms& terms = {})
+        : buckets(allocator, terms.rules),
+          server(allocator, server_sockets, clock, ingress, routes, reset, &tokens, echo,
+                 with_terms(sharing(echo_server_config(identity, preferred), server_shared), terms)),
           server_loop(allocator, server_sockets, clock, ingress, server, shared_loop(server_sockets, server_shared),
                       server_shared),
           client(allocator, client_sockets, client_ingress, client_routes, client_reset, app,
@@ -780,7 +795,7 @@ struct RealHosts : HostKeys
     CountingAllocator allocator;
     HostClock clock;
     ConnectionIdTable routes{allocator, 64U};
-    HandshakeBuckets buckets{allocator, HandshakeRules{}};
+    HandshakeBuckets buckets;
     Ingress ingress{IngressConfig{}, routes, buckets, &tokens, nullptr, &reset};
     EchoApp echo;
     QuicServer server;
@@ -1837,11 +1852,12 @@ struct TurnHere
 // host on one real UDP socket each, guarded by their ICE hosts and relaying through them. One side is relay-only
 // through the TURN server, signalling its relayed candidate alone, the other its host candidate. The case gives the
 // sockets, the listener, the relayed and peers' addresses and where the TURN server runs: `AtTurn` runs work there, and
-// each socket the server opens (a relayed one at each Allocate) opens there.
+// each socket the server opens (a relayed one at each Allocate) opens there. `terms` are the QUIC server's.
 template <class AtTurn> struct RelayedWorld
 {
     RelayedWorld(UdpSocket& server_socket, UdpSocket& client_socket, const Endpoint& listener, const IpAddress& relay,
-                 const IpPrefix& peers, bool server_relays_in, bool dont_fragment, AtTurn at_turn = {})
+                 const IpPrefix& peers, bool server_relays_in, bool dont_fragment, AtTurn at_turn = {},
+                 const ServerTerms& terms = {})
         : server_relays(server_relays_in), m_listener(listener), m_peers(peers), m_at_turn(at_turn),
           turn_config(turn_config_for(m_listener, relay, m_peers)),
           turn(open_turn(m_at_turn, turn_allocator, clock, turn_config)),
@@ -1849,7 +1865,7 @@ template <class AtTurn> struct RelayedWorld
           client_sockets(client_socket), relaying(relaying_for(server_entry, clock)),
           server_ice(ice_allocator, server_sockets, server_events, server_relays ? relaying : IceHostConfig{}),
           client_ice(ice_allocator, client_sockets, client_events, server_relays ? IceHostConfig{} : relaying),
-          hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice)
+          hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice, terms)
     {
         REQUIRE(server_ice.ready());
         REQUIRE(client_ice.ready());
@@ -2147,6 +2163,85 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
     CHECK(relayed.relayed_wrapped == wrapped);
     CHECK(relayed.relayed_indicated == indicated);
+}
+
+TEST_CASE("QUIC hosts: a relay-only server's answers to Initials go back through its TURN server over real UDP "
+          "sockets: a Retry the client follows, and a full host's CONNECTION_REFUSED, which ends the client's next "
+          "connection",
+          "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic]")
+{
+    // S85's server on the loopback; the QUIC server relays alone, proves every address by a Retry and serves one
+    // connection at most.
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4_loopback(), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    ServerTerms terms;
+    terms.rules.always_retry = true;
+    terms.connections = 1U;
+    RelayedWorld<TurnHere> world(server_socket, client_socket, Endpoint{IpAddress::v4_loopback(), 0U},
+                                 IpAddress::v4_loopback(), IpPrefix{IpAddress::v4(127U, 0U, 0U, 0U), 8U}, true, false,
+                                 TurnHere{}, terms);
+    RealHosts& hosts = world.hosts;
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(world.client_agent->selected(base, remote));
+    const crd::isize socket = world.client_ice.socket_of(base);
+    REQUIRE(socket == 0);
+    const auto connect = [&](u64 seed)
+    {
+        QuicClientConnect request;
+        request.server = remote; // the server's relayed address
+        request.socket = 0U;
+        const QuicHandle handle = hosts.client.connect(request, world.clock.monotonic_ns());
+        REQUIRE(handle.valid());
+        hosts.app.begin(handle, seed);
+        return handle;
+    };
+
+    // The first Initial is answered by a Retry from the server's relayed socket; the client's next Initial carries its
+    // token, which proves the address the relay gave the server, and the connection is served there.
+    const QuicHandle first = connect(9U);
+    CHECK(world.serve_until([&] { return hosts.app.echoed(first); }, 10U));
+    const QuicConnection* const served = hosts.client.connection(first);
+    REQUIRE(served != nullptr);
+    CHECK(served->retried());
+    // A Retry answers each datagram of the client's first flight (a hybrid key share's ClientHello fills two), and
+    // the client follows the first.
+    const u64 flight = hosts.ingress.counters().retries;
+    CHECK(flight >= 1U);
+    CHECK(hosts.ingress.counters().admitted_validated == 1U);
+
+    // The server's one connection is live: the next client's Initial, proven by its own Retry, is refused, and the
+    // CONNECTION_REFUSED close crosses the relay to end it.
+    const QuicHandle second = connect(10U);
+    CHECK(world.serve_until([&] { return hosts.app.state(second).closed; }, 10U));
+    const QuicCloseInfo& close = hosts.app.state(second).close;
+    CHECK_FALSE(close.local);
+    CHECK_FALSE(close.application);
+    CHECK(close.error_code == static_cast<u64>(QuicTransportError::ConnectionRefused));
+    CHECK(hosts.ingress.counters().retries == 2U * flight);
+    CHECK(hosts.ingress.counters().refusals == flight);
+    CHECK(hosts.server.counters().refused == flight);
+
+    // Every answer left through the relay and reached the client from the server's relayed address: nothing from the
+    // set's socket under it, nothing dropped.
+    const IceHostCounters& relayed = world.server_ice.counters();
+    CHECK(relayed.relayed_wrapped + relayed.relayed_indicated != 0U);
+    CHECK(relayed.relayed_dropped == 0U);
+    CHECK(relayed.relayed_unrouted == 0U);
+    CHECK(hosts.server.counters().relay_dropped == 0U);
+    CHECK(hosts.server_loop.counters().answers_dropped == 0U);
+    CHECK(hosts.client_loop.counters().foreign == 0U);
+    CHECK(hosts.client.counters().consent_refused == 0U);
+    CHECK(hosts.server.counters().consent_refused == 0U);
+    CHECK_FALSE(hosts.app.state(first).closed);
 }
 
 namespace

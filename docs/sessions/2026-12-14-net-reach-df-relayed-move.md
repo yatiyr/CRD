@@ -1,4 +1,4 @@
-# 2026-12-14: NET-REACH, a move onto a relayed path whose TURN server took DONT-FRAGMENT searches its path MTU
+# 2026-12-14: NET-REACH, a move onto a DONT-FRAGMENT relay searches, and a relaying server's refusals
 
 <!-- doc-role: evidence -->
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
@@ -44,11 +44,25 @@ read no board.
 - An ACK, a loss or a Packet Too Big of a packet sent before the move is not the new path's: `QuicRecovery::on_path`
   is false for it after `restart_path`'s floor. That was already so; no change.
 
+## A relay-only server's answers to Initials (second commit)
+
+- `RealHosts` and `RelayedWorld` take the QUIC server's terms (`ServerTerms`: its handshake rules and connection limit).
+- New real-socket case: a relay-only server proves every address by a Retry and serves one connection at most.
+  - The first client follows the Retry, and its token proves the address the relay gave the server.
+  - The second client's Initial is refused, and the CONNECTION_REFUSED close comes back through the relay and ends
+    it. The error is the transport's (not the application's) and came from the peer.
+  - Nothing left from the socket under the relayed one, nothing was dropped and no consent was refused.
+- The counts per client are the datagrams of its first flight. Its ClientHello with a hybrid key share fills two, and
+  each tokenless Initial gets a Retry. The first build expected one; the case now reads the first client's count and
+  checks that the second matches it.
+- 10 of 10 runs pass. Two mutants are killed:
+  - `QuicHost::push` drops a relayed answer: the refusal never arrives;
+  - `IoLoop::queue_answer` drops a relayed answer: the Retry never arrives.
+- `[quic-client],[ice-host]` pass 76 of 78. The other two are `[.netns]` fixtures that need `unshare`, as before.
+
 ## Next
 
 1. CI: 49234274807, 49220329508 and the open jobs of 49200743697 (macOS's move case among them). Then dispatch one
    complete run on this batch's head.
-2. NET-REACH in row order:
-   - a relay-only server's stateless answers (Retry, Version Negotiation, a refusal) reaching its client through the
-     relay over real sockets;
-   - a relayed socket closing under a live connection.
+2. NET-REACH in row order: a relayed socket closing under a live connection (its allocation lost: a Refresh refused,
+   the TURN server gone). Then restoring a base by Refresh, and the rest of the Remaining items.
