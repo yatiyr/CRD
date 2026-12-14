@@ -69,6 +69,7 @@
 #include <crd/net/stun.hpp>
 #include <crd/net/turn.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -499,10 +500,10 @@ public:
         u64 until_ns = 0U;
     };
 
-    bool fresh_allocate = false;    // the request being delivered is an Allocate whose ID the server never saw
-    bool replayed_allocate = false; // or one it saw before
-    FixedArray<Replayed, 8> replayed;
-    FixedArray<Replayed, 8> granted; // what A's relay allocated, until the lifetime last granted
+    bool fresh_allocate = false;       // the request being delivered is an Allocate whose ID the server never saw
+    bool replayed_allocate = false;    // or one it saw before
+    FixedArray<Replayed, 12> replayed; // one a 5-tuple: A's three sockets on any of its four addresses
+    FixedArray<Replayed, 12> granted;  // what A's relay allocated, until the lifetime last granted
 };
 
 void PipeSlots::close(u32 socket) noexcept
@@ -518,7 +519,7 @@ void ServerLink::forget(const Endpoint& client) noexcept
     {
         if (granted[index - 1U].client == client)
         {
-            static_cast<void>(replayed.try_push_back(granted[index - 1U]));
+            CRD_FUZZ_REQUIRE(replayed.try_push_back(granted[index - 1U]));
             granted.swap_remove(index - 1U);
         }
     }
@@ -632,19 +633,40 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
         const u64 seconds = (u64{lifetime.value[0]} << 24U) | (u64{lifetime.value[1]} << 16U) |
                             (u64{lifetime.value[2]} << 8U) | u64{lifetime.value[3]};
         const u64 until = now + seconds * 1'000'000'000U;
-        // A refresh (a replayed one's too) extends whichever allocation stands there.
-        bool held = false;
-        for (FixedArray<Replayed, 8>* list : {&replayed, &granted})
+        const auto erase = [&](FixedArray<Replayed, 12>& list)
         {
-            for (Replayed& each : *list)
+            for (usize index = list.size(); index > 0U; --index)
             {
-                held = held || each.client == client;
-                each.until_ns = (each.client == client && seconds != 0U) ? until : each.until_ns;
+                if (list[index - 1U].client == client)
+                {
+                    list.swap_remove(index - 1U);
+                }
             }
-        }
-        if (message.method() == kStunMethodAllocate && !held)
+        };
+        const bool own = std::ranges::any_of(granted, [&](const Replayed& each) { return each.client == client; });
+        if (message.method() == kStunMethodAllocate && fresh_allocate)
         {
-            static_cast<void>((replayed_allocate ? replayed : granted).try_push_back(Replayed{client, until}));
+            // A new allocation: the 5-tuple held none before it, and it is A's relay's.
+            erase(replayed);
+            erase(granted);
+            CRD_FUZZ_REQUIRE(granted.try_push_back(Replayed{client, until}));
+        }
+        else if (message.method() == kStunMethodAllocate && replayed_allocate && !own)
+        {
+            // A replay's allocation (a copy of A's own Allocate gets that allocation's answer again: A's still).
+            erase(replayed);
+            CRD_FUZZ_REQUIRE(replayed.try_push_back(Replayed{client, until}));
+        }
+        else if (message.method() == kStunMethodRefresh && seconds != 0U)
+        {
+            // A refresh (a replayed one's too) extends whatever stands there.
+            for (FixedArray<Replayed, 12>* list : {&replayed, &granted})
+            {
+                for (Replayed& each : *list)
+                {
+                    each.until_ns = (each.client == client) ? until : each.until_ns;
+                }
+            }
         }
     }
     // A delete the server answered (its success, LIFETIME 0, ends the whole of the single-family allocations here), or
@@ -659,7 +681,7 @@ void ServerLink::to_client(u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn
           lifetime.value[1] == 0U && lifetime.value[2] == 0U && lifetime.value[3] == 0U) ||
          (message.method() != kStunMethodAllocate && message.klass() == StunClass::Error &&
           message.find(kStunAttributeErrorCode, code) && stun_read_error_code(code, answer) && answer.code == 437U));
-    for (FixedArray<Replayed, 8>* list : {&replayed, &granted})
+    for (FixedArray<Replayed, 12>* list : {&replayed, &granted})
     {
         for (usize index = list->size(); none_held && index > 0U; --index)
         {

@@ -45,8 +45,9 @@ crd_fuzz_target(crd-fuzz-net-turn
 crd_fuzz_target(crd-fuzz-net-turn-client
     SOURCES fuzz_turn_client.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-client")
 #   crd-fuzz-net-ice-relay  ICE's relay over an honest TURN server on a wire the input delivers, drops and duplicates,
-#                       bases added and lost, permissions asked, sends, completion, release and hostile datagrams: every
-#                       datagram from a held base to a configured server as TURN, a relayed candidate reported once and
+#                       bases added, lost and closed, permissions asked, sends, completion, release and hostile
+#                       datagrams: a base refused only when known, every datagram from a held base to a configured
+#                       server as TURN, a relayed candidate reported once and
 #                       lost at most once, a peer's data only on a live relayed base from a peer asked for, Granted only
 #                       for a peer asked for, Sent only Granted or held, no busy loop, every relay closed once.
 crd_fuzz_target(crd-fuzz-net-ice-relay
@@ -91,7 +92,8 @@ crd_fuzz_target(crd-fuzz-net-host-watch
 #                           only QUIC's first bytes, never channel data from the server on a relaying socket, and the
 #                           IceHost only STUN, every datagram sent a STUN Binding message (A's to its server a TURN
 #                           message or ChannelData), new transactions 5 ms apart across sessions and the relay, no
-#                           437 to a new Allocate but after a replay, no busy-loop deadline, and a QUIC path granted
+#                           437 to a new Allocate but after a replay or on a closed socket's 5-tuple, no base the
+#                           relay refuses, no busy-loop deadline, and a QUIC path granted
 #                           exactly when a live session's agent consents there and only where a live session's pair
 #                           carries it, and a relayed permission Granted only while its allocation's client holds it.
 crd_fuzz_target(crd-fuzz-net-ice-host

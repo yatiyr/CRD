@@ -1853,7 +1853,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
         static_cast<void>(listener);
         static_cast<void>(ecn);
         judge(bytes);
-        put(down, client, bytes);
+        put(down, Endpoint{client.address, static_cast<u16>(client.port - nat_shift)}, bytes);
     }
     // Counts an answer to a ChannelBind that is not a challenge.
     void judge(ConstSpan<u8> answer)
@@ -1896,7 +1896,8 @@ struct Pump final : IceRelayOutput, TurnServerOutput
         {
             for (const Datagram& datagram : up)
             {
-                server.on_client(0U, datagram.from, ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now);
+                const Endpoint mapped{datagram.from.address, static_cast<u16>(datagram.from.port + nat_shift)};
+                server.on_client(0U, mapped, ConstSpan<u8>(datagram.bytes, datagram.size), Ecn::NotEct, now);
             }
             up.clear();
             FixedArray<Datagram, 16> arrived = down;
@@ -1931,6 +1932,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     u32 faults = 0U;                      // a forge that did not fit
     u32 binds = 0U;                       // answers to ChannelBind, a challenge's (401, 438) not counted
     u32 channel_data = 0U;                // ChannelData messages to the server
+    u16 nat_shift = 0U;                   // a NAT before the server: a base's port this much higher there
 };
 
 TurnClientConfig alice_at_turn()
@@ -2252,17 +2254,29 @@ TEST_CASE("ICE relay: a base whose socket closed frees its entry for a later bas
           "candidate lost, the selections on it ending with it; a base no entry is free for is refused",
           "[net][ice][ice-relay][net-reach]")
 {
-    // Sessions 0 and 2 complete on the first base's relayed address, each with its own peer; session 1 still checks.
+    // Sessions 0 and 2 complete on the first base's relayed address, each with its own peer; session 1 still checks,
+    // its gatherer taking each allocation's mapped address (a NAT before the server) as a server-reflexive candidate.
     Shared shared(3U);
+    shared.pump.nat_shift = 10000U;
     IceRelay& relay = *shared.relay;
+    const Endpoint stun = turn_server();
+    u8 seed[crd::crypto::kPrfKeyBytes] = {0x5AU};
+    IceGatherConfig gather;
+    gather.servers = ConstSpan<Endpoint>(&stun, 1U);
+    gather.entropy_seed = ConstSpan<u8>(seed);
+    gather.pacer = &shared.pacers[1];
+    IceGatherer gatherer(gather);
+    REQUIRE(gatherer.ready());
     for (u32 user = 0U; user < 3U; ++user)
     {
-        REQUIRE(relay.join(user, shared.pacers[user], nullptr));
+        REQUIRE(relay.join(user, shared.pacers[user], (user == 1U) ? &gatherer : nullptr));
     }
+    REQUIRE(gatherer.add_base(shared.host));
     REQUIRE(relay.add_base(shared.host));
     shared.run(kSecond);
     const Endpoint relayed = shared.next(0U).candidate.address;
     CHECK(shared.next(1U).candidate.address == relayed);
+    CHECK(shared.next(1U).candidate.type == IceCandidateType::ServerReflexive);
     CHECK(shared.next(2U).candidate.address == relayed);
     const Endpoint peers[2] = {endpoint("198.51.100.1:7000"), endpoint("198.51.100.2:7000")};
     for (const Endpoint& peer : peers)
@@ -2299,6 +2313,7 @@ TEST_CASE("ICE relay: a base whose socket closed frees its entry for a later bas
     IceGathered second = shared.host;
     second.address = endpoint("10.0.0.2:5000");
     second.base = second.address;
+    REQUIRE(gatherer.add_base(second));
     REQUIRE(relay.add_base(second));
     CHECK(relay.relay_count() == 2U);
     for (u32 user = 0U; user < 2U; ++user)
@@ -2311,17 +2326,25 @@ TEST_CASE("ICE relay: a base whose socket closed frees its entry for a later bas
     IceGathered third = second;
     third.address = endpoint("10.0.0.3:5000");
     third.base = third.address;
+    REQUIRE(gatherer.add_base(third));
     REQUIRE(relay.add_base(third));
     CHECK(relay.relay_count() == 2U);
     shared.run(kSecond);
     CHECK(shared.server->allocations() == 3U);
+    // Each allocation's relayed candidate, then its reflexive one: the freed entry's epoch carried on, so the first
+    // base's allocation told to session 1 is not taken for the third's (whose reflexive candidate would go untold).
     Endpoint reused;
-    for (usize told = 0U; told < 2U; ++told)
+    usize reflexive = 0U;
+    for (usize told = 0U; told < 4U; ++told)
     {
         const IceRelayEvent found = shared.next(1U);
         CHECK(found.kind == IceRelayEventKind::Candidate);
-        reused = (found.candidate.local_preference == 65535U) ? found.candidate.address : reused;
+        reflexive += (found.candidate.type == IceCandidateType::ServerReflexive) ? 1U : 0U;
+        const bool first =
+            found.candidate.type == IceCandidateType::Relayed && found.candidate.local_preference == 65535U;
+        reused = first ? found.candidate.address : reused;
     }
+    CHECK(reflexive == 2U);
     REQUIRE(relay.client(reused) != nullptr);
     CHECK(relay.client(reused)->mapped().address == third.address.address);
     CHECK(relay.relayed_socket(reused) == static_cast<crd::isize>(number));
@@ -2370,6 +2393,7 @@ TEST_CASE("ICE relay: a base whose socket closed frees its entry for a later bas
     six.base = six.address;
     CHECK(mixed.add_base(six));
     CHECK(mixed.relay_count() == 1U);
+    CHECK(mixed.remove_base(six.address)); // the relay ends holding a free entry
 }
 
 TEST_CASE("ICE relay: an answer runs the relay's timers at once, a peer's data leaves them to the relay's deadline, "
