@@ -5,50 +5,51 @@
 
 Row: [NET-STD](../ROADMAP.md#slice-net-std). Closes the item [the -04 move](2026-12-15-net-std-receive-ts-04.md) named.
 Design: [S73](../design/network-foundation.md#receive-timestamps). Source: draft-ietf-quic-receive-ts-04 sections 5
-and 6 (the copy read for the -04 move, SHA-256 `a57d416c…6574a3`).
+and 6 (the -04 move's copy, SHA-256 `a57d416c…6574a3`).
 
-- **CI:** nothing from this track. Every newly finished red (49345283747's linux-arm64 ASan, linux-gcc-shipping and
-  win-clang-cl-shipping; 49356378314's linux-clang-arm64-debug; 49370813573's win-arm64-debug; the repository checks)
-  fails only on the Sudan entry. Nothing dispatched or cancelled.
-
-## What landed
-
-- **Codec:** PATH_ACK_RECEIVE_TIMESTAMPS (0x03178309, 0x0317830a with ECN counts) reads as `PathAck` with
-  `ack.timestamps`, and `write_quic_path_ack` writes it when given timestamps. Both codepoints are in the register
-  (`iana::unverified`).
-- **Reporting:** `QuicReceiveTimestampLog` keeps a ring per path slot on one basis for the connection (section 6.1).
-  Each slot's ACK or PATH_ACK frame reports its own arrivals. Closing a slot forgets what it has not reported, so a
-  slot reopened for a later path ID never reports the old ID's packets. Before this, only path ID 0's ACK frames
-  reported, and closing slot 0 ended the reports (two recovery cases asserted that rule and now assert the slot's own
-  timestamps). The log now sits after QuicRecovery's hot fields.
-- **Reading:** `QuicPeerReceiveTimes::read` and `find` take the frame's slot, so a PATH_ACK of path ID 1 times path
-  ID 1's packets, never path ID 0's packets with the same numbers.
-- **Errors (section 6 before RFC 10069 section 2):** a frame sent to a side that never asked is PROTOCOL_VIOLATION,
-  with or without multipath. Asked for without multipath, it is FRAME_ENCODING_ERROR (no known type).
+- **CI:** nothing from this track. Every newly finished red in 49345283747, 49356378314 and 49370813573 fails only on
+  the Sudan entry (`check-registers` shows six FAIL lines, all on it). Nothing was dispatched or cancelled.
+- **Codec:** types 0x03178309 and 0x0317830a read as `PathAck` with `ack.timestamps`. `write_quic_path_ack` writes them
+  when given timestamps. Both codepoints are in the register.
+- **Reporting:** each slot's recovery state holds its own `QuicReceiveRecords`. `QuicReceiveTimestampLog` keeps the
+  peer's ask and one basis for the connection (section 6.1). Each slot's ACK or PATH_ACK reports its own arrivals,
+  and a slot reopened for a later path ID starts with none.
+  - Before: only path ID 0's ACK frames reported, and closing slot 0 ended the reports. Two recovery cases asserted
+    that rule; they now assert the slot's own timestamps.
+  - The first cut (064c30ecc) put four rings in every connection: 56.2 against 52.8 KiB per held connection.
+    Moving the records into each slot's state cost nothing (below).
+- **Reading:** a report is read against the frame's slot, so path ID 1's frame never times path ID 0's packets.
+- **Errors:** a frame sent to a side that never asked is PROTOCOL_VIOLATION, with or without multipath (section 6).
+  Asked for without multipath, it is FRAME_ENCODING_ERROR.
 
 ## Evidence
 
-- linux-gcc-release: the full `crd-net-tests` passes (1576 cases, 8 skipped). linux-gcc-debug: every
-  `[receive-timestamps]`, `[quic-frame]`, `[recovery]` and `[multipath]` case passes. The three corpora replay clean,
-  and the CTest guards pass except `crd-check-registers` (Sudan).
-- New cases: section 5's layout byte for byte with and without ECN, and its refusals. Per-slot reports on one basis,
-  forgotten on close. A report timing its own slot alone. All four combinations of asked and negotiated, plus count,
-  1-RTT, 2^62 - 1 us, limit and never-opened refusals. A MultipathPair under 4% loss, 3% duplication and 4 ms jitter
-  times at least 80% of path ID 1's packets, with the PATH_ACKs on either path.
-- Mutants, each caught: a basis per slot (7 checks and the recovery corpus), the reader on slot 0 (5 checks, the
-  end-to-end case included), no forgetting on close (2 checks), and PATH_ACKs reporting none (5 checks).
-- libFuzzer (linux-clang-fuzz-search): `crd-fuzz-net-quic-codec` 7,974,764 runs in 240 s and
-  `crd-fuzz-net-quic-recovery` 1,210,775 in 300 s, nothing found. Under the no-forgetting mutant the recovery search
-  failed the per-slot oracle. Its input, minimized to 19 bytes, is committed to the corpus and replays clean.
-- **Loopback board (hot path):** `on_received` and `write_ack` now reach the log for every slot. linux-gcc-release
-  ran HEAD against 262891300's `crd-quic-board`, best of 5 interleaved rounds, two runs, in MiB per CPU-second at both
-  ends (new/base). 1 MiB windows: 840/850 and 863/864. Fixed 64 KiB: 509/504 and 511/510. Every row is within the
-  two-run 2% rule.
-- Other lanes: win-clang-cl and win-debug (MSVC) build with no warning and pass the four tags. win-clang-cl replays
-  the three corpora. linux-gcc-release (LTO) builds with no warning. LLVM 22.1.8 tidy is clean on the 11 changed
-  sources. clang-format leaves every added line as it is, except case labels kept in their function's style.
+- linux-gcc-release: full `crd-net-tests` passes (1576 cases, 8 skipped). linux-gcc-debug passes the
+  `[receive-timestamps]`, `[quic-frame]`, `[recovery]` and `[multipath]` cases. win-clang-cl and win-debug (MSVC)
+  build with no warning and pass the same cases. Three corpora replay clean on Linux and clang-cl. Guards pass except
+  `crd-check-registers` (Sudan). LLVM 22.1.8 tidy is clean on every changed source.
+- New cases:
+  - section 5's layout byte for byte, and its refusals;
+  - per-slot reports on one basis, and a slot reopened on `first_path()` reporting its own packets alone;
+  - slot-aware reading;
+  - all four asked-and-negotiated combinations, and the count, 1-RTT, time, limit and never-opened refusals;
+  - a multipath transfer under 4% loss, 3% duplication and 4 ms jitter: at least 80% of path ID 1's packets timed.
+- Mutants, each caught:
+  - a basis per slot: 7 checks and the recovery corpus;
+  - reading on slot 0: 5 checks;
+  - a reopened slot keeping its records: 2 checks and the corpus;
+  - PATH_ACKs reporting nothing: 5 checks.
+- libFuzzer (`-O1` search build): codec 7,974,764 runs, recovery 1,210,775 and 882,132, connection 54,167. None found
+  anything. Under the keep-records mutant the recovery search failed the per-slot oracle. Its 19-byte input joins the
+  corpus, with a codec seed and a connection seed for PATH_ACK_RECEIVE_TIMESTAMPS.
+- Loopback board, against 262891300's `crd-quic-board`: best of 5 interleaved rounds, two runs per row (new/base).
+  - Memory, KiB per held connection: 52.6/52.6 and 52.8/52.6.
+  - MiB per CPU-second at 1 MiB windows: 857/881 and 836/808 (with the first cut: 840/850 and 863/864).
+  - Fixed 64 KiB: 505/504 and 492/489.
+  - No row loses more than 2% in both runs. On the first cut, the `crd-net-quic-board` checks passed on
+    linux-gcc-public-checks.
 
 ## Next
 
-Section 7.3's bound on receive times no older than their datagram (the board measures it), then NET-REACH: TURN over
-TCP and TLS listeners.
+Section 7.3's bound on receive times no older than their datagram, measured on the board. Then NET-REACH: TURN over TCP
+and TLS listeners.
