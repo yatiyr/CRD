@@ -211,6 +211,10 @@ struct World final : ScriptedCloseWatch
 {
     explicit World(crd::fuzz::BudgetAllocator& allocator_) : allocator(allocator_) {}
 
+    // The resets of slot `slot`'s connections, but those of the ones refused as they came: one refused in the turn
+    // the slot's last connection closed is no reset of that connection's.
+    [[nodiscard]] u64 resets(u32 slot) const { return poller->resets[slot] - refused_resets[slot]; }
+
     // Whether the server holds an allocation for the connection in `slot` now.
     [[nodiscard]] bool holds(u32 slot) const
     {
@@ -245,6 +249,7 @@ struct World final : ScriptedCloseWatch
         }
         CRD_FUZZ_REQUIRE(held >= source_setups);
         CRD_FUZZ_REQUIRE(!refused || reset);
+        refused_resets[slot] += refused ? 1U : 0U;
         CRD_FUZZ_REQUIRE(!closed || (!stream.end_read && !holds(slot)));
         source_fins += (closed && !reset) ? 1U : 0U;
     }
@@ -329,7 +334,7 @@ struct World final : ScriptedCloseWatch
                 const bool ended = seen.ended || (same && stream.end_read);
                 const u64 ended_ns = seen.ended ? seen.ended_ns : clock.now;
                 const bool faulted = seen.faulted || (same && (stream.refused || stream.error != SocketError::None));
-                CRD_FUZZ_REQUIRE(scripted.resets[slot] == seen.resets || !ended || !requests_only(seen) || faulted ||
+                CRD_FUZZ_REQUIRE(resets(slot) == seen.resets || !ended || !requests_only(seen) || faulted ||
                                  clock.now >= ended_ns + drain_ns ||
                                  (!seen.allocated && clock.now >= seen.accepted_ns + setup_ns));
                 seen.live = false;
@@ -342,7 +347,7 @@ struct World final : ScriptedCloseWatch
                 seen.peer = stream.peer;
                 seen.live = true;
                 seen.fins = scripted.fins[slot];
-                seen.resets = scripted.resets[slot];
+                seen.resets = resets(slot);
             }
             if (stream.open)
             {
@@ -535,7 +540,8 @@ struct World final : ScriptedCloseWatch
     u32 source_setups = 0U;
     u64 source_refused = 0U; // the host's counts at the last close
     u64 source_closed = 0U;
-    u64 source_fins = 0U; // source_closed's FINs, before their client's end
+    u64 source_fins = 0U;                      // source_closed's FINs, before their client's end
+    u64 refused_resets[kScriptedStreams] = {}; // per slot, the connections source_refused reset as they came
     Tracked tracked[kScriptedStreams];
     u64 rested = 0U;  // refused accepts seen
     u64 rest_ns = 0U; // when the last of them came
