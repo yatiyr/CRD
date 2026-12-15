@@ -105,6 +105,21 @@
         ]
       },
       {
+        "event": "Interim reading of Security Council resolution 2841 (2026) lapses: read its own text",
+        "day": "2027-01-15",
+        "scan": "light",
+        "verified": true,
+        "reads": [
+          "un.res-2841-2026.sudan-renewal"
+        ]
+      },
+      {
+        "event": "UN Darfur measures end unless the Security Council renews them (resolution 2841 (2026))",
+        "day": "2027-02-12",
+        "scan": "light",
+        "verified": true
+      },
+      {
         "event": "Quarterly review, first quarter of 2027",
         "day": "2027-03-31",
         "scan": "light",
@@ -9475,14 +9490,14 @@
       "review": "2027-01-25",
       "evidence": [],
       "deprecation": null,
-      "note": "The three states of 2004 are today the five Darfur states (Central and East Darfur were formed from them in 2012), so the measure reaches ISO 3166-2 SD-DN, SD-DS, SD-DW, SD-DC and SD-DE. The Council renews it, most recently by resolution 2830 (2026) until 11 December 2026 (un.res-2830-2026.sudan-renewal)."
+      "note": "The three states of 2004 are today the five Darfur states (Central and East Darfur were formed from them in 2012), so the measure reaches ISO 3166-2 SD-DN, SD-DS, SD-DW, SD-DC and SD-DE. The Council renews it, most recently by resolution 2841 (2026) until 12 February 2027 (un.res-2841-2026.sudan-renewal)."
     },
     {
       "id": "un.res-2830-2026.sudan-renewal",
       "title": "UN sanctions on Sudan renewed until 11 December 2026",
       "kind": "obligation",
       "topic": "export-control",
-      "state": "planned",
+      "state": "deprecated",
       "owner": "comply",
       "rows": [
         "COMPLY.1",
@@ -9526,8 +9541,63 @@
       },
       "review": "2027-01-25",
       "evidence": [],
-      "deprecation": null,
+      "deprecation": "2026-12-11",
       "note": "Resolutions 2750 (2024), 2791 (2025) and 2828 (2026), read the same day, renewed the measures before it (until 12 September 2025, 12 September 2026 and 9 October 2026). The entry ends with the renewal, so the guard asks for the next one on that day."
+    },
+    {
+      "id": "un.res-2841-2026.sudan-renewal",
+      "title": "UN sanctions on Sudan renewed until 12 February 2027",
+      "kind": "obligation",
+      "topic": "export-control",
+      "state": "planned",
+      "owner": "comply",
+      "rows": [
+        "COMPLY.1",
+        "STORE.1",
+        "STORE.3"
+      ],
+      "instrument": {
+        "name": "Security Council resolution 2841 (2026)",
+        "article": "Paragraph 1",
+        "type": "resolution",
+        "jurisdiction": "INT",
+        "primary": "https://docs.un.org/en/S/RES/2841(2026)",
+        "consolidated": null
+      },
+      "obligation": "Keep the Darfur arms embargo of resolution 1556 (2004), paragraphs 7 and 8, as resolution 1591 (2005), paragraph 7, and resolution 2035 (2012), paragraph 4, modify it, and the travel ban and asset freeze of resolution 1591 (2005), paragraph 3(c) to (e), until 12 February 2027.",
+      "applies_to": [
+        "channel.cerid-store",
+        "channel.distribution",
+        "flow.account-data",
+        "flow.payments"
+      ],
+      "check": {
+        "ref": "tests/foundation/comply/test_imported.cpp",
+        "name": "crd-comply-sanctions-imported [.imported]: the authored UN embargo screens the Darfur states as sectoral, needing review",
+        "state": "active"
+      },
+      "effective": "2026-12-11",
+      "sunset": "2027-02-12",
+      "counsel": {
+        "needed": false,
+        "reviewed": null
+      },
+      "source": {
+        "ref": "docs/sessions/2026-12-15-comply-sudan-2841-interim.md#reading",
+        "read": "2026-12-15",
+        "verified": true
+      },
+      "review": "2027-01-25",
+      "evidence": [],
+      "deprecation": null,
+      "note": "Adopted unanimously on 11 December 2026 (10292nd meeting) as the third technical rollover, with the Panel of Experts' mandate until 11 March 2027; read in the interim from press release SC/16536 until S/RES/2841 (2026) is published. Resolution 2830 (2026) renewed the measures before it, until 11 December 2026. The entry ends with the renewal, so the guard asks for the next one on that day.",
+      "interim": {
+        "source": "https://press.un.org/en/2026/sc16536.doc.htm",
+        "document": "Press release SC/16536 of 2026-12-11",
+        "read": "2026-12-15",
+        "sha256": "f856542f385d905c4e033252ceaea68a0f79b871fdc537850c46dde928b74a4e",
+        "recheck": "2027-01-15"
+      }
     },
     {
       "id": "un.res-1970-2011.libya",
@@ -11565,9 +11635,9 @@
       "sha256": "d51d92cdaf5d5439941a0e1f288fb32ca6c546e7f512adf54fccfd32cd72c82f"
     },
     "INT": {
-      "generation": 8,
-      "reviewed": "2026-12-01",
-      "sha256": "127df0b28ef7b9246fa677fb89e8dac6e8061b442a9fcfeb82bb74b08a897ee0"
+      "generation": 9,
+      "reviewed": "2026-12-15",
+      "sha256": "d7562396ca844f1deea7f5a34f4f33f39b152f07fdf3e9a93cd34c574f124cea"
     },
     "JP": {
       "generation": 3,
@@ -13112,36 +13182,36 @@
               "region": "SD-DC",
               "program": "S/RES/1556 (2004)",
               "measure": "sectoral",
-              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: Central Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 11 December 2026 by resolution 2830 (2026), paragraph 1",
-              "entry": "un.res-2830-2026.sudan-renewal"
+              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: Central Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 12 February 2027 by resolution 2841 (2026), as press release SC/16536 reports it",
+              "entry": "un.res-2841-2026.sudan-renewal"
             },
             {
               "region": "SD-DE",
               "program": "S/RES/1556 (2004)",
               "measure": "sectoral",
-              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: East Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 11 December 2026 by resolution 2830 (2026), paragraph 1",
-              "entry": "un.res-2830-2026.sudan-renewal"
+              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: East Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 12 February 2027 by resolution 2841 (2026), as press release SC/16536 reports it",
+              "entry": "un.res-2841-2026.sudan-renewal"
             },
             {
               "region": "SD-DN",
               "program": "S/RES/1556 (2004)",
               "measure": "sectoral",
-              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: North Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 11 December 2026 by resolution 2830 (2026), paragraph 1",
-              "entry": "un.res-2830-2026.sudan-renewal"
+              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: North Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 12 February 2027 by resolution 2841 (2026), as press release SC/16536 reports it",
+              "entry": "un.res-2841-2026.sudan-renewal"
             },
             {
               "region": "SD-DS",
               "program": "S/RES/1556 (2004)",
               "measure": "sectoral",
-              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: South Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 11 December 2026 by resolution 2830 (2026), paragraph 1",
-              "entry": "un.res-2830-2026.sudan-renewal"
+              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: South Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 12 February 2027 by resolution 2841 (2026), as press release SC/16536 reports it",
+              "entry": "un.res-2841-2026.sudan-renewal"
             },
             {
               "region": "SD-DW",
               "program": "S/RES/1556 (2004)",
               "measure": "sectoral",
-              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: West Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 11 December 2026 by resolution 2830 (2026), paragraph 1",
-              "entry": "un.res-2830-2026.sudan-renewal"
+              "basis": "Paragraphs 7 and 8 (arms and related materiel and technical training or assistance to non-governmental entities and individuals operating in the 2004 states of North, South and West Darfur, today's five Darfur states: West Darfur), extended by resolution 1591 (2005), paragraph 7, to every belligerent there and renewed until 12 February 2027 by resolution 2841 (2026), as press release SC/16536 reports it",
+              "entry": "un.res-2841-2026.sudan-renewal"
             },
             {
               "region": "SO",

@@ -2106,7 +2106,7 @@
         "scripts/gen-comply-rules.py",
         "--check"
       ],
-      "sha256": "127df0b28ef7b9246fa677fb89e8dac6e8061b442a9fcfeb82bb74b08a897ee0"
+      "sha256": "d7562396ca844f1deea7f5a34f4f33f39b152f07fdf3e9a93cd34c574f124cea"
     },
     {
       "path": "assets/comply/jp.rules.toml",

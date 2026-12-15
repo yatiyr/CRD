@@ -2,7 +2,7 @@
 # A change is reviewed with: python scripts/gen-comply-rules.py --review INT
 format = "cerid-rules/1"
 jurisdiction = "INT"
-generation = 8
+generation = 9
 register = "2026-12-01"
 
 [[scope]]
@@ -382,22 +382,22 @@ counsel_reviewed = ""
 rows = ["COMPLY.1", "STORE.1", "STORE.3"]
 
 [[rule]]
-id = "un.res-2830-2026.sudan-renewal"
+id = "un.res-2841-2026.sudan-renewal"
 kind = "obligation"
 topic = "export-control"
 state = "planned"
-title = "UN sanctions on Sudan renewed until 11 December 2026"
-instrument = "Security Council resolution 2830 (2026)"
+title = "UN sanctions on Sudan renewed until 12 February 2027"
+instrument = "Security Council resolution 2841 (2026)"
 article = "Paragraph 1"
-primary = "https://digitallibrary.un.org/record/4130024"
-read = true
-obligation = "Keep the Darfur arms embargo of resolution 1556 (2004), paragraphs 7 and 8, as resolution 1591 (2005), paragraph 7, and resolution 2035 (2012), paragraph 4, modify it, and the travel ban and asset freeze of resolution 1591 (2005), paragraph 3(c) to (e), until 11 December 2026."
+primary = "https://docs.un.org/en/S/RES/2841(2026)"
+read = false
+obligation = "Keep the Darfur arms embargo of resolution 1556 (2004), paragraphs 7 and 8, as resolution 1591 (2005), paragraph 7, and resolution 2035 (2012), paragraph 4, modify it, and the travel ban and asset freeze of resolution 1591 (2005), paragraph 3(c) to (e), until 12 February 2027."
 applies_to = ["channel.cerid-store", "channel.distribution", "flow.account-data", "flow.payments"]
 check = "active"
 check_name = "crd-comply-sanctions-imported [.imported]: the authored UN embargo screens the Darfur states as sectoral, needing review"
 check_ref = "tests/foundation/comply/test_imported.cpp"
-effective = "2026-10-08"
-sunset = "2026-12-11"
+effective = "2026-12-11"
+sunset = "2027-02-12"
 counsel = "none"
 counsel_reviewed = ""
 rows = ["COMPLY.1", "STORE.1", "STORE.3"]

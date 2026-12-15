@@ -440,9 +440,9 @@ elsewhere).
   IED components) have no period; those on the non-governmental entities in the DRC (1807 (2008), renewed by 2825
   (2026) until 1 July 2027), the armed groups in the Central African Republic (2745 (2024), extended by 2827 (2026)
   until 31 July 2027), Haiti (2794 (2025), extended by 2831 (2026) until 14 October 2027), South Sudan (2428 (2018),
-  renewed by 2821 (2026) until 31 May 2027) and Darfur (1556 (2004) and 1591 (2005), renewed by 2830 (2026) until
-  11 December 2026; the 2004 states are today's five Darfur states, SD-DN, SD-DS, SD-DW, SD-DC and SD-DE) rest on their
-  renewals. The regimes of ISIL and Al-Qaida, the Taliban, Guinea-Bissau and Yemen attach only to the persons listed,
+  renewed by 2821 (2026) until 31 May 2027) and Darfur (1556 (2004) and 1591 (2005), renewed by 2841 (2026) until
+  12 February 2027, read in the interim from press release SC/16536 until its text is published; the 2004 states are
+  today's five Darfur states, SD-DN, SD-DS, SD-DW, SD-DC and SD-DE) rest on their renewals. The regimes of ISIL and Al-Qaida, the Taliban, Guinea-Bissau and Yemen attach only to the persons listed,
   whom the Consolidated List screens. Nothing is open.
 - **Folding.** Names are compared in search-folded form (`text.search-folding`, crd-core's
   [text_fold.hpp](../../engine/foundation/core/include/crd/core/text_fold.hpp)): lower case; Latin letters with

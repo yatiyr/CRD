@@ -31,6 +31,7 @@ struct Imported
     const char* jurisdiction;
     crd::u64 generation;
     crd::usize parties;
+    Day fresh = 0U; // an embargo's last fresh day: its maximum age past the day its texts were last read
 };
 
 constexpr Imported kImported[] = {
@@ -51,12 +52,15 @@ constexpr Imported kTurkish[] = {
 
 // The destinations 31 CFR chapter V embargoes with the Executive orders it incorporates, those the EU's Article 215
 // regulations restrict, those the UK's sanctions regulations and Export Control Order 2008 restrict and those the
-// Security Council's resolutions restrict, authored in cmake/legal-register.json from the texts read on 2026-11-01.
-constexpr Imported kUsEmbargo = {"us.ofac.embargo", "US", 20261101000000ULL, 0U};
-constexpr Imported kEuEmbargo = {"eu.council.embargo", "EU", 20261101000000ULL, 0U};
-constexpr Imported kGbEmbargo = {"gb.fcdo.embargo", "GB", 20261101000000ULL, 0U};
-constexpr Imported kUnEmbargo = {"un.sc.embargo", "INT", 20261101000000ULL, 0U};
-constexpr Day kEmbargoFresh = 20270201U; // every reading is fresh for 92 days
+// Security Council's resolutions restrict, authored in cmake/legal-register.json from the texts read on 2026-11-01
+// (the UN's last on 2026-12-15, resolution 2841 (2026) read in the interim from its press release); every reading is
+// fresh for 92 days.
+constexpr Day kEmbargoFresh = 20270201U;
+constexpr Imported kUsEmbargo = {"us.ofac.embargo", "US", 20261101000000ULL, 0U, kEmbargoFresh};
+constexpr Imported kEuEmbargo = {"eu.council.embargo", "EU", 20261101000000ULL, 0U, kEmbargoFresh};
+constexpr Imported kGbEmbargo = {"gb.fcdo.embargo", "GB", 20261101000000ULL, 0U, kEmbargoFresh};
+constexpr Imported kUnEmbargo = {"un.sc.embargo", "INT", 20261215000000ULL, 0U, 20270317U};
+constexpr Day kEmbargoesDay = 20261215U; // a day every embargo reading is fresh on
 
 // Reads the generation the importer wrote for `expected`, checks its header and adopts it.
 SanctionsList adopt(SanctionsStore& store, const Imported& expected)
@@ -155,15 +159,22 @@ Disposition disposition(const SanctionsStore& store, const Check& check, cont::S
 }
 
 // One destination screened against the authored embargoes named: the verdict, after checking that each of the `hits`
-// destinations has the disposition and its embargo's generation, and that a reading past its maximum age is a gap.
+// destinations has the disposition and its embargo's generation, and that a reading not yet published on `day` or
+// past its maximum age is a gap.
 Verdict screened(const SanctionsStore& store, std::initializer_list<const Imported*> embargoes, cont::StringView region,
                  Day day, crd::usize hits, Disposition disposition)
 {
     INFO(region << " on " << day);
     cont::Array<cont::StringView> authorities;
+    crd::usize gaps = 0U;
     for (const Imported* embargo : embargoes)
     {
         authorities.push_back(embargo->authority);
+        const Day published = static_cast<Day>(embargo->generation / 1000000U);
+        if (day < published || day > embargo->fresh)
+        {
+            ++gaps;
+        }
     }
     ScreenRequest request;
     request.authorities = cont::ConstSpan<cont::StringView>(authorities.data(), authorities.size());
@@ -183,7 +194,7 @@ Verdict screened(const SanctionsStore& store, std::initializer_list<const Import
         REQUIRE(named != embargoes.end());
         CHECK(each.generation == (*named)->generation);
     }
-    CHECK(out.gaps.size() == (day > kEmbargoFresh ? embargoes.size() : 0U));
+    CHECK(out.gaps.size() == gaps);
     return out.verdict;
 }
 } // namespace
@@ -473,7 +484,7 @@ TEST_CASE("sanctions: the authored UN embargo decodes, adopts and screens destin
     SanctionsStore store;
     const SanctionsList list = adopt(store, kUnEmbargo);
     CHECK(list.destinations.size() == 15U);
-    CHECK(list.published == 20261101U);
+    CHECK(list.published == 20261215U);
     CHECK(list.max_age_days == 92U);
 
     const auto screened_un = [&store](cont::StringView region, Day day, crd::usize hits, Disposition disposition)
@@ -487,19 +498,22 @@ TEST_CASE("sanctions: the authored UN embargo decodes, adopts and screens destin
     for (const cont::StringView region : {"KP", "IR", "IQ", "LY", "LB", "SO", "SS", "HT", "CD", "CF", "SD-DN", "SD-DS",
                                           "SD-DW", "SD-DC", "SD-DE", "KP-01"})
     {
-        CHECK(screened_un(region, kDay, 1U, Disposition::Match) == Verdict::Review);
+        CHECK(screened_un(region, kEmbargoesDay, 1U, Disposition::Match) == Verdict::Review);
     }
     // Sudan as a whole names the country the five Darfur states belong to, which needs review; another state of
     // Sudan is clear. The ISIL and Al-Qaida, Taliban, Guinea-Bissau and Yemen regimes attach only to the persons
     // listed (the Consolidated List screens them), so Afghanistan, Guinea-Bissau and Yemen are clear, as are Cuba,
     // Syria and Turkey (no Security Council measure on the place).
-    CHECK(screened_un("SD", kDay, 5U, Disposition::Possible) == Verdict::Review);
+    CHECK(screened_un("SD", kEmbargoesDay, 5U, Disposition::Possible) == Verdict::Review);
     for (const cont::StringView region : {"SD-KH", "AF", "GW", "YE", "CU", "SY", "TR"})
     {
-        CHECK(screened_un(region, kDay, 0U, Disposition::Match) == Verdict::Clear);
+        CHECK(screened_un(region, kEmbargoesDay, 0U, Disposition::Match) == Verdict::Clear);
     }
-    // Past its maximum age the reading is a gap that keeps even a listed destination from a settled answer.
-    CHECK(screened_un("KP", 20270202U, 1U, Disposition::Match) == Verdict::Unavailable);
+    // Before the day its texts were last read, and past its maximum age, the reading is a gap that keeps even a listed
+    // destination from a settled answer.
+    CHECK(screened_un("KP", 20261214U, 1U, Disposition::Match) == Verdict::Unavailable);
+    CHECK(screened_un("KP", 20270317U, 1U, Disposition::Match) == Verdict::Review);
+    CHECK(screened_un("KP", 20270318U, 1U, Disposition::Match) == Verdict::Unavailable);
 }
 
 TEST_CASE("sanctions: a destination screened against the US, EU, UK and UN embargoes together", "[.imported]")
@@ -511,7 +525,7 @@ TEST_CASE("sanctions: a destination screened against the US, EU, UK and UN embar
     adopt(store, kUnEmbargo);
     const auto all = [&store](cont::StringView region, crd::usize hits)
     {
-        return screened(store, {&kUsEmbargo, &kEuEmbargo, &kGbEmbargo, &kUnEmbargo}, region, kDay, hits,
+        return screened(store, {&kUsEmbargo, &kEuEmbargo, &kGbEmbargo, &kUnEmbargo}, region, kEmbargoesDay, hits,
                         Disposition::Match);
     };
     // The comprehensive US embargo still blocks; each authority's programmes are reported (Iran once under chapter V,

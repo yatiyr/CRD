@@ -9531,7 +9531,7 @@ class SanctionsLists(RegisterFixture, unittest.TestCase):
             with patch('sys.stdout', new_callable=io.StringIO) as printed:
                 self.assertEqual(0, sanctions_import.main(['import', '--from', str(self.LISTS), '--out', out,
                                                            '--authority', 'un.sc.embargo']))
-            self.assertIn('un.sc.embargo: 15 embargoed destinations read 2026-11-01: generation 20261101000000',
+            self.assertIn('un.sc.embargo: 15 embargoed destinations read 2026-12-15: generation 20261215000000',
                           printed.getvalue())
             document = tomllib.loads((Path(out) / 'un.sc.embargo.sanctions.toml').read_text(encoding='utf-8'))
         self.assertEqual(('INT', 'https://scsanctions.un.org/resources/xml/en/consolidated.xml'),
@@ -9545,15 +9545,20 @@ class SanctionsLists(RegisterFixture, unittest.TestCase):
         self.assertEqual(['un.res-1701-2006.lebanon', 'un.res-1718-2006.dprk', 'un.res-1970-2011.libya',
                           'un.res-2231-2015.iran', 'un.res-2806-2025.somalia',
                           'un.res-2821-2026.south-sudan-renewal', 'un.res-2825-2026.drc-renewal',
-                          'un.res-2827-2026.central-african-republic-renewal', 'un.res-2830-2026.sudan-renewal',
-                          'un.res-2831-2026.haiti-renewal', 'un.res-687-1991.iraq-arms'], sorted(texts))
+                          'un.res-2827-2026.central-african-republic-renewal', 'un.res-2831-2026.haiti-renewal',
+                          'un.res-2841-2026.sudan-renewal', 'un.res-687-1991.iraq-arms'], sorted(texts))
         sunsets = {entry_id: sanctions_import.entry_of(register, entry_id)['sunset'] for entry_id in texts}
         self.assertEqual({'un.res-2821-2026.south-sudan-renewal': '2027-05-31',
                           'un.res-2825-2026.drc-renewal': '2027-07-01',
                           'un.res-2827-2026.central-african-republic-renewal': '2027-07-31',
-                          'un.res-2830-2026.sudan-renewal': '2026-12-11',
-                          'un.res-2831-2026.haiti-renewal': '2027-10-14'},
+                          'un.res-2831-2026.haiti-renewal': '2027-10-14',
+                          'un.res-2841-2026.sudan-renewal': '2027-02-12'},
                          {entry_id: sunset for entry_id, sunset in sunsets.items() if sunset})
+        # Resolution 2841 (2026) is adopted but not yet published: the Darfur states rest on the UN's press release
+        # until the interim reading's recheck day.
+        self.assertEqual(('interim reading: Press release SC/16536 of 2026-12-11', '2026-12-15',
+                          'https://press.un.org/en/2026/sc16536.doc.htm'),
+                         tuple(texts['un.res-2841-2026.sudan-renewal'][key] for key in ('version', 'read', 'url')))
         # The DPRK's measures rest on resolution 1718 (2006) as the resolutions after it extend them; Iran's on
         # resolutions 1737 (2006) to 1929 (2010), applied again from 28 September 2025 under resolution 2231 (2015).
         self.assertEqual([('CD', 'S/RES/1807 (2008)'), ('CF', 'S/RES/2745 (2024)'), ('HT', 'S/RES/2794 (2025)'),
