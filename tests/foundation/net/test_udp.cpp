@@ -730,7 +730,8 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
         two_tick = (end - middle < two) ? tick_end - tick_middle : two_tick;
         two = (end - middle < two) ? end - middle : two;
     }
-    INFO("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns; the shortest waits "
+    // Reported on a pass too: a lane's margin is read from every run, not only from a failing one.
+    WARN("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns; the shortest waits "
                                       << std::chrono::nanoseconds(one).count() << " and "
                                       << std::chrono::nanoseconds(two).count() << " ns, on TickClock " << one_tick
                                       << " and " << two_tick << " ns");

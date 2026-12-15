@@ -1,10 +1,12 @@
 #pragma once
 
 // crd-net tests: the host's own fine wait, beside which a wait finer than a millisecond is judged. A fine-wait case
-// times the host's bare timer (POSIX: nanosleep() through std::this_thread::sleep_for; Windows: the case's own
-// high-resolution waitable timer, not the one crd-net keeps) interleaved with the waits it checks. A millisecond holds
-// wherever that timer kept one; where the host's timer itself took longer (a hosted runner with stress tests beside
-// the case), the wait is held to the timer's own time plus what the wait does beside it.
+// times the host's bare timer of the kind crd-net's waits sleep on, so a cost of that timer is the host's and only
+// the wait's own work is the wait's (POSIX: nanosleep() through std::this_thread::sleep_for; Windows: the case's own
+// high-resolution waitable timer, not the one crd-net keeps; macOS: an EVFILT_TIMER of NOTE_NSECONDS | NOTE_CRITICAL
+// on the case's own kqueue), interleaved with the waits it checks. A millisecond holds wherever that timer kept one;
+// where the host's timer itself took longer (a hosted runner with stress tests beside the case), the wait is held to
+// the timer's own time plus what the wait does beside it.
 
 #include <crd/core/platform.hpp>
 #include <crd/core/types.hpp>
@@ -18,7 +20,12 @@
 #include <windows.h>
 #else
 #include <ctime>
+#if CRD_OS_MAC
+#include <sys/event.h>
+#include <unistd.h>
+#else
 #include <thread>
+#endif
 #endif
 
 namespace crd::net::testing
@@ -87,6 +94,14 @@ public:
             ::CloseHandle(m_timer);
         }
     }
+#elif CRD_OS_MAC
+    ~HostTimer()
+    {
+        if (m_queue >= 0)
+        {
+            ::close(m_queue);
+        }
+    }
 #else
     ~HostTimer() = default;
 #endif
@@ -104,6 +119,17 @@ public:
         {
             return FineSpan::zero();
         }
+#elif CRD_OS_MAC
+        struct kevent timer{};
+        timer.filter = static_cast<i16>(EVFILT_TIMER);
+        timer.flags = static_cast<u16>(EV_ADD | EV_ONESHOT);
+        timer.fflags = static_cast<u32>(NOTE_NSECONDS | NOTE_CRITICAL);
+        timer.data = static_cast<intptr_t>(ns);
+        struct kevent fired{};
+        if (m_queue < 0 || ::kevent(m_queue, &timer, 1, &fired, 1, nullptr) != 1 || (fired.flags & EV_ERROR) != 0)
+        {
+            return FineSpan::zero();
+        }
 #else
         std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
 #endif
@@ -114,6 +140,8 @@ private:
 #if CRD_OS_WINDOWS
     // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2), which SDKs before 10.0.17134 do not name.
     HANDLE m_timer = ::CreateWaitableTimerExW(nullptr, nullptr, 0x00000002U, TIMER_MODIFY_STATE | SYNCHRONIZE);
+#elif CRD_OS_MAC
+    int m_queue = ::kqueue();
 #endif
 };
 } // namespace crd::net::testing
