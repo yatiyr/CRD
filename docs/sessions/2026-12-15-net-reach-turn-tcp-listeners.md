@@ -36,19 +36,15 @@ Follows [TURN's messages on a stream](2026-12-15-net-reach-turn-stream-frames.md
 - Seven mutants, each failing a case: Ect1 handed in, no answer reserve, an allocation's end not restarting the
   bound, an over-long message closing, no partial bound, no `on_closed`, no padding. The reserve mutant survived the
   first, kernel-buffered flood case (the kernel drained), so that case moved to the holding poller.
-- TURN board (linux-gcc-release against f4b760229, `quic_board.py --guarded 2 --turn --baseline-turn`, 5
-  interleaved rounds, two runs with the programs swapped), new/parent in MiB per CPU-second at both ends:
-  - 1 MiB windows: relayed 803/794 and 803/794, without trains 684/703 and 701/686, without DF 726/717 and 727/723,
-    allocated 864/845 and 865/859;
-  - fixed 64 KiB: relayed 405/410 and 408/406, without trains 371/373 and 375/368, without DF 385/381 and 379/380;
-  - the relay process alone, 1 MiB: relayed 3,090/3,104 and 3,311/3,138, without trains 1,687/1,795 and
-    1,778/1,695 (the first-listed arm reads about 5% lower in both runs, whichever build it is), server relays
-    3,201/3,202 and 3,372/3,211; 64 KiB: server relays 959/977 and 960/983 (-1.8% and -2.3%), relayed 988/969 and
-    980/965.
-  - No row loses more than 2% in both runs. A UDP-only host's turn changed only in converting a wait's slots into
-    reports and in two empty-list checks.
+- linux-gcc-release (LTO): `crd-net-tests` builds with no warning and the three tags pass.
+- TURN board (linux-gcc-release against f4b760229, `--guarded 2 --turn --baseline-turn`, 5 interleaved rounds, two
+  runs with the programs swapped), new/parent MiB per CPU-second: every ends row within 2% in at least one run (worst:
+  relayed without trains 684/703 then 701/686); the relay process alone, worst 64 KiB server relays 959/977 and
+  960/983 (-1.8%, -2.3%) while relayed on the same code read 988/969 and 980/965. A UDP-only turn changed only in
+  converting a wait's slots into reports.
 
 ## Next
 
-Stream operations in `crd-fuzz-net-turn-host` over a scripted `SocketPoller`; then the client over a stream; then
-TLS and DTLS.
+Stream operations in `crd-fuzz-net-turn-host` over a scripted `SocketPoller`, reaching what no case does yet (an
+accept error's rest, a failed write, the budget's carry to the next turn, an injected poller's teardown); a bound on
+connections per source; then the client over a stream; then TLS and DTLS.
