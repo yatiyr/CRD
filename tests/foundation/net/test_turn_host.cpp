@@ -2832,8 +2832,8 @@ TEST_CASE("TURN server host on an injected poller over TCP: a source is its addr
     CHECK(poller.faults == 0U);
 }
 
-TEST_CASE("TURN server host on an injected poller over TCP: one past its source's cap when its allocation ends is "
-          "reset if its socket has not taken its answer, and one at its client's end is not counted again",
+TEST_CASE("TURN server host on an injected poller over TCP: one past its source's cap when its allocation ends or its "
+          "drain begins is reset if its socket has not taken its answer, and a drain under the cap counts",
           "[net][turn-host][net-reach]")
 {
     TurnHostConfig config = scripted_tcp_config(3U);
@@ -2851,27 +2851,57 @@ TEST_CASE("TURN server host on an injected poller over TCP: one past its source'
     world.turn();
     REQUIRE(poller.streams[1].open);
     REQUIRE(world.host->connections_open() == 2U);
-    world.clients[0]->client.release(world.clock.now);
+    const auto release = [&](bool end)
+    {
+        poller.streams[0].room = 12U;
+        world.clients[0]->client.release(world.clock.now);
+        poller.streams[0].ended = end;
+        poller.streams[0].ends_with_bytes = end;
+        world.turn();
+    };
 
     SECTION("its socket takes part of the delete's answer: a reset at the turn's end")
     {
-        poller.streams[0].room = 12U;
-        world.turn();
+        release(false);
         CHECK_FALSE(poller.streams[0].open);
         CHECK(poller.resets[0] == 1U);
         CHECK(poller.fins[0] == 0U);
         CHECK(world.host->counters().source_closed == 1U);
         CHECK(world.host->connections_open() == 1U);
     }
-    SECTION("its client's end read with the delete: it drains, its answer then a FIN")
+    SECTION("its client's end read with the delete, its answer taken in part: its drain finds the cap, a reset")
+    {
+        release(true);
+        CHECK_FALSE(poller.streams[0].open);
+        CHECK(poller.resets[0] == 1U);
+        CHECK(poller.fins[0] == 0U);
+        CHECK(world.host->counters().source_closed == 1U);
+    }
+    SECTION("its client's end with its allocation, a request's answer taken in part: the drain ends the allocation "
+            "and finds the cap, a reset")
     {
         poller.streams[0].room = 12U;
+        binding_request(poller.streams[0], 1U);
         poller.streams[0].ended = true;
         poller.streams[0].ends_with_bytes = true;
         world.turn();
-        CHECK(poller.streams[0].open); // not counted again: no close past the cap
+        CHECK_FALSE(poller.streams[0].open);
+        CHECK(poller.resets[0] == 1U);
+        CHECK(world.host->relays_open() == 0U);
+        CHECK(world.host->counters().source_closed == 1U);
+    }
+    SECTION("the same under the cap: it drains counted, the next connection refused, then its answer and a FIN")
+    {
+        poller.streams[1].ended = true; // the other connection's end: its place is free
+        world.turn();
+        REQUIRE_FALSE(poller.streams[1].open);
+        release(true);
+        CHECK(poller.streams[0].open);
         CHECK(poller.streams[0].interests == kStreamWritable);
-        CHECK(world.host->counters().source_closed == 0U);
+        poller.listeners[0].waiting.push_back(Endpoint{kScriptedClients[0].address, 1025U});
+        world.turn();
+        CHECK(world.host->counters().source_refused == 1U);
+        CHECK(poller.resets[1] == 1U);
         poller.streams[0].room = kScriptedUnlimited;
         world.turn();
         CHECK_FALSE(poller.streams[0].open);
@@ -2879,6 +2909,9 @@ TEST_CASE("TURN server host on an injected poller over TCP: one past its source'
         CHECK(poller.resets[0] == 0U);
         CHECK(world.clients[0]->client.state() == TurnClientState::Idle);
         CHECK(world.host->counters().source_closed == 0U);
+        poller.listeners[0].waiting.push_back(Endpoint{kScriptedClients[0].address, 1026U});
+        world.turn();
+        CHECK(world.host->connections_open() == 1U); // its place free again
     }
     CHECK(poller.misframed == 0U);
     CHECK(poller.unprompted_fins == 0U);

@@ -868,6 +868,18 @@ void TurnServerHost::drain(u32 slot, u64 now_ns) noexcept
         end(slot, false, now_ns);
         return;
     }
+    // It holds its slot until its socket takes the rest, without an allocation: counted against its source, and past
+    // its cap it goes now, as one more connection from there would (threat T13).
+    if (!connection.counted)
+    {
+        connection.counted = count_source(connection.client);
+        if (!connection.counted)
+        {
+            ++m_counters.source_closed;
+            end(slot, false, now_ns);
+            return;
+        }
+    }
     want(slot);
     schedule(slot);
 }
@@ -1090,9 +1102,9 @@ bool TurnServerHost::recount(u32 slot) noexcept
 {
     Connection& connection = m_connections[slot];
     connection.recount = false;
-    if (connection.allocated || connection.finished || connection.counted)
+    if (connection.allocated || connection.counted)
     {
-        return true; // allocated again this turn, or at its client's end (it closes within stream_drain_ns)
+        return true; // allocated again this turn, or counted as its drain began
     }
     connection.counted = count_source(connection.client);
     return connection.counted;

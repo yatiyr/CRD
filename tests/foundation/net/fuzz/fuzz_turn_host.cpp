@@ -34,15 +34,15 @@
 //     stream_refused, accept_errors and stream_closed the connections the poller handed into free slots (those its
 //     source refused each reset at once), those into the spare slot (each reset at once), the accepts it refused and
 //     those closed, and connections_open the open ones; no source holding more than source_setups open connections
-//     the server holds no allocation for and not at their client's end; a connection refused as it came, or closed
-//     with its allocation ended (source_closed, never at its client's end), only while source_setups others of its
-//     address are open without an allocation; every connection's bytes whole messages, ChannelData padded with
-//     zeros, a FIN only at a message's end, after the client's end was read, as the host goes or as source_closed
-//     closes; the listener resting 100 ms after a refused accept and listening again after; a connection the
-//     server never allocated for closed stream_setup_ns after its accept; once writes are free again, no connection
-//     holding a message or asking for room; every Binding request a stranger's connection sent whole answered (an
-//     answer's room) before its FIN, and once writes are free; after the client's end, a connection of whole
-//     requests reset only stream_drain_ns from the end or at its setup bound, and none open stream_drain_ns past it;
+//     the server holds no allocation for (draining ones too); a connection refused as it came, or closed with no
+//     allocation (source_closed), only while source_setups others of its address are open without an allocation;
+//     every connection's bytes whole messages, ChannelData padded with zeros, a FIN only at a message's end, after
+//     the client's end was read, as the host goes or as source_closed closes; the listener resting 100 ms after a
+//     refused accept and listening again after; a connection the server never allocated for closed stream_setup_ns
+//     after its accept; once writes are free again, no connection holding a message or asking for room; every
+//     Binding request a stranger's connection sent whole answered (an answer's room) before its FIN, and once writes
+//     are free; after the client's end, a connection of whole requests reset only stream_drain_ns from the end or at
+//     its setup bound (a refused connection's reset in its slot apart), and none open stream_drain_ns past it;
 //     a closed connection's allocation ended;
 //   - no spin: a host asleep after two turns in a row holds no connection or listener that both turns' waits reported
 //     unchanged and that is still unchanged (the peer's end stays readable after it is read, as a host's socket
@@ -223,7 +223,7 @@ struct World final : ScriptedCloseWatch
 
     // A close the host asks for, as it does: one for a source's cap (source_refused or source_closed counted first)
     // only while source_setups other connections of its address are open without an allocation; source_closed's
-    // never at its client's end, the server holding none for it, and its FINs the only ones before the client's end.
+    // with the server holding none for it, and its FINs the only ones before the client's end.
     void closing(u32 slot, bool reset) noexcept override
     {
         if (poller->releasing)
@@ -250,8 +250,8 @@ struct World final : ScriptedCloseWatch
         CRD_FUZZ_REQUIRE(held >= source_setups);
         CRD_FUZZ_REQUIRE(!refused || reset);
         refused_resets[slot] += refused ? 1U : 0U;
-        CRD_FUZZ_REQUIRE(!closed || (!stream.end_read && !holds(slot)));
-        source_fins += (closed && !reset) ? 1U : 0U;
+        CRD_FUZZ_REQUIRE(!closed || !holds(slot));
+        source_fins += (closed && !reset && !stream.end_read) ? 1U : 0U;
     }
 
     // Every oracle but the DF one, which reads each send as it is drained, and the streams' bounds, which a turn
@@ -368,16 +368,14 @@ struct World final : ScriptedCloseWatch
         CRD_FUZZ_REQUIRE(counters.stream_closed + counters.source_refused == closed);
         CRD_FUZZ_REQUIRE(host->connections_open() == open);
         // A source's connections not yet allocated, at most source_setups: those the server holds no allocation for
-        // now (never or no longer), not at their client's end (which is not counted again), are among them.
+        // now (never or no longer), draining ones too, are among them.
         for (u32 slot = 0U; slot < connections; ++slot)
         {
             u32 held = 0U;
             for (u32 other = 0U; other < connections; ++other)
             {
                 const Tracked& seen = tracked[other];
-                held += (seen.live && !holds(other) && !seen.ended && seen.peer.address == tracked[slot].peer.address)
-                            ? 1U
-                            : 0U;
+                held += (seen.live && !holds(other) && seen.peer.address == tracked[slot].peer.address) ? 1U : 0U;
             }
             CRD_FUZZ_REQUIRE(!tracked[slot].live || held <= source_setups);
         }
@@ -945,7 +943,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     };
     // Configuration bytes: relays, port range, draws, batch, shape (EVEN-PORT per client; 0x10 sockets keep DF; 0x20
     // the host asks to coalesce, 0x40 sockets do; 0x80 two train slots).
-    Seed seeds[24];
+    Seed seeds[26];
     usize count = 0U;
     // Allocate, permit, Send; the peer's datagram back, then one longer than its slot.
     seeds[count].name = "relay-both-ways-and-cut";
@@ -1178,6 +1176,30 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     // while the second, which meets the delete with no allocation, stays.
     seeds[count].name = "tcp-source-release";
     seeds[count++].program.add({4U, 0x3FU, 0x88U, 0U, 0U}).connect().allocate(1U).connect().add({5U, 1U}).turn().turn();
+    // As above, but the first connection ends with a Binding request while its socket takes 12 bytes of the answer:
+    // its drain ends its allocation, finds the source at its cap and resets it.
+    seeds[count].name = "tcp-source-drain";
+    seeds[count++]
+        .program.add({4U, 0x3FU, 0x88U, 0U, 0U})
+        .connect()
+        .allocate(1U)
+        .connect()
+        .add({0x18U, 0U, 3U})
+        .binding(0U, 1U)
+        .add({0x15U, 4U})
+        .turn()
+        .turn();
+    // A stranger's request and end, its socket taking nothing: it drains, still open 320 ms into its 500 ms bound.
+    seeds[count].name = "tcp-drain-bound";
+    seeds[count++]
+        .program.add({4U, 0x1FU, 3U, 0U, 0U})
+        .connect(1U)
+        .add({0x18U, 0U, 0U})
+        .binding(0U, 1U)
+        .add({0x15U, 4U})
+        .turn()
+        .add({1U, 40U})
+        .turn();
     // A source holds one connection not yet allocated: the first stranger's second (stranger 4, its address on another
     // port) is reset as it comes and another stranger's taken; the first's end frees its place for the next.
     seeds[count].name = "tcp-source-setups";
