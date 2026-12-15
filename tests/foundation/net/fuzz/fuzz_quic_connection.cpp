@@ -15,11 +15,12 @@
 //   3  frames from a raw peer of the raw UDP path: its hello, then each [length][bytes] sealed as one 1-RTT packet.
 // With bit 5 mode 0 runs the raw UDP path (S55): both ends opened from one secret, no handshake on the wire. With
 // bit 6 every connection runs the NET-STD drafts: it asks for four receive timestamps an ACK frame
-// (draft-ietf-quic-receive-ts-04), so the pair reports them and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read,
-// and offers and asks for address reports (draft-ietf-quic-address-discovery-01), so a raw peer's OBSERVED_ADDRESS
-// frames are taken; in modes 1 to 3 it also sends min_ack_delay (draft-ietf-quic-ack-frequency-14), so a raw peer's
-// ACK_FREQUENCY and IMMEDIATE_ACK frames are followed, and so does each end of a script opening with 0xEE, so each asks
-// the other (design S79). With bit 7 mode 0 runs over paths (S75): each
+// (draft-ietf-quic-receive-ts-04), so the pair reports them (in PATH_ACK_RECEIVE_TIMESTAMPS frames on a path ID it
+// opens) and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read, and offers and asks for address reports
+// (draft-ietf-quic-address-discovery-01), so a raw peer's OBSERVED_ADDRESS frames are taken; in modes 1 to 3 it also
+// sends min_ack_delay (draft-ietf-quic-ack-frequency-14), so a raw peer's ACK_FREQUENCY and IMMEDIATE_ACK frames are
+// followed, and so does each end of a script opening with 0xEE, so each asks the other (design S79). With bit 7 mode
+// 0 runs over paths (S75): each
 // client datagram reaches the server from the client's address when it left, a server datagram reaches the client
 // only when sent to its address now, a script byte 0xFC moves the client to the next of four addresses (a NAT
 // rebinding, an address change, an IPv6 address, back) and 0xFB delivers a copy of the first client datagram in

@@ -300,6 +300,10 @@ inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x1FED5312ULL;
 inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
 // quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn
 inline constexpr u64 kQuicFrameAckReceiveTimestampsEcn = 0x3178308ULL;
+// quic.receive-timestamps: QUIC Frame Types, path_ack_receive_timestamps
+inline constexpr u64 kQuicFramePathAckReceiveTimestamps = 0x3178309ULL;
+// quic.receive-timestamps: QUIC Frame Types, path_ack_receive_timestamps_ecn
+inline constexpr u64 kQuicFramePathAckReceiveTimestampsEcn = 0x317830AULL;
 } // namespace iana::unverified
 
 } // namespace crd::net

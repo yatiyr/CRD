@@ -616,6 +616,69 @@ TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-
           QuicTransportError::FrameEncodingError);
 }
 
+TEST_CASE("QUIC frames: PATH_ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-receive-ts-04 section 5's layout "
+          "byte for byte",
+          "[net][quic-frame][receive-timestamps][multipath]")
+{
+    // The ACK_RECEIVE_TIMESTAMPS case's report, of path ID 2: the type 0x03178309 (a 4-byte varint), the Path
+    // Identifier, then the same fields.
+    const QuicAckRange ranges[] = {{7U, 9U}, {2U, 4U}};
+    const QuicReceiveTimestamp stamps[] = {{9U, 1000U}, {8U, 990U}, {4U, 900U}, {3U, 880U}};
+    const u8 plain[] = {0x83, 0x17, 0x83, 0x09, 0x02, 0x09, 0x05, 0x01, 0x02, 0x01, 0x02,  // the PATH_ACK fields
+                        0x02, 0x00, 0x01, 0x43, 0xE8, 0x0A, 0x05, 0x01, 0x40, 0x5A, 0x14}; // the timestamps
+    const ConstSpan<QuicAckRange> view(ranges, 2U);
+    const ConstSpan<QuicReceiveTimestamp> times(stamps, 4U);
+    u8 out[64] = {};
+    REQUIRE(quic_path_ack_bytes(2U, view, 5U, nullptr, times) == sizeof(plain));
+    REQUIRE(write_quic_path_ack(2U, view, 5U, nullptr, Span<u8>(out, sizeof(out)), times) == sizeof(plain));
+    CHECK(std::memcmp(out, plain, sizeof(plain)) == 0);
+    CHECK(write_quic_path_ack(2U, view, 5U, nullptr, Span<u8>(out, sizeof(plain) - 1U), times) == 0U);
+
+    QuicFrame frame;
+    usize consumed = 0U;
+    REQUIRE(read_one(ConstSpan<u8>(plain, sizeof(plain)), frame, consumed) == QuicTransportError::NoError);
+    CHECK(consumed == sizeof(plain));
+    CHECK(frame.kind == QuicFrameKind::PathAck);
+    CHECK(frame.path_id == 2U);
+    CHECK((frame.ack.timestamps && !frame.ack.ecn && frame.ack.largest == 9U && frame.ack.range_count == 1U));
+    CHECK((frame.ack.timestamp_range_count == 2U && frame.ack.timestamp_count == 4U));
+    QuicAckTimestamps walk(frame.ack);
+    QuicReceiveTimestamp stamp;
+    for (const QuicReceiveTimestamp& expected : stamps)
+    {
+        REQUIRE(walk.next(stamp));
+        CHECK((stamp.number == expected.number && stamp.time == expected.time));
+    }
+    CHECK_FALSE(walk.next(stamp));
+
+    // With ECN counts (type 0x0317830a): the counts sit between the ranges and the timestamps.
+    const EcnCounts counts{1U, 2U, 3U};
+    const u8 marked[] = {0x83, 0x17, 0x83, 0x0A, 0x02, 0x09, 0x05, 0x01, 0x02, 0x01, 0x02, 0x01, 0x02,
+                         0x03, 0x02, 0x00, 0x01, 0x43, 0xE8, 0x0A, 0x05, 0x01, 0x40, 0x5A, 0x14};
+    REQUIRE(write_quic_path_ack(2U, view, 5U, &counts, Span<u8>(out, sizeof(out)), times) == sizeof(marked));
+    CHECK(std::memcmp(out, marked, sizeof(marked)) == 0);
+    REQUIRE(read_one(ConstSpan<u8>(marked, sizeof(marked)), frame, consumed) == QuicTransportError::NoError);
+    CHECK((frame.kind == QuicFrameKind::PathAck && frame.path_id == 2U));
+    CHECK((frame.ack.ecn && frame.ack.ect0 == 1U && frame.ack.ect1 == 2U && frame.ack.ce == 3U));
+    CHECK(frame.ack.timestamp_count == 4U);
+
+    // Without timestamps the writer writes a plain PATH_ACK frame (type 0x3e).
+    REQUIRE(write_quic_path_ack(2U, view, 5U, nullptr, Span<u8>(out, sizeof(out))) == 8U);
+    CHECK(out[0] == 0x3EU);
+
+    // A path ID past 2^32 - 1 is written by no one and read as PROTOCOL_VIOLATION (RFC 10069 section 2.1); a
+    // timestamp out of the frame's order is refused as for ACK_RECEIVE_TIMESTAMPS, and a malformed Receive
+    // Timestamps field (a range of no timestamp's room) is FRAME_ENCODING_ERROR.
+    CHECK(quic_path_ack_bytes(u64{kQuicMaxPathId} + 1U, view, 5U, nullptr, times) == 0U);
+    const u8 past[] = {0x83, 0x17, 0x83, 0x09, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00,
+                       0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07};
+    CHECK(read_one(ConstSpan<u8>(past, sizeof(past)), frame, consumed) == QuicTransportError::ProtocolViolation);
+    const QuicReceiveTimestamp rising[] = {{9U, 900U}, {8U, 990U}};
+    CHECK(quic_path_ack_bytes(2U, view, 5U, nullptr, ConstSpan<QuicReceiveTimestamp>(rising, 2U)) == 0U);
+    const u8 cut[] = {0x83, 0x17, 0x83, 0x09, 0x02, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+    CHECK(read_one(ConstSpan<u8>(cut, sizeof(cut)), frame, consumed) == QuicTransportError::FrameEncodingError);
+}
+
 TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS writes draft-ietf-quic-receive-ts-04's section 8 examples",
           "[net][quic-frame][receive-timestamps]")
 {

@@ -500,7 +500,7 @@ struct QuicConnectionCounters
     u64 ecn_signals = 0U;     // rises of the peer's CE counts taken as congestion (RFC 9002 section 7.1)
     u64 path_probes = 0U;     // PMTU probe datagrams sent
     u64 probe_fills = 0U;     // 1-RTT packets padded to their datagram for the controller's bandwidth probe
-    u64 receive_timestamps = 0U; // acknowledged packets the peer's ACK_RECEIVE_TIMESTAMPS frames gave a receive time
+    u64 receive_timestamps = 0U; // acknowledged packets the peer's timestamped ACK and PATH_ACK frames timed
     u64 migrations = 0U;         // moves of the datagrams to another path, following the peer or reverting
     u64 path_validations = 0U;   // paths a PATH_RESPONSE validated
     u64 paths_opened = 0U;       // path IDs whose number space opened in a slot of their own (RFC 10069)

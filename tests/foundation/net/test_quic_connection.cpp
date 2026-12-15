@@ -2057,8 +2057,10 @@ u64 code(QuicTransportError error)
 
 // Sends an ACK_RECEIVE_TIMESTAMPS frame in a packet of `type` acknowledging what the server sent in its space (the
 // 1-RTT packets the raw client opened, every Handshake number up to the largest), timing the `nth` largest of them
-// (repeats allowed), the first `first` microseconds past the basis and each next `step` earlier.
-void send_timed_ack(RawRun& run, QuicPacketType type, std::initializer_list<usize> nth, u64 first, u64 step)
+// (repeats allowed), the first `first` microseconds past the basis and each next `step` earlier. With a `path_id` it
+// is a PATH_ACK_RECEIVE_TIMESTAMPS frame of that path ID.
+void send_timed_ack(RawRun& run, QuicPacketType type, std::initializer_list<usize> nth, u64 first, u64 step,
+                    u64 path_id = kQuicAckFrame)
 {
     u64 numbers[64];
     usize known = 0U;
@@ -2104,8 +2106,11 @@ void send_timed_ack(RawRun& run, QuicPacketType type, std::initializer_list<usiz
     run.send(type,
              [&](Span<u8> out)
              {
-                 const usize bytes = write_quic_ack(ConstSpan<QuicAckRange>(ranges, range_count), 0U, nullptr, out,
-                                                    ConstSpan<QuicReceiveTimestamp>(stamps, count));
+                 const ConstSpan<QuicAckRange> acked(ranges, range_count);
+                 const ConstSpan<QuicReceiveTimestamp> times(stamps, count);
+                 const usize bytes = (path_id == kQuicAckFrame)
+                                         ? write_quic_ack(acked, 0U, nullptr, out, times)
+                                         : write_quic_path_ack(path_id, acked, 0U, nullptr, out, times);
                  REQUIRE(bytes != 0U);
                  return bytes;
              });
@@ -6574,6 +6579,93 @@ TEST_CASE("QUIC connection: a PATH_ACK of a path ID whose number space never ope
     CHECK(run.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
 }
 
+TEST_CASE("QUIC connection: PATH_ACK_RECEIVE_TIMESTAMPS only with both extensions, where asked for, in 1-RTT packets "
+          "and within the maximum",
+          "[net][net-path][quic-connection][receive-timestamps][multipath]")
+{
+    // draft-ietf-quic-receive-ts-04 sections 5 and 6: a frame to a side that never asked for timestamps is
+    // PROTOCOL_VIOLATION whether multipath was negotiated or not; asked for without multipath it is of no known type
+    // (RFC 10069 section 2); with both it times path ID 0's packets as ACK_RECEIVE_TIMESTAMPS does.
+    Identity identity;
+    for (const u64 asked : {u64{0}, u64{4}})
+    {
+        for (const bool multipath : {false, true})
+        {
+            INFO("asked " << asked << (multipath ? ", multipath" : ", no multipath"));
+            RawRun run(identity, 2048U, {}, nullptr, {}, asked, QuicAddressDiscovery::Off, multipath);
+            run.multipath = multipath;
+            run.handshake();
+            REQUIRE(run.server.multipath() == multipath);
+            run.server.ping();
+            run.drain();
+            send_timed_ack(run, QuicPacketType::OneRtt, {0U}, 5000U, 0U, 0U);
+            if (asked != 0U && multipath)
+            {
+                CHECK(run.server.state() == QuicConnectionState::Established);
+                CHECK(run.server.counters().receive_timestamps == 1U);
+                continue;
+            }
+            REQUIRE(run.server.state() == QuicConnectionState::Closing);
+            const QuicTransportError expected =
+                (asked == 0U) ? QuicTransportError::ProtocolViolation : QuicTransportError::FrameEncodingError;
+            CHECK(run.server.close_info().error_code == code(expected));
+        }
+    }
+    // With both: five timestamps past the maximum of four, and a path ID above this side's limit of 0, are
+    // PROTOCOL_VIOLATION; in a Handshake packet the frame is PROTOCOL_VIOLATION (section 4: 1-RTT packets alone).
+    for (usize refusal = 0U; refusal < 3U; ++refusal)
+    {
+        INFO("refusal " << refusal);
+        RawRun run(identity, 2048U, {}, nullptr, {}, 4U, QuicAddressDiscovery::Off, true);
+        run.multipath = true;
+        if (refusal == 2U)
+        {
+            run.handshake([&] { send_timed_ack(run, QuicPacketType::Handshake, {0U}, 5000U, 0U, 0U); });
+        }
+        else
+        {
+            run.handshake();
+            run.server.ping();
+            run.drain();
+            if (refusal == 0U)
+            {
+                send_timed_ack(run, QuicPacketType::OneRtt, {0U, 0U, 0U, 0U, 0U}, 9000U, 1U, 0U);
+            }
+            else
+            {
+                send_timed_ack(run, QuicPacketType::OneRtt, {0U}, 5000U, 0U, 1U);
+            }
+        }
+        REQUIRE(run.server.state() == QuicConnectionState::Closing);
+        CHECK(run.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
+    }
+    // Section 6.1 in units of 2^20 us: a time decoding past 2^62 - 1 us is FRAME_ENCODING_ERROR.
+    {
+        RawRun run(identity, 2048U, {}, nullptr, {}, 4U, QuicAddressDiscovery::Off, true, 0U, kAsksByDefault, 20U);
+        run.multipath = true;
+        run.handshake();
+        run.server.ping();
+        run.drain();
+        send_timed_ack(run, QuicPacketType::OneRtt, {0U}, u64{1} << 42U, 0U, 0U);
+        REQUIRE(run.server.state() == QuicConnectionState::Closing);
+        CHECK(run.server.close_info().error_code == code(QuicTransportError::FrameEncodingError));
+    }
+    // A path ID whose ID space is open but whose number space never opened: nothing of it was sent to time.
+    {
+        CountingAllocator host_allocator;
+        Host host(host_allocator, 1U, ConstSpan<u8>(kServerCid, sizeof(kServerCid)));
+        RawRun run(identity, 2048U, {}, &host, {}, 4U, QuicAddressDiscovery::Off, true, 3U);
+        run.multipath = true;
+        run.handshake();
+        REQUIRE(run.server.multipath());
+        run.server.ping();
+        run.drain();
+        send_timed_ack(run, QuicPacketType::OneRtt, {0U}, 5000U, 0U, 2U);
+        REQUIRE(run.server.state() == QuicConnectionState::Closing);
+        CHECK(run.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
+    }
+}
+
 TEST_CASE("QUIC connection: a multipath limit allocates the path slots up front, and any refusal leaves it not ready",
           "[net][net-path][quic-connection][multipath]")
 {
@@ -7030,17 +7122,19 @@ struct MultipathPair
 
     // `sent_frames` sizes each end's frame ledger; `datagrams` offers DATAGRAM frames, with their outcomes unless
     // `outcomes` is false, and `redundant` that many redundant ones followed at once; `streams` sizes both ends';
-    // `ack_frequency` has both ends ask for their acknowledgements (QuicConnectionConfig::ack_frequency).
+    // `ack_frequency` has both ends ask for their acknowledgements (QuicConnectionConfig::ack_frequency);
+    // `receive_timestamps` has both ask for that many receive timestamps a frame (draft-ietf-quic-receive-ts-04).
     explicit MultipathPair(u64 client_limit = 2U, u64 server_limit = 2U, bool disable_migration = false,
                            bool server_offers = true, u32 sent_frames = 1024U, bool datagrams = false,
                            u32 redundant = 0U, bool outcomes = true, const QuicStreamLimits& streams = stream_limits(),
-                           bool ack_frequency = kAsksByDefault)
+                           bool ack_frequency = kAsksByDefault, u64 receive_timestamps = 0U)
         : client_host(allocator, 0U, ConstSpan<u8>(kClientCid, sizeof(kClientCid))),
           server_host(allocator, 1U, ConstSpan<u8>(kServerCid, sizeof(kServerCid))),
           client(allocator, made(QuicSide::Client, client_limit, true, false, client_host, sent_frames, datagrams,
-                                 redundant, outcomes, streams, ack_frequency)),
-          server(allocator, made(QuicSide::Server, server_limit, server_offers, disable_migration, server_host,
-                                 sent_frames, datagrams, redundant, outcomes, streams, ack_frequency))
+                                 redundant, outcomes, streams, ack_frequency, receive_timestamps)),
+          server(allocator,
+                 made(QuicSide::Server, server_limit, server_offers, disable_migration, server_host, sent_frames,
+                      datagrams, redundant, outcomes, streams, ack_frequency, receive_timestamps))
     {
         REQUIRE(client.ready());
         REQUIRE(server.ready());
@@ -7057,7 +7151,8 @@ struct MultipathPair
 
     QuicConnectionConfig made(QuicSide side, u64 limit, bool offers, bool disable_migration, Host& host,
                               u32 sent_frames, bool datagrams, u32 redundant, bool outcomes,
-                              const QuicStreamLimits& streams, bool ack_frequency = kAsksByDefault) const
+                              const QuicStreamLimits& streams, bool ack_frequency = kAsksByDefault,
+                              u64 receive_timestamps = 0U) const
     {
         const usize seed = (side == QuicSide::Server) ? 1U : 0U;
         QuicConnectionConfig config = hosted(config_for(side, identity, QuicVersion::V1, seed), host, 4U);
@@ -7065,6 +7160,7 @@ struct MultipathPair
         config.sent_packets = 128U; // slow start on these paths, which no rate bounds, stays inside the Net's wire
         config.sent_frames = sent_frames;
         config.ack_frequency = ack_frequency;
+        config.parameters.max_receive_timestamps_per_ack = receive_timestamps;
         if (datagrams)
         {
             config.datagrams = datagram_limits(outcomes);
@@ -8107,6 +8203,60 @@ TEST_CASE("QUIC connection: by the lowest RTT an end's PATH_ACKs for a slower pa
         }
         CHECK(pair.client.counters().path_failures == 0U);
         CHECK(pair.server.state() == QuicConnectionState::Established);
+    }
+}
+
+TEST_CASE("QUIC connection: with receive timestamps asked both ways, path ID 1's PATH_ACKs time its packets on the "
+          "connection's one basis, riding the faster path or their own, over links that lose, duplicate and jitter",
+          "[net][net-path][quic-connection][multipath][receive-timestamps]")
+{
+    // draft-ietf-quic-receive-ts-04 section 5. The client's stream is pinned to path ID 1, 30 ms slower each way; the
+    // server, which only acknowledges, reports path ID 1's receive times in PATH_ACK_RECEIVE_TIMESTAMPS frames that
+    // LowestRtt puts on path ID 0 and Turns on path ID 1. A 500-byte chunk goes every 20 ms and an ACK owes at most
+    // two packets, so with 4% loss each way at least 80% of path ID 1's packets are timed (a lost packet goes again
+    // as a new one, and a lost frame loses at most its two).
+    for (const QuicPathChoice choice : {QuicPathChoice::LowestRtt, QuicPathChoice::Turns})
+    {
+        for (u64 seed = 1U; seed <= 2U; ++seed)
+        {
+            INFO((choice == QuicPathChoice::LowestRtt ? "LowestRtt" : "Turns") << ", seed " << seed);
+            MultipathPair pair(2U, 2U, false, true, 1024U, false, 0U, true, stream_limits(), kAsksByDefault,
+                               kQuicMaxReceiveTimestamps);
+            pair.net->rng.state = seed;
+            pair.net->socket_delay_ns[1] = 30U * kMs;
+            for (Path& path : pair.net->path)
+            {
+                path.loss = 40U;
+                path.duplicate = 30U;
+                path.jitter_ns = 4U * kMs;
+            }
+            pair.open_second();
+            pair.net->advance(pair.net->now + 3000U * kMs);
+            REQUIRE(pair.server.set_path_choice(choice));
+            u64 stream = 0U;
+            REQUIRE(open_uni(pair, stream));
+            REQUIRE(pair.client.streams().pin(stream, 1U) == QuicStreamError::None);
+            const u64 timed_before = pair.client.counters().receive_timestamps;
+            const u64 first[2] = {pair.client.next_packet_number(QuicSpace::Application, 0U),
+                                  pair.client.next_packet_number(QuicSpace::Application, 1U)};
+            u64 written = 0U;
+            u64 read = 0U;
+            chunks_over(pair, pair.client, pair.server, stream, 100U, written, read);
+            const u64 timed = pair.client.counters().receive_timestamps - timed_before;
+            const u64 sent_first = pair.client.next_packet_number(QuicSpace::Application, 0U) - first[0];
+            const u64 sent_second = pair.client.next_packet_number(QuicSpace::Application, 1U) - first[1];
+            INFO("timed " << timed << " of " << sent_second << " on path ID 1 and " << sent_first << " on path ID 0");
+            // Path ID 1 carried the stream (a packet at least every 1,200 bytes), and path ID 0 too little to meet
+            // the bound alone: before PATH_ACKs reported, its packets were all that could be timed. The count is the
+            // connection's, so it holds path ID 1's timed packets and any of path ID 0's; which slot's packets a
+            // frame times is the recovery's tests' and its fuzzer's.
+            CHECK(sent_second * 1200U >= written);
+            CHECK(sent_first * 10U < sent_second * 8U);
+            CHECK(timed * 10U >= sent_second * 8U);
+            CHECK(timed <= sent_first + sent_second);
+            CHECK(pair.client.state() == QuicConnectionState::Established);
+            CHECK(pair.server.state() == QuicConnectionState::Established);
+        }
     }
 }
 

@@ -32,10 +32,11 @@
 //               trip, capped at smoothed_rtt, both back to RFC 9002's after 16 loss detections with no spurious loss.
 //               Both are capped, so a peer timing its ACKs to fake reordering can at worst leave a loss to the time
 //               threshold (T09).
-//   timestamps  draft-ietf-quic-receive-ts-04 (NET-PATH, design S73): QuicReceiveTimestampLog keeps the Application
-//               space's receive times until an ACK frame reports them (ACK_RECEIVE_TIMESTAMPS, only packets the frame
-//               acknowledges, the latest first); QuicPeerReceiveTimes reads a peer's report for the packets a frame
-//               acknowledges, for the congestion controller's receive times.
+//   timestamps  draft-ietf-quic-receive-ts-04 (NET-PATH, design S73): QuicReceiveTimestampLog keeps each path slot's
+//               Application receive times until an ACK or PATH_ACK frame reports them (ACK_RECEIVE_TIMESTAMPS and
+//               PATH_ACK_RECEIVE_TIMESTAMPS, only packets the frame acknowledges, the latest first, on one basis for
+//               the connection); QuicPeerReceiveTimes reads a peer's report for the packets a frame acknowledges, for
+//               the congestion controller's receive times.
 //   paths       RFC 10069 section 5 (NET-PATH, design S78): every open path ID has its own Application space, RTT
 //               estimate, probe timeout and its backoff, loss detection, reordering thresholds and bytes in flight.
 //               Path IDs live in slots 0 to kQuicMaxPaths - 1, which the connection maps to the IDs (an ID is never
@@ -88,23 +89,27 @@ struct QuicAckWrite
     u64   largest = kQuicNoPacket;
 };
 
-// The receive times of the Application space's packets that no ACK frame reported yet, the latest
-// kQuicMaxReceiveTimestamps processed kept. The basis is the first recorded time less a nanosecond, constant for the
-// connection; a later time at or below it (a packet held for its keys) is never reported.
+// The receive times of each path slot's Application packets that no ACK or PATH_ACK frame reported yet, the latest
+// kQuicMaxReceiveTimestamps processed kept a slot. The basis is the first time recorded on any slot less a
+// nanosecond, constant for the connection (draft section 6.1: every path's reports share it); a later time at or
+// below it (a packet held for its keys) is never reported.
 class QuicReceiveTimestampLog
 {
 public:
-    // Reports at most `per_ack` timestamps an ACK frame (the peer's max_receive_timestamps_per_ack, kept to
-    // kQuicMaxReceiveTimestamps; 0 records nothing) in units of 2^`exponent` microseconds (the peer's
-    // receive_timestamps_exponent, at most kQuicMaxReceiveTimestampsExponent).
+    // Reports at most `per_ack` timestamps a frame (the peer's max_receive_timestamps_per_ack, kept to
+    // kQuicMaxReceiveTimestamps; 0 records nothing and forgets every record) in units of 2^`exponent` microseconds
+    // (the peer's receive_timestamps_exponent, at most kQuicMaxReceiveTimestampsExponent).
     void configure(u64 per_ack, u64 exponent) noexcept;
     [[nodiscard]] bool enabled() const noexcept { return m_per_ack != 0U; }
-    // Records packet `number`, received at `received_ns`, once.
-    void record(u64 number, u64 received_ns) noexcept;
-    // Fills `out` (kQuicMaxReceiveTimestamps entries) with the recorded packets that `ranges` acknowledge, the latest
-    // received first and at most per_ack of them, as write_quic_ack takes them, and forgets every record (draft
-    // section 7.1: reporting is best effort). Returns how many it filled.
-    [[nodiscard]] usize take(cont::ConstSpan<QuicAckRange> ranges, cont::Span<QuicReceiveTimestamp> out) noexcept;
+    // Records packet `number` of slot `path`, received at `received_ns`, once; nothing for a slot out of range.
+    void record(u64 number, u64 received_ns, usize path = 0U) noexcept;
+    // Forgets slot `path`'s records: its path ID closed, so a later one the slot opens for reports its own alone.
+    void forget(usize path) noexcept;
+    // Fills `out` (kQuicMaxReceiveTimestamps entries) with slot `path`'s recorded packets that `ranges` acknowledge,
+    // the latest received first and at most per_ack of them, as write_quic_ack and write_quic_path_ack take them, and
+    // forgets every record of the slot (draft section 7.1: reporting is best effort). Returns how many it filled.
+    [[nodiscard]] usize take(cont::ConstSpan<QuicAckRange> ranges, cont::Span<QuicReceiveTimestamp> out,
+                             usize path = 0U) noexcept;
 
 private:
     struct Entry
@@ -113,9 +118,15 @@ private:
         u64 received_ns = 0U;
     };
 
-    Entry m_entries[kQuicMaxReceiveTimestamps] = {};
-    usize m_next = 0U; // where the next record goes
-    usize m_count = 0U;
+    // One slot's latest records, oldest overwritten first.
+    struct Ring
+    {
+        Entry entries[kQuicMaxReceiveTimestamps] = {};
+        usize next = 0U; // where the next record goes
+        usize count = 0U;
+    };
+
+    Ring m_rings[kQuicMaxPaths] = {};
     usize m_per_ack = 0U;
     u64 m_exponent = 0U;
     u64 m_basis_ns = kNeverNs;
@@ -188,12 +199,14 @@ public:
 
     // Writes the ACK frame for the recorded ranges at the start of `out`, as many of the largest ranges as fit, with
     // the delay since the largest arrived scaled down by `exponent` and the ECN counts once a marked packet arrived.
-    // With an enabled `log` holding times of packets those ranges acknowledge, it is an ACK_RECEIVE_TIMESTAMPS frame
-    // reporting as many of them, the latest first, as the room left by the ranges holds. With a `path_id` (at most
-    // kQuicMaxPathId) it is a PATH_ACK frame of that path ID's space (RFC 10069 section 4.1), which reports no
-    // timestamps. Writing settles the owed ACK. Nothing is written when no range is recorded or not even one fits.
+    // With a `path_id` (at most kQuicMaxPathId) it is a PATH_ACK frame of that path ID's space (RFC 10069 section
+    // 4.1). With an enabled `log` holding times of slot `log_path`'s packets those ranges acknowledge, it is an
+    // ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame reporting as many of them, the latest first, as
+    // the room left by the ranges holds. Writing settles the owed ACK. Nothing is written when no range is recorded
+    // or not even one fits.
     [[nodiscard]] QuicAckWrite write(cont::Span<u8> out, u64 now_ns, u64 exponent,
-                                     QuicReceiveTimestampLog* log = nullptr, u64 path_id = kQuicAckFrame) noexcept;
+                                     QuicReceiveTimestampLog* log = nullptr, u64 path_id = kQuicAckFrame,
+                                     usize log_path = 0U) noexcept;
 
     // The peer acknowledged a packet that carried an ACK frame up to `largest`: the ranges at or below it are no
     // longer sent, except that the largest received number always stays (section 13.2.4).
@@ -465,10 +478,10 @@ public:
     // The path ID in slot `path` is forgotten (RFC 10069 sections 3.4 and 3.4.3: abandoned, and its packets'
     // acknowledgements waited for). The slot closes first, so on_path() is false for its packets; then each one still
     // outstanding is declared lost (on_lost), for its frames to go on another path, which is no congestion signal. A
-    // path whose minimum RTT came from frames received through this slot restarts it (section 5.4). Closing slot 0
-    // ends the receive timestamps (only ACK frames, path ID 0's, report them). False, changing nothing, for a slot not
-    // open, the last one open, and slot 0 before the handshake is confirmed and the Initial and Handshake spaces
-    // discarded. The slot's state and storage are the caller's again when it returns.
+    // path whose minimum RTT came from frames received through this slot restarts it (section 5.4). The slot's
+    // receive times not yet reported are forgotten. False, changing nothing, for a slot not open, the last one open,
+    // and slot 0 before the handshake is confirmed and the Initial and Handshake spaces discarded. The slot's state
+    // and storage are the caller's again when it returns.
     [[nodiscard]] bool close_path(usize path, u64 now_ns, QuicRecoveryEvents& events) noexcept;
     // Slot `path` sends no more (RFC 10069 section 3.4: its path ID abandoned) but still records what it receives,
     // for its PATH_ACK frames to go on another path until close_path (section 3.4.3). Each packet still outstanding
@@ -483,15 +496,15 @@ public:
     }
     [[nodiscard]] bool path_sending(usize path) const noexcept { return path_open(path) && m_paths[path]->sending; }
     // Slot 0's state from construction, the recovery's own: open_path lends it again when slot 0 is reclaimed for a
-    // later path ID once close_path returned it (the receive timestamps, path ID 0's, stay ended).
+    // later path ID once close_path returned it.
     [[nodiscard]] QuicPathRecovery& first_path() noexcept { return m_first; }
 
     // ---- What the connection learns ----
 
     // The peer's authenticated max_ack_delay and ack_delay_exponent (transport parameters).
     void set_peer_parameters(u64 max_ack_delay_ns, u64 ack_delay_exponent, u64 now_ns) noexcept;
-    // Slot 0's ACK frames report receive timestamps (QuicReceiveTimestampLog::configure): at most `per_ack`, in units
-    // of 2^`exponent` microseconds; 0 reports none.
+    // Every slot's Application ACK and PATH_ACK frames report receive timestamps (QuicReceiveTimestampLog::configure):
+    // at most `per_ack`, in units of 2^`exponent` microseconds; 0 reports none.
     void set_receive_timestamps(u64 per_ack, u64 exponent) noexcept { m_receive_log.configure(per_ack, exponent); }
     // The handshake is confirmed (RFC 9001 section 4.1.2): max_ack_delay caps samples and the Application spaces'
     // probe timeouts arm.
@@ -551,8 +564,8 @@ public:
                                             QuicRecoveryEvents& events) noexcept;
     // The ACK frame `space` of slot `path` owes or may carry, written into `out` (QuicAckTracker::write) with the
     // exponent that space uses: this side's own for Application, the default 3 for Initial and Handshake, whose ACK
-    // frames are sent before the parameters are authenticated. Only slot 0's report receive timestamps, and only in
-    // an ACK frame; with a `path_id` it is the slot's PATH_ACK frame.
+    // frames are sent before the parameters are authenticated. With a `path_id` it is the slot's PATH_ACK frame.
+    // Application frames report the slot's receive timestamps (set_receive_timestamps).
     [[nodiscard]] QuicAckWrite write_ack(QuicSpace space, cont::Span<u8> out, u64 now_ns, usize path = 0U,
                                          u64 path_id = kQuicAckFrame) noexcept;
     // A packet that carried slot `path`'s Application acknowledgement up to `largest` was acknowledged
@@ -563,7 +576,7 @@ public:
     // ---- Receiving ----
 
     // A packet of `space` and slot `path` opened and processed (QuicAckTracker::on_received, and the receive
-    // timestamp log for slot 0's Application space), each number once (QuicAckTracker::on_received); false for a
+    // timestamp log for an Application packet), each number once (QuicAckTracker::on_received); false for a
     // number still recorded, a discarded space or a slot not open.
     bool on_received(QuicSpace space, u64 number, bool ack_eliciting, Ecn ecn, u64 received_ns, usize path = 0U,
                      bool awaited = true) noexcept;
@@ -700,7 +713,6 @@ private:
     Space            m_spaces[2]; // Initial and Handshake
     QuicPathRecovery m_first; // slot 0's from construction
     Path*            m_paths[kQuicMaxPaths] = {}; // each open slot's; null for a slot not open
-    QuicReceiveTimestampLog m_receive_log;
     crypto::QuicSide m_side;
     QuicAckRule      m_ack_rule; // what this side's received packets owe, for every Application space
     bool             m_ack_asked = false; // a peer's ACK_FREQUENCY frame set m_ack_rule
@@ -715,22 +727,25 @@ private:
     bool             m_handshake_keys = false;
     bool             m_handshake_acked = false; // a client received an ACK in a Handshake packet
     bool             m_amplification_blocked = false;
+    QuicReceiveTimestampLog m_receive_log; // last: 2 KiB a timestamp report alone reads, after every hot field
 };
 
-// The peer's receive times for the packets one ACK_RECEIVE_TIMESTAMPS frame newly acknowledges, in nanoseconds on its
-// clock from its basis (only differences mean anything): CongestionPacket::received_ns for each.
+// The peer's receive times for the packets one ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame newly
+// acknowledges, in nanoseconds on its clock from its basis (only differences mean anything): CongestionPacket::
+// received_ns for each.
 class QuicPeerReceiveTimes
 {
 public:
     // Reads `ack`'s timestamps in units of 2^`exponent` microseconds (this side's receive_timestamps_exponent) for
-    // the packets of the Application space `recovery` holds unacknowledged, at most kQuicMaxReceiveTimestamps (a
-    // frame reporting more was refused), each packet's first report. The draft's plausibility check (section 9): no
-    // one-way delay is longer than the time from its packet's sending to this frame's arrival at `now_ns`, so a frame
-    // whose one-way delays (receive less send time, on two clocks) spread wider than the time since the oldest of
-    // them was sent, or whose time does not fit in nanoseconds, gives none. Returns how many packets it gave a time.
-    usize read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns) noexcept;
-    // Packet `number`'s receive time from the frame read last; kNeverNs when it gave none.
-    [[nodiscard]] u64 find(u64 number) const noexcept;
+    // the packets of slot `path`'s Application space (the slot of the frame's path ID) that `recovery` holds
+    // unacknowledged, at most kQuicMaxReceiveTimestamps (a frame reporting more was refused), each packet's first
+    // report. The draft's plausibility check (section 9): no one-way delay is longer than the time from its packet's
+    // sending to this frame's arrival at `now_ns`, so a frame whose one-way delays (receive less send time, on two
+    // clocks) spread wider than the time since the oldest of them was sent, or whose time does not fit in
+    // nanoseconds, gives none. Returns how many packets it gave a time.
+    usize read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns, usize path = 0U) noexcept;
+    // Packet `number` of slot `path`: its receive time from the frame read last; kNeverNs when it gave none.
+    [[nodiscard]] u64 find(u64 number, usize path = 0U) const noexcept;
     void clear() noexcept { m_count = 0U; }
 
 private:
@@ -742,6 +757,7 @@ private:
 
     Entry m_entries[kQuicMaxReceiveTimestamps] = {}; // by packet number
     usize m_count = 0U;
+    usize m_path = 0U; // the slot of the frame read last
 };
 
 } // namespace crd::net

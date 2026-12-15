@@ -2,8 +2,8 @@
 
 // crd-net -- QUIC frames (4.2a; contract: docs/design/network-foundation.md#quic-frames). Sources: RFC 9000 sections
 // 12.4, 19 and 20.1, RFC 9221 section 4 (DATAGRAM), RFC 9368 section 10.2 (VERSION_NEGOTIATION_ERROR),
-// draft-ietf-quic-receive-ts-04 section 4 (ACK_RECEIVE_TIMESTAMPS), draft-ietf-quic-address-discovery-01 section 4
-// (OBSERVED_ADDRESS) and RFC 10069 section 4 (the multipath frames).
+// draft-ietf-quic-receive-ts-04 sections 4 and 5 (ACK_RECEIVE_TIMESTAMPS and PATH_ACK_RECEIVE_TIMESTAMPS),
+// draft-ietf-quic-address-discovery-01 section 4 (OBSERVED_ADDRESS) and RFC 10069 section 4 (the multipath frames).
 //
 //   reading   read_quic_frame takes one frame from a decrypted payload and returns the transport error that closes the
 //             connection when it is malformed (FRAME_ENCODING_ERROR, or PROTOCOL_VIOLATION for a frame type in a
@@ -153,10 +153,11 @@ struct QuicReceiveTimestamp
 
 // An ACK frame as read: its largest acknowledged, raw ACK Delay (scaled by the peer's ack_delay_exponent), its first
 // range and the encoded further ranges, which QuicAckRanges walks, and the ECN counts of type 0x03 (and 0x03178308,
-// and PATH_ACK's 0x3f).
-// An ACK_RECEIVE_TIMESTAMPS frame adds its Timestamp Ranges, which QuicAckTimestamps walks: read_quic_frame checked
-// that every range's packet numbers stay at or below the largest acknowledged and at or above 0, and that no time
-// falls below the basis (a Timestamp Delta larger than the time before it), so walking cannot underflow.
+// PATH_ACK's 0x3f and 0x0317830a).
+// An ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame adds its Timestamp Ranges, which QuicAckTimestamps
+// walks: read_quic_frame checked that every range's packet numbers stay at or below the largest acknowledged and at or
+// above 0, and that no time falls below the basis (a Timestamp Delta larger than the time before it), so walking cannot
+// underflow.
 struct QuicAck
 {
     u64                 largest     = 0U;
@@ -208,7 +209,8 @@ struct QuicAckFrequency
 //   Datagram           data, to_end
 //   ObservedAddress    sequence, data (the address: 4 bytes for IPv4, 16 for IPv6, in network order), value (the port)
 // and RFC 10069's, each path ID at most kQuicMaxPathId (a larger one is above any limit: PROTOCOL_VIOLATION):
-//   PathAck            path_id, ack (read only: write_quic_path_ack writes PATH_ACK frames)
+//   PathAck            path_id, ack (read only: write_quic_path_ack writes PATH_ACK frames, and
+//                      PATH_ACK_RECEIVE_TIMESTAMPS frames, whose ack.timestamps is set)
 //   PathAbandon        path_id, error_code
 //   PathStatus         path_id, sequence (the Path Status Sequence Number), backup (PATH_STATUS_BACKUP, else
 //                      PATH_STATUS_AVAILABLE)
@@ -312,13 +314,16 @@ private:
                                    cont::Span<u8> out, cont::ConstSpan<QuicReceiveTimestamp> timestamps = {}) noexcept;
 
 // The bytes of a PATH_ACK frame (RFC 10069 section 4.1: type 0x3e, 0x3f with `ecn`) acknowledging `ranges` of path
-// `path`'s packet number space, as quic_ack_bytes's without timestamps; 0 as there, or for a path above
-// kQuicMaxPathId.
+// `path`'s packet number space, as quic_ack_bytes's; with `timestamps` a PATH_ACK_RECEIVE_TIMESTAMPS frame
+// (draft-ietf-quic-receive-ts-04 section 5), its timestamps as quic_ack_bytes takes them. 0 as there, or for a path
+// above kQuicMaxPathId.
 [[nodiscard]] usize quic_path_ack_bytes(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay,
-                                        const EcnCounts* ecn = nullptr) noexcept;
+                                        const EcnCounts* ecn = nullptr,
+                                        cont::ConstSpan<QuicReceiveTimestamp> timestamps = {}) noexcept;
 
 // Writes that frame at the start of `out` and returns its bytes; 0, writing nothing, when refused or too large.
-[[nodiscard]] usize write_quic_path_ack(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay,
-                                        const EcnCounts* ecn, cont::Span<u8> out) noexcept;
+[[nodiscard]] usize write_quic_path_ack(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn,
+                                        cont::Span<u8> out,
+                                        cont::ConstSpan<QuicReceiveTimestamp> timestamps = {}) noexcept;
 
 } // namespace crd::net

@@ -133,12 +133,15 @@ void QuicReceiveTimestampLog::configure(u64 per_ack, u64 exponent) noexcept
 {
     m_per_ack = static_cast<usize>(min_u64(per_ack, kQuicMaxReceiveTimestamps));
     m_exponent = min_u64(exponent, kQuicMaxReceiveTimestampsExponent);
-    m_count = (m_per_ack == 0U) ? 0U : m_count;
+    for (usize path = 0U; m_per_ack == 0U && path < kQuicMaxPaths; ++path)
+    {
+        forget(path);
+    }
 }
 
-void QuicReceiveTimestampLog::record(u64 number, u64 received_ns) noexcept
+void QuicReceiveTimestampLog::record(u64 number, u64 received_ns, usize path) noexcept
 {
-    if (m_per_ack == 0U)
+    if (m_per_ack == 0U || path >= kQuicMaxPaths)
     {
         return;
     }
@@ -146,22 +149,37 @@ void QuicReceiveTimestampLog::record(u64 number, u64 received_ns) noexcept
     {
         m_basis_ns = (received_ns == 0U) ? 0U : received_ns - 1U; // below every time reported (section 6.1)
     }
-    m_entries[m_next] = Entry{number, received_ns};
-    m_next = (m_next + 1U == kQuicMaxReceiveTimestamps) ? 0U : m_next + 1U;
-    m_count += (m_count < kQuicMaxReceiveTimestamps) ? 1U : 0U;
+    Ring& ring = m_rings[path];
+    ring.entries[ring.next] = Entry{number, received_ns};
+    ring.next = (ring.next + 1U == kQuicMaxReceiveTimestamps) ? 0U : ring.next + 1U;
+    ring.count += (ring.count < kQuicMaxReceiveTimestamps) ? 1U : 0U;
 }
 
-usize QuicReceiveTimestampLog::take(cont::ConstSpan<QuicAckRange> ranges, cont::Span<QuicReceiveTimestamp> out) noexcept
+void QuicReceiveTimestampLog::forget(usize path) noexcept
 {
+    if (path < kQuicMaxPaths)
+    {
+        m_rings[path].count = 0U;
+    }
+}
+
+usize QuicReceiveTimestampLog::take(cont::ConstSpan<QuicAckRange> ranges, cont::Span<QuicReceiveTimestamp> out,
+                                    usize path) noexcept
+{
+    if (path >= kQuicMaxPaths)
+    {
+        return 0U;
+    }
     // The records newest first; each is inserted by its time, the later first (section 4.1: times descend), so out
     // holds the latest received times however the packets were processed.
+    Ring& ring = m_rings[path];
     const usize cap = (m_per_ack < out.size()) ? m_per_ack : out.size();
     usize kept = 0U;
-    usize at = m_next;
-    for (usize left = m_count; left > 0U; --left)
+    usize at = ring.next;
+    for (usize left = ring.count; left > 0U; --left)
     {
         at = (at == 0U) ? kQuicMaxReceiveTimestamps - 1U : at - 1U;
-        const Entry& entry = m_entries[at];
+        const Entry& entry = ring.entries[at];
         bool acknowledged = false;
         for (const QuicAckRange& range : ranges)
         {
@@ -188,7 +206,7 @@ usize QuicReceiveTimestampLog::take(cont::ConstSpan<QuicAckRange> ranges, cont::
         }
         out[slot] = QuicReceiveTimestamp{entry.number, time};
     }
-    m_count = 0U;
+    ring.count = 0U;
     return kept;
 }
 
@@ -374,7 +392,7 @@ void QuicAckTracker::expedite(u64 now_ns) noexcept
 }
 
 QuicAckWrite QuicAckTracker::write(cont::Span<u8> out, u64 now_ns, u64 exponent, QuicReceiveTimestampLog* log,
-                                   u64 path_id) noexcept
+                                   u64 path_id, usize log_path) noexcept
 {
     const bool path_form = path_id != kQuicAckFrame;
     const u64 delay_us = (now_ns > m_largest_ns) ? (now_ns - m_largest_ns) / kNanosPerMicro : 0U;
@@ -389,14 +407,16 @@ QuicAckWrite QuicAckTracker::write(cont::Span<u8> out, u64 now_ns, u64 exponent,
             // The ranges first; the timestamps take the room they leave, the oldest given up first.
             QuicReceiveTimestamp stamps[kQuicMaxReceiveTimestamps];
             usize reported = 0U;
-            if (!path_form && log != nullptr && log->enabled())
+            if (log != nullptr && log->enabled())
             {
-                reported = log->take(ranges, cont::Span<QuicReceiveTimestamp>(stamps, kQuicMaxReceiveTimestamps));
+                reported =
+                    log->take(ranges, cont::Span<QuicReceiveTimestamp>(stamps, kQuicMaxReceiveTimestamps), log_path);
             }
             for (; reported > 0U; --reported)
             {
-                const usize with =
-                    quic_ack_bytes(ranges, delay, ecn, cont::ConstSpan<QuicReceiveTimestamp>(stamps, reported));
+                const cont::ConstSpan<QuicReceiveTimestamp> some(stamps, reported);
+                const usize with = path_form ? quic_path_ack_bytes(path_id, ranges, delay, ecn, some)
+                                             : quic_ack_bytes(ranges, delay, ecn, some);
                 if (with != 0U && with <= out.size())
                 {
                     bytes = with;
@@ -404,7 +424,7 @@ QuicAckWrite QuicAckTracker::write(cont::Span<u8> out, u64 now_ns, u64 exponent,
                 }
             }
             const cont::ConstSpan<QuicReceiveTimestamp> reports(stamps, reported);
-            const usize wrote = path_form ? write_quic_path_ack(path_id, ranges, delay, ecn, out)
+            const usize wrote = path_form ? write_quic_path_ack(path_id, ranges, delay, ecn, out, reports)
                                           : write_quic_ack(ranges, delay, ecn, out, reports);
             if (wrote != bytes)
             {
@@ -606,10 +626,7 @@ bool QuicRecovery::close_path(usize path, u64 now_ns, QuicRecoveryEvents& events
             each->min_via = kQuicNoPath;
         }
     }
-    if (path == 0U)
-    {
-        m_receive_log.configure(0U, 0U);
-    }
+    m_receive_log.forget(path);
     arm(now_ns);
     return true;
 }
@@ -1192,8 +1209,7 @@ QuicAckWrite QuicRecovery::write_ack(QuicSpace id, cont::Span<u8> out, u64 now_n
     {
         return space.received.write(out, now_ns, kQuicDefaultAckDelayExponent);
     }
-    return space.received.write(out, now_ns, m_local_ack_delay_exponent, (path == 0U) ? &m_receive_log : nullptr,
-                                path_id);
+    return space.received.write(out, now_ns, m_local_ack_delay_exponent, &m_receive_log, path_id, path);
 }
 
 void QuicRecovery::on_ack_acknowledged(usize path, u64 largest) noexcept
@@ -1222,9 +1238,9 @@ bool QuicRecovery::on_received(QuicSpace id, u64 number, bool ack_eliciting, Ecn
     {
         return false;
     }
-    if (id == QuicSpace::Application && path == 0U)
+    if (id == QuicSpace::Application)
     {
-        m_receive_log.record(number, received_ns);
+        m_receive_log.record(number, received_ns, path);
     }
     return true;
 }
@@ -1713,9 +1729,11 @@ const QuicAckTracker& QuicRecovery::received(QuicSpace space, usize path) const 
 
 // ---- QuicPeerReceiveTimes ----
 
-usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns) noexcept
+usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns,
+                                 usize path) noexcept
 {
     m_count = 0U;
+    m_path = path;
     // A time in nanoseconds stays below 2^62, so a one-way delay (received less sent) fits a signed difference.
     const u64 unit = kNanosPerMicro << min_u64(exponent, kQuicMaxReceiveTimestampsExponent);
     const u64 max_units = (u64{1} << 62U) / unit;
@@ -1726,7 +1744,7 @@ usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRec
     QuicReceiveTimestamp stamp;
     while (m_count < kQuicMaxReceiveTimestamps && walk.next(stamp))
     {
-        const u64 sent_ns = recovery.unacknowledged_sent_ns(QuicSpace::Application, stamp.number);
+        const u64 sent_ns = recovery.unacknowledged_sent_ns(QuicSpace::Application, stamp.number, path);
         if (sent_ns == kNeverNs || sent_ns > now_ns)
         {
             continue; // acknowledged before, never sent or no longer held: nothing to time
@@ -1764,8 +1782,12 @@ usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRec
     return m_count;
 }
 
-u64 QuicPeerReceiveTimes::find(u64 number) const noexcept
+u64 QuicPeerReceiveTimes::find(u64 number, usize path) const noexcept
 {
+    if (path != m_path)
+    {
+        return kNeverNs; // another path ID's number space
+    }
     usize low = 0U;
     usize high = m_count;
     while (low < high)

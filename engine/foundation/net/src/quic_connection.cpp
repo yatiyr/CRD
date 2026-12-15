@@ -268,7 +268,7 @@ void QuicConnection::Events::on_acked(QuicSpace space, const QuicSentPacket& pac
         return; // sent on another path, or on a slot now closed: it says nothing of this one (RFC 9000 section 9.4)
     }
     const u64 received_ns =
-        (space == QuicSpace::Application) ? m_connection.m_peer_times.find(packet.number) : kNeverNs;
+        (space == QuicSpace::Application) ? m_connection.m_peer_times.find(packet.number, packet.path) : kNeverNs;
     m_connection.control(packet.path).on_acked(space, packet, received_ns, m_connection.m_event_ns);
 }
 
@@ -1671,9 +1671,9 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
 {
     if (frame.ack.timestamps)
     {
-        // draft-ietf-quic-receive-ts-04: never asked for, outside 1-RTT packets or past the maximum asked for, the
-        // frame breaks sections 4 and 6. A time past 2^62 - 1 microseconds is malformed (section 6.1); the first is
-        // the frame's latest, every later one at or below it.
+        // draft-ietf-quic-receive-ts-04: never asked for, outside 1-RTT packets or past the maximum asked for, an
+        // ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame breaks sections 4 and 6. A time past 2^62 - 1
+        // microseconds is malformed (section 6.1); the first is the frame's latest, every later one at or below it.
         if (m_config.parameters.max_receive_timestamps_per_ack == 0U || space != QuicSpace::Application ||
             frame.ack.timestamp_count > m_config.parameters.max_receive_timestamps_per_ack)
         {
@@ -1709,9 +1709,9 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
     }
     if (frame.ack.timestamps)
     {
-        // Path ID 0's packets, read in its own slot: never those of a later path ID slot 0 was reclaimed for.
+        // The frame's path ID's packets, read in its own slot (section 5).
         m_counters.receive_timestamps +=
-            m_peer_times.read(frame.ack, m_config.parameters.receive_timestamps_exponent, *m_recovery, now_ns);
+            m_peer_times.read(frame.ack, m_config.parameters.receive_timestamps_exponent, *m_recovery, now_ns, slot);
     }
     const usize via = application ? m_receive_slot : 0U;
     m_event_ns = now_ns;
@@ -1750,8 +1750,11 @@ bool QuicConnection::multipath_frame(const QuicFrame& frame, QuicSpace space, u6
 {
     if (!m_multipath)
     {
-        // RFC 10069 section 2: not offered by both ends, so of no known type (RFC 9000 section 12.4).
-        fail(QuicTransportError::FrameEncodingError, 0U, now_ns);
+        // RFC 10069 section 2: not offered by both ends, so of no known type (RFC 9000 section 12.4); but a
+        // PATH_ACK_RECEIVE_TIMESTAMPS frame to a side that never asked for timestamps breaks
+        // draft-ietf-quic-receive-ts-04 section 6 whatever else was negotiated.
+        const bool unasked = frame.ack.timestamps && m_config.parameters.max_receive_timestamps_per_ack == 0U;
+        fail(unasked ? QuicTransportError::ProtocolViolation : QuicTransportError::FrameEncodingError, 0U, now_ns);
         return false;
     }
     // This side's limit, raised as path IDs close (design S78): a path ID above it, or a PATHS_BLOCKED frame naming a
@@ -2026,7 +2029,8 @@ bool QuicConnection::read_peer_parameters(cont::ConstSpan<u8> encoded, u64 now_n
     open_id_spaces();
     apply_peer_limits(m_peer);
     m_recovery->set_peer_parameters(m_peer.max_ack_delay * kNsPerMs, m_peer.ack_delay_exponent, now_ns);
-    // Timestamps are reported only by a side that asks for them too: the draft is behind its NET-STD flag.
+    // Timestamps are reported only by a side that asks for them too: the draft is behind its NET-STD flag. Every path
+    // ID's PATH_ACKs report them (section 5) once multipath is negotiated.
     m_recovery->set_receive_timestamps(
         (m_config.parameters.max_receive_timestamps_per_ack == 0U) ? 0U : m_peer.max_receive_timestamps_per_ack,
         m_peer.receive_timestamps_exponent);

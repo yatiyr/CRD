@@ -42,6 +42,8 @@ constexpr u64 kTypeObservedV4 = iana::unverified::kQuicFrameObservedAddressV4;
 constexpr u64 kTypeObservedV6 = iana::unverified::kQuicFrameObservedAddressV6;
 constexpr u64 kTypePathAck = iana::kQuicFramePathAck; // RFC 10069 section 4
 constexpr u64 kTypePathAckEcn = iana::kQuicFramePathAckEcn;
+constexpr u64 kTypePathAckTimes = iana::unverified::kQuicFramePathAckReceiveTimestamps; // receive-ts-04 section 5
+constexpr u64 kTypePathAckTimesEcn = iana::unverified::kQuicFramePathAckReceiveTimestampsEcn;
 constexpr u64 kTypePathAbandon = iana::kQuicFramePathAbandon;
 constexpr u64 kTypePathBackup = iana::kQuicFramePathStatusBackup;
 constexpr u64 kTypePathAvailable = iana::kQuicFramePathStatusAvailable;
@@ -257,13 +259,20 @@ QuicTransportError read_multipath(cont::WireReader& in, u64 type, QuicFrame& fra
     {
     case kTypePathAck:
     case kTypePathAckEcn:
+    case kTypePathAckTimes:
+    case kTypePathAckTimesEcn:
     {
         frame.kind = QuicFrameKind::PathAck;
         if (!take_quic_varint(in, frame.path_id))
         {
             return QuicTransportError::FrameEncodingError;
         }
-        return path_bound(read_ack(in, type == kTypePathAckEcn, frame.ack), frame.path_id);
+        QuicTransportError error = read_ack(in, type == kTypePathAckEcn || type == kTypePathAckTimesEcn, frame.ack);
+        if (error == QuicTransportError::NoError && (type == kTypePathAckTimes || type == kTypePathAckTimesEcn))
+        {
+            error = read_timestamps(in, frame.ack);
+        }
+        return path_bound(error, frame.path_id);
     }
     case kTypePathAbandon:
         return read_path_pair(in, QuicFrameKind::PathAbandon, frame.error_code, frame);
@@ -809,9 +818,23 @@ void emit_timestamps(u64 largest, cont::ConstSpan<QuicReceiveTimestamp> timestam
     }
 }
 
-u64 ack_type(const EcnCounts* ecn) noexcept
+// The wire type of an ACK or a PATH_ACK frame, with ECN counts or not and timestamps or not.
+u64 ack_type(const EcnCounts* ecn, cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
 {
-    return (ecn != nullptr) ? kTypeAckEcn : kTypeAck;
+    if (timestamps.empty())
+    {
+        return (ecn != nullptr) ? kTypeAckEcn : kTypeAck;
+    }
+    return (ecn != nullptr) ? kTypeAckTimesEcn : kTypeAckTimes;
+}
+
+u64 path_ack_type(const EcnCounts* ecn, cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
+{
+    if (timestamps.empty())
+    {
+        return (ecn != nullptr) ? kTypePathAckEcn : kTypePathAck;
+    }
+    return (ecn != nullptr) ? kTypePathAckTimesEcn : kTypePathAckTimes;
 }
 
 // A frame of the ACK family: its wire type, the path ID PATH_ACK writes after it (none for ACK), and its fields.
@@ -1103,27 +1126,25 @@ usize write_quic_frame(const QuicFrame& frame, cont::Span<u8> out) noexcept
 usize quic_ack_bytes(cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn,
                      cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
 {
-    const u64 times = (ecn != nullptr) ? kTypeAckTimesEcn : kTypeAckTimes;
-    return ack_bytes(AckFrame{timestamps.empty() ? ack_type(ecn) : times, nullptr, ranges, delay, ecn, timestamps});
+    return ack_bytes(AckFrame{ack_type(ecn, timestamps), nullptr, ranges, delay, ecn, timestamps});
 }
 
 usize write_quic_ack(cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn, cont::Span<u8> out,
                      cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
 {
-    const u64 times = (ecn != nullptr) ? kTypeAckTimesEcn : kTypeAckTimes;
-    return write_ack(AckFrame{timestamps.empty() ? ack_type(ecn) : times, nullptr, ranges, delay, ecn, timestamps},
-                     out);
+    return write_ack(AckFrame{ack_type(ecn, timestamps), nullptr, ranges, delay, ecn, timestamps}, out);
 }
 
-usize quic_path_ack_bytes(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn) noexcept
+usize quic_path_ack_bytes(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn,
+                          cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
 {
-    return ack_bytes(AckFrame{(ecn != nullptr) ? kTypePathAckEcn : kTypePathAck, &path, ranges, delay, ecn, {}});
+    return ack_bytes(AckFrame{path_ack_type(ecn, timestamps), &path, ranges, delay, ecn, timestamps});
 }
 
 usize write_quic_path_ack(u64 path, cont::ConstSpan<QuicAckRange> ranges, u64 delay, const EcnCounts* ecn,
-                          cont::Span<u8> out) noexcept
+                          cont::Span<u8> out, cont::ConstSpan<QuicReceiveTimestamp> timestamps) noexcept
 {
-    return write_ack(AckFrame{(ecn != nullptr) ? kTypePathAckEcn : kTypePathAck, &path, ranges, delay, ecn, {}}, out);
+    return write_ack(AckFrame{path_ack_type(ecn, timestamps), &path, ranges, delay, ecn, timestamps}, out);
 }
 
 } // namespace crd::net

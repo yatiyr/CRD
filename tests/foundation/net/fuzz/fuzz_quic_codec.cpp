@@ -9,11 +9,11 @@
 // Oracles. Frames: a refused frame consumes nothing and is FRAME_ENCODING_ERROR or PROTOCOL_VIOLATION; an accepted one
 // consumes bytes, views only the payload, writes back in its shortest form no longer than it was read and reads back to
 // the same frame; an ACK's ranges descend with a packet number between each and below its largest, and written again
-// from them read back to the same ranges; an ACK_RECEIVE_TIMESTAMPS frame's timestamps number at most its largest
-// acknowledged with times that never rise, as many as its counts say, and those its ranges acknowledge written again
-// read back the same; a 0-RTT packet from a server carries nothing; an RFC 10069 frame names no path ID or Maximum
-// Path Identifier above 2^32 - 1, rides 1-RTT packets alone, and a PATH_ACK written again from its ranges for its path
-// reads back the same. Transport parameters: a
+// from them read back to the same ranges; an ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame's timestamps
+// number at most its largest acknowledged with times that never rise, as many as its counts say, and those its ranges
+// acknowledge written again read back the same; a 0-RTT packet from a server carries nothing; an RFC 10069 frame
+// names no path ID or Maximum Path Identifier above 2^32 - 1, rides 1-RTT packets alone, and a PATH_ACK written again
+// from its ranges (and timestamps) for its path reads back the same. Transport parameters: a
 // payload whose (identifier, length, value) layout is broken is refused; a refusal leaves the output untouched; an
 // accepted set writes back (its reserved versions left to the writer) with exactly one reserved parameter and reads
 // back to the same values; the version selections only return versions their inputs name.
@@ -110,10 +110,10 @@ void check_ack(const QuicFrame& frame)
     usize stamped = 0U;
     const bool acknowledged = ack.timestamps && walk_timestamps(ack, view, stamps, stamped);
     const ConstSpan<QuicReceiveTimestamp> times(stamps, acknowledged ? stamped : 0U);
-    CRD_FUZZ_REQUIRE(!(path && ack.timestamps)); // PATH_ACK_RECEIVE_TIMESTAMPS is not read yet
     const EcnCounts* ecn = ack.ecn ? &counts : nullptr;
-    const usize bytes = path ? write_quic_path_ack(frame.path_id, view, ack.delay, ecn, Span<u8>(out, sizeof(out)))
-                             : write_quic_ack(view, ack.delay, ecn, Span<u8>(out, sizeof(out)), times);
+    const usize bytes =
+        path ? write_quic_path_ack(frame.path_id, view, ack.delay, ecn, Span<u8>(out, sizeof(out)), times)
+             : write_quic_ack(view, ack.delay, ecn, Span<u8>(out, sizeof(out)), times);
     CRD_FUZZ_REQUIRE(bytes != 0U);
     WireReader in(ConstSpan<u8>(out, bytes));
     QuicFrame again;
@@ -497,6 +497,10 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
                         0x41, 0x8B, 0x01, 0x02, 0x02, 0x00, 0x04, 0x0A, 0x0A, 0x0A, 0x05, 0x05, 0x09, 0x04, 0x14,
                         0x0A, 0x0A, 0x05, 0x05};
     add_seed(sink, "frames-receive-timestamps", 0x0DU, ConstSpan<u8>(timed, sizeof(timed)));
+    // The same report as PATH_ACK_RECEIVE_TIMESTAMPS (section 5) of path ID 3: the type 0x0317830a and the path ID.
+    u8 path_timed[sizeof(timed) + 1U] = {0x83, 0x17, 0x83, 0x0A, 0x03};
+    std::memcpy(path_timed + 5U, timed + 4U, sizeof(timed) - 4U);
+    add_seed(sink, "frames-path-receive-timestamps", 0x0DU, ConstSpan<u8>(path_timed, sizeof(path_timed)));
     // MAX_PATH_ID 2^32, one above RFC 10069's largest path ID.
     const u8 past_path[] = {0x01, 0x7E, 0x7A, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
     add_seed(sink, "frames-max-path-id-past", 0x0DU, ConstSpan<u8>(past_path, sizeof(past_path)));

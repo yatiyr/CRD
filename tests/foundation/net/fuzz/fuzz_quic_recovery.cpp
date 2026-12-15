@@ -31,14 +31,15 @@
 // but, in a space whose storage could not record a packet, its oldest outstanding packets, in order; after it the space
 // can record its probes. A send records whenever the space says it can, discarding at most the oldest outstanding
 // ACK-only packet with no skipped number before it. Receive timestamps (draft-ietf-quic-receive-ts-04): a written
-// Application ACK frame reports at most the asked-for count of packets it acknowledges, each received, with its arrival
-// time from the first arrival less a nanosecond in the asked-for unit, the times never rising; the sender's reading of
-// a report times only packets outstanding or lost, and only when their one-way delays spread no wider than the time
-// since the oldest of them was sent. Paths: every slot keeps its own numbers, estimate, thresholds, probe count and
+// Application ACK frame (a PATH_ACK frame past slot 0) reports at most the asked-for count of packets it acknowledges,
+// each received by its own slot since the slot last opened, with its arrival time from the first arrival on any slot
+// less a nanosecond in the asked-for unit, the times never rising; the sender's reading of a report times only its
+// slot's packets outstanding or lost, and only when their one-way delays spread no wider than the time since the
+// oldest of them was sent. Paths: every slot keeps its own numbers, estimate, thresholds, probe count and
 // bytes in flight, and an operation on one leaves every other slot's exactly as it was; a slot not open refuses every
 // operation (NoPath) and reads empty; closing a slot declares each of its outstanding packets lost, outside every
-// estimate, and the slot then starts from nothing when it opens again; slot 0 closes only after the handshake's spaces,
-// and its ACK frames then report no receive timestamps. Stopping a slot other than 0 declares each of its outstanding
+// estimate, and the slot then starts from nothing when it opens again; slot 0 closes only after the handshake's
+// spaces. Stopping a slot other than 0 declares each of its outstanding
 // packets lost in the same way at once; it then refuses sends and ACK frames (NoPath), is never a timeout's, holds no
 // bytes in flight or probe count, and still records and acknowledges what it receives until it closes, which reports
 // nothing more. Each open slot drives its own QuicPathControl (quic_path_control.hpp) as a connection does: packets
@@ -224,7 +225,6 @@ struct World
     ModelSpace    spaces[kModelSpaces];
     bool          open[kQuicMaxPaths] = {true};
     bool          stopped[kQuicMaxPaths] = {};
-    bool          log_ended = false; // slot 0 closed: its ACK frames report no receive timestamps
     // RFC 10069 section 5.4: the slot each path's last RTT sample came through, whether its minimum may have
     // restarted since (min_rtt is then above smoothed_rtt at times) and whether the next sample restarts it.
     usize         last_via[kQuicMaxPaths] = {};
@@ -541,10 +541,10 @@ void op_send(World& w, QuicSpace id, usize path, u8 p)
 
 // The sender's reading of a report: only packets outstanding or lost get a time, the received one, and their one-way
 // delays spread no wider than the time since the oldest of them was sent.
-void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack)
+void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack, usize path)
 {
     static QuicPeerReceiveTimes times;
-    const usize given = times.read(ack, w.exponent, w.recovery, w.now);
+    const usize given = times.read(ack, w.exponent, w.recovery, w.now, path);
     CRD_FUZZ_REQUIRE(given <= kQuicMaxReceiveTimestamps);
     const u64 unit = 1000U << w.exponent;
     usize found = 0U;
@@ -555,7 +555,8 @@ void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack)
     QuicReceiveTimestamp stamp;
     while (walk.next(stamp))
     {
-        const u64 received = times.find(stamp.number);
+        const u64 received = times.find(stamp.number, path);
+        CRD_FUZZ_REQUIRE(times.find(stamp.number, (path + 1U) % kQuicMaxPaths) == kNeverNs);
         if (received == kNeverNs)
         {
             continue;
@@ -601,7 +602,7 @@ void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more,
     // With timestamps asked for, the Application space's frames time each range's largest packet, a millisecond
     // apart less the parameter's low bits in microseconds.
     QuicReceiveTimestamp stamps[3];
-    const usize timed = (id == QuicSpace::Application && path == 0U && w.open[0] && w.per_ack != 0U) ? count : 0U;
+    const usize timed = (id == QuicSpace::Application && w.open[path] && w.per_ack != 0U) ? count : 0U;
     for (usize r = 0U; r < timed; ++r)
     {
         stamps[r] = QuicReceiveTimestamp{ranges[r].largest, (3U - r) * (1000U - (p & 0x3FU))};
@@ -617,7 +618,7 @@ void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more,
     CRD_FUZZ_REQUIRE(frame.ack.timestamps == (timed != 0U));
     if (timed != 0U)
     {
-        check_peer_times(w, space, frame.ack);
+        check_peer_times(w, space, frame.ack, path);
     }
 
     // Never sent: above the last, or a gap. The recovery must see the ones at or above its oldest outstanding packet.
@@ -826,8 +827,7 @@ void op_receive(World& w, QuicSpace id, usize path, u8 p, u8 q)
             const bool larger = space.largest_eliciting == kQuicNoPacket || number > space.largest_eliciting;
             space.largest_eliciting = larger ? number : space.largest_eliciting;
         }
-        if (id == QuicSpace::Application && path == 0U && !w.log_ended && w.per_ack != 0U &&
-            w.basis_ns == kNeverNs)
+        if (id == QuicSpace::Application && w.per_ack != 0U && w.basis_ns == kNeverNs)
         {
             w.basis_ns = (w.now == 0U) ? 0U : w.now - 1U;
         }
@@ -846,7 +846,9 @@ void op_write(World& w, QuicSpace id, usize path, u8 p)
     const usize        held_count = held.size();
     u8                 room[kQuicAckRanges * 20U + 64U];
     const usize        size = (p & 0x7FU) + 2U;
-    const QuicAckWrite out = w.recovery.write_ack(id, Span<u8>(room, size), w.now, path);
+    // Slots past 0 acknowledge in PATH_ACK frames of a path ID of their own number, as a multipath connection does.
+    const u64 path_id = (id == QuicSpace::Application && path != 0U) ? path : kQuicAckFrame;
+    const QuicAckWrite out = w.recovery.write_ack(id, Span<u8>(room, size), w.now, path, path_id);
     if (out.bytes == 0U)
     {
         return;
@@ -866,8 +868,9 @@ void op_write(World& w, QuicSpace id, usize path, u8 p)
                          range.largest == before[index].largest);
         ++index;
     }
-    CRD_FUZZ_REQUIRE(!frame.ack.timestamps ||
-                     (id == QuicSpace::Application && path == 0U && !w.log_ended && w.per_ack != 0U));
+    CRD_FUZZ_REQUIRE(!frame.ack.timestamps || (id == QuicSpace::Application && w.per_ack != 0U));
+    CRD_FUZZ_REQUIRE((frame.kind == QuicFrameKind::PathAck) == (path_id != kQuicAckFrame) &&
+                     (path_id == kQuicAckFrame || frame.path_id == path_id));
     CRD_FUZZ_REQUIRE(frame.ack.timestamp_count <= w.per_ack);
     QuicAckTimestamps times(frame.ack);
     QuicReceiveTimestamp stamp;
@@ -1044,7 +1047,6 @@ void op_toggle(World& w, usize path, u8 p)
     {
         w.restart_due[other] = w.restart_due[other] || w.last_via[other] == path;
     }
-    w.log_ended = w.log_ended || path == 0U;
 }
 
 void op_move(World& w, QuicSpace id, usize path)
