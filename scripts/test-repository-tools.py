@@ -12299,6 +12299,47 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
                           'draft-ietf-webtrans-http3-17; a changed one is a switch of the implemented values',
                           report.read_text(encoding='utf-8'))
 
+    def test_an_implemented_draft_keeps_its_pin_and_a_run_moves_the_reviews_it_owed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            entries = self.entries()
+            implemented = {entry['id']: entry for entry in entries}['webtransport.h3']
+            implemented['state'] = 'implemented'
+            implemented['evidence'] = ['docs/research.md']
+            # Owed by the run's day: the run reads webtransport.h3 and quic.multipath; trace context is read by hand.
+            for entry in entries:
+                if entry['id'] in {'webtransport.h3', 'quic.multipath', 'ops.trace-context'}:
+                    entry['review'] = '2026-12-15'
+            # Added since the last snapshot from their own pages: the run's fetch day takes over the one it read.
+            implemented['spec'] = dict(implemented['spec'], added='2026-12-16')
+            {entry['id']: entry for entry in entries}['quic.reliable-reset']['spec']['added'] = '2026-12-17'
+            {entry['id']: entry for entry in entries}['ops.trace-context']['spec']['added'] = '2026-11-21'
+            self.write_tree(root, self.register(entries))
+            tracker = json.loads(self.records()['draft-ietf-webtrans-http3'])
+            newer = json.dumps(dict(tracker, rev='17', rev_history=[{'rev': '17', 'published': '2026-12-01T08:00:00Z'}]))
+            self.fetched(root, self.records(webtransport=newer))
+            report = root / 'docs' / 'review.md'
+            code, output = self.tool(root, 'compare', '--fetched', str(root / 'fetched'), '--report', str(report),
+                                     '--apply')
+            self.assertEqual(0, code, output)
+            text = report.read_text(encoding='utf-8')
+            self.assertNotIn('webtransport.h3: draft-ietf-webtrans-http3-17', text)
+            self.assertIn('- webtransport.h3 (NET-STD): draft-ietf-webtrans-http3-17 posted 2026-12-01 supersedes the '
+                          'implemented -16; read it against the implementation and move the pin with the code (the '
+                          'pinned -16 expires on 2027-01-02)\n', text)
+            register = json.loads((root / 'cmake' / 'standards-register.json').read_text(encoding='utf-8'))
+            moved = {entry['id']: entry for entry in register['entries']}
+            self.assertEqual(('16', '2026-07'), (moved['webtransport.h3']['spec']['revision'],
+                                                 moved['webtransport.h3']['spec']['posted']))
+            due = register['review']['next']
+            self.assertEqual('2027-04-20', due)
+            self.assertEqual([due, due, '2026-12-15', '2027-06-01'],
+                             [moved[name]['review'] for name in ('webtransport.h3', 'quic.multipath',
+                                                                 'ops.trace-context', 'quic.transport')])
+            self.assertEqual([None, '2026-12-17', '2026-11-21'],
+                             [moved[name]['spec'].get('added') for name in ('webtransport.h3', 'quic.reliable-reset',
+                                                                            'ops.trace-context')])
+
     def test_a_full_scan_reads_the_triggering_documents_and_records_its_re_research(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -12419,23 +12460,23 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
 
     def test_iana_records_are_read_in_the_shapes_the_registry_files_have(self):
         quic = register_review.read_iana(self.QUIC_XML, ['QUIC Versions', 'QUIC Transport Parameters'])
-        self.assertEqual([({0}, set(), {'RFC 9000'}, None), ({1}, set(), {'RFC 9000'}, None),
-                          ({0x6b3343cf}, set(), {'RFC 9369'}, None)], quic['QUIC Versions'])
-        self.assertEqual(({0x2ab2}, {'greasequicbit'}, {'draft-ietf-quic-bit-grease'}, None),
+        self.assertEqual([({0}, set(), {'RFC 9000'}, None, None), ({1}, set(), {'RFC 9000'}, None, None),
+                          ({0x6b3343cf}, set(), {'RFC 9369'}, None, None)], quic['QUIC Versions'])
+        self.assertEqual(({0x2ab2}, {'greasequicbit'}, {'draft-ietf-quic-bit-grease'}, None, None),
                          quic['QUIC Transport Parameters'][2])
         tls = register_review.read_iana(self.TLS_XML, ['TLS Supported Groups', 'TLS SignatureScheme'])
         self.assertEqual(['D', None], [record.recommended for record in tls['TLS Supported Groups']])
-        self.assertEqual(({0x0807}, {'ed25519'}, {'RFC 9846'}, 'Y'), tls['TLS SignatureScheme'][0])
+        self.assertEqual(({0x0807}, {'ed25519'}, {'RFC 9846'}, 'Y', None), tls['TLS SignatureScheme'][0])
         alpn = register_review.read_iana(self.ALPN_XML, ['TLS Application-Layer Protocol Negotiation (ALPN) Protocol '
                                                          'IDs', 'TLS ExtensionType Values'])
-        self.assertEqual([({'h3'}, {'http3'}, {'RFC 9114'}, None)],
+        self.assertEqual([({'h3'}, {'http3'}, {'RFC 9114'}, None, None)],
                          alpn['TLS Application-Layer Protocol Negotiation (ALPN) Protocol IDs'])
-        self.assertEqual(({27}, {'compresscertificate'}, set(), 'Y'), alpn['TLS ExtensionType Values'][0])
-        self.assertEqual((set(), {'unassigned'}, set(), None), alpn['TLS ExtensionType Values'][1])
+        self.assertEqual(({27}, {'compresscertificate'}, set(), 'Y', None), alpn['TLS ExtensionType Values'][0])
+        self.assertEqual((set(), {'unassigned'}, set(), None, None), alpn['TLS ExtensionType Values'][1])
         hpke = register_review.read_iana(self.HPKE_XML, ['HPKE KEM Identifiers', 'HPKE KDF Identifiers'])
-        self.assertEqual([({0x647A}, {'xwing'}, {'draft-connolly-cfrg-xwing-kem'}, None)],
+        self.assertEqual([({0x647A}, {'xwing'}, {'draft-connolly-cfrg-xwing-kem'}, None, None)],
                          hpke['HPKE KEM Identifiers'])
-        self.assertEqual([({1}, {'hkdfsha256'}, {'RFC 5869'}, None)], hpke['HPKE KDF Identifiers'])
+        self.assertEqual([({1}, {'hkdfsha256'}, {'RFC 5869'}, None, None)], hpke['HPKE KDF Identifiers'])
         self.assertEqual('verified', register_review.judge_codepoint(
             {'registry': 'HPKE KEM Identifiers', 'name': 'X-Wing', 'value': '0x647A'}, hpke['HPKE KEM Identifiers'],
             None)[0])
@@ -12456,6 +12497,36 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
         # A named record confirms by its name alone: citing the entry's document never excuses another name.
         self.assertEqual('name', register_review.judge_codepoint(dict(grease, name='quic_bit'), parameters,
                                                                  'draft-ietf-quic-bit-grease')[0])
+
+    def test_a_family_registered_as_one_span_confirms_its_members(self):
+        # IANA registers a frame whose low bits are flags as one record over a span: RFC 9000's ACK at 0x02-0x03 and
+        # RFC 10069's PATH_ACK at 0x3e-0x3f; the register names each member. Unassigned space confirms nothing.
+        frames = register_review.read_iana(
+            '<?xml version="1.0"?><registry xmlns="http://www.iana.org/assignments" id="quic">'
+            '<registry id="quic-frame-types"><title>QUIC Frame Types</title>'
+            '<record><value>0x02-0x03</value><name>ACK</name><xref type="rfc" data="rfc9000"/></record>'
+            '<record><value>0x3e-0x3f</value><name>PATH_ACK</name><xref type="rfc" data="rfc10069"/></record>'
+            '<record><value>0x3e75</value><name>PATH_ABANDON</name><xref type="rfc" data="rfc10069"/></record>'
+            '<record><value>0x40-0x4f</value><name>Unassigned</name></record>'
+            '</registry></registry>', ['QUIC Frame Types'])['QUIC Frame Types']
+        self.assertEqual((0x3e, 0x3f, frozenset({('path', 'ack')})), frames[1].span)
+        self.assertEqual(set(), frames[1].values)
+        self.assertIsNone(frames[3].span)
+
+        def verdict(name, value):
+            return register_review.judge_codepoint({'registry': 'QUIC Frame Types', 'name': name, 'value': value},
+                                                   frames, 'RFC 10069')
+
+        self.assertEqual(('verified', ' (in the family IANA registers at 0x3e-0x3f)'), verdict('path_ack', '0x3e'))
+        self.assertEqual('verified', verdict('path_ack_ecn', '0x3f')[0])
+        self.assertEqual('verified', verdict('ack_ecn', '0x03')[0])
+        self.assertEqual('verified', verdict('path_abandon', '0x3e75')[0])
+        # The family's name outside its span is another value; another name inside it is IANA's other name; a word
+        # that merely starts like the family is no member; unassigned space is absent.
+        self.assertEqual('mismatch', verdict('path_ack', '0x40')[0])
+        self.assertEqual(('name', "IANA names 0x3f ['pathack'] and cites ['RFC 10069']"), verdict('datagram', '0x3f'))
+        self.assertEqual('name', verdict('path_acknowledged', '0x3f')[0])
+        self.assertEqual('absent', verdict('observed_address', '0x41')[0])
 
 
 class RegisterIds(unittest.TestCase):

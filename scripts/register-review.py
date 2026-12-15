@@ -1360,7 +1360,7 @@ def local(tag):
     return tag.rsplit('}', 1)[-1]
 
 
-# An unassigned or reserved span of values (`3-255`, `0x00000002-0x0000ffff`), which names nothing.
+# A span of values (`3-255`, `0x3e-0x3f`): unassigned space, or a family of values registered under one name.
 RANGE = re.compile(r'(?:0x[0-9a-fA-F]+|\d+)\s*-\s*(?:0x[0-9a-fA-F]+|\d+)')
 
 
@@ -1388,8 +1388,11 @@ def sequence_of(text):
     return match.group(1) if match else None
 
 
-# One record of an IANA registry: its values, names, cited documents and "Recommended" value (None without one).
-IanaRecord = collections.namedtuple('IanaRecord', 'values names documents recommended')
+# One record of an IANA registry: its values, names, cited documents, "Recommended" value (None without one) and, for
+# a record that registers a family of values under one name (RFC 9000's ACK at 0x02-0x03, RFC 10069's PATH_ACK at
+# 0x3e-0x3f, the low bits flags of one frame), its span: (first, last, the family's names word by word). A span IANA
+# lists as Unassigned assigns nothing and has none.
+IanaRecord = collections.namedtuple('IanaRecord', 'values names documents recommended span', defaults=(None,))
 
 
 def read_iana(body, titles):
@@ -1416,19 +1419,22 @@ def read_iana(body, titles):
         for record in registry:
             if local(record.tag) != 'record':
                 continue
-            values, names, documents, recommended = set(), set(), set(), None
+            values, names, words, bounds, documents, recommended = set(), set(), set(), None, set(), None
             for field in record:
                 tag, text = local(field.tag), ''.join(field.itertext()).strip()
                 if tag == 'value':
                     value = number(text)
                     if value is not None:
                         values.add(value)
-                    elif not RANGE.fullmatch(text):
+                    elif RANGE.fullmatch(text):
+                        bounds = tuple(number(part) for part in text.split('-'))
+                    else:
                         names.add(normal_name(text))
                 elif tag in {'description', 'name', 'kem', 'kdf', 'aead'} and text:
                     sequence = sequence_of(text)
                     if sequence is None:
                         names.add(normal_name(text))
+                        words.add(name_words(text))
                     else:
                         values.add(sequence)
                 elif tag == 'xref':
@@ -1436,7 +1442,8 @@ def read_iana(body, titles):
                 elif tag in {'rec', 'recommended'} and text:
                     recommended = text
             documents.discard(None)
-            records.append(IanaRecord(values, names, documents, recommended))
+            span = (*bounds, frozenset(words)) if bounds and names - {'unassigned'} else None
+            records.append(IanaRecord(values, names, documents, recommended, span))
         found[title] = records
     missing = set(titles) - set(found)
     if missing:
@@ -1448,6 +1455,10 @@ def normal_name(text):
     return re.sub(r'[^a-z0-9]', '', text.lower())
 
 
+def name_words(text):
+    return tuple(re.findall(r'[a-z0-9]+', text.lower()))
+
+
 def point_value(point):
     """The value a register codepoint spells: its number, else its text (an ALPN identifier)."""
     value = number(point['value'])
@@ -1457,10 +1468,21 @@ def point_value(point):
 def judge_codepoint(point, records, document):
     """('verified' | 'mismatch' | 'name' | 'absent', detail) of a register codepoint against an IANA registry.
 
-    A record that carries no name (QUIC Versions) confirms the value when it cites `document`, the entry's spec."""
+    A record that carries no name (QUIC Versions) confirms the value when it cites `document`, the entry's spec. A
+    record registering a family of values under one name confirms a value of its span named as the family, or as the
+    family followed by a qualifier (`path_ack_ecn` in PATH_ACK's 0x3e-0x3f), word by word."""
     value = point_value(point)
     name = normal_name(point['name'])
-    by_value = [(record.names, record.documents) for record in records if value in record.values]
+    words = name_words(point['name'])
+    by_value = []
+    for record in records:
+        if record.span and isinstance(value, int) and record.span[0] <= value <= record.span[1]:
+            first, last, families = record.span
+            if any(words[:len(family)] == family for family in families):
+                return 'verified', f' (in the family IANA registers at {first:#x}-{last:#x})'
+            by_value.append((record.names, record.documents))
+        elif value in record.values:
+            by_value.append((record.names, record.documents))
     if by_value:
         if any(name in names for names, _ in by_value):
             return 'verified', ''
@@ -1525,6 +1547,19 @@ class Review:
             if record['status'] != spec['status']:
                 self.status_changed(entry, spec['status'], record['status'] + detail)
 
+    def superseded(self, entry, record):
+        """A new revision of a draft Cerid implements: the pin names the revision the code implements, so it moves
+        with the code, never by a review; the review proposes the reading (codepoints awaiting IANA included)."""
+        spec = entry['spec']
+        held = spec['status'] in _registers.HELD_DRAFT
+        until = 'is held' if held else f'expires on {_registers.draft_expiry(spec["posted"])}'
+        awaiting = '; its codepoints await IANA, so a changed one is a switch of the implemented values' \
+            if entry.get('awaiting_iana') else ''
+        self.proposals.append(f'{entry["id"]} ({", ".join(entry["rows"])}): {spec["ref"]}-{record["revision"]} posted '
+                              f'{record["posted"]} supersedes the implemented -{spec["revision"]}; read it against '
+                              f'the implementation and move the pin with the code (the pinned -{spec["revision"]} '
+                              f'{until}){awaiting}')
+
     def judge_draft(self, entry, source_id):
         record = read_datatracker(self.bodies[source_id])
         spec = entry['spec']
@@ -1536,6 +1571,8 @@ class Review:
         if record['revision'] != spec.get('revision') or (record['posted'] and record['posted'] != spec.get('posted')):
             if record['posted'] is None:
                 self.unread.append(f'{source_id}: revision {record["revision"]} has no posted date')
+            elif entry['state'] == 'implemented' and 'revision' in spec and record['revision'] != spec['revision']:
+                self.superseded(entry, record)
             else:
                 def apply(target, record=record):
                     target['spec']['revision'] = record['revision']
@@ -1930,6 +1967,18 @@ def command_compare(args, root):
                                 'method': f'Refreshed on {manifest["day"]} by scripts/register-review.py from the '
                                           f'approved source plan ({len(review.bodies)} records; report {ref}).'}
         due, scan, reason = record_run(register, day, args.scan, run_ref, review.triggers)
+        # An entry whose record the run read is reviewed by it: a review it owed by the run's day moves to the next
+        # one the schedule owes, and one added since the last snapshot from its own page is now the snapshot's. An
+        # entry read by hand, a legal instrument included (`read` records it), moves with its reading, never by a run.
+        read = {entry_id for source in plan['sources'] if source['id'] in review.bodies
+                for entry_id in source['entries']}
+        for entry in register['entries']:
+            if entry['id'] not in read or 'spec' not in entry:
+                continue
+            if _registers.parse_day(entry['review']) <= day:
+                entry['review'] = str(due)
+            if entry['spec'].get('added', manifest['day']) <= manifest['day']:
+                entry['spec'].pop('added', None)
         write_json(path, register)
         print(f'applied; the next review is a {scan} scan due on {due}, after {reason}')
     return 0

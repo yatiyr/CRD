@@ -546,14 +546,20 @@ EUR-Lex or Steamworks change found between them is recorded as a run with its tr
 4. `compare --fetched <dir> --report <file> [--scan light|full] [--apply]` verifies the digests and judges each record:
    a draft's new revision, posted day and status (active, IESG processing, RFC Editor queue, expired, replaced,
    published as an RFC), an RFC obsoleted, and each IANA codepoint confirmed, named differently, assigned another value
-   or absent, with its "Recommended" value where the registry has the column (a pinned codepoint that becomes `D`
+   or absent (a record IANA registers over a span for one family of values, RFC 9000's ACK at 0x02-0x03 or RFC 10069's
+   PATH_ACK at 0x3e-0x3f, confirms a value of its span named as the family or as the family and a qualifier, word by
+   word: `path_ack_ecn`), with its "Recommended" value where the registry has the column (a pinned codepoint that becomes `D`
    triggers a full re-research); for a legal instrument, its text's SHA-256 against the digest recorded when it was read in its
    consolidated form (never read, or changed since). The report lists the register changes, the instruments to read
    in their consolidated text, the **proposed ROADMAP amendments for the user**, the pinned
    entries whose status changed (each triggers a full re-research), the sources not read and the items read by hand.
    `--apply` writes the register changes (statuses, revisions, a confirmed codepoint loses `verified: false`, the
    Recommended values, the snapshot day), records the run with its triggers and moves `next`; it never opens the
-   ROADMAP for writing. A codepoint IANA contradicts is a proposal, never applied: the generated headers change only
+   ROADMAP for writing. An `implemented` draft's pin names the revision its code implements, so a new revision of it
+   is a proposal to read it against the code, with the day the pinned one expires, and the pin moves with the code,
+   never by a review. Each entry whose record the run read and whose own `review` fell due by the run's day moves to
+   the new `next`, and one added since the last snapshot (`spec.added`) joins the new one; an entry read by hand
+   moves with its reading. A codepoint IANA contradicts is a proposal, never applied: the generated headers change only
    by review. `--scan full` compares only a full plan, and applied it records `--ref`, the re-research document,
    which must cite the report; the report lists the documents read in full.
 5. `record --scan <scan> --ref <document#anchor> [--day <day>] [--trigger <entry>]` records a run made by hand (a
