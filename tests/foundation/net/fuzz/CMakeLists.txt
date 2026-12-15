@@ -47,12 +47,13 @@ crd_fuzz_target(crd-fuzz-net-turn-client
 #   crd-fuzz-net-turn-host  the TURN server host on a scripted poller (NET-SIM's stand-in) under two clients, a peer,
 #                       forged datagrams, time and every refusal the host meets (ports taken or kept, opens refused,
 #                       Busy and refused sends, failed receives, datagrams past their slot, DF switches refused), and
-#                       with a TCP listener a client and strangers over scripted connections (bytes, ends, resets, cut
-#                       reads, writes short, refused or taking nothing, refused accepts): the poller's contract kept,
-#                       its counters conserved against the sockets', relays within their range and count, nothing cut
-#                       delivered, DF as each Send asked, whole padded messages with a FIN only at their end, the
-#                       listener's rest and the setup bound held, no allocation in a turn, every socket closed at the
-#                       end.
+#                       with a TCP listener a client and strangers over scripted connections (bytes, ends alone or with
+#                       the last bytes, resets, cut reads, writes short, refused or taking nothing, refused accepts):
+#                       the poller's contract kept (room asked for exactly while a write is blocked), its counters
+#                       conserved against the sockets', relays within their range and count, nothing cut delivered, DF
+#                       as each Send asked, whole padded messages with a FIN only at their end, every whole request
+#                       answered, the listener's rest and the setup bound held, no allocation in a turn, every socket
+#                       closed at the end.
 crd_fuzz_target(crd-fuzz-net-turn-host
     SOURCES fuzz_turn_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-host")
 target_include_directories(crd-fuzz-net-turn-host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")

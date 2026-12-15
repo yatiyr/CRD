@@ -17,14 +17,14 @@ Follows [the TURN host's TCP listeners](2026-12-15-net-reach-turn-tcp-listeners.
   meaning) the second client allocates over a connection, and strangers' connections carry bytes, over-long headers,
   padding and Binding requests. The oracles are in the target's header. Every Binding request a stranger sent whole
   must be answered, before its FIN and once writes are free again. That is the answer's-room oracle.
-- **Four host defects fixed (S87 decision 8):**
+- **Five host defects fixed (S87 decision 8):**
   - The host's end gave every connection a FIN without writing what it held.
   - The client's end gave a FIN after a message the socket had only partly taken.
   - Room was asked for whenever bytes were queued. That broke SocketPoller's contract and cost two interest changes
     per answered request.
   - A connection served twice in one turn (waiting, then readable) got two budgets.
-  - Also: after the client's end, whole messages still waiting are handed on before the close. A stream that reports
-    its end with its last bytes lost them before.
+  - After the client's end, whole messages still waiting were dropped. They are now handed on before the close. Only
+    a stream that reports its end with its last bytes reached this (`StreamResult` allows it).
 
 ## Evidence
 
@@ -32,8 +32,9 @@ Follows [the TURN host's TCP listeners](2026-12-15-net-reach-turn-tcp-listeners.
   the committed corpus (22 inputs). The lane's `crd-no-*` and `crd-check-*` guards pass, except `crd-check-registers`
   (Sudan): 21 of 22.
 - linux-gcc-release (LTO): builds with no warning and passes the same tags. win-debug (MSVC) and win-clang-cl pass the
-  first three tags (36 cases) and the corpus. The pinned clang-tidy (LLVM 22.1.8) reads all five changed sources clean.
-- New case (five sections): the budget's carry, a connection served twice in one turn, the client's end behind three
+  first three tags (36 cases) and the corpus; MSVC passes the first two under `CRD_NET_STREAM_QUEUE=afd` and `=0`
+  too. The pinned clang-tidy (LLVM 22.1.8) reads all five changed sources clean.
+- New case (six sections): the budget's carry, a connection served twice in one turn, the client's end behind three
   requests (alone and with the last bytes), the listener's 100 ms rest, a refused write, and the FIN rules.
 - Eleven mutants, each failing a seed or a case: FIN at release; FIN at the client's end; no rest; a failed write
   ignored; settle dropping the carry; room asked for queued bytes; a budget per serve; the spare kept; no setup bound;
@@ -45,4 +46,5 @@ Follows [the TURN host's TCP listeners](2026-12-15-net-reach-turn-tcp-listeners.
 
 ## Next
 
-A bound on connections per source (T13); the client over a stream; then TLS and DTLS.
+A no-spin oracle for streams, and `socket_poller.hpp`'s "the peer's end always is" (reported) checked against each
+ready-set host. Then a bound on connections per source (T13), the client over a stream, then TLS and DTLS.
