@@ -33,8 +33,8 @@
 // ACK-only packet with no skipped number before it. Receive timestamps (draft-ietf-quic-receive-ts-04): a written
 // Application ACK frame reports at most the asked-for count of packets it acknowledges, each received, with its arrival
 // time from the first arrival less a nanosecond in the asked-for unit, the times never rising; the sender's reading of
-// a report times only packets outstanding or lost, and only when their one-way delays spread no wider than the time
-// since the oldest of them was sent. Paths: every slot keeps its own numbers, estimate, thresholds, probe count and
+// a report times only packets outstanding or lost, and only when section 7.3's bound holds: the latest receive time
+// less the least one-way delay is at most now, beyond one unit and 1/1024 of the time since the oldest was sent. Paths: every slot keeps its own numbers, estimate, thresholds, probe count and
 // bytes in flight, and an operation on one leaves every other slot's exactly as it was; a slot not open refuses every
 // operation (NoPath) and reads empty; closing a slot declares each of its outstanding packets lost, outside every
 // estimate, and the slot then starts from nothing when it opens again; slot 0 closes only after the handshake's spaces,
@@ -539,8 +539,8 @@ void op_send(World& w, QuicSpace id, usize path, u8 p)
     }
 }
 
-// The sender's reading of a report: only packets outstanding or lost get a time, the received one, and their one-way
-// delays spread no wider than the time since the oldest of them was sent.
+// The sender's reading of a report: only packets outstanding or lost get a time, the received one, and section 7.3's
+// bound holds over them.
 void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack)
 {
     static QuicPeerReceiveTimes times;
@@ -549,7 +549,7 @@ void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack)
     const u64 unit = 1000U << w.exponent;
     usize found = 0U;
     crd::i64 least = 0;
-    crd::i64 most = 0;
+    u64 latest = 0U;
     u64 oldest = w.now;
     QuicAckTimestamps walk(ack);
     QuicReceiveTimestamp stamp;
@@ -565,12 +565,13 @@ void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack)
         CRD_FUZZ_REQUIRE(received == stamp.time * unit);
         const crd::i64 one_way = static_cast<crd::i64>(received) - static_cast<crd::i64>(sent->sent_ns);
         least = (found == 0U || one_way < least) ? one_way : least;
-        most = (found == 0U || one_way > most) ? one_way : most;
+        latest = (received > latest) ? received : latest;
         oldest = (sent->sent_ns < oldest) ? sent->sent_ns : oldest;
         ++found;
     }
     CRD_FUZZ_REQUIRE(found == given);
-    CRD_FUZZ_REQUIRE(found == 0U || static_cast<u64>(most - least) <= w.now - oldest);
+    CRD_FUZZ_REQUIRE(found == 0U || static_cast<crd::i64>(latest) - least <=
+                                        static_cast<crd::i64>(w.now + unit + ((w.now - oldest) >> 10U)));
     times.clear();
 }
 
