@@ -2,12 +2,14 @@
 // under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
 // Input: one control byte (FINGERPRINT, DONT-FRAGMENT, a dual allocation, the server's IPv6, a pace as an ICE
-// session's), then a program of
+// session's, each socket a TCP connection: the client over a stream), then a program of
 // operations: the application's calls (allocate on either socket, permit, forget, bind, unbind, send, release, release
 // a family, reset), a wire between the client and an honest TurnServer that the input delivers, drops and duplicates,
 // peers' datagrams and ICMP errors at the relays, time, and a hostile server: datagrams of the input's bytes from the
 // server's address or another, answers forged to the client's newest request (any class, error code and TURN
-// attribute, sealed under the user's key or not), and Data indications and ChannelData for any peer.
+// attribute, sealed under the user's key or not), and Data indications and ChannelData for any peer. Over a stream the
+// wire keeps each connection's order and loses and duplicates nothing, writes the server's messages padded, and the
+// drop becomes the connection's close at both ends.
 //
 // Oracles:
 //   - nothing reaches the application but from the 5-tuple's server, and only from a peer it asked for (permit or
@@ -27,6 +29,9 @@
 //   - a permission or a channel is reported installed only for a peer a CreatePermission or ChannelBind of the
 //     allocation named (a request held for its pace never went, and no answer is its), a permission while the client
 //     believes it live, and one reported lapsed only for such a peer once the client no longer does;
+//   - over a stream, no request goes twice, each write is one whole message padded to four (turn_frame), nothing
+//     carries ECN, nothing goes on a connection after its close until an Allocate starts there, and a close under
+//     the allocation ends it Closed at once;
 //   - on_timers never asks for a busy loop; the server's relays all close.
 #include <crd/fuzz/harness.hpp>
 #include <crd/net/turn.hpp>
@@ -152,6 +157,7 @@ struct Datagram
     u8 bytes[512] = {};
     usize size = 0U;
     u32 socket = 0U;
+    u64 order = 0U; // when it was queued: a stream delivers each connection's oldest first
     bool live = false;
 };
 
@@ -159,10 +165,16 @@ struct Datagram
 class Run final : public TurnClientOutput, public TurnServerOutput
 {
 public:
-    void to_server(u32 socket, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
+    void to_server(u32 socket, const Endpoint& to, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
         CRD_FUZZ_REQUIRE(to == kServer && socket < 2U && !bytes.empty());
         const TurnClientState state = client->state();
+        if (stream)
+        {
+            const TurnFrame frame = turn_frame(bytes);
+            CRD_FUZZ_REQUIRE(frame.kind != TurnFrameKind::Partial && frame.kind != TurnFrameKind::Invalid &&
+                             frame.bytes == bytes.size() && ecn == Ecn::NotEct && !closed[socket]);
+        }
         if ((bytes[0] & 0xF0U) == 0x40U)
         {
             TurnChannelData data;
@@ -193,6 +205,7 @@ public:
             {
                 CRD_FUZZ_REQUIRE(message.klass() == StunClass::Request && bytes.size() <= kTurnRequestBytes);
                 const bool first = fresh(message.id());
+                CRD_FUZZ_REQUIRE(!stream || first || id_count == kIds); // RFC 8489 section 6.2.2: never sent twice
                 if (first)
                 {
                     CRD_FUZZ_REQUIRE(grant_open && granted_at == now);
@@ -320,7 +333,50 @@ public:
 
     void to_client(u16, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
     {
-        queue(false, (to == kSockets[1]) ? 1U : 0U, bytes);
+        const u32 socket = (to == kSockets[1]) ? 1U : 0U;
+        u8 padded[sizeof(Datagram::bytes)] = {};
+        if (!stream || bytes.size() > sizeof(padded))
+        {
+            queue(false, socket, bytes); // one too large for the wire is lost
+            return;
+        }
+        // The server host's write on a stream: padded to four (section 12.5).
+        std::memcpy(padded, bytes.data(), bytes.size());
+        queue(false, socket, ConstSpan<u8>(padded, turn_stream_bytes(bytes.size())));
+    }
+
+    // Over a stream, socket s is a connection of its own, the server's listener 8 + s as a host numbers it.
+    [[nodiscard]] u16 listener_of(u32 socket) const { return stream ? static_cast<u16>(8U + socket) : u16{0U}; }
+
+    // The queued datagram an operation's byte names: over a stream, the oldest of the socket it names.
+    Datagram* pick(Datagram* slots, u8 choice)
+    {
+        if (!stream)
+        {
+            return &slots[choice % kQueue];
+        }
+        Datagram* oldest = nullptr;
+        for (usize index = 0U; index < kQueue; ++index)
+        {
+            const bool older = oldest == nullptr || slots[index].order < oldest->order;
+            oldest = (slots[index].live && slots[index].socket == (choice & 1U) && older) ? &slots[index] : oldest;
+        }
+        return oldest;
+    }
+
+    // Over a stream, `socket`'s connection ends at both ends, and what was on its way is gone.
+    void close(u32 socket)
+    {
+        for (usize index = 0U; index < kQueue; ++index)
+        {
+            up[index].live = up[index].live && up[index].socket != socket;
+            down[index].live = down[index].live && down[index].socket != socket;
+        }
+        const bool held = socket == current_socket && client->state() != TurnClientState::Idle;
+        closed[socket] = true;
+        server->on_closed(listener_of(socket), kSockets[socket], now);
+        client->on_closed(socket);
+        CRD_FUZZ_REQUIRE(!held || (client->state() == TurnClientState::Idle && client->end() == TurnEnd::Closed));
     }
 
     void to_peer(u32, const Endpoint&, ConstSpan<u8>, Ecn, bool) noexcept override {}
@@ -375,6 +431,7 @@ public:
                 std::memcpy(slots[index].bytes, bytes.data(), bytes.size());
                 slots[index].size = bytes.size();
                 slots[index].socket = socket;
+                slots[index].order = queued++;
                 slots[index].live = true;
                 return;
             }
@@ -397,7 +454,7 @@ public:
                               message.find(kStunAttributeErrorCode, attribute) &&
                               stun_read_error_code(attribute, error) && error.code == 437U;
         const bool allocating = client->state() == TurnClientState::Allocating;
-        client->on_datagram(socket, source, bytes, Ecn::Ect0, now);
+        client->on_datagram(socket, source, bytes, stream ? Ecn::NotEct : Ecn::Ect0, now);
         // RFC 8656 section 7.2's note: the first 437 of an allocate() is the client's own orphan, deleted before the
         // Allocate goes again, so the client is still allocating (a 437 it discarded leaves it so too).
         CRD_FUZZ_REQUIRE(!mismatch || !allocating || mismatches > 0U || client->state() == TurnClientState::Allocating);
@@ -431,6 +488,9 @@ public:
     IpAddress named_peers[kPeers]; // peers a CreatePermission or ChannelBind of the allocation named
     usize named_count = 0U;
     u32 current_socket = 0U;
+    bool stream = false;
+    bool closed[2] = {}; // over a stream: the connection closed, and no Allocate started on its socket since
+    u64 queued = 0U;
     bool from_server = false;
     bool refusing = false; // a final refusal of the Allocate is being handed to the client
     StunId latest_allocate;          // the newest Allocate the client sent
@@ -530,7 +590,7 @@ usize forge_data(Input& input, Span<u8> out)
     return writer.ok() ? writer.bytes().size() : 0U;
 }
 
-TurnClientConfig client_config(u8 control, bool wrong)
+TurnClientConfig client_config(u8 control, bool wrong, bool stream)
 {
     TurnClientConfig config;
     config.server = kServer;
@@ -543,6 +603,7 @@ TurnClientConfig client_config(u8 control, bool wrong)
     config.permissions = 3U;
     config.channels = 2U;
     config.transactions = 4U;
+    config.stream = stream;
     return config;
 }
 } // namespace
@@ -558,6 +619,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const u8 control = input.byte();
     Run run;
     run.pacing = (control & 0x10U) != 0U;
+    run.stream = (control & 0x20U) != 0U;
     Relays relays;
     TurnServerConfig server_config;
     server_config.auth.realm = text(kRealm);
@@ -571,7 +633,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                                         run.key) == StunTextError::None);
     {
         TurnServer server(allocator, server_config, relays, run);
-        TurnClient client(allocator, client_config(control, false), run);
+        TurnClient client(allocator, client_config(control, false, run.stream), run);
         CRD_FUZZ_REQUIRE(server.ready() && client.ready());
         run.server = &server;
         run.client = &client;
@@ -586,10 +648,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 case 0U:
                 {
                     const u32 socket = (op >> 4U) & 1U;
+                    const bool closed = run.closed[socket];
+                    run.closed[socket] = false; // the host's new connection, should the Allocate start
                     if (client.allocate(socket, run.now) == TurnStart::Started)
                     {
                         run.current_socket = socket;
                         run.mismatches = 0U;
+                    }
+                    else
+                    {
+                        run.closed[socket] = closed;
                     }
                     break;
                 }
@@ -622,15 +690,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 case 6U:
                 case 7U:
                 {
-                    // Deliver (and with the top bit, keep as a duplicate) one queued datagram each way.
-                    Datagram* slots = ((op & 1U) != 0U) ? run.down : run.up;
-                    Datagram& datagram = slots[input.byte() % kQueue];
-                    if (!datagram.live)
+                    // Deliver (and with the top bit, keep as a duplicate, never over a stream) one queued datagram
+                    // each way.
+                    Datagram* const datagram = run.pick(((op & 1U) != 0U) ? run.down : run.up, input.byte());
+                    if (datagram == nullptr || !datagram->live)
                     {
                         break;
                     }
-                    Datagram copy = datagram;
-                    datagram.live = (op & 0x80U) != 0U;
+                    Datagram copy = *datagram;
+                    datagram->live = (op & 0x80U) != 0U && !run.stream;
                     const ConstSpan<u8> payload(copy.bytes, copy.size);
                     if ((op & 1U) != 0U)
                     {
@@ -638,14 +706,22 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     }
                     else
                     {
-                        server.on_client(0U, kSockets[copy.socket], payload, Ecn::NotEct, run.now);
+                        server.on_client(run.listener_of(copy.socket), kSockets[copy.socket], payload, Ecn::NotEct,
+                                         run.now);
                     }
                     break;
                 }
                 case 8U:
                 {
+                    // A datagram lost; over a stream, the connection's close instead.
+                    const u8 choice = input.byte();
+                    if (run.stream)
+                    {
+                        run.close(choice & 1U);
+                        break;
+                    }
                     Datagram* slots = ((op & 0x10U) != 0U) ? run.down : run.up;
-                    slots[input.byte() % kQueue].live = false;
+                    slots[choice % kQueue].live = false;
                     break;
                 }
                 case 9U:
@@ -702,7 +778,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     }
                     break;
                 default:
-                    static_cast<void>(client.reset(client_config(input.byte(), (op & 0x10U) != 0U)));
+                    static_cast<void>(client.reset(client_config(input.byte(), (op & 0x10U) != 0U, run.stream)));
                     break;
             }
             // An Allocated client holds a relayed address and a lifetime not yet over.
@@ -723,7 +799,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     struct Seed
     {
         const char* name;
-        u8 bytes[40];
+        u8 bytes[56];
         usize size;
     };
     // Programs (control byte first; each operation's bytes as LLVMFuzzerTestOneInput reads them). A delivery's byte
@@ -767,6 +843,23 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
           0x11U, 0x0AU, 0x14U, 0x01U, 0x08U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U, 0x00U, 0x00U,
           0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U},
          37U},
+        // Over a stream (2026-12-15): allocate, bind a channel to peer 1 (its ChannelBind and CreatePermission both
+        // ways), five bytes out as padded ChannelData and three back; the connection closes, and a new one allocates
+        // afresh.
+        {"stream-channel-close",
+         {0x20U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x13U, 0x06U, 0x00U,
+          0x06U, 0x00U, 0x07U, 0x00U, 0x07U, 0x00U, 0x15U, 0x05U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U,
+          0x06U, 0x00U, 0x19U, 0x00U, 0x03U, 0x07U, 0x08U, 0x09U, 0x07U, 0x00U, 0x08U, 0x00U, 0x0DU,
+          0x84U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U},
+         49U},
+        // Over a stream: the authenticated Allocate's success held past Ti ends everything Closed; an Allocate on the
+        // same connection meets its own orphan (437) and deletes it, then the connection closes and a new one
+        // allocates.
+        {"stream-ti",
+         {0x20U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x0DU, 0x84U, 0x00U,
+          0x06U, 0x00U, 0x07U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x08U,
+          0x00U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U, 0x06U, 0x00U, 0x07U, 0x00U},
+         32U},
     };
     for (const Seed& seed : seeds)
     {

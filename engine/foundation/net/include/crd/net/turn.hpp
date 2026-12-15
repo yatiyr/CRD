@@ -17,7 +17,8 @@
 //            relayed addresses through TurnRelays (RFC 6056's random ports are the implementation's).
 //   client   TurnClient: one allocation on one server over one 5-tuple, sans I/O like the server: the Allocate with
 //            section 7.4's waits, refreshes before expiry, permissions and channels kept while the application wants
-//            them, Send and ChannelData out, Data indications and ChannelData in from permitted peers only.
+//            them, Send and ChannelData out, Data indications and ChannelData in from permitted peers only; over UDP or
+//            a stream (no retransmissions, Ti, padded ChannelData, a connection's end ending its allocation).
 //   memory   every table from the injected allocator at construction; nothing after.
 //   threads  one I/O loop owns a server or a client.
 
@@ -446,6 +447,11 @@ struct TurnClientConfig
     // indication goes to the server whenever nothing else has for this long while allocated (RFC 8445 section 11's
     // Tr, 15 s; at least kTurnMinKeepaliveNs); 0 for none (a path without a NAT, or one kept alive otherwise).
     u64 keepalive_ns = 15'000'000'000U;
+    // The 5-tuple is a TCP or TLS-over-TCP connection (RFC 8489 section 6.2.2, RFC 8656 sections 3.1, 12.5 and 15):
+    // no request is sent twice, each timing out after timers.reliable_timeout_ns (Ti), ChannelData goes padded to
+    // four, and nothing carries ECN. The host frames what arrives with turn_frame, hands each message to on_datagram
+    // and reports the connection's end through on_closed.
+    bool stream = false;
 };
 
 inline constexpr u64 kTurnMinKeepaliveNs = 1'000'000'000U;
@@ -468,6 +474,9 @@ enum class TurnEnd : u8
     OutOfSync, // a ChannelBind met 400 (section 12.3): deleted, for a fresh allocation
     Unusable,  // section 7.3: an address of a family the client does not handle or did not ask for, or a success
                // without its relayed address or lifetime: deleted, and no Allocate until reset()
+    Closed,    // over a stream, its connection ended (on_closed, error() Failed), or a request on it went unanswered
+               // for Ti (error() TimedOut), so the connection does not work and the host resets it (RFC 8489 section
+               // 6.2.2): the server ends an allocation with its connection, and the next needs a new one
 };
 
 // Why a request failed: the error response's code, or the STUN client's verdict, or the transaction's end.
@@ -576,7 +585,8 @@ public:
     }
 };
 
-// The client of sections 7 to 12 over UDP, sans I/O: one allocation on one server over one 5-tuple at a time.
+// The client of sections 7 to 12 over UDP or a stream, sans I/O: one allocation on one server over one 5-tuple at a
+// time.
 // Lifetimes count from each request's first send, so the client never believes in a permission, a channel or an
 // allocation the server has already dropped.
 class TurnClient
@@ -603,8 +613,8 @@ public:
     // the longest lifetime the server could have granted, as does a second 437.
     [[nodiscard]] TurnStart allocate(u32 socket, u64 now_ns) noexcept;
     // Targets new credentials or allocation options at the same server, clearing a Blocked refusal; false while not
-    // Idle or for a configuration that changes the server, the table sizes or leaves its bounds. Waits, 440's
-    // families and 437's 5-tuples are the server's facts, kept.
+    // Idle or for a configuration that changes the server, its transport, the table sizes or leaves its bounds. Waits,
+    // 440's families and 437's 5-tuples are the server's facts, kept.
     [[nodiscard]] bool reset(const TurnClientConfig& config) noexcept;
     // Deletes the allocation (a Refresh with LIFETIME 0); every other request is abandoned. An Allocate still on the
     // wire is not: no delete goes before its answer, and only a success is then deleted (section 7.2).
@@ -633,8 +643,13 @@ public:
     // Sends `data` to `peer`: as ChannelData on a bound channel, else as a Send indication (DF only that way).
     [[nodiscard]] TurnSend send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, bool dont_fragment,
                                 u64 now_ns) noexcept;
-    // A datagram that arrived on `socket` from `source`: only the 5-tuple's are taken.
+    // A datagram that arrived on `socket` from `source` (over a stream, one whole message as turn_frame frames it,
+    // its padding included, Not-ECT): only the 5-tuple's are taken.
     void on_datagram(u32 socket, const Endpoint& source, cont::ConstSpan<u8> datagram, Ecn ecn, u64 now_ns) noexcept;
+    // Over a stream, `socket`'s connection ended: closed, reset, failed or never made (RFC 8489 section 6.2.2). Every
+    // transaction on it fails, and an allocation on it ends Closed with nothing sent, the server ending it with the
+    // connection; a 5-tuple kept from an Allocate (SameTuple) went with it, the next connection being another.
+    void on_closed(u32 socket) noexcept;
     // Retransmissions, refreshes and expiries due by `now_ns`; when to run again (kNeverNs: never).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept;
 
@@ -738,6 +753,8 @@ private:
     // Section 7.4: a 437 left on this 5-tuple, counted toward the three before the server's two-minute wait.
     void mismatched(u64 now_ns) noexcept;
     void ended(TurnEnd end) noexcept;
+    // Over a stream, the connection under the allocation ended or does not work: everything ends Closed.
+    void closed(StunOutcome outcome) noexcept;
     void drop_family(u32 family, u64 now_ns) noexcept;
     void on_response(u32 slot, const StunMessage& message, u64 now_ns) noexcept;
     void on_failed(u32 slot, const TurnError& error, const StunMessage* message, u64 now_ns) noexcept;

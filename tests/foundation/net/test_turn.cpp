@@ -1867,10 +1867,10 @@ public:
                 const Sent& earlier = m_log[(m_log_count - back) % kLog];
                 const bool same_id = earlier.size >= kStunHeaderBytes && bytes[0] < 4U &&
                                      std::memcmp(earlier.bytes + 8U, bytes.data() + 8U, kStunIdBytes) == 0;
-                if (same_id &&
-                    (earlier.size != bytes.size() || std::memcmp(earlier.bytes, bytes.data(), bytes.size()) != 0))
+                if (same_id && (stream || earlier.size != bytes.size() ||
+                                std::memcmp(earlier.bytes, bytes.data(), bytes.size()) != 0))
                 {
-                    ++faults;
+                    ++faults; // over a stream nothing goes twice (RFC 8489 section 6.2.2)
                 }
             }
             StunMessage request;
@@ -1879,6 +1879,11 @@ public:
             {
                 ++requests[request.method()];
             }
+            // Over a stream each write is one whole message, padded, and nothing carries ECN (RFC 8656 12.5, 15).
+            const TurnFrame frame = turn_frame(bytes);
+            const bool whole = frame.kind != TurnFrameKind::Partial && frame.kind != TurnFrameKind::Invalid &&
+                               frame.bytes == bytes.size();
+            faults += (stream && (!whole || ecn != Ecn::NotEct)) ? 1U : 0U;
             Sent& sent = m_log[m_log_count++ % kLog];
             std::memcpy(sent.bytes, bytes.data(), bytes.size());
             sent.size = bytes.size();
@@ -1930,13 +1935,46 @@ public:
         }
         for (u32 socket = 0U; socket < kSockets; ++socket)
         {
-            if (listener == 0U && addresses[socket] == client)
+            if (listener != listener_of(socket) || !(addresses[socket] == client))
             {
-                queue(false, socket, forge.rewrite(bytes, faults), ecn);
+                continue;
+            }
+            const ConstSpan<u8> answer = forge.rewrite(bytes, faults);
+            if (!stream)
+            {
+                queue(false, socket, answer, ecn);
                 return;
             }
+            // The server host's write: padded to four, without ECN (sections 12.5 and 16).
+            u8 padded[2048] = {};
+            const usize size = turn_stream_bytes(answer.size());
+            faults += (size > sizeof(padded)) ? 1U : 0U;
+            if (size <= sizeof(padded))
+            {
+                std::memcpy(padded, answer.data(), answer.size());
+                queue(false, socket, ConstSpan<u8>(padded, size), Ecn::NotEct);
+            }
+            return;
         }
         ++faults; // an answer to no client
+    }
+
+    // Over a stream, socket s is a connection of its own, the server's listener 8 + s as a host numbers it.
+    [[nodiscard]] u16 listener_of(u32 socket) const { return stream ? static_cast<u16>(8U + socket) : u16{0U}; }
+
+    // Over a stream, client `socket`'s connection ends: both ends learn it, and what was on its way is lost.
+    void close(u32 socket)
+    {
+        REQUIRE(stream);
+        for (Packet& packet : Span<Packet>(m_packets, kPackets))
+        {
+            packet.live = packet.live && packet.socket != socket;
+        }
+        server->on_closed(listener_of(socket), addresses[socket], now);
+        if (clients[socket] != nullptr)
+        {
+            clients[socket]->on_closed(socket);
+        }
     }
 
     void to_peer(u32 relay, const Endpoint& peer, ConstSpan<u8> bytes, Ecn ecn, bool dont_fragment) noexcept override
@@ -2037,6 +2075,7 @@ public:
     TurnClient* clients[kSockets] = {};
     Endpoint addresses[kSockets];
     u64 now = kSecond;
+    bool stream = false; // each socket a TCP connection to the server: in order, never lost or duplicated
     u64 latency_ns = 10'000'000U;
     u64 jitter_ns = 0U;
     u32 loss_permille = 0U;
@@ -2091,7 +2130,7 @@ private:
         const ConstSpan<u8> bytes(copy.bytes, copy.size);
         if (copy.to_server)
         {
-            server->on_client(0U, addresses[copy.socket], bytes, copy.ecn, now);
+            server->on_client(listener_of(copy.socket), addresses[copy.socket], bytes, copy.ecn, now);
         }
         else if (clients[copy.socket] != nullptr)
         {
@@ -3901,4 +3940,210 @@ TEST_CASE("TURN client: a Binding indication holds the NAT's binding while nothi
     CHECK(!TurnClient(*crd::memory::default_allocator(), fast, application).ready());
     fast.keepalive_ns = kTurnMinKeepaliveNs;
     CHECK(TurnClient(*crd::memory::default_allocator(), fast, application).ready());
+}
+
+TEST_CASE("TURN client over a stream: nothing sent twice, ChannelData padded both ways, no ECN, and the connection's "
+          "close ends the allocation (RFC 8489 6.2.2, RFC 8656 12.5 and 15)",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    wire.stream = true; // the wire faults a request sent twice, a write not one whole padded message, and ECN
+    TurnClientConfig config = Wire::client_config();
+    config.stream = true;
+    Allocated a(wire, config);
+    TurnClient& client = a.client;
+    Application& app = a.application;
+    CHECK(client.counters().requests == 2U); // the challenge, then the authenticated Allocate
+    CHECK(wire.server->allocated(wire.listener_of(0U), wire.addresses[0]));
+    const u16 number = client.bind(kPeer1, wire.now);
+    REQUIRE(number == kTurnChannelFirst);
+    wire.run(wire.now + kSecond);
+    REQUIRE(client.channel(kPeer1, wire.now) == number);
+    // Five bytes go as ChannelData of nine bytes padded to twelve, Not-ECT whatever the application asked for.
+    const u8 odd[] = {1U, 2U, 3U, 4U, 5U};
+    REQUIRE(client.send(kPeer1, odd, Ecn::Ect1, false, wire.now) == TurnSend::Sent);
+    wire.run(wire.now + kSecond);
+    CHECK(wire.peer_count == 1U);
+    CHECK(same(ConstSpan<u8>(wire.peer_bytes, wire.peer_size), odd));
+    CHECK(wire.peer_ecn == Ecn::NotEct);
+    // The peer's three bytes come back as the server's ChannelData padded to eight: delivered without the padding.
+    const u8 three[] = {7U, 8U, 9U};
+    wire.from_peer(kRelay4, kPeer1, three, Ecn::Ect0);
+    wire.run(wire.now + kSecond);
+    CHECK(app.data_count == 1U);
+    CHECK(same(ConstSpan<u8>(app.last_data, app.last_size), three));
+    CHECK(app.last_ecn == Ecn::NotEct);
+    // An hour of refreshes of the allocation, the channel and its permission: each request sent once.
+    wire.run(wire.now + 3600U * kSecond);
+    CHECK(client.state() == TurnClientState::Allocated);
+    CHECK(client.channel(kPeer1, wire.now) == number);
+    CHECK(client.counters().requests >= 20U);
+    CHECK(client.counters().retransmissions == 0U);
+    // The connection closes: the allocation ends at both ends with nothing more sent.
+    const u64 requests = client.counters().requests;
+    const u64 keepalives = client.counters().keepalives;
+    const u32 states = app.state_count;
+    wire.close(0U);
+    CHECK(client.state() == TurnClientState::Idle);
+    CHECK(client.end() == TurnEnd::Closed);
+    CHECK(client.error().outcome == StunOutcome::Failed);
+    CHECK(app.state_count == states + 1U);
+    CHECK(app.last_state == TurnClientState::Idle);
+    CHECK(wire.server->allocations() == 0U);
+    CHECK(client.relayed(AddressFamily::V4).port == 0U);
+    CHECK(client.channel(kPeer1, wire.now) == 0U);
+    CHECK(client.send(kPeer1, odd, Ecn::NotEct, false, wire.now) == TurnSend::NoAllocation);
+    wire.run(wire.now + 600U * kSecond);
+    CHECK(client.counters().requests == requests);
+    CHECK(client.counters().keepalives == keepalives);
+    // The host's next connection on the socket is a new 5-tuple, allocated afresh.
+    REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+    wire.run(wire.now + kSecond);
+    CHECK(client.state() == TurnClientState::Allocated);
+    CHECK(client.end() == TurnEnd::None);
+}
+
+TEST_CASE("TURN client over a stream: a request unanswered for Ti ends everything as the connection's failure, with "
+          "no delete sent over it (RFC 8489 6.2.2)",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    wire.stream = true;
+    TurnClientConfig config = Wire::client_config();
+    config.stream = true;
+    const u64 ti = StunTimers{}.reliable_timeout_ns;
+    REQUIRE(ti == 39'500U * kMs);
+    SECTION("a permission's, allocated")
+    {
+        Allocated a(wire, config);
+        wire.drop_to_server = true;
+        const u64 sent = wire.now;
+        REQUIRE(a.client.permit(kPeer1.address, wire.now));
+        wire.run(sent + ti - kMs);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(wire.requests[kStunMethodCreatepermission] == 1U);
+        wire.run(sent + ti + kMs);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::Closed);
+        CHECK(a.client.error().outcome == StunOutcome::TimedOut);
+        CHECK(a.client.counters().retransmissions == 0U);
+        CHECK(wire.requests[kStunMethodCreatepermission] == 1U);
+        CHECK(wire.requests[kStunMethodRefresh] == 0U);
+        // The host resets the connection (the server's allocation ends with it) and makes a new one.
+        wire.drop_to_server = false;
+        wire.close(0U);
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(a.client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+    }
+    SECTION("the first Allocate")
+    {
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), config, app);
+        wire.attach(0U, client, app);
+        wire.drop_to_server = true;
+        const u64 sent = wire.now;
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(sent + ti - kMs);
+        CHECK(client.state() == TurnClientState::Allocating);
+        wire.run(sent + ti + kMs);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Closed);
+        CHECK(client.error().outcome == StunOutcome::TimedOut);
+        CHECK(wire.requests[kStunMethodAllocate] == 1U);
+    }
+    SECTION("the authenticated Allocate, whose allocation the server made: nothing more over the connection")
+    {
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), config, app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + 25U * kMs); // the challenge answered; the authenticated Allocate on its way
+        REQUIRE(client.counters().requests == 2U);
+        const u64 sent = wire.now - 5U * kMs;
+        wire.drop_to_clients = true;
+        wire.run(sent + ti + kMs);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Closed);
+        CHECK(client.error().outcome == StunOutcome::TimedOut);
+        CHECK(client.counters().requests == 2U); // a delete would go only over the connection that failed
+        wire.close(0U);
+        CHECK(wire.server->allocations() == 0U);
+    }
+}
+
+TEST_CASE("TURN client over a stream: a close while allocating or deleting sends nothing more, frees a kept 5-tuple, "
+          "and ends only its own connection's allocation",
+          "[net][turn][turn-client][net-reach]")
+{
+    Wire wire;
+    wire.stream = true;
+    TurnClientConfig config = Wire::client_config();
+    config.stream = true;
+    SECTION("allocating")
+    {
+        Application app;
+        TurnClient client(*crd::memory::default_allocator(), config, app);
+        wire.attach(0U, client, app);
+        REQUIRE(client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + 25U * kMs);
+        REQUIRE(client.counters().requests == 2U);
+        REQUIRE(client.state() == TurnClientState::Allocating);
+        wire.close(0U);
+        CHECK(client.state() == TurnClientState::Idle);
+        CHECK(client.end() == TurnEnd::Closed);
+        CHECK(client.error().outcome == StunOutcome::Failed);
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(client.counters().requests == 2U);
+        CHECK(wire.server->allocations() == 0U);
+    }
+    SECTION("a release's delete on its way")
+    {
+        Allocated a(wire, config);
+        const u64 requests = a.client.counters().requests;
+        a.client.release(wire.now);
+        REQUIRE(a.client.state() == TurnClientState::Deleting);
+        wire.close(0U);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.end() == TurnEnd::Closed);
+        wire.run(wire.now + 60U * kSecond);
+        CHECK(a.client.counters().requests == requests + 1U);
+        CHECK(wire.server->allocations() == 0U);
+    }
+    SECTION("a delete refused kept the 5-tuple, which the close frees")
+    {
+        Allocated a(wire, config);
+        REQUIRE(wire.forge.arm(kStunMethodRefresh, 403U, 1U));
+        a.client.release(wire.now);
+        wire.run(wire.now + kSecond);
+        CHECK(wire.forge.forged == 1U);
+        CHECK(a.client.state() == TurnClientState::Idle);
+        CHECK(a.client.allocate(0U, wire.now) == TurnStart::SameTuple);
+        wire.close(0U);
+        CHECK(a.client.end() == TurnEnd::Deleted); // ended before the close, which changes nothing of it
+        CHECK(wire.server->allocations() == 0U);
+        REQUIRE(a.client.allocate(0U, wire.now) == TurnStart::Started);
+        wire.run(wire.now + kSecond);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+    }
+    SECTION("another connection's close, a client over UDP, and the transport kept across reset()")
+    {
+        Allocated a(wire, config);
+        Allocated b(wire, config, 1U);
+        wire.close(1U);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(b.client.state() == TurnClientState::Idle);
+        CHECK(b.client.end() == TurnEnd::Closed);
+        a.client.on_closed(1U);
+        CHECK(a.client.state() == TurnClientState::Allocated);
+        CHECK(wire.server->allocations() == 1U);
+        CHECK(!b.client.reset(Wire::client_config()));
+        CHECK(b.client.reset(config));
+        Wire udp;
+        Allocated c(udp);
+        c.client.on_closed(0U);
+        CHECK(c.client.state() == TurnClientState::Allocated);
+    }
 }

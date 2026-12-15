@@ -175,8 +175,8 @@ TurnClient::~TurnClient()
 bool TurnClient::reset(const TurnClientConfig& config) noexcept
 {
     if (!m_ready || m_state != TurnClientState::Idle || !valid(config) || !(config.server == m_config.server) ||
-        config.transactions != m_config.transactions || config.permissions != m_config.permissions ||
-        config.channels != m_config.channels)
+        config.stream != m_config.stream || config.transactions != m_config.transactions ||
+        config.permissions != m_config.permissions || config.channels != m_config.channels)
     {
         return false;
     }
@@ -347,7 +347,7 @@ bool TurnClient::write(u32 slot, const StunId& id, u16& method) noexcept
 void TurnClient::to_server(cont::ConstSpan<u8> bytes, Ecn ecn, u64 now_ns) noexcept
 {
     m_sent_ns = now_ns;
-    m_output.to_server(m_socket, m_config.server, bytes, ecn);
+    m_output.to_server(m_socket, m_config.server, bytes, m_config.stream ? Ecn::NotEct : ecn); // TCP carries none
 }
 
 // Section 9's note: a Binding indication holds the NAT's binding toward the server; the server answers nothing.
@@ -384,7 +384,8 @@ bool TurnClient::start(u32 slot, u64 now_ns) noexcept
     }
     Pending& pending = m_slots[slot];
     pending.first_ns = (pending.first_ns == 0U) ? now_ns : pending.first_ns;
-    pending.transaction.start(id, method, false, m_rto.rto_ns(m_config.timers, now_ns), m_config.timers, now_ns);
+    pending.transaction.start(id, method, m_config.stream, m_rto.rto_ns(m_config.timers, now_ns), m_config.timers,
+                              now_ns);
     transmit(slot, now_ns);
     return true;
 }
@@ -715,6 +716,30 @@ void TurnClient::ended(TurnEnd end) noexcept
     m_output.on_state(m_state);
 }
 
+void TurnClient::on_closed(u32 socket) noexcept
+{
+    if (!m_ready || !m_config.stream)
+    {
+        return;
+    }
+    for (Kept& kept : m_kept)
+    {
+        kept.until_ns = (kept.socket == socket) ? 0U : kept.until_ns;
+    }
+    if (socket == m_socket && m_state != TurnClientState::Idle)
+    {
+        closed(StunOutcome::Failed);
+    }
+}
+
+void TurnClient::closed(StunOutcome outcome) noexcept
+{
+    // No delete: nothing more goes on the connection, and the server ends the allocation with it (S85 decision 10).
+    m_error = TurnError{0U, StunFailure::None, outcome};
+    m_clearing = false;
+    ended(TurnEnd::Closed);
+}
+
 // ---- Permissions and channels ----
 
 // Allocated, and its lifetime not yet passed: an expiry ends it only at the next on_timers.
@@ -958,7 +983,10 @@ TurnSend TurnClient::send(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ec
     {
         const usize size =
             turn_write_channel_data(number, data, cont::Span<u8>(m_scratch, kTurnChannelHeaderBytes + 0xFFFFU));
-        bytes = cont::ConstSpan<u8>(m_scratch, size);
+        // Section 12.5: on a stream the next message starts at a multiple of four (kStunMaxBytes holds the padding).
+        const usize padded = m_config.stream ? turn_stream_bytes(size) : size;
+        std::memset(m_scratch + size, 0, padded - size);
+        bytes = cont::ConstSpan<u8>(m_scratch, padded);
     }
     else
     {
@@ -1615,6 +1643,12 @@ u64 TurnClient::on_timers(u64 now_ns) noexcept
         {
             transmit(slot, now_ns); // the same request's bytes (RFC 8489 section 6.2.1)
             ++m_counters.retransmissions;
+        }
+        else if (pending.transaction.outcome() == StunOutcome::TimedOut && m_config.stream)
+        {
+            // RFC 8489 section 6.2.2: TCP retransmits, and the server answers every request, so a request unanswered
+            // for Ti means the connection does not work; the host resets it.
+            closed(StunOutcome::TimedOut);
         }
         else if (pending.transaction.outcome() != StunOutcome::Pending)
         {
