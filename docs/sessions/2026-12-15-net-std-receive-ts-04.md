@@ -4,54 +4,43 @@
 > Dated evidence; no live status. Current work: [ROADMAP](../ROADMAP.md); current rules: [AGENTS](../../AGENTS.md).
 
 Row: [NET-STD](../ROADMAP.md#slice-net-std). Closes the item [the light review](2026-12-15-standards-register-light-review.md)
-named: the pinned -03 expires on 2027-01-21, so the code and the pin move to -04 (posted 2026-11-16) together.
-Design: [S73](../design/network-foundation.md#receive-timestamps).
+named: the code and pin move from -03 (expires 2027-01-21) to -04 together. Design: [S73](../design/network-foundation.md#receive-timestamps).
 
-- **CI:** nothing from this track. The new reds, win-arm64-debug in 49356378314 and in schedule run 49361704803,
-  fail only on the register's Sudan entry (`crd-check-registers`, `crd-comply-sanctions-import`, and
-  `crd-repository-tools`' UN-embargo case). S/RES/2841 (2026) is still the HTML shell in ODS (S/RES/2840 returns its
-  PDF). I dispatched and cancelled nothing.
-- **Read:** draft-ietf-quic-receive-ts-04, in full, from www.ietf.org/archive/id (29498 bytes, SHA-256
-  `a57d416cbf10eb1923a0446b17459ca0c3ed542b92dd4262c2275217c56574a3`), against -03 (25604 bytes, `03387cf5…8e75`).
+- **CI:** nothing from this track. The new reds (win-arm64-debug in 49356378314 and schedule run 49361704803) fail
+  only on the Sudan entry. S/RES/2841 (2026) is still HTML in ODS. Nothing dispatched or cancelled.
+- **Read:** -04 in full from www.ietf.org/archive/id (29498 bytes, SHA-256 `a57d416c…6574a3`), against -03
+  (25604 bytes, `03387cf5…8e75`).
 
 ## What landed
 
-- **Wire:** each Timestamp Range carries an Additional Timestamp Delta Count (deltas less one), so every range holds
-  at least one delta. The reader, writer and walker changed together, and -03's empty range is now malformed.
-- **Identifiers:** the transport parameters are now 0x1fed5311 and 0x1fed5312, moved through the register and
-  `gen-register-ids.py`. A peer still sending -03's 0x4ac07 and 0x4ac26 negotiates nothing. Those two were the only
-  read identifiers of the reserved form 31N+27, so the GREASE writer's skip loop could no longer run. A build-time
-  check replaces it: `reads_no_reserved_identifier` over the single table `seen_bit` reads.
-- **Errors:** a frame sent to a side that never asked is now PROTOCOL_VIOLATION (section 6; it was FRAME_ENCODING_ERROR).
-  A time decoding past 2^62 - 1 us is FRAME_ENCODING_ERROR (section 6.1), checked on the frame's first time. The 2^62 ns
-  bound stays the section's MAY-ignore case.
-- **Plausibility (section 7.3):** the receive-time gap between two packets must not exceed the time from the earlier
-  one's sending to the frame's arrival. The check is now that the latest receive time less the least one-way delay is
-  at most now, allowing one unit and 1/1024 of the span. -03's spread check let a packet sent 40 ms after another be
-  reported 90 ms after it.
+- **Wire:** each range now carries an Additional Timestamp Delta Count, and -03's empty range is malformed.
+- **Identifiers:** the parameters are now 0x1fed5311 and 0x1fed5312, moved through the register. A peer sending -03's
+  identifiers negotiates nothing. Those two were the only read identifiers of the reserved form, so a build-time check
+  (`reads_no_reserved_identifier`) replaces the GREASE writer's skip loop.
+- **Errors:** a frame never asked for is PROTOCOL_VIOLATION (section 6; it was FRAME_ENCODING_ERROR). A time past
+  2^62 - 1 us is FRAME_ENCODING_ERROR (section 6.1), and the 2^62 ns limit stays the MAY-ignore case.
+- **Section 7.3:** a frame is refused when its latest receive time less its least one-way delay passes now, beyond one
+  unit and 1/1024 of the span. The recovery fuzzer's oracle states the same bound.
 
 ## Evidence
 
-- linux-gcc-debug: the whole `crd-net-tests` suite (1574 cases, 8 skipped) and the corpora of quic-codec,
-  quic-recovery and quic-connection pass. The draft's section 8 examples match byte for byte.
-- Seeds regenerated; the committed seeds equal the generator's. There is a new codec seed (section 8's second example,
-  with ECN).
-- Mutants, each caught:
-  - the reader taking -03's count: the new codec seed;
-  - the allowance without its unit: four section 7.3 checks;
-  - the 6.1 bound unshifted: the connection's 2^42-unit case.
-  - The old spread check would pass the 70 ms report, which the new bound refuses; that is derived, not run.
-- win-clang-cl, win-debug and linux-gcc-release (LTO) built `crd-net-tests` with no warning and passed the affected
-  tags. LLVM 22.1.8 tidy is clean on the ten changed sources (win-tidy database). The lane's `crd-check-*` and
-  `crd-no-*` guards pass but `crd-check-registers`, and `check-registers --today 2026-12-16` fails only on Sudan.
-- On the wire nothing changes size: a count stays one byte (at most 32 per frame), and both identifiers stay 4-byte
-  varints. The simulated GCC rows (`[quic-congestion]`, `[gcc]`) pass unchanged. No per-datagram path outside the
-  timestamp branches was touched, so no board was run.
-- Interop: no pinned peer (ngtcp2 1.26.0, quiche, Quinn, quic-go, picoquic 2026.11.08, msquic 2.6.4) carries
-  -04's identifiers (trees searched 2026-12-15).
+- linux-gcc-debug: the full `crd-net-tests` (1574 cases, 8 skipped) and the three corpora pass, and the section 8
+  examples match byte for byte. The generated seeds are committed, four under their existing SHA-1 names. A new codec
+  seed holds section 8's second example.
+- **Honest frames refused:** none. HEAD, instrumented, refused 6 frames in the suite, all crafted (one connection case
+  and five recovery cases), and 1 in the recovery corpus (synthetic times, which -03's check refuses too).
+- **On -03's check:** the new 7.3 cases fail (four checks).
+- **Mutants caught:** -03's count in the reader (the new codec seed), the allowance without its unit (four checks),
+  and the 6.1 bound unshifted (the 2^42-unit case).
+- win-clang-cl, win-debug and linux-gcc-release (LTO) build `crd-net-tests` with no warning and pass the affected
+  tags. win-clang-cl builds and replays the three fuzz targets.
+- LLVM 22.1.8 tidy is clean on the eleven changed sources. The lane guards pass except `crd-check-registers` (Sudan).
+  `test-repository-tools.py` fails only on the UN-embargo case.
+- **No size change:** counts stay one byte and the identifiers stay 4-byte varints. The GCC rows pass unchanged. No
+  per-datagram path outside the timestamp branches was touched. No pinned peer carries -04.
 
 ## Next
 
 PATH_ACK_RECEIVE_TIMESTAMPS (section 5, 0x03178309 and 0x0317830a) is owed now that RFC 10069 multipath is in. Until it
-lands, timestamps ride path ID 0's ACK frames only; it needs a log and a read per path. Then NET-REACH: TURN over TCP
-and TLS listeners.
+lands, a peer that sends one on a connection that negotiated both extensions gets FRAME_ENCODING_ERROR. It needs the
+codec types, a read per path and a log per path. Then NET-REACH: TURN over TCP and TLS listeners.
