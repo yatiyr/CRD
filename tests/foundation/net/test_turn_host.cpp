@@ -1273,7 +1273,12 @@ public:
     public:
         [[nodiscard]] Endpoint local_endpoint() const noexcept override { return inner->local_endpoint(); }
         [[nodiscard]] Endpoint peer_endpoint() const noexcept override { return inner->peer_endpoint(); }
-        [[nodiscard]] StreamResult read(Span<u8> out) noexcept override { return inner->read(out); }
+        [[nodiscard]] StreamResult read(Span<u8> out) noexcept override
+        {
+            const StreamResult result = inner->read(out);
+            owner->ended = owner->ended || result.ended;
+            return result;
+        }
         [[nodiscard]] StreamResult write(ConstSpan<u8> bytes) noexcept override
         {
             return owner->hold ? StreamResult{0U, SocketError::Busy, false} : inner->write(bytes);
@@ -1331,7 +1336,8 @@ public:
     static constexpr u32 kMostStreams = 8U;
     HostPoller host;
     Held held[kMostStreams];
-    bool hold = false;
+    bool hold = false;  // writes meet Busy
+    bool ended = false; // a read reported a client's end
 };
 } // namespace
 
@@ -1395,6 +1401,72 @@ TEST_CASE("TURN server host over TCP: a client that does not read loses relayed 
     CHECK(host.connections_open() == 1U);
 }
 
+TEST_CASE("TURN server host over TCP: answers waiting at the client's end leave before the FIN when room comes, or "
+          "the connection is reset at stream_drain_ns",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    const TurnHostConfig config = tcp_config(kTcpListeners,
+                                             [](TurnHostConfig& change)
+                                             {
+                                                 change.connections = 1U;
+                                                 change.relays = 2U;
+                                                 change.stream_drain_ns = 2'000'000'000U;
+                                             });
+    HoldingPoller poller(allocator, 1U + config.relays, config.connections + 1U);
+    REQUIRE(poller.host.ready());
+    TurnServerHost host(allocator, clock, config, poller);
+    REQUIRE(host.ready());
+    StreamEnd end(allocator, host.tcp_listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    const Endpoint client = end.socket.local_endpoint();
+    REQUIRE(host.server().allocated(static_cast<u16>(kTurnMaxListeners), client));
+    const u32 before = end.answers;
+
+    // Two Binding requests and the client's end (shutdown of its sending side) while the host's writes are held:
+    // both answered into the connection's buffer, which waits for room. The allocation ends at once, so no peer's
+    // data is queued behind the answers.
+    poller.hold = true;
+    u8 request[32] = {};
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 1U)));
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 2U)));
+    REQUIRE(end.socket.shutdown_send() == SocketError::None);
+    REQUIRE(
+        turn_until(host, clock, nullptr, 0U, [&] { return poller.ended && host.server().counters().bindings == 2U; }));
+    CHECK_FALSE(host.server().allocated(static_cast<u16>(kTurnMaxListeners), client));
+    CHECK(host.connections_open() == 1U);
+    const u64 end_ns = clock.now;
+    bool fin = false;
+    SECTION("room comes: every answer, then a FIN")
+    {
+        clock.now = end_ns + config.stream_drain_ns - 1U;
+        static_cast<void>(host.poll());
+        CHECK(host.connections_open() == 1U);
+        poller.hold = false;
+        REQUIRE(end.closed_by_server([&] { static_cast<void>(host.poll()); }, clock.now, fin));
+        CHECK(fin);
+        CHECK(end.answers == before + 2U);
+        CHECK(host.counters().stream_timeouts == 0U);
+    }
+    SECTION("no room by the bound: a reset, nothing written")
+    {
+        clock.now = end_ns + config.stream_drain_ns - 1U;
+        static_cast<void>(host.poll());
+        CHECK(host.connections_open() == 1U);
+        clock.now = end_ns + config.stream_drain_ns;
+        static_cast<void>(host.poll());
+        CHECK(host.connections_open() == 0U);
+        CHECK(host.counters().stream_timeouts == 1U);
+        poller.hold = false;
+        REQUIRE(end.closed_by_server([&] { static_cast<void>(host.poll()); }, clock.now, fin));
+        CHECK_FALSE(fin);
+        CHECK(end.answers == before);
+    }
+    CHECK(!end.invalid);
+    CHECK(host.counters().stream_closed == 1U);
+}
+
 TEST_CASE("TURN server host over TCP: its configuration's bounds, and storage refused at every step",
           "[net][turn-host][net-reach]")
 {
@@ -1413,6 +1485,7 @@ TEST_CASE("TURN server host over TCP: its configuration's bounds, and storage re
     CHECK(refused([](TurnHostConfig& config) { config.stream_send_bytes = (u32{1} << 24U) + 1U; }));
     CHECK(refused([](TurnHostConfig& config) { config.stream_setup_ns = 0U; }));
     CHECK(refused([](TurnHostConfig& config) { config.stream_frame_ns = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_drain_ns = 0U; }));
     CHECK(!refused([](TurnHostConfig& config) { config.connections = 1U; }));
     // A TCP listener another socket holds.
     SocketError error = SocketError::None;
@@ -2311,6 +2384,116 @@ TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn
         }
         poller.releasing = true;
     }
+    SECTION("after the client's end, stream_drain_ns to answer and write all: a FIN when room comes, a reset at the "
+            "bound")
+    {
+        // Behind one request or 200 (read at once with the end; answers of 32 bytes or more, so those past an answer's
+        // room of the send bytes wait for room), no room or part of an answer's, and a message the end cut: it is
+        // dropped (no frame bound runs), and the bound counts from the end however little was written.
+        struct Drain
+        {
+            u32 requests;
+            usize room;
+            bool comes; // room comes a nanosecond before the bound
+        };
+        for (const Drain drain : {Drain{1U, 0U, false}, Drain{1U, 12U, false}, Drain{200U, 0U, false},
+                                  Drain{1U, 12U, true}, Drain{200U, 0U, true}})
+        {
+            const std::unique_ptr<ScriptedPoller> own = std::make_unique<ScriptedPoller>(1U);
+            ScriptedPoller& ending = *own;
+            TurnHostConfig config = scripted_tcp_config(1U);
+            config.batch = 64U;
+            config.batches_per_poll = 4U;
+            config.stream_frame_ns = 1'000'000'000U;
+            config.stream_drain_ns = 3'000'000'000U;
+            {
+                TurnServerHost host(allocator, clock, config, ending);
+                REQUIRE(host.ready());
+                ending.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+                static_cast<void>(host.poll());
+                ScriptedStream& stream = ending.streams[0];
+                stream.room = drain.room;
+                for (u32 id = 1U; id <= drain.requests; ++id)
+                {
+                    binding_request(stream, static_cast<u8>(id));
+                }
+                const u8 cut[8] = {0x00U, 0x01U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U};
+                REQUIRE(stream.deliver(ConstSpan<u8>(cut, sizeof(cut))) == sizeof(cut));
+                stream.ended = true;
+                stream.ends_with_bytes = true;
+                const u64 end_ns = clock.now;
+                static_cast<void>(host.poll());
+                REQUIRE(stream.end_read);
+                for (const u64 at : {end_ns, end_ns + config.stream_frame_ns, end_ns + config.stream_drain_ns - 1U})
+                {
+                    clock.now = at;
+                    CHECK(host.poll() > clock.now);
+                    CHECK(stream.open);
+                    CHECK(stream.interests == kStreamWritable);
+                    CHECK(ending.spinning() == 0U);
+                }
+                const u64 received = host.counters().stream_received;
+                CHECK(((drain.requests == 1U) ? received == 1U : received < drain.requests));
+                if (drain.comes)
+                {
+                    stream.room = kScriptedUnlimited;
+                    usize answers = 0U;
+                    for (usize turn = 0U; turn < 8U && stream.open; ++turn)
+                    {
+                        static_cast<void>(host.poll());
+                        answers += ending.messages.size();
+                        ending.messages.clear();
+                    }
+                    CHECK(answers + ending.messages_lost == drain.requests);
+                    CHECK(ending.fins[0] == 1U);
+                    CHECK(ending.resets[0] == 0U);
+                    CHECK(host.counters().stream_timeouts == 0U);
+                }
+                else
+                {
+                    clock.now = end_ns + config.stream_drain_ns;
+                    static_cast<void>(host.poll());
+                    CHECK(ending.messages.empty());
+                    CHECK(ending.fins[0] == 0U);
+                    CHECK(ending.resets[0] == 1U);
+                    CHECK(host.counters().stream_timeouts == 1U);
+                }
+                CHECK_FALSE(stream.open);
+                CHECK(host.connections_open() == 0U);
+                clock.now = end_ns;
+            }
+            CHECK(ending.misframed == 0U);
+            CHECK(ending.unprompted_fins == 0U);
+            CHECK(ending.faults == 0U);
+        }
+        poller.releasing = true;
+    }
+    SECTION("room that comes after the turn's reports drains the connection at the turn's end, with its FIN")
+    {
+        // A request and the end read while the socket was full: its answer is queued behind the first, the write
+        // waits for room's report, and the turn's end writes both into room that came meanwhile, then the FIN.
+        TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
+        REQUIRE(host.ready());
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+        static_cast<void>(host.poll());
+        ScriptedStream& stream = poller.streams[0];
+        stream.room = 0U;
+        binding_request(stream, 1U);
+        static_cast<void>(host.poll());
+        REQUIRE(stream.interests == (kStreamReadable | kStreamWritable));
+        binding_request(stream, 2U);
+        stream.ended = true;
+        stream.ends_with_bytes = true;
+        host.wait(clock.now + 1'000'000U); // the reports: readable alone
+        stream.room = kScriptedUnlimited;
+        static_cast<void>(host.poll());
+        CHECK(stream.end_read);
+        CHECK_FALSE(stream.open);
+        CHECK(poller.messages.size() == 2U);
+        CHECK(poller.fins[0] == 1U);
+        CHECK(poller.resets[0] == 0U);
+        poller.releasing = true;
+    }
     SECTION("a refused accept rests the listener 100 ms, then it listens and accepts")
     {
         TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
@@ -2371,7 +2554,8 @@ TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn
         poller.streams[0].ended = true;
         poller.streams[1].ended = true;
         static_cast<void>(host.poll());
-        CHECK(poller.resets[0] == 1U); // its answer cut: never a FIN after part of a message
+        CHECK(poller.streams[0].open); // its answer cut: never a FIN after part of a message, room asked for alone
+        CHECK(poller.streams[0].interests == kStreamWritable);
         CHECK(poller.fins[0] == 0U);
         CHECK(poller.fins[1] == 1U);
         poller.listeners[0].waiting.push_back(kScriptedStrangers[1]);
@@ -2380,6 +2564,11 @@ TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn
         binding_request(poller.streams[1], 4U);
         static_cast<void>(host.poll());
         CHECK(poller.streams[1].frame_size == 0U);
+        poller.streams[0].room = kScriptedUnlimited; // the rest of slot 0's answer, then its FIN
+        static_cast<void>(host.poll());
+        CHECK(!poller.streams[0].open);
+        CHECK(poller.fins[0] == 1U);
+        CHECK(poller.resets[0] == 0U);
         poller.releasing = true;
         ends = true;
     }

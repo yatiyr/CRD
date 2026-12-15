@@ -36,7 +36,8 @@
 //     as the host goes; the listener resting 100 ms after a refused accept and listening again after; a connection the
 //     server never allocated for closed stream_setup_ns after its accept; once writes are free again, no connection
 //     holding a message or asking for room; every Binding request a stranger's connection sent whole answered (an
-//     answer's room) before its FIN, and once writes are free;
+//     answer's room) before its FIN, and once writes are free; after the client's end, a connection of whole
+//     requests reset only stream_drain_ns from the end or at its setup bound, and none open stream_drain_ns past it;
 //   - no spin: a host asleep after two turns in a row holds no connection or listener that both turns' waits reported
 //     unchanged and that is still unchanged (the peer's end stays readable after it is read, as a host's socket
 //     reports it).
@@ -165,7 +166,7 @@ public:
     TurnPorts ports;
     const bool* cut;
     bool stream;       // over a TCP connection
-    bool lost = false; // its connection closed since its last Allocate began: the server may hold nothing for it
+    bool lost = false; // its connection closed or ended since its Allocate began: the server may hold nothing for it
     TurnClient client;
 };
 
@@ -183,6 +184,11 @@ struct Tracked
     u32 requests = 0U;
     u32 answers = 0U;
     u64 fins = 0U;
+    u64 resets = 0U;
+    // The client's end read, and when; a reset, a write refused for good or an error made its socket's (faulted).
+    bool ended = false;
+    u64 ended_ns = 0U;
+    bool faulted = false;
 };
 
 struct World
@@ -221,7 +227,7 @@ struct World
         {
             const TurnClient& client = end->client;
             // A client that heard its allocation live for at least another second: the server ends it no sooner, unless
-            // the connection it came over closed.
+            // the connection it came over closed or the server read its end.
             if (client.state() == TurnClientState::Allocated && client.expiry_ns() > clock.now + 1'000'000'000U &&
                 !end->lost)
             {
@@ -255,13 +261,19 @@ struct World
             Tracked& seen = tracked[slot];
             if (seen.live && (!stream.open || seen.generation != stream.generation))
             {
-                for (const std::unique_ptr<Client>& end : clients)
-                {
-                    end->lost = end->lost || (end->stream && end->self == seen.peer);
-                }
+                lose(seen.peer);
                 // A FIN after the client's end: every request it sent whole was answered first.
                 CRD_FUZZ_REQUIRE(scripted.fins[slot] == seen.fins || !answerable(seen) ||
                                  seen.answers == seen.requests);
+                // After the client's end a connection of whole requests is reset only at a bound, stream_drain_ns
+                // from the end or its setup bound: room may come until then (the end read in this turn counts).
+                const bool same = seen.generation == stream.generation;
+                const bool ended = seen.ended || (same && stream.end_read);
+                const u64 ended_ns = seen.ended ? seen.ended_ns : clock.now;
+                const bool faulted = seen.faulted || (same && (stream.refused || stream.error != SocketError::None));
+                CRD_FUZZ_REQUIRE(scripted.resets[slot] == seen.resets || !ended || !seen.clean || faulted ||
+                                 clock.now >= ended_ns + drain_ns ||
+                                 (!seen.allocated && clock.now >= seen.accepted_ns + setup_ns));
                 seen.live = false;
             }
             if (stream.open && !seen.live)
@@ -272,11 +284,20 @@ struct World
                 seen.peer = stream.peer;
                 seen.live = true;
                 seen.fins = scripted.fins[slot];
+                seen.resets = scripted.resets[slot];
             }
             if (stream.open)
             {
                 seen.allocated =
                     seen.allocated || host->server().allocated(static_cast<u16>(kTurnMaxListeners + slot), stream.peer);
+                seen.faulted =
+                    seen.faulted || stream.error != SocketError::None || stream.refuse_write || stream.refused;
+                if (stream.end_read && !seen.ended)
+                {
+                    seen.ended = true;
+                    seen.ended_ns = clock.now;
+                    lose(stream.peer); // once none of its whole messages waits, its allocation ends
+                }
             }
         }
         CRD_FUZZ_REQUIRE(counters.accepted == accepted);
@@ -296,6 +317,15 @@ struct World
         const bool resting = rested != 0U && clock.now < rest_ns + kListenerRestNs;
         CRD_FUZZ_REQUIRE(scripted.listeners[0].open);
         CRD_FUZZ_REQUIRE(scripted.listeners[0].interests == (resting ? 0U : kStreamReadable));
+    }
+
+    // The client over the connection from `peer`, if any: its allocation may end from now on.
+    void lose(const Endpoint& peer)
+    {
+        for (const std::unique_ptr<Client>& end : clients)
+        {
+            end->lost = end->lost || (end->stream && end->self == peer);
+        }
     }
 
     // Whether a connection's answers are counted: a stranger's, its bytes whole Binding requests, every answer seen.
@@ -349,7 +379,7 @@ struct World
     // listener both turns' waits reported unchanged, and still unchanged (a spin; one asleep turn may leave a stream
     // its budget did not read, which the next turn's budget reads); what the listener and the connections sent reaches
     // the clients, and what a relay sent leaves with the DF its Send asked for; a connection the server never
-    // allocated for lasts stream_setup_ns.
+    // allocated for lasts stream_setup_ns, and none stream_drain_ns past its client's end.
     void turn()
     {
         const usize allocations = allocator.allocations();
@@ -403,6 +433,7 @@ struct World
         {
             const Tracked& seen = tracked[slot];
             CRD_FUZZ_REQUIRE(!seen.live || seen.allocated || clock.now < seen.accepted_ns + setup_ns);
+            CRD_FUZZ_REQUIRE(!seen.live || !seen.ended || clock.now < seen.ended_ns + drain_ns);
         }
     }
 
@@ -420,6 +451,7 @@ struct World
     bool tcp = false;
     u32 connections = 0U; // the host's; the spare slot is this one
     u64 setup_ns = 0U;
+    u64 drain_ns = 0U;
     Tracked tracked[kScriptedStreams];
     u64 rested = 0U;  // refused accepts seen
     u64 rest_ns = 0U; // when the last of them came
@@ -729,8 +761,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         config.stream_message_bytes = ((draws & 0x10U) != 0U) ? 1280U : 2048U;
         config.stream_setup_ns = (1U + ((batch >> 3U) & 3U)) * 1'000'000'000U;
         config.stream_frame_ns = (1U + ((batch >> 5U) & 3U)) * 500U * kMs;
+        config.stream_drain_ns = (1U + ((draws >> 5U) & 3U)) * 500U * kMs;
         world.connections = config.connections;
         world.setup_ns = config.stream_setup_ns;
+        world.drain_ns = config.stream_drain_ns;
     }
     world.relays = (config.relays != 0U) ? config.relays : 8U;
     world.last_port = config.last_port;
@@ -821,7 +855,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     };
     // Configuration bytes: relays, port range, draws, batch, shape (EVEN-PORT per client; 0x10 sockets keep DF; 0x20
     // the host asks to coalesce, 0x40 sockets do; 0x80 two train slots).
-    Seed seeds[20];
+    Seed seeds[24];
     usize count = 0U;
     // Allocate, permit, Send; the peer's datagram back, then one longer than its slot.
     seeds[count].name = "relay-both-ways-and-cut";
@@ -910,8 +944,8 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .add({6U, 0x18U, 0U, 40U, 6U, 4U, 0U, 9U, 0U, 0U, 0U, 0U, 0U, 0U});
     // TCP configuration: range 0x1F a listener, one connection and a send buffer of four answers (0x3F two, 0x5F
     // three; 0x80 a buffer of two answers); draws 0x08 the second client over a connection, 0x10 messages of 1,280
-    // bytes; batch 0x08 to 0x18 the setup bound 2 to 4 s, 0x20 to 0x60 the frame bound 1 to 2 s, 0x80 no turns with
-    // writes free before the host goes.
+    // bytes, 0x20 to 0x60 the drain bound 1 to 2 s; batch 0x08 to 0x18 the setup bound 2 to 4 s, 0x20 to 0x60 the
+    // frame bound 1 to 2 s, 0x80 no turns with writes free before the host goes.
     // The second client allocates over its connection, relays both ways and releases.
     seeds[count].name = "tcp-client-relays";
     seeds[count++].program.add({4U, 0x1FU, 0x0BU, 0U, 0U}).connect().allocate(1U).add({3U, 1U,    0U, 0U, 0U, 0U,
@@ -955,8 +989,9 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .turn()
         .add({0x18U, 1U, 255U})
         .turn();
-    // The client's end after part of an answer: a reset; after all of it: a FIN; the host going with part written: a
-    // reset, with all of it: a FIN (batch 0x80: no turns with writes free before it goes).
+    // The client's end after part of an answer: it waits for room, reset as the host goes; after all of it: a FIN;
+    // the host going with part written: a reset, with all of it: a FIN (batch 0x80: no turns with writes free before
+    // it goes).
     seeds[count].name = "tcp-fin-only-after-all";
     seeds[count++]
         .program.add({4U, 0x5FU, 3U, 0x80U, 0U})
@@ -970,6 +1005,22 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .turn()
         .add({0x15U, 0U, 0x15U, 1U})
         .turn();
+    // Two clients end with their answers unwritten: room comes for one, its answer and a FIN; the other is reset at
+    // the drain bound, 1 s after its end (setup bound 4 s).
+    seeds[count].name = "tcp-drain-fin-or-reset";
+    seeds[count++]
+        .program.add({4U, 0x3FU, 0x23U, 0x18U, 0U})
+        .connect(1U)
+        .connect(2U)
+        .add({0x18U, 0U, 0U, 0x18U, 1U, 0U})
+        .binding(0U, 1U)
+        .binding(1U, 2U)
+        .turn()
+        .add({0x15U, 0U, 0x15U, 1U})
+        .turn()
+        .add({0x18U, 0U, 255U})
+        .turn()
+        .add({1U, 124U, 1U, 1U});
     // A header longer than the connection holds, read past through its zeros; then bytes no message starts with.
     seeds[count].name = "tcp-oversize-then-invalid";
     seeds[count++]

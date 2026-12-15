@@ -67,7 +67,8 @@ constexpr u32 kV6Headers = 48U;
     return sockets && config.tcp_listeners.size() <= kTurnMaxListeners && config.connections >= 1U &&
            config.connections <= kTurnMaxConnections && config.stream_message_bytes >= 1280U &&
            config.stream_message_bytes <= kStunMaxBytes && config.stream_send_bytes >= 2U * kTurnStreamAnswerBytes &&
-           config.stream_send_bytes <= (u32{1} << 24U) && config.stream_setup_ns != 0U && config.stream_frame_ns != 0U;
+           config.stream_send_bytes <= (u32{1} << 24U) && config.stream_setup_ns != 0U &&
+           config.stream_frame_ns != 0U && config.stream_drain_ns != 0U;
 }
 
 // Whether a message the server writes is an answer (a response or error response), not relayed data.
@@ -799,7 +800,11 @@ void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
             end(slot, true, now_ns);
             return;
         }
-        connection.finished = connection.finished || result.ended;
+        if (result.ended && !connection.finished)
+        {
+            connection.finished = true;
+            connection.finished_ns = now_ns;
+        }
         if (result.ended || result.bytes < space)
         {
             break; // drained: a level readiness reports what comes next
@@ -808,6 +813,33 @@ void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
     // The client's end: what it sent whole is handed on first, within the turns' budgets, then what was written for
     // it leaves before the FIN.
     if (connection.finished && !waiting(connection))
+    {
+        drain(slot, now_ns);
+        return;
+    }
+    want(slot);
+    schedule(slot);
+}
+
+void TurnServerHost::drain(u32 slot, u64 now_ns) noexcept
+{
+    Connection& connection = m_connections[slot];
+    if (!connection.ending)
+    {
+        // The client sends nothing more: its allocation goes now, so no peer's data holds the FIN back.
+        connection.ending = true;
+        connection.in_bytes = 0U;
+        connection.skip = 0U;
+        connection.partial_ns = 0U;
+        m_server->on_closed(server_listener(slot), connection.client, now_ns);
+    }
+    // A blocked write waits for its room's report; one not tried since bytes were queued is tried now.
+    if (!connection.blocked && !write(slot))
+    {
+        end(slot, true, now_ns);
+        return;
+    }
+    if (connection.out_end == 0U)
     {
         end(slot, false, now_ns);
         return;
@@ -974,6 +1006,11 @@ void TurnServerHost::schedule(u32 slot) noexcept
         const u64 frame = connection.partial_ns + m_config.stream_frame_ns;
         due = (frame < due) ? frame : due;
     }
+    if (connection.finished)
+    {
+        const u64 drained = connection.finished_ns + m_config.stream_drain_ns;
+        due = (drained < due) ? drained : due;
+    }
     if (due == kNeverNs)
     {
         m_stream_deadlines->unschedule(slot);
@@ -993,7 +1030,8 @@ void TurnServerHost::expire(u32 slot, u64 now_ns) noexcept
     }
     const bool frame = connection.partial_ns != 0U && now_ns - connection.partial_ns >= m_config.stream_frame_ns;
     const bool setup = !connection.allocated && now_ns - connection.unallocated_ns >= m_config.stream_setup_ns;
-    if (frame || setup)
+    const bool drain = connection.finished && now_ns - connection.finished_ns >= m_config.stream_drain_ns;
+    if (frame || setup || drain)
     {
         ++m_counters.stream_timeouts;
         end(slot, true, now_ns);
@@ -1027,9 +1065,13 @@ void TurnServerHost::end(u32 slot, bool reset, u64 now_ns) noexcept
     {
         return;
     }
+    const bool drained = connection.ending; // drain() ended its allocation
     connection.ending = true;
     const bool fin = !reset && written(slot);
-    m_server->on_closed(server_listener(slot), connection.client, now_ns);
+    if (!drained)
+    {
+        m_server->on_closed(server_listener(slot), connection.client, now_ns);
+    }
     m_stream_deadlines->unschedule(slot);
     m_sockets->close_stream(slot, !fin);
     u8* const in = connection.in;
@@ -1066,6 +1108,12 @@ void TurnServerHost::settle(u64 now_ns) noexcept
         {
             connection.listed = false;
             end(slot, true, now_ns);
+            continue;
+        }
+        if (connection.socket != nullptr && connection.ending && connection.out_end == 0U)
+        {
+            connection.listed = false; // drained at the turn's end
+            end(slot, false, now_ns);
             continue;
         }
         if (connection.socket != nullptr)

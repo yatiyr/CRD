@@ -36,8 +36,10 @@
 //             while they do. A connection closes on the client's end or reset, a stream no message can be read from
 //             (Invalid), a failed write, stream_setup_ns without an allocation (from its accept, or its
 //             allocation's end) or stream_frame_ns inside one unfinished message, and its close ends its allocation
-//             (TurnServer::on_closed). After the client's end its whole messages are still handed on, then it ends
-//             with a FIN once its socket took all it held (as at the host's end), a reset otherwise. With every slot held, a connection is accepted only to be reset.
+//             (TurnServer::on_closed). After the client's end its whole messages are still handed on, then its
+//             allocation ends, nothing more is queued and what it holds is written as room comes: a FIN once its
+//             socket took all of it, a reset if stream_drain_ns after the end it has not (and at the host's end if it
+//             has not then). With every slot held, a connection is accepted only to be reset.
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -98,6 +100,7 @@ struct TurnHostConfig
     u32 stream_send_bytes = 32768U;      // what a connection holds for its socket: 2 * kTurnStreamAnswerBytes to 16 MiB
     u64 stream_setup_ns = 30000000000U;  // without an allocation this long, a connection closes
     u64 stream_frame_ns = 10000000000U;  // inside one unfinished message this long, a connection closes
+    u64 stream_drain_ns = 10000000000U;  // after its client's end, this long to answer and write all, or it is reset
 };
 
 struct TurnHostCounters
@@ -117,7 +120,7 @@ struct TurnHostCounters
     u64 stream_refused = 0U;   // connections reset as they came, every slot held
     u64 stream_closed = 0U;    // connections ended (by the client, an error, a bound or the host)
     u64 stream_invalid = 0U;   // of them, on a stream no message can be read from
-    u64 stream_timeouts = 0U;  // of them, past stream_setup_ns or stream_frame_ns
+    u64 stream_timeouts = 0U;  // of them, past stream_setup_ns, stream_frame_ns or stream_drain_ns
     u64 stream_received = 0U;  // messages read from connections
     u64 stream_oversize = 0U;  // of them, longer than stream_message_bytes: read past and dropped
     u64 stream_queued = 0U;    // messages queued for clients
@@ -187,9 +190,10 @@ private:
         u64 budget = 0U;         // messages it may still hand on in that turn
         u8 interests = 0U;       // what the poller reports for it
         bool blocked = false;    // its socket took less than it held: writes wait for room
-        bool finished = false;   // the client's end was read: it closes once no whole message waits
+        u64 finished_ns = 0U;    // when the client's end was read
+        bool finished = false;   // the client's end was read: it drains once no whole message waits
         bool allocated = false;
-        bool ending = false; // its close is under way: its allocation's end changes nothing
+        bool ending = false; // draining or closing: its allocation ended, nothing more is queued for it
         bool listed = false; // in m_listed (list()), kept across a slot's reuse until settle() takes it out
     };
 
@@ -230,6 +234,9 @@ private:
     // Asks the poller for what `slot` waits on: reads while an answer has room and the client has not ended, writes
     // while a write left bytes (those queued since are written at the turn's end, settle()).
     void want(u32 slot) noexcept;
+    // The client's end with no whole message left: ends its allocation and drops the message the end cut, then
+    // closes with a FIN once its socket took all it holds, or asks for room until then (stream_drain_ns bounds it).
+    void drain(u32 slot, u64 now_ns) noexcept;
     // Its next bound's time, or none.
     void schedule(u32 slot) noexcept;
     // A connection whose time came: closed past a bound, or scheduled again.
