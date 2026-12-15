@@ -9,6 +9,7 @@
 
 #include "ingress_fixture.hpp"
 #include "loop_fixture.hpp"
+#include "stream_pipe_fixture.hpp"
 #include "turn_fixture.hpp"
 
 #include <crd/containers/fixed_array.hpp>
@@ -1982,8 +1983,13 @@ struct RelayWire
     class ServerLink final : public TurnServerOutput
     {
     public:
-        void to_client(crd::u16, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept override
+        void to_client(crd::u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn) noexcept override
         {
+            if (listener >= kStreamListener)
+            {
+                wire->to_stream_end(listener - kStreamListener, bytes);
+                return;
+            }
             StunMessage message;
             const bool parsed = message.parse(bytes) == StunRefusal::None;
             if (wire->allocated_ns == 0U && parsed && message.method() == iana::kStunMethodAllocate &&
@@ -2037,8 +2043,20 @@ struct RelayWire
         RelayWire* wire = nullptr;
     };
 
-    // `dont_fragment`: A's Allocates carry DONT-FRAGMENT, which the server takes.
-    explicit RelayWire(usize servers = 1U, bool dont_fragment = false, bool stream = false)
+    // S85's server's listener numbers for A's stream connections: kStreamListener + the connection's slot.
+    static constexpr crd::u16 kStreamListener = 100U;
+
+    // The server's end of one of A's stream connections (TURN over TCP through the pipes).
+    struct StreamEnd
+    {
+        PipeSocket* socket = nullptr;
+        u8 in[4096] = {};
+        usize held = 0U;
+    };
+
+    // `dont_fragment`: A's Allocates carry DONT-FRAGMENT, which the server takes. `stream`: A's server is over a stream
+    // (TurnClientConfig::stream), its connections in the pipes unless `carried` is false (no IceHostConfig::streams).
+    explicit RelayWire(usize servers = 1U, bool dont_fragment = false, bool stream = false, bool carried = true)
         : server(make_server(relays, link)), routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
           ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), b(clock, 2U, b_locals, 64U, nullptr)
     {
@@ -2053,6 +2071,8 @@ struct RelayWire
         IceHostConfig config;
         config.relay.servers = ConstSpan<TurnClientConfig>(turns, servers);
         config.clock = &clock;
+        pipes.listener = &turn_streams;
+        config.streams = (stream && carried) ? &a_streams : nullptr;
         a_slots.sockets = a_sockets;
         config.slots = &a_slots;
         a_sockets[0].local = a_local;
@@ -2219,11 +2239,97 @@ struct RelayWire
         from.signals.clear();
     }
 
+    // What the server writes on connection `slot`, padded to four (section 12.5), counted.
+    void to_stream_end(u32 slot, ConstSpan<u8> bytes)
+    {
+        StreamEnd& end = ends[slot];
+        REQUIRE(end.socket != nullptr);
+        u8 framed[4096] = {};
+        REQUIRE(turn_stream_bytes(bytes.size()) <= sizeof(framed));
+        std::memcpy(framed, bytes.data(), bytes.size());
+        const usize size = turn_stream_bytes(bytes.size());
+        CHECK(end.socket->write(ConstSpan<u8>(framed, size)).bytes == size);
+        const u8 first = bytes.empty() ? 0U : bytes[0];
+        stream_channel_to_a += (first >= 64U && first <= 79U) ? 1U : 0U;
+        ++stream_to_a;
+    }
+
+    // The server's ends: accepts A's new connections, hands each whole message to the server as its connection's
+    // listener's, and ends the allocation of a connection A ended or reset.
+    void serve_stream_ends()
+    {
+        for (u32 slot = 0U; slot < PipePoller::kSlots; ++slot)
+        {
+            if (ends[slot].socket != nullptr)
+            {
+                continue;
+            }
+            SocketError error = SocketError::None;
+            StreamSocket* const accepted = turn_streams.accept(slot, error);
+            if (accepted == nullptr)
+            {
+                break;
+            }
+            ends[slot] = StreamEnd{};
+            ends[slot].socket = static_cast<PipeSocket*>(accepted);
+            ++stream_accepts;
+        }
+        for (u32 slot = 0U; slot < PipePoller::kSlots; ++slot)
+        {
+            StreamEnd& end = ends[slot];
+            if (end.socket == nullptr)
+            {
+                continue;
+            }
+            const auto listener = static_cast<crd::u16>(kStreamListener + slot);
+            const Endpoint client = end.socket->peer_endpoint();
+            const StreamResult got = end.socket->read(Span<u8>(end.in + end.held, sizeof(end.in) - end.held));
+            end.held += got.bytes;
+            usize at = 0U;
+            for (;;)
+            {
+                const TurnFrame frame = turn_frame(ConstSpan<u8>(end.in + at, end.held - at));
+                if (frame.kind == TurnFrameKind::Partial || frame.kind == TurnFrameKind::Invalid)
+                {
+                    CHECK(frame.kind != TurnFrameKind::Invalid);
+                    break;
+                }
+                const ConstSpan<u8> message(end.in + at, frame.bytes);
+                const u8 first = message[0];
+                stream_channel_from_a += (first >= 64U && first <= 79U) ? 1U : 0U;
+                ++stream_from_a;
+                server->on_client(listener, client, message, Ecn::NotEct, clock.now);
+                at += frame.bytes;
+            }
+            std::memmove(end.in, end.in + at, end.held - at);
+            end.held -= at;
+            if (got.ended || (got.error != SocketError::None && got.error != SocketError::Busy))
+            {
+                stream_resets_from_a += (got.error == SocketError::Reset) ? 1U : 0U;
+                stream_fins_from_a += got.ended ? 1U : 0U;
+                server->on_closed(listener, client, clock.now);
+                turn_streams.close(slot, false);
+                end = StreamEnd{};
+            }
+        }
+    }
+
+    // The server ends connection `slot` (a FIN, or a reset), its allocation with it.
+    void end_stream_end(u32 slot, bool reset)
+    {
+        StreamEnd& end = ends[slot];
+        REQUIRE(end.socket != nullptr);
+        server->on_closed(static_cast<crd::u16>(kStreamListener + slot), end.socket->peer_endpoint(), clock.now);
+        turn_streams.close(slot, reset);
+        end = StreamEnd{};
+    }
+
     // One millisecond (or `step_ns`): signalling, the wire through the server and the firewall, both loops' turns.
     void tick(u64 step_ns = kMs)
     {
         signal(a_events, as, bs);
         signal(b.events, bs, as);
+        serve_stream_ends();
         for (VirtualSocket& socket : a_sockets)
         {
             for (usize index = 0U; index < socket.sent_count; ++index)
@@ -2375,6 +2481,17 @@ struct RelayWire
     QuicCount quic;
     VirtualSocket a_sockets[2]; // a socket and a free slot
     VirtualSlots a_slots;
+    PipeNetwork pipes;                         // A's stream connections to the server (stream servers)
+    PipePoller a_streams{pipes, a_local};      // A's ends, the host's stream set
+    PipePoller turn_streams{pipes, turn_at()}; // the server's
+    StreamEnd ends[PipePoller::kSlots];
+    usize stream_accepts = 0U;        // connections the server accepted
+    usize stream_from_a = 0U;         // whole messages A sent over them
+    usize stream_channel_from_a = 0U; // of them, ChannelData
+    usize stream_to_a = 0U;           // messages the server wrote to A over them
+    usize stream_channel_to_a = 0U;   // of them, ChannelData
+    usize stream_fins_from_a = 0U;
+    usize stream_resets_from_a = 0U;
     Events a_events;
     Session as[2]; // before the hosts: a host outlives none of its sessions
     Session bs[2];
@@ -3516,9 +3633,243 @@ TEST_CASE("ICE host: a session removed from a shared allocation is no route to i
     CHECK(wire->as[1].agent->state() == IceState::Completed);
 }
 
+TEST_CASE("ICE host: a TURN server over a stream carries the allocation on a connection of its own from the base, "
+          "through which a session behind a firewall completes and channel data keeps consent both ways past 40 s, "
+          "never over UDP",
+          "[net][ice-host][net-reach][ice-relay][turn-stream]")
+{
+    auto wire = std::make_unique<RelayWire>(1U, false, true);
+    REQUIRE(wire->a_ice->ready());
+    wire->add(0U);
+    wire->complete(0U);
+    REQUIRE(wire->run(40U * kSecond, [] { return false; }) == false);
+    CHECK(wire->as[0].agent->state() == IceState::Completed);
+    CHECK(wire->bs[0].agent->state() == IceState::Completed);
+    CHECK(wire->a_events.failed[0] == 0U);
+    CHECK(wire->b.events.failed[0] == 0U);
+    // One connection, from the base's address (RFC 8445 section 5.1.1.1), whose mapping is the relayed candidate's
+    // related address.
+    CHECK(wire->stream_accepts == 1U);
+    CHECK(wire->a_streams.last_from == wire->a_local.address);
+    CHECK(wire->related[0] == wire->a_local);
+    CHECK(wire->server->allocations() == 1U);
+    // Consent both ways as ChannelData through the connection (at most 6 s apart, each answered), none over UDP, and
+    // the datagram socket names no channel data at all.
+    CHECK(wire->stream_channel_from_a >= 12U);
+    CHECK(wire->stream_channel_to_a >= 12U);
+    CHECK(wire->channel_from_a == 0U);
+    CHECK(wire->a_loop->counters().channel_data == 0U);
+    CHECK(wire->a_ice->channel_sockets() == 0U);
+    const IceHostCounters& counters = wire->a_ice->counters();
+    CHECK(counters.streams_opened == 1U);
+    CHECK(counters.streams_ended == 0U);
+    CHECK(counters.stream_dropped == 0U);
+    CHECK(counters.relayed_received >= 12U);
+    CHECK(counters.relayed_sent >= 12U);
+    CHECK(counters.relayed_unrouted == 0U);
+    CHECK(counters.turn_received >= wire->stream_to_a);
+    CHECK(wire->quic.seen == 0U);
+    CHECK(wire->a_loop->counters().foreign == 0U);
+    // While it stands the loop's wait takes the stream set's handle after the watch's place (none here).
+    crd::u64 standing[kMaxWaitAlso] = {};
+    CHECK(wire->a_ice->wait_handles(Span<crd::u64>(standing)) == 2U);
+    CHECK(standing[0] == kNoWaitHandle);
+    CHECK(standing[1] == wire->a_streams.wait_handle());
+
+    // Both sessions removed: the delete goes through the connection, which the relay then ends with a FIN; nothing
+    // is told back, and the host's turns stop looking at the stream set.
+    wire->a_ice->remove(0U);
+    wire->b.ice.remove(0U);
+    REQUIRE(wire->run(5U * kSecond, [&] { return wire->stream_fins_from_a == 1U; }));
+    CHECK(wire->server->allocations() == 0U);
+    CHECK(wire->server->counters().ended == 1U);
+    CHECK(wire->stream_resets_from_a == 0U);
+    CHECK(wire->a_ice->counters().streams_ended == 0U);
+    crd::u64 handles[kMaxWaitAlso] = {};
+    CHECK(wire->a_ice->wait_handles(Span<crd::u64>(handles)) == 0U);
+}
+
+TEST_CASE("ICE host: a relayed socket's datagram on a stream allocation is ChannelData through its connection, padded, "
+          "never the datagram socket; a full connection drops it whole; a write that fails ends the connection at "
+          "the turn's end with no new one between; no datagram socket's Packet Too Big report names its route",
+          "[net][ice-host][net-reach][ice-relay][turn-stream][relayed-quic]")
+{
+    auto wire = std::make_unique<RelayWire>(1U, false, true);
+    wire->add(0U, false);
+    wire->complete(0U);
+    IceHost& ice = *wire->a_ice;
+    const Endpoint peer = wire->b_locals[0];
+    const crd::isize found = ice.socket_of(relay_at(0U));
+    REQUIRE(found == static_cast<crd::isize>(kFirstRelayedSocket));
+    const auto relayed = static_cast<u32>(found);
+    crd::u16 channel = 0U;
+    REQUIRE(wire->run(1U * kSecond,
+                      [&]
+                      {
+                          u64 until = 0U;
+                          channel = ice.relay()->channel(0U, peer, wire->clock.now, until);
+                          return channel != 0U;
+                      }));
+    // The route names the stream: the datagram socket under it neither carries nor holds back what is sent there.
+    RelayRoute route;
+    REQUIRE(ice.relayed_route(relayed, route));
+    CHECK(route.stream);
+    CHECK(route.socket == 0U);
+
+    // A 61-byte datagram: Sent through the connection, padded to 68 bytes with its header, whether the route is
+    // found or the hint holds it; nothing leaves the datagram socket.
+    u8 bytes[kRelayHeaderBytes + 1200U] = {};
+    RelayHint hint;
+    RelayRoute out;
+    const usize to_peer = wire->to_peer[0];
+    const usize from_a = wire->stream_channel_from_a;
+    const usize sent = wire->a_sockets[0].sent_count;
+    for (u32 round = 0U; round < 2U; ++round)
+    {
+        std::memset(bytes + kRelayHeaderBytes, 0x41 + static_cast<int>(round), 61U);
+        CHECK(ice.wrap(relayed, peer, Span<u8>(bytes, kRelayHeaderBytes + 61U), Ecn::NotEct, wire->clock.now, hint,
+                       out) == RelayWrap::Sent);
+        CHECK(hint.route.stream);
+        CHECK(hint.channel == channel);
+    }
+    CHECK(wire->a_sockets[0].sent_count == sent);
+    CHECK(ice.counters().relayed_streamed == 2U);
+    CHECK(ice.counters().relayed_wrapped == 0U);
+    wire->tick();
+    CHECK(wire->stream_channel_from_a == from_a + 2U);
+    CHECK(wire->to_peer[0] == to_peer + 2U);
+    CHECK(wire->to_peer_bytes == 61U);
+
+    // Its server's leg is the connection: a report on the base's datagram socket from the server quoting ChannelData of
+    // that channel names no relayed socket.
+    u8 quote[kRelayHeaderBytes + 40U] = {};
+    quote[0] = static_cast<u8>(channel >> 8U);
+    quote[1] = static_cast<u8>(channel & 0xFFU);
+    quote[2] = static_cast<u8>(1300U >> 8U);
+    quote[3] = static_cast<u8>(1300U & 0xFFU);
+    quote[kRelayHeaderBytes] = 0x41U;
+    ReceivedDatagram report;
+    report.storage = Span<u8>(quote);
+    report.size = sizeof(quote);
+    report.peer = turn_at();
+    report.socket = 0U;
+    report.too_big = 1280U;
+    RelayedDatagram named;
+    CHECK(ice.relayed_too_big(report, named) == 0U);
+    CHECK(named.bytes.empty());
+
+    // The connection takes nothing more (the server reads none of it): 1200-byte datagrams fill its buffer past the
+    // requests' room, then each is dropped whole.
+    PipeLink* const link = wire->a_streams.link_of(0U);
+    REQUIRE(link != nullptr);
+    link->to_server.limit = link->to_server.size;
+    u32 taken = 0U;
+    u64 dropped = ice.counters().relayed_dropped;
+    while (ice.wrap(relayed, peer, Span<u8>(bytes), Ecn::NotEct, wire->clock.now, hint, out) == RelayWrap::Sent)
+    {
+        ++taken;
+        REQUIRE(taken < 64U);
+    }
+    const TurnStreamConfig buffers;
+    const u32 room = buffers.send_bytes - (buffers.requests * static_cast<u32>(kTurnRequestBytes));
+    CHECK(taken == room / static_cast<u32>(kRelayHeaderBytes + 1200U));
+    CHECK(ice.counters().relayed_dropped == dropped + 1U);
+    CHECK(ice.counters().streams_ended == 0U);
+
+    // Once the server reads again, what the connection held is written as room comes and relayed whole.
+    const usize relayed_before = wire->to_peer[0];
+    link->to_server.limit = kPipeBytes;
+    REQUIRE(wire->run(1U * kSecond, [&] { return wire->to_peer[0] >= relayed_before + taken; }));
+    CHECK(wire->to_peer_bytes == 1200U);
+
+    // A write the socket fails ends the connection inside the send: dropped, and so is the next, with no new
+    // connection made, not even for what the relay sends before it hears of the end (the delete of a session removed
+    // then); the end reaches the relay at the next turn, at once, and the selected relayed pair fails.
+    const bool removed = GENERATE(false, true);
+    INFO("removed between " << removed);
+    link->client.write_error = SocketError::Reset;
+    std::memset(bytes, 0, sizeof(bytes));
+    RelayHint fresh;
+    dropped = ice.counters().relayed_dropped;
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes, kRelayHeaderBytes + 61U), Ecn::NotEct, wire->clock.now, fresh, out) ==
+          RelayWrap::Dropped);
+    CHECK(ice.wrap(relayed, peer, Span<u8>(bytes, kRelayHeaderBytes + 61U), Ecn::NotEct, wire->clock.now, fresh, out) ==
+          RelayWrap::Dropped);
+    CHECK(ice.counters().relayed_dropped == dropped + 2U);
+    CHECK(ice.counters().streams_ended == 0U);
+    // The end found inside the send asks for the next turn at once, whose look tells it.
+    CHECK(ice.on_timers(wire->clock.now) == wire->clock.now);
+    CHECK(ice.counters().streams_ended == 0U);
+    if (removed)
+    {
+        const u64 before = ice.counters().stream_dropped;
+        ice.remove(0U);
+        CHECK(ice.counters().stream_dropped > before);
+        wire->tick();
+        CHECK(ice.counters().streams_ended == 1U);
+        REQUIRE(wire->run(1U * kSecond, [] { return false; }) == false);
+    }
+    else
+    {
+        wire->tick();
+        CHECK(ice.counters().streams_ended == 1U);
+        REQUIRE(wire->run(1U * kSecond, [&] { return wire->as[0].agent->state() != IceState::Completed; }));
+        CHECK(wire->as[0].agent->state() == IceState::Failed);
+    }
+    CHECK(wire->stream_accepts == 1U);
+    CHECK(ice.counters().streams_opened == 1U);
+    CHECK(ice.counters().streams_ended == 1U);
+}
+
+TEST_CASE("ICE host: a stream connection the server ends under a selected relayed pair ends its allocation, told to "
+          "the relay at that turn, and the session fails; a FIN and a reset alike",
+          "[net][ice-host][net-reach][ice-relay][turn-stream]")
+{
+    const bool reset = GENERATE(false, true);
+    INFO("reset " << reset);
+    auto wire = std::make_unique<RelayWire>(1U, false, true);
+    wire->add(0U);
+    wire->complete(0U);
+    REQUIRE(wire->stream_accepts == 1U);
+    wire->end_stream_end(0U, reset);
+    REQUIRE(wire->run(1U * kSecond, [&] { return wire->as[0].agent->state() != IceState::Completed; }));
+    CHECK(wire->as[0].agent->state() == IceState::Failed);
+    CHECK(wire->a_ice->counters().streams_ended == 1U);
+    CHECK(wire->a_ice->counters().stream_dropped == 0U);
+    // The relayed candidate was lost: its relayed socket names nothing any more, and no new connection was made.
+    CHECK(wire->a_ice->socket_of(relay_at(0U)) < 0);
+    CHECK(wire->stream_accepts == 1U);
+}
+
+TEST_CASE("ICE host: a stream connection that cannot be made ends its allocation at the turn's end, the session "
+          "gathering on, and a new connection is made for the next Allocate",
+          "[net][ice-host][net-reach][ice-relay][turn-stream]")
+{
+    auto wire = std::make_unique<RelayWire>(1U, false, true);
+    wire->pipes.connect_error = SocketError::Refused;
+    wire->add(0U);
+    REQUIRE(wire->run(2U * kSecond, [&] { return wire->a_events.gathered[0] != 0U; }));
+    const IceHostCounters& counters = wire->a_ice->counters();
+    CHECK(counters.streams_opened == 0U);
+    CHECK(counters.streams_ended >= 1U);
+    CHECK(wire->stream_accepts == 0U);
+    CHECK(wire->relayed_signals[0] == 0U);
+    // The failed connect was told once, and nothing retries it while no user waits for the allocation.
+    REQUIRE(wire->run(1U * kSecond, [] { return false; }) == false);
+    CHECK(counters.streams_ended == 1U);
+    // Connections are made again: a session joining has the allocation made anew on a new connection.
+    wire->pipes.connect_error = SocketError::None;
+    wire->add(1U);
+    REQUIRE(wire->run(2U * kSecond, [&] { return wire->relayed_signals[1] != 0U; }));
+    CHECK(counters.streams_opened == 1U);
+    CHECK(counters.streams_ended == 1U);
+    CHECK(wire->stream_accepts == 1U);
+    CHECK(wire->server->allocations() == 1U);
+}
+
 TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite or failed one is "
-          "served without the relay, and a relay that cannot be made or holds a stream server leaves the host not "
-          "ready",
+          "served without the relay, and a relay that cannot be made or holds a stream server without a stream set "
+          "leaves the host not ready",
           "[net][ice-host][net-reach][ice-relay]")
 {
     auto wire = std::make_unique<RelayWire>();
@@ -3554,9 +3905,11 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
     // More servers than a relay takes.
     auto refused = std::make_unique<RelayWire>(kIceMaxServers + 1U);
     CHECK_FALSE(refused->a_ice->ready());
-    // A server over a stream, whose connections the host does not carry yet (S89 decision 8).
-    auto streamed = std::make_unique<RelayWire>(1U, false, true);
+    // A server over a stream with no stream set to carry its connections (S89 decision 8); with one, it is served.
+    auto streamed = std::make_unique<RelayWire>(1U, false, true, false);
     CHECK_FALSE(streamed->a_ice->ready());
+    auto carried = std::make_unique<RelayWire>(1U, false, true);
+    CHECK(carried->a_ice->ready());
 }
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID

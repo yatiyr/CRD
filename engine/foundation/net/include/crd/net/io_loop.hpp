@@ -159,6 +159,9 @@ struct RelayRoute
     // The largest datagram a path MTU probe from the relayed socket may carry (PathRelay::probe); 0 when its server did
     // not take DONT-FRAGMENT, so nothing sent through it can prove a size (S92 decision 2).
     u32 probe_bytes = 0U;
+    // The allocation rides a stream connection (TURN over TCP): what is sent there the relay carries itself (wrap()
+    // is Sent, never Wrapped), so `socket` neither carries it nor holds it back.
+    bool stream = false;
 };
 
 // What a PathRelay remembers between one sender's datagrams (one per connection, value-initialised at first): the
@@ -176,7 +179,8 @@ struct RelayHint
 enum class RelayWrap : u8
 {
     Wrapped, // ChannelData: the header written, the whole to leave by RelayRoute::socket toward RelayRoute::server
-    Sent,    // no channel bound to the peer yet: the relay sent it as a Send indication of its own
+    Sent,    // the relay sent it itself: a Send indication (no channel bound to the peer yet), or ChannelData over its
+             // server's stream connection, which the datagram socket never carries
     Dropped, // neither: no allocation stands under the socket, or the relay refused it (counted by the relay)
 };
 
@@ -252,6 +256,17 @@ public:
     [[nodiscard]] virtual bool turn_server(const Endpoint& peer) const noexcept
     {
         static_cast<void>(peer);
+        return false;
+    }
+    // A peer's QUIC a TURN server relayed over one of the handler's stream connections (TCP: RFC 8656 section 3.1),
+    // asked at each turn after the sockets' datagrams and before the timers, until false or the turn's budget: the
+    // handler serves its connections then (at most one look at them a turn) and fills `out` received on the relayed
+    // socket from the peer, Not-ECT, its storage the handler's own, writable (a connection decrypts in place) and
+    // valid until the next call into the handler. False when none is left this turn.
+    [[nodiscard]] virtual bool next_streamed(u64 now_ns, ReceivedDatagram& out) noexcept
+    {
+        static_cast<void>(now_ns);
+        static_cast<void>(out);
         return false;
     }
     // The handler's relayed sockets, through which the loop's stateless answers to a relayed datagram go; null for
@@ -454,6 +469,7 @@ struct IoLoopCounters
     u64 stun_cut = 0U;        // STUN longer than slot_bytes, read cut short: dropped
     u64 channel_data = 0U;    // TURN channel data the MultiplexHandler took (on_channel)
     u64 relayed = 0U;         // peers' QUIC the MultiplexHandler took from a TURN server, handed on (RelayedDatagram)
+    u64 streamed = 0U;        // of those, over the handler's stream connections (MultiplexHandler::next_streamed)
     u64 relayed_too_big = 0U; // Packet Too Big reports on a server's leg handed on as their relayed socket's
     u64 turn_unanswered = 0U; // datagrams of no connection from a TURN server of the MultiplexHandler: no reset sent
     u64 sockets_opened = 0U;  // free slots taken up once they opened
@@ -515,6 +531,8 @@ private:
     // A peer's QUIC inside `datagram` the multiplex handler unwrapped, admitted as received on its relayed socket.
     void admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagram& relayed, u64 now_ns,
                        u64 unix_seconds) noexcept;
+    // Admits the peers' QUIC the multiplex handler's stream connections carried this turn, up to the turn's budget.
+    void admit_streamed(u64 now_ns, u64 unix_seconds) noexcept;
     // Reads the multiplex handler's relaying sockets after a call into it.
     void read_channels() noexcept;
     void queue_answer(const IngressDecision& decision, const ReceivedDatagram& datagram, u64 now_ns,

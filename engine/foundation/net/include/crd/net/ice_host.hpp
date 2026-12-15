@@ -44,8 +44,19 @@
 //              ending the host removes its sessions and turns the loop until channel_sockets() is 0; a host destroyed
 //              with allocations leaves them to expire at their servers. What leaving sends, from remove() between
 //              turns too, claims the floor at the loop clock's time and is sent at once (IceHostConfig::clock).
-//   memory     the queue from the injected allocator at construction, and the relay's tables per base when it joins
-//              (at construction, and a slot taken up); nothing else after.
+//   streams    a TURN server over TCP (TurnClientConfig::stream; S89 decision 8) carries each allocation on a
+//              connection of its own, a TurnStream in slot i of IceHostConfig::streams for the relay's entry i, made
+//              from the entry's base at its first message. The stream set's handle joins the loop's wait after the
+//              watch's; while a connection stands the host looks at the set once a turn (the loop waits only when idle)
+//              and hands the peers' QUIC it carries to the loop in place (MultiplexHandler::next_streamed), TURN's own
+//              messages to the relay. A relayed QUIC datagram on such an allocation is ChannelData through the
+//              connection, padded, never the datagram socket; one the connection has no room for is dropped whole, as a
+//              full path drops it. A connection that ends under the relay (the server's end, a reset, a connect or
+//              write that failed, a request with no room) is told to it at the next look, never inside its call; an
+//              end found inside a send asks for that turn at once.
+//   memory     the queue from the injected allocator at construction, the stream connections' buffers with a stream
+//              server, and the relay's tables per base when it joins (at construction, and a slot taken up); nothing
+//              else after.
 //   threads    the loop's thread: add(), remove() and observed_address() too.
 
 #include <crd/containers/span.hpp>
@@ -55,6 +66,7 @@
 #include <crd/net/ice_gather.hpp>
 #include <crd/net/ice_relay.hpp>
 #include <crd/net/io_loop.hpp>
+#include <crd/net/turn_stream.hpp>
 #include <crd/net/udp.hpp>
 
 namespace crd::memory
@@ -65,6 +77,7 @@ class IAllocator;
 namespace crd::net
 {
 class HostAddressWatch;
+class StreamPoller;
 struct HostAddress;
 
 inline constexpr u32 kIceMaxSessions = 64U;
@@ -168,9 +181,14 @@ struct IceHostConfig
     bool ipv6_only = false;      // ice_host_candidates' rule for the gained addresses
     bool conceal_gained = false; // a gained host candidate is a base alone (IceGathered::conceal), never signalled
     // The host's TURN servers and their allocations' timing (S89): with servers, the host's one IceRelay over its
-    // bases, whose allocator, users (one per session) and floor (the host's) the host sets. No servers: no relay. A
-    // server over a stream (TurnClientConfig::stream) makes the host not valid: its connections are not carried yet.
+    // bases, whose allocator, users (one per session) and floor (the host's) the host sets. No servers: no relay.
     IceRelayConfig relay;
+    // The connections of the TURN servers over a stream (TurnClientConfig::stream), which outlives the host: its slots
+    // 0 to kIceMaxRelays - 1 are the host's, the relay's entry i in slot i (the host's TcpPoller; NET-SIM's virtual
+    // streams, a test's pipes). Required with a stream server. Each connection's buffers are `stream_buffers`, its
+    // requests' room the most transactions of any stream server.
+    StreamPoller* streams = nullptr;
+    TurnStreamConfig stream_buffers;
     // The loop's clock, which outlives the host; required with TURN servers: remove() and restart(), the
     // application's calls between turns, leave the relay at its time, and what that sends claims the floor then.
     const TransportClock* clock = nullptr;
@@ -201,8 +219,14 @@ struct IceHostCounters
     u64 relayed_indicated = 0U;   // and those sent as Send indications, before their channel was bound
     u64 relayed_dropped = 0U;     // and those neither took: no allocation stands, or the relay refused them
     u64 relayed_probes = 0U;      // path MTU probes on a relayed socket sent as Send indications carrying DONT-FRAGMENT
+    u64 relayed_streamed = 0U;    // QUIC datagrams on a relayed socket sent as ChannelData through a stream connection
     // Bases the relay could not take whole (IceRelay::add_base: a server of its family found no entry free).
     u64 relay_bases_refused = 0U;
+
+    // Stream servers' connections (IceHostConfig::streams).
+    u64 streams_opened = 0U; // connections the relay asked for, started
+    u64 streams_ended = 0U;  // ended under the relay (the server's end, a reset, a failed connect or write) and told
+    u64 stream_dropped = 0U; // messages a connection did not take: no room, or its end not yet told to the relay
 };
 
 class IceHost final : public MultiplexHandler, public PathConsent, public PathRelay
@@ -210,7 +234,8 @@ class IceHost final : public MultiplexHandler, public PathConsent, public PathRe
 public:
     // `sockets`, `events` and every session added outlive the host. ready() is false when the configuration is out of
     // range (no queue slots, a floor under section 14.2's 5 ms, its own or shared, TURN servers without a clock or
-    // more than a relay takes), the socket set is empty or the allocator refused.
+    // more than a relay takes, a stream server without IceHostConfig::streams), the socket set is empty or the
+    // allocator refused.
     IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHostEvents& events,
             const IceHostConfig& config) noexcept;
     ~IceHost() override;
@@ -309,9 +334,13 @@ public:
     [[nodiscard]] u32 relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept override;
     // The sockets whose base holds an allocation, kept as the relay changes.
     [[nodiscard]] u32 channel_sockets() const noexcept override { return m_channels; }
+    // A peer's QUIC over a stream connection, in place in its receive buffer: the first call of a turn looks at the
+    // stream set and serves what it reports; TURN's messages go to the relay, a peer's STUN to its session.
+    [[nodiscard]] bool next_streamed(u64 now_ns, ReceivedDatagram& out) noexcept override;
     // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
-    // The watch's handle, which the loop waits on beside the sockets; on_wake() has its next turn read it.
+    // The watch's handle (kNoWaitHandle without one), then the stream set's while a connection stands, which the loop
+    // waits on beside the sockets; on_wake() has its next turn read the watch, and the set's next look find what woke.
     [[nodiscard]] u32 wait_handles(cont::Span<u64> out) noexcept override;
     void on_wake(u32 woken) noexcept override;
     // A slot the host opened becomes a base once Taken (its candidate offered to the sessions gathering) or is closed
@@ -326,7 +355,6 @@ private:
     public:
         void to_server(const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes,
                        Ecn ecn) noexcept override;
-        // Never called: the host takes no stream server (IceHostConfig::relay).
         void to_stream(u32 entry, const Endpoint& base, const Endpoint& server,
                        cont::ConstSpan<u8> bytes) noexcept override;
         void end_stream(u32 entry, bool reset) noexcept override;
@@ -345,6 +373,18 @@ private:
         u64 revision = kNeverNs; // their revisions' sum then: a change since has it polled at the next turn
     };
 
+    // A ChannelData `datagram` (its header written) of relayed socket `socket` through its entry's stream connection.
+    [[nodiscard]] RelayWrap stream_out(u32 socket, cont::ConstSpan<u8> datagram) noexcept;
+    // Starts entry `entry`'s connection when the relay's first message since its last one ended asks for one, and
+    // queues `bytes` there (IceRelayOutput::to_stream).
+    void to_stream(u32 entry, const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes) noexcept;
+    // Builds the stream connections for the relay's entries; false when the allocator refused one.
+    [[nodiscard]] bool open_streams(const IceHostConfig& config) noexcept;
+    // Looks at the stream set and serves the connections it reports.
+    void look_streams() noexcept;
+    // Tells the relay of each connection that ended under it (on_stream_closed), outside any call of its: at the end
+    // of each turn's reading of the connections.
+    void tell_stream_ends(u64 now_ns) noexcept;
     // Whether `socket` is a base of the set that is neither lost nor a free slot.
     [[nodiscard]] bool serves(u32 socket) const noexcept;
     // The base of `socket`: a served socket of the set's, or a relayed socket's relayed address; false for neither.
@@ -406,8 +446,14 @@ private:
     IceSlotOpener* m_slots = nullptr;
     bool m_ipv6_only = false;
     bool m_conceal_gained = false;
-    const TransportClock* m_clock = nullptr; // what remove() reads the time at (IceHostConfig::clock)
-    bool m_valid = false;                    // the configuration and the socket set
+    const TransportClock* m_clock = nullptr;  // what remove() reads the time at (IceHostConfig::clock)
+    StreamPoller* m_streams = nullptr;        // with a stream server (IceHostConfig::streams)
+    TurnStream* m_stream[kIceMaxRelays] = {}; // the relay's entry i's connection, from m_allocator
+    u32 m_stream_live = 0U;       // bit i: entry i's connection was started for the relay, which has not heard it end
+    u32 m_stream_at = 0U;         // the entry next_streamed reads next this turn
+    bool m_stream_looked = false; // this turn's look at the stream set was made
+    bool m_stream_busy = false;   // that look reported a connection, or a turn's budget left messages unread
+    bool m_valid = false;         // the configuration and the socket set
     Endpoint m_bases[kMaxSetSockets];
     u32 m_lost = 0U;    // bit i: socket i's base is lost
     u32 m_free = 0U;    // bit i: socket i is a free slot, closed, and no base

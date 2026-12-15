@@ -252,7 +252,8 @@ private:
     // apart (PathRelay::probe).
     void queue_relayed(cont::Span<u8> room, usize at, usize written, const QuicPath& path, Ecn ecn, bool probe,
                        RelayHint& hint, u64 now_ns) noexcept;
-    // The relayed sockets whose set's socket admission holds back in `held` (a relay stands).
+    // The relayed sockets whose set's socket admission holds back in `held` (a relay stands); never a stream route's,
+    // whose connection carries what it sends.
     [[nodiscard]] u32 relay_held(u32 held) const noexcept;
     [[nodiscard]] QuicPathSizes limit(const QuicPath& path, const QuicPathSizes& own) const noexcept override;
     void flush() noexcept;

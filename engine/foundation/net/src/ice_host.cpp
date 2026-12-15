@@ -5,9 +5,11 @@
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quota.hpp>
 #include <crd/net/register_ids.hpp>
+#include <crd/net/stream_poller.hpp>
 #include <crd/net/stun.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
@@ -143,7 +145,7 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
     {
         const bool streamed =
             std::ranges::any_of(config.relay.servers, [](const TurnClientConfig& server) { return server.stream; });
-        if (m_clock == nullptr || streamed)
+        if (m_clock == nullptr || (streamed && config.streams == nullptr))
         {
             return;
         }
@@ -152,7 +154,7 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
         relay.users = kIceMaxSessions;
         relay.floor = m_floor;
         m_relay = memory::construct<IceRelay>(allocator, relay, m_relay_output);
-        if (m_relay == nullptr || !m_relay->ready())
+        if (m_relay == nullptr || !m_relay->ready() || (streamed && !open_streams(config)))
         {
             return;
         }
@@ -168,6 +170,29 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
         m_bases[socket] = sockets[socket].local_endpoint();
         relay_base(socket);
     }
+}
+
+bool IceHost::open_streams(const IceHostConfig& config) noexcept
+{
+    // Over a stream no request goes twice (RFC 8489 section 6.2.2), so each connection keeps room for as many as any
+    // stream server's client has in flight.
+    TurnStreamConfig buffers = config.stream_buffers;
+    buffers.requests = 0U;
+    for (const TurnClientConfig& server : config.relay.servers)
+    {
+        buffers.requests =
+            (server.stream && server.transactions > buffers.requests) ? server.transactions : buffers.requests;
+    }
+    m_streams = config.streams;
+    for (u32 entry = 0U; entry < kIceMaxRelays; ++entry)
+    {
+        m_stream[entry] = memory::construct<TurnStream>(m_allocator, m_allocator, buffers, *m_streams, entry);
+        if (m_stream[entry] == nullptr || !m_stream[entry]->ready())
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 void IceHost::relay_base(u32 socket) noexcept
@@ -217,6 +242,10 @@ IceHost::~IceHost()
         }
     }
     memory::destroy(m_allocator, m_relay);
+    for (TurnStream* stream : m_stream)
+    {
+        memory::destroy(m_allocator, stream); // a connection still standing is reset
+    }
 }
 
 usize IceHost::host_candidates(cont::Span<IceGathered> out) const noexcept
@@ -279,7 +308,8 @@ bool IceHost::relayed_route(u32 socket, RelayRoute& out) const noexcept
     }
     // A probe's Send indication must fit the host's queue slot beside its STUN.
     out = RelayRoute{static_cast<u32>(under), route.server,
-                     route.dont_fragment ? static_cast<u32>(kIceHostSlotBytes - kTurnSendIndicationBytes) : 0U};
+                     route.dont_fragment ? static_cast<u32>(kIceHostSlotBytes - kTurnSendIndicationBytes) : 0U,
+                     route.stream};
     return true;
 }
 
@@ -291,6 +321,10 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
     if (m_relay != nullptr && hint.routes == m_relay->routes() && hint.socket == socket && now_ns < hint.until_ns &&
         hint.peer == peer && turn_wrap_channel_data(hint.channel, datagram))
     {
+        if (hint.route.stream)
+        {
+            return stream_out(socket, datagram);
+        }
         out = hint.route;
         ++m_counters.relayed_wrapped;
         return RelayWrap::Wrapped;
@@ -307,12 +341,32 @@ RelayWrap IceHost::wrap(u32 socket, const Endpoint& peer, cont::Span<u8> datagra
     if (channel != 0U && turn_wrap_channel_data(channel, datagram))
     {
         hint = RelayHint{m_relay->routes(), until, socket, peer, channel, route};
+        if (route.stream)
+        {
+            return stream_out(socket, datagram);
+        }
         out = route;
         ++m_counters.relayed_wrapped;
         return RelayWrap::Wrapped;
     }
     // Before the channel is bound (RFC 8656 section 11).
     return indicate(socket, peer, datagram.subspan(kRelayHeaderBytes), ecn, now_ns, false);
+}
+
+RelayWrap IceHost::stream_out(u32 socket, cont::ConstSpan<u8> datagram) noexcept
+{
+    // The connection writes it padded at once, or queues it behind a blocked write; with no room it is dropped whole as
+    // a full path drops a datagram, and QUIC's recovery answers for it.
+    const u32 entry = (socket - kFirstRelayedSocket) / 2U;
+    if (m_stream[entry]->send(datagram))
+    {
+        ++m_counters.relayed_streamed;
+        return RelayWrap::Sent;
+    }
+    ++m_counters.relayed_dropped;
+    // A write that failed ended the connection: the next turn, at once, tells the relay.
+    m_stream_busy = m_stream_busy || m_stream[entry]->state() == TurnStreamState::Closed;
+    return RelayWrap::Dropped;
 }
 
 u32 IceHost::relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& relayed) noexcept
@@ -326,8 +380,10 @@ u32 IceHost::relayed_too_big(const ReceivedDatagram& report, RelayedDatagram& re
     // names its peer by the channel that allocation holds.
     for (u32 number = 0U; number < kIceRelayedSockets; ++number)
     {
+        // A stream allocation's leg is its connection, which no datagram socket's report quotes, even when its server
+        // is also one over UDP from the same base.
         IceRelayRoute route;
-        if (!m_relay->relayed_route(number, route) || !(route.server == report.peer) ||
+        if (!m_relay->relayed_route(number, route) || route.stream || !(route.server == report.peer) ||
             socket_of(route.base) != static_cast<isize>(report.socket))
         {
             continue;
@@ -950,16 +1006,123 @@ void IceHost::RelayOutput::to_server(const Endpoint& base, const Endpoint& serve
 void IceHost::RelayOutput::to_stream(u32 entry, const Endpoint& base, const Endpoint& server,
                                      cont::ConstSpan<u8> bytes) noexcept
 {
-    static_cast<void>(entry);
-    static_cast<void>(base);
-    static_cast<void>(server);
-    static_cast<void>(bytes);
+    host->to_stream(entry, base, server, bytes);
 }
 
 void IceHost::RelayOutput::end_stream(u32 entry, bool reset) noexcept
 {
-    static_cast<void>(entry);
-    static_cast<void>(reset);
+    // The relay ended it: nothing of this connection's end is told back.
+    if (entry < kIceMaxRelays && host->m_stream[entry] != nullptr)
+    {
+        host->m_stream[entry]->close(reset);
+        host->m_stream_live &= ~(1U << entry);
+    }
+}
+
+void IceHost::to_stream(u32 entry, const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes) noexcept
+{
+    TurnStream* const stream = (entry < kIceMaxRelays) ? m_stream[entry] : nullptr;
+    if (stream == nullptr)
+    {
+        ++m_counters.stream_dropped;
+        return;
+    }
+    // A connection the relay has not heard end takes what it sends, or drops it once ended until the end is told: a
+    // new connection then would carry the old allocation's requests on a 5-tuple that holds none. The next turn comes
+    // at once, to look at a new connection or tell an end (a connect or write that failed, a request with no room).
+    m_stream_busy = true;
+    const u32 bit = 1U << entry;
+    if ((m_stream_live & bit) == 0U)
+    {
+        m_stream_live |= bit; // a connection that cannot start ends Closed, told at the next turn
+        SocketError error = SocketError::None;
+        if (!stream->open(server, base.address, error))
+        {
+            ++m_counters.stream_dropped;
+            return;
+        }
+        ++m_counters.streams_opened;
+    }
+    m_counters.stream_dropped += stream->send(bytes) ? 0U : 1U;
+}
+
+void IceHost::look_streams() noexcept
+{
+    StreamReady ready[kIceMaxRelays];
+    const usize count = m_streams->wait(cont::Span<StreamReady>(ready), 0U);
+    for (usize index = 0U; index < count; ++index)
+    {
+        const u32 entry = ready[index].token;
+        if (entry < kIceMaxRelays && ((m_stream_live >> entry) & 1U) != 0U)
+        {
+            m_stream[entry]->serve(ready[index].ready);
+        }
+    }
+    m_stream_busy = m_stream_busy || count != 0U;
+}
+
+void IceHost::tell_stream_ends(u64 now_ns) noexcept
+{
+    for (u32 entry = 0U; entry < kIceMaxRelays; ++entry)
+    {
+        const u32 bit = 1U << entry;
+        if ((m_stream_live & bit) != 0U && m_stream[entry]->state() == TurnStreamState::Closed)
+        {
+            m_stream_live &= ~bit;
+            ++m_counters.streams_ended;
+            static_cast<void>(m_relay->on_stream_closed(entry, now_ns));
+            m_relay_due = true; // its candidates lost reach the sessions at this turn's timers
+        }
+    }
+}
+
+bool IceHost::next_streamed(u64 now_ns, ReceivedDatagram& out) noexcept
+{
+    if (m_stream_live == 0U)
+    {
+        return false;
+    }
+    if (!m_stream_looked)
+    {
+        m_stream_looked = true;
+        m_stream_at = 0U;
+        look_streams();
+    }
+    for (; m_stream_at < kIceMaxRelays; ++m_stream_at)
+    {
+        const u32 entry = m_stream_at;
+        cont::Span<u8> message;
+        while (((m_stream_live >> entry) & 1U) != 0U && m_stream[entry]->next(message))
+        {
+            IceRelayed inner;
+            const IceRelayResult result = m_relay->on_stream(entry, message, now_ns, inner);
+            if (result == IceRelayResult::Ignored)
+            {
+                ++m_counters.unmatched;
+                continue;
+            }
+            m_relay_due = true; // an answer, or what the relay found or lost, reaches the sessions at the timers
+            RelayedDatagram quic;
+            take_turn(result, inner, now_ns, quic);
+            const auto start = reinterpret_cast<std::uintptr_t>(message.data());
+            const auto inside = reinterpret_cast<std::uintptr_t>(quic.bytes.data());
+            if (quic.bytes.empty() || quic.bytes.size() > message.size() || inside < start ||
+                inside - start > message.size() - quic.bytes.size())
+            {
+                continue;
+            }
+            // In place, at the next call's stead: the connection keeps the message until next() moves past it.
+            out = ReceivedDatagram{};
+            out.storage = message.subspan(static_cast<usize>(inside - start), quic.bytes.size());
+            out.size = quic.bytes.size();
+            out.peer = quic.peer;
+            out.socket = quic.socket;
+            m_stream_busy = true; // the turn's budget may end here, leaving messages for the next turn
+            return true;
+        }
+    }
+    tell_stream_ends(now_ns);
+    return false;
 }
 
 void IceHost::send(const IceTransmit& transmit, u64 now_ns) noexcept
@@ -1167,12 +1330,19 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
 
 u32 IceHost::wait_handles(cont::Span<u64> out) noexcept
 {
-    if (m_watch == nullptr)
+    static_assert(kMaxWaitAlso >= 2U, "the watch's handle and the stream set's");
+    const bool streaming = m_stream_live != 0U;
+    if (m_watch == nullptr && !streaming)
     {
         return 0U;
     }
-    out[0] = m_watch->wait_handle();
-    return 1U;
+    out[0] = (m_watch != nullptr) ? m_watch->wait_handle() : kNoWaitHandle;
+    if (!streaming)
+    {
+        return 1U;
+    }
+    out[1] = m_streams->wait_handle();
+    return 2U;
 }
 
 void IceHost::on_wake(u32 woken) noexcept
@@ -1180,6 +1350,10 @@ void IceHost::on_wake(u32 woken) noexcept
     if (m_watch != nullptr && (woken & 1U) != 0U)
     {
         m_watch->notice();
+    }
+    if (m_streams != nullptr && (woken & 2U) != 0U)
+    {
+        m_streams->woken();
     }
 }
 
@@ -1232,7 +1406,13 @@ u64 IceHost::on_timers(u64 now_ns) noexcept
         }
     }
     flush();
+    // The stream set is looked at again at the next turn: at once while this turn's look reported a connection or left
+    // messages (it reports again what is left), else when the loop's wait finds its handle ready.
+    const bool streams_now = m_stream_live != 0U && m_stream_busy;
+    m_stream_looked = false;
+    m_stream_busy = false;
     u64 next = (m_queue.queued() != 0U) ? now_ns + kSendRetryNs : kNeverNs;
+    next = streams_now ? now_ns : next;
     next = (m_watch != nullptr && m_watch->deadline_ns() < next) ? m_watch->deadline_ns() : next;
     next = (m_retry_ns < next) ? m_retry_ns : next;
     if (m_relay != nullptr)

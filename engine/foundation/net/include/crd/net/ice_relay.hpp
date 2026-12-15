@@ -101,6 +101,7 @@ struct IceRelayRoute
     Endpoint base;
     Endpoint server;
     bool dont_fragment = false; // the server took DONT-FRAGMENT (TurnClient::dont_fragment)
+    bool stream = false;        // the allocation rides its entry's stream connection (TurnClientConfig::stream)
 };
 
 enum class IceRelayResult : u8

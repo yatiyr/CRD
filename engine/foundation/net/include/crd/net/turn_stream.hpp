@@ -108,9 +108,10 @@ public:
     // The poller's report for the slot (kStreamReadable, kStreamWritable): finishes the connection, writes what waits
     // and reads what came, at most receive_bytes of it a call (the poller reports the rest again). Then next().
     void serve(u8 ready) noexcept;
-    // The next whole message read, with its padding, valid until the next call; false when none is whole. Once the
-    // server's end or an error stopped the reading, the last false leaves the stream Closed.
-    [[nodiscard]] bool next(cont::ConstSpan<u8>& out) noexcept;
+    // The next whole message read, with its padding, in the receive buffer: valid until the next call, and the owner's
+    // to change in place till then (a relayed QUIC datagram is decrypted where it lies); false when none is whole. Once
+    // the server's end or an error stopped the reading, the last false leaves the stream Closed.
+    [[nodiscard]] bool next(cont::Span<u8>& out) noexcept;
     // Ends the connection: a FIN when the socket took all that was queued, else a reset (`reset` asks for one anyway,
     // for a server the client gave up on). Closed, end() Closed; nothing for a stream not Connecting or Open.
     void close(bool reset) noexcept;

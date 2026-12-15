@@ -449,6 +449,10 @@ u64 IoLoop::poll() noexcept
         }
     }
     flush_answers();
+    if (m_config.multiplexed != 0U)
+    {
+        admit_streamed(now, unix_seconds);
+    }
     const u64 next = m_handler.on_timers(m_clock.monotonic_ns());
     if (m_config.multiplexed == 0U)
     {
@@ -705,6 +709,25 @@ void IoLoop::admit_relayed(const ReceivedDatagram& datagram, const RelayedDatagr
         unwrapped.ecn = relayed.ecn;
         ++m_counters.relayed;
         admit(unwrapped, now_ns, unix_seconds);
+    }
+}
+
+void IoLoop::admit_streamed(u64 now_ns, u64 unix_seconds) noexcept
+{
+    // A stream's datagrams count against the turn's budget as one socket's would.
+    const u64 budget = u64{m_config.batch} * m_config.batches_per_poll;
+    ReceivedDatagram datagram;
+    for (u64 taken = 0U; taken < budget && m_multiplex->next_streamed(now_ns, datagram); ++taken)
+    {
+        if (!is_relayed_socket(datagram.socket) || datagram.socket >= kFirstRelayedSocket + kMaxRelayedSockets ||
+            datagram.size > datagram.storage.size())
+        {
+            ++m_counters.foreign;
+            continue;
+        }
+        ++m_counters.relayed;
+        ++m_counters.streamed;
+        admit(datagram, now_ns, unix_seconds);
     }
 }
 

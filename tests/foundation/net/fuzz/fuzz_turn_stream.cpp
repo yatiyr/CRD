@@ -324,7 +324,7 @@ private:
 
     void drain()
     {
-        ConstSpan<u8> message;
+        Span<u8> message;
         while (m_stream.next(message))
         {
             expect(message);

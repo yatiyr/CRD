@@ -24,6 +24,7 @@
 #include <crd/net/ice_host.hpp>
 #include <crd/net/quic_client.hpp>
 #include <crd/net/quic_server.hpp>
+#include <crd/net/stream_poller.hpp>
 #include <crd/net/turn_host.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -67,7 +68,8 @@ Endpoint server_at(usize index)
 // channel is bound to server 0, the relayed socket kFirstRelayedSocket's route; ChannelData from kTurnAt is a peer's
 // QUIC from server 0 on that relayed socket. With `probe_bytes` set its server took DONT-FRAGMENT: a probe is kept in
 // `last_probe` and lost on the way. A Packet Too Big report from kTurnAt on the second socket quoting the channel or a
-// Send indication to server 0 is the relayed socket's.
+// Send indication to server 0 is the relayed socket's. With `stream` the allocation rides a stream connection: wrap()
+// counts each datagram `streamed` and loses it there, never queuing it on the second socket.
 class TurnStandIn final : public MultiplexHandler, public PathRelay
 {
 public:
@@ -101,7 +103,7 @@ public:
 
     [[nodiscard]] bool relayed_route(u32 socket, RelayRoute& out) const noexcept override
     {
-        out = RelayRoute{1U, kTurnAt, probe_bytes};
+        out = RelayRoute{1U, kTurnAt, probe_bytes, stream};
         return socket == kFirstRelayedSocket && !closed;
     }
     [[nodiscard]] RelayWrap wrap(u32 socket, const Endpoint& peer, Span<u8> datagram, Ecn, u64, RelayHint&,
@@ -113,8 +115,8 @@ public:
             ++dropped;
             return RelayWrap::Dropped;
         }
-        ++wrapped;
-        return RelayWrap::Wrapped;
+        ++(stream ? streamed : wrapped);
+        return stream ? RelayWrap::Sent : RelayWrap::Wrapped;
     }
     [[nodiscard]] RelayWrap probe(u32 socket, const Endpoint& peer, ConstSpan<u8> datagram, Ecn, u64) noexcept override
     {
@@ -132,7 +134,9 @@ public:
 
     u32 probe_bytes = 0U;
     bool closed = false; // its allocation gone: the relayed socket stands no more
+    bool stream = false; // its allocation rides a stream connection
     usize wrapped = 0U;
+    usize streamed = 0U;
     usize dropped = 0U;
     usize probes = 0U;
     Datagram last_probe;
@@ -1858,14 +1862,15 @@ struct TurnHere
 // each socket the server opens (a relayed one at each Allocate) opens there. `terms` are the QUIC server's.
 template <class AtTurn> struct RelayedWorld
 {
+    // `stream`: the relaying side's TURN server is over TCP (RFC 8656 section 3.1), its connections on `streams`.
     RelayedWorld(UdpSocket& server_socket, UdpSocket& client_socket, const Endpoint& listener, const IpAddress& relay,
                  const IpPrefix& peers, bool server_relays_in, bool dont_fragment, AtTurn at_turn = {},
-                 const ServerTerms& terms = {})
+                 const ServerTerms& terms = {}, bool stream = false)
         : server_relays(server_relays_in), m_listener(listener), m_peers(peers), m_at_turn(at_turn),
-          turn_config(relaying_server(m_listener, relay, m_peers)),
+          turn_config(streamed(relaying_server(m_listener, relay, m_peers), m_listener, stream)),
           turn(open_turn(m_at_turn, turn_allocator, clock, turn_config)),
-          server_entry(first_user_entry(turn->listener(0U), relay.family, dont_fragment)),
-          server_sockets(server_socket), client_sockets(client_socket), relaying(relaying_for(server_entry, clock)),
+          server_entry(entry_of(*turn, relay.family, dont_fragment, stream)), server_sockets(server_socket),
+          client_sockets(client_socket), relaying(relaying_for(server_entry, clock, stream ? &streams : nullptr)),
           server_ice(ice_allocator, server_sockets, server_events, server_relays ? relaying : IceHostConfig{}),
           client_ice(ice_allocator, client_sockets, client_events, server_relays ? IceHostConfig{} : relaying),
           hosts(server_sockets, client_sockets, {}, &server_ice, &client_ice, terms)
@@ -1988,12 +1993,29 @@ private:
         return out;
     }
 
-    static IceHostConfig relaying_for(const TurnClientConfig& entry, HostClock& clock)
+    static IceHostConfig relaying_for(const TurnClientConfig& entry, HostClock& clock, StreamPoller* streams)
     {
         IceHostConfig config;
         config.relay.servers = ConstSpan<TurnClientConfig>(&entry, 1U);
         config.clock = &clock;
+        config.streams = streams;
         return config;
+    }
+
+    // With `stream`, the server listens on TCP at `listener` too.
+    static TurnHostConfig streamed(TurnHostConfig config, const Endpoint& listener, bool stream)
+    {
+        config.tcp_listeners = stream ? ConstSpan<Endpoint>(&listener, 1U) : ConstSpan<Endpoint>();
+        return config;
+    }
+
+    // The relaying side's server entry: its UDP listener, or with `stream` its TCP one.
+    static TurnClientConfig entry_of(const TurnServerHost& turn, AddressFamily family, bool dont_fragment, bool stream)
+    {
+        TurnClientConfig entry =
+            first_user_entry(stream ? turn.tcp_listener(0U) : turn.listener(0U), family, dont_fragment);
+        entry.stream = stream;
+        return entry;
     }
 
     // An agent made once its host names its permits.
@@ -2028,6 +2050,8 @@ public:
     CountingAllocator ice_allocator;
     SignalledIce server_events;
     SignalledIce client_events;
+    CountingAllocator stream_allocator;
+    TcpPoller streams{stream_allocator, kIceMaxRelays, nullptr}; // the relaying side's TURN connections, with `stream`
     IceHostConfig relaying;
     IceHost server_ice;
     IceHost client_ice;
@@ -2176,6 +2200,101 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server on 
     REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
     CHECK(relayed.relayed_wrapped == wrapped);
     CHECK(relayed.relayed_indicated == indicated);
+}
+
+TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server over TCP on the loopback, and QUIC runs "
+          "on the relayed pair as ChannelData through the connection both ways, never its datagram socket, over real "
+          "sockets",
+          "[net][net-reach][quic-client][ice][ice-host][ice-relay][relayed-quic][turn-stream]")
+{
+    // 0: the client relays; 1: the server.
+    const bool server_relays = GENERATE(false, true);
+    INFO("server relays " << server_relays);
+    IceGathered server_host;
+    server_host.address = Endpoint{IpAddress::v4_loopback(), 0U};
+    server_host.base = server_host.address;
+    IceGathered client_host = server_host;
+    UdpSocket server_socket;
+    UdpSocket client_socket;
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&server_host, 1U), UdpOptions{}, Span<UdpSocket>(&server_socket, 1U)) ==
+            1U);
+    REQUIRE(ice_open_sockets(Span<IceGathered>(&client_host, 1U), UdpOptions{}, Span<UdpSocket>(&client_socket, 1U)) ==
+            1U);
+    RelayedWorld<TurnHere> world(server_socket, client_socket, Endpoint{IpAddress::v4_loopback(), 0U},
+                                 IpAddress::v4_loopback(), IpPrefix{IpAddress::v4(127U, 0U, 0U, 0U), 8U}, server_relays,
+                                 false, TurnHere{}, ServerTerms{}, true);
+    HostClock& clock = world.clock;
+    RealHosts& hosts = world.hosts;
+    IceHost& relaying_ice = world.relaying_ice();
+    Endpoint base;
+    Endpoint remote;
+    REQUIRE(world.client_agent->selected(base, remote));
+    const crd::isize socket = world.client_ice.socket_of(base);
+    REQUIRE(socket >= 0);
+    CHECK(is_relayed_socket(static_cast<u32>(socket)) == !server_relays);
+    Endpoint relaying_base;
+    Endpoint relaying_remote;
+    REQUIRE(world.relaying_agent().selected(relaying_base, relaying_remote));
+    const crd::isize relayed_socket = relaying_ice.socket_of(relaying_base);
+    REQUIRE(relayed_socket == static_cast<crd::isize>(kFirstRelayedSocket));
+    RelayRoute route;
+    REQUIRE(relaying_ice.relayed_route(static_cast<u32>(relayed_socket), route));
+    CHECK(route.stream);
+
+    QuicClientConnect request;
+    request.server = remote;
+    request.socket = static_cast<u32>(socket);
+    const QuicHandle handle = hosts.client.connect(request, clock.monotonic_ns());
+    REQUIRE(handle.valid());
+    hosts.app.begin(handle, 9U);
+    CHECK(world.serve_until([&] { return hosts.app.echoed(handle); }, 10U));
+    QuicConnection* const connection = hosts.client.connection(handle);
+    REQUIRE(connection != nullptr);
+    CHECK(connection->confirmed());
+    // A ping once the channel is bound: ChannelData through the connection.
+    REQUIRE_FALSE(world.serve_until([] { return false; }, 1U));
+    const IceHostCounters& relayed = relaying_ice.counters();
+    const u64 streamed = relayed.relayed_streamed;
+    connection->ping();
+    hosts.client.wake(handle);
+    CHECK(world.serve_until([&] { return relayed.relayed_streamed > streamed; }, 2U));
+
+    // One connection carried the allocation; every relayed datagram went through it, as ChannelData or a Send
+    // indication, and every one the peer sent came back through it, none through the datagram socket.
+    CHECK(relayed.streams_opened == 1U);
+    CHECK(relayed.streams_ended == 0U);
+    CHECK(relayed.stream_dropped == 0U);
+    CHECK(relayed.relayed_streamed != 0U);
+    CHECK(relayed.relayed_wrapped == 0U);
+    CHECK(relayed.relayed_dropped == 0U);
+    CHECK(relayed.relayed_quic != 0U);
+    CHECK(relayed.relayed_unrouted == 0U);
+    CHECK(relaying_ice.channel_sockets() == 0U);
+    IoLoop& relaying_loop = server_relays ? hosts.server_loop : hosts.client_loop;
+    CHECK(relaying_loop.counters().streamed == relayed.relayed_quic);
+    CHECK(relaying_loop.counters().relayed == relayed.relayed_quic);
+    CHECK(relaying_loop.counters().channel_data == 0U);
+    CHECK(relaying_loop.counters().foreign == 0U);
+    const auto relaying_quic = [&](u64 QuicHostCounters::* field)
+    {
+        return server_relays ? hosts.server.counters().*field : hosts.client.counters().*field;
+    };
+    CHECK(relaying_quic(&QuicHostCounters::relayed) == 0U); // nothing queued on the datagram socket
+    CHECK(relaying_quic(&QuicHostCounters::relay_dropped) == 0U);
+    CHECK(relaying_quic(&QuicHostCounters::guarded) == 1U);
+    CHECK(relaying_quic(&QuicHostCounters::consent_refused) == 0U);
+
+    // The relaying side ends its session: the allocation is deleted through the connection, which then ends, and the
+    // host stops looking at its stream set.
+    relaying_ice.remove(0U);
+    CHECK(world.serve_until(
+        [&]
+        {
+            crd::u64 handles[kMaxWaitAlso] = {};
+            return relaying_ice.wait_handles(Span<crd::u64>(handles)) == 0U;
+        },
+        2U));
+    CHECK(relayed.streams_ended == 0U);
 }
 
 TEST_CASE("QUIC hosts: a live relayed connection whose TURN server restarted loses its allocation at the 437 a second "
@@ -3477,7 +3596,7 @@ TEST_CASE("QUIC client: a first socket that stalls fills only its part of the ho
 }
 
 TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up under bulk data waits for it, writing "
-          "into no other socket's room, and goes on once it drains",
+          "into no other socket's room, and goes on once it drains; over a stream connection it never waits for it",
           "[net][net-reach][quic-client][relayed-quic]")
 {
     // The relayed socket's datagrams leave by the second socket (its allocation's 5-tuple); the first is free. A
@@ -3509,6 +3628,15 @@ TEST_CASE("QUIC client: a relayed connection whose TURN server's socket backs up
     CHECK(network->client.queued() == 6U);
     CHECK(network->client.counters().send_dropped == 0U);
     CHECK(network->sent_from[0] == 0U);
+
+    // Over a stream connection the datagram socket under the route neither carries nor holds back what is sent there:
+    // with it still backed up, the connection writes again (what the stand-in's connection loses is sent again).
+    relay.stream = true;
+    network->live(handle).ping();
+    network->wake(handle);
+    REQUIRE(network->run_until([&] { return relay.streamed != 0U; }));
+    CHECK(network->client.queued(1U) == 6U);
+    relay.stream = false;
 
     // Drained, the transfer completes through the relay alone.
     network->stuck[1] = false;

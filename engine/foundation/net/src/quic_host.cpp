@@ -496,7 +496,7 @@ u32 QuicHost::relay_held(u32 held) const noexcept
     for (u32 socket = kFirstRelayedSocket; socket < kFirstRelayedSocket + kMaxRelayedSockets; ++socket)
     {
         RelayRoute route;
-        if (m_relay->relayed_route(socket, route) && ((held >> route.socket) & 1U) != 0U)
+        if (m_relay->relayed_route(socket, route) && !route.stream && ((held >> route.socket) & 1U) != 0U)
         {
             out |= 1U << socket;
         }

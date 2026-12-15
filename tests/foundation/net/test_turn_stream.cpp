@@ -136,7 +136,7 @@ usize take(TurnStream& stream, u8 ready, u8* out, usize& at, usize* sizes = null
 {
     stream.serve(ready);
     usize count = 0U;
-    ConstSpan<u8> message;
+    Span<u8> message;
     while (stream.next(message))
     {
         std::memcpy(out + at, message.data(), message.size());
@@ -201,7 +201,7 @@ public:
         {
             stream.serve(ready[index].ready);
         }
-        ConstSpan<u8> message;
+        Span<u8> message;
         while (stream.next(message))
         {
             client.on_datagram(0U, stream.server(), message, Ecn::NotEct, now);

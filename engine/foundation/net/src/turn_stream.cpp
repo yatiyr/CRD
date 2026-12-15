@@ -240,7 +240,7 @@ void TurnStream::read() noexcept
     }
 }
 
-bool TurnStream::next(cont::ConstSpan<u8>& out) noexcept
+bool TurnStream::next(cont::Span<u8>& out) noexcept
 {
     if (m_state != TurnStreamState::Open)
     {
@@ -248,7 +248,7 @@ bool TurnStream::next(cont::ConstSpan<u8>& out) noexcept
     }
     while (m_in_start < m_in_end)
     {
-        const cont::ConstSpan<u8> rest(m_in + m_in_start, m_in_end - m_in_start);
+        const cont::Span<u8> rest(m_in + m_in_start, m_in_end - m_in_start);
         const TurnFrame frame = turn_frame(rest);
         if (frame.kind == TurnFrameKind::Invalid)
         {
