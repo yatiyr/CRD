@@ -266,6 +266,14 @@ struct ScriptedListener
     bool repeated = false;
 };
 
+// Told of each close the host asks for, before its stream ends: what a caller checks at that moment.
+class ScriptedCloseWatch
+{
+public:
+    virtual ~ScriptedCloseWatch() = default;
+    virtual void closing(u32 slot, bool reset) noexcept = 0;
+};
+
 class ScriptedPoller final : public SocketPoller
 {
 public:
@@ -503,6 +511,10 @@ public:
             ++faults;
             return;
         }
+        if (close_watch != nullptr)
+        {
+            close_watch->closing(slot, reset);
+        }
         ScriptedStream& stream = streams[slot];
         if (!reset)
         {
@@ -614,6 +626,7 @@ public:
     u64 waits = 0U;                                                // joint waits so far
     cont::FixedArray<ScriptedMessage, kScriptedMessages> messages; // what the streams took, the caller's to drain
     bool releasing = false; // the host is going: a FIN needs no peer's end before it
+    ScriptedCloseWatch* close_watch = nullptr;
     u64 accepts[kScriptedStreams] = {};
     u64 fins[kScriptedStreams] = {};   // connections closed with a FIN
     u64 resets[kScriptedStreams] = {}; // and with a reset

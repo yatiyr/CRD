@@ -34,9 +34,11 @@
 //     stream_refused, accept_errors and stream_closed the connections the poller handed into free slots (those its
 //     source refused each reset at once), those into the spare slot (each reset at once), the accepts it refused and
 //     those closed, and connections_open the open ones; no source holding more than source_setups open connections
-//     never allocated for and not at their client's end; every connection's bytes
-//     whole messages, ChannelData padded with zeros, a FIN only at a message's end, after the client's end was read or
-//     as the host goes; the listener resting 100 ms after a refused accept and listening again after; a connection the
+//     the server holds no allocation for and not at their client's end; a connection refused as it came, or closed
+//     with its allocation ended (source_closed, never at its client's end), only while source_setups others of its
+//     address are open without an allocation; every connection's bytes whole messages, ChannelData padded with
+//     zeros, a FIN only at a message's end, after the client's end was read, as the host goes or as source_closed
+//     closes; the listener resting 100 ms after a refused accept and listening again after; a connection the
 //     server never allocated for closed stream_setup_ns after its accept; once writes are free again, no connection
 //     holding a message or asking for room; every Binding request a stranger's connection sent whole answered (an
 //     answer's room) before its FIN, and once writes are free; after the client's end, a connection of whole
@@ -205,9 +207,47 @@ struct Tracked
     bool faulted = false;
 };
 
-struct World
+struct World final : ScriptedCloseWatch
 {
     explicit World(crd::fuzz::BudgetAllocator& allocator_) : allocator(allocator_) {}
+
+    // Whether the server holds an allocation for the connection in `slot` now.
+    [[nodiscard]] bool holds(u32 slot) const
+    {
+        return host->server().allocated(static_cast<u16>(kTurnMaxListeners + slot), poller->streams[slot].peer);
+    }
+
+    // A close the host asks for, as it does: one for a source's cap (source_refused or source_closed counted first)
+    // only while source_setups other connections of its address are open without an allocation; source_closed's
+    // never at its client's end, the server holding none for it, and its FINs the only ones before the client's end.
+    void closing(u32 slot, bool reset) noexcept override
+    {
+        if (poller->releasing)
+        {
+            return; // the host is going (host is null by then): it closes every connection
+        }
+        const TurnHostCounters& counters = host->counters();
+        const bool refused = counters.source_refused != source_refused;
+        const bool closed = counters.source_closed != source_closed;
+        CRD_FUZZ_REQUIRE(counters.source_refused + counters.source_closed - source_refused - source_closed <= 1U);
+        source_refused = counters.source_refused;
+        source_closed = counters.source_closed;
+        if (!refused && !closed)
+        {
+            return;
+        }
+        const ScriptedStream& stream = poller->streams[slot];
+        u32 held = 0U;
+        for (u32 other = 0U; other < connections; ++other)
+        {
+            const ScriptedStream& peer = poller->streams[other];
+            held += (other != slot && peer.open && peer.peer.address == stream.peer.address && !holds(other)) ? 1U : 0U;
+        }
+        CRD_FUZZ_REQUIRE(held >= source_setups);
+        CRD_FUZZ_REQUIRE(!refused || reset);
+        CRD_FUZZ_REQUIRE(!closed || (!stream.end_read && !holds(slot)));
+        source_fins += (closed && !reset) ? 1U : 0U;
+    }
 
     // Every oracle but the DF one, which reads each send as it is drained, and the streams' bounds, which a turn
     // checks.
@@ -257,7 +297,7 @@ struct World
         const ScriptedPoller& scripted = *poller;
         const TurnHostCounters& counters = host->counters();
         CRD_FUZZ_REQUIRE(scripted.misframed == 0U);
-        CRD_FUZZ_REQUIRE(scripted.unprompted_fins == 0U);
+        CRD_FUZZ_REQUIRE(scripted.unprompted_fins == source_fins);
         CRD_FUZZ_REQUIRE(scripted.writes_unblocked == 0U);
         u64 accepted = 0U;
         u64 closed = 0U;
@@ -322,15 +362,15 @@ struct World
         CRD_FUZZ_REQUIRE(counters.accepted + counters.source_refused == accepted);
         CRD_FUZZ_REQUIRE(counters.stream_closed + counters.source_refused == closed);
         CRD_FUZZ_REQUIRE(host->connections_open() == open);
-        // A source's connections not yet allocated, at most source_setups: those never seen allocated, not at their
-        // client's end (a drain may end an allocation made in the same turn), are among them.
+        // A source's connections not yet allocated, at most source_setups: those the server holds no allocation for
+        // now (never or no longer), not at their client's end (which is not counted again), are among them.
         for (u32 slot = 0U; slot < connections; ++slot)
         {
             u32 held = 0U;
             for (u32 other = 0U; other < connections; ++other)
             {
                 const Tracked& seen = tracked[other];
-                held += (seen.live && !seen.allocated && !seen.ended && seen.peer.address == tracked[slot].peer.address)
+                held += (seen.live && !holds(other) && !seen.ended && seen.peer.address == tracked[slot].peer.address)
                             ? 1U
                             : 0U;
             }
@@ -493,6 +533,9 @@ struct World
     u64 setup_ns = 0U;
     u64 drain_ns = 0U;
     u32 source_setups = 0U;
+    u64 source_refused = 0U; // the host's counts at the last close
+    u64 source_closed = 0U;
+    u64 source_fins = 0U; // source_closed's FINs, before their client's end
     Tracked tracked[kScriptedStreams];
     u64 rested = 0U;  // refused accepts seen
     u64 rest_ns = 0U; // when the last of them came
@@ -812,6 +855,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     world.poller->switches = (shape & 0x10U) == 0U;
     world.poller->coalesces = (shape & 0x40U) != 0U;
     world.poller->datagram_bytes = kSlotBytes;
+    world.poller->close_watch = &world;
     // A UDP host on the datagram seam alone, as a caller with no streams injects one.
     world.host = world.tcp ? std::make_unique<TurnServerHost>(allocator, world.clock, config,
                                                               static_cast<SocketPoller&>(*world.poller))
@@ -1123,6 +1167,11 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .turn()
         .add({0x12U, 0U, 1U, 0x16U, 0U})
         .turn();
+    // A source holds one connection not yet allocated: the second client allocates over a connection, a second
+    // connection of its address takes the source's place, and its release closes the first (its answer, then a FIN)
+    // while the second, which meets the delete with no allocation, stays.
+    seeds[count].name = "tcp-source-release";
+    seeds[count++].program.add({4U, 0x3FU, 0x88U, 0U, 0U}).connect().allocate(1U).connect().add({5U, 1U}).turn().turn();
     // A source holds one connection not yet allocated: the first stranger's second (stranger 4, its address on another
     // port) is reset as it comes and another stranger's taken; the first's end frees its place for the next.
     seeds[count].name = "tcp-source-setups";

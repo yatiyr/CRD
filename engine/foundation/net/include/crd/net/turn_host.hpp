@@ -42,7 +42,11 @@
 //             has not then). With every slot held, a connection is accepted only to be reset, and so is one whose
 //             source (its address's source_ipv4_bits or source_ipv6_bits prefix, an IPv4-mapped address as IPv4) holds
 //             source_setups connections that have not yet allocated: one source cannot hold every slot for
-//             stream_setup_ns (threat T13). A connection counts from its accept to its first allocation or its close.
+//             stream_setup_ns (threat T13). A connection counts from its accept to its first allocation or its close,
+//             and again from the turn its allocation ends (before its client's end) to its next allocation or its
+//             close; one whose source then holds source_setups closes at that turn's end, with a FIN once its socket
+//             took all it holds (its answers), else a reset: allocating and releasing on each connection in turn
+//             holds no more slots than never allocating.
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -126,6 +130,8 @@ struct TurnHostCounters
     u64 accepted = 0U;        // stream connections taken
     u64 stream_refused = 0U;  // connections reset as they came, every slot held
     u64 source_refused = 0U;  // connections reset as they came, their source holding source_setups not yet allocated
+    u64 source_closed = 0U;   // connections closed at the end of the turn their allocation ended in, their source
+                              // holding source_setups not yet allocated (each in stream_closed too)
     u64 stream_closed = 0U;   // connections ended (by the client, an error, a bound or the host)
     u64 stream_invalid = 0U;  // of them, on a stream no message can be read from
     u64 stream_timeouts = 0U; // of them, past stream_setup_ns, stream_frame_ns or stream_drain_ns
@@ -202,6 +208,7 @@ private:
         bool finished = false;   // the client's end was read: it drains once no whole message waits
         bool allocated = false;
         bool counted = false; // one of its source's connections not yet allocated (m_sources)
+        bool recount = false; // its allocation ended this turn: counted again or closed at the turn's end (settle())
         bool ending = false;  // draining or closing: its allocation ended, nothing more is queued for it
         bool listed = false;  // in m_listed (list()), kept across a slot's reuse until settle() takes it out
     };
@@ -252,11 +259,15 @@ private:
     void expire(u32 slot, u64 now_ns) noexcept;
     // Counts a connection from `client` against its source; false when the source holds source_setups already.
     [[nodiscard]] bool count_source(const Endpoint& client) noexcept;
+    // Counts connection `slot`, whose allocation ended this turn, against its source again unless it allocated since
+    // or its client ended; false when its source holds source_setups already.
+    [[nodiscard]] bool recount(u32 slot) noexcept;
     // Takes connection `slot` off its source's count, once.
     void uncount_source(u32 slot) noexcept;
     // Ends connection `slot` and its allocation, its slot free again.
     void end(u32 slot, bool reset, u64 now_ns) noexcept;
-    // Writes what the listed connections hold, keeping listed those with whole messages they now have room for.
+    // Counts again the listed connections whose allocation ended (closing those past their source's cap), writes
+    // what they hold and keeps listed those with whole messages they now have room for.
     void settle(u64 now_ns) noexcept;
     // Lists `slot` once: bytes to write at the turn's end, or whole messages to hand on at the next turn's start.
     void list(u32 slot) noexcept;

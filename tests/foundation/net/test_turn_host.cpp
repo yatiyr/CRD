@@ -1315,6 +1315,71 @@ TEST_CASE("TURN server host over TCP: one source holds source_setups connections
     CHECK(host.relays_open() == 1U);
 }
 
+TEST_CASE("TURN server host over TCP: a connection whose allocation ends counts against its source again, and one past "
+          "source_setups then closes at that turn's end with its answer written",
+          "[net][turn-host][net-reach]")
+{
+    // Threat T13: a source with credentials could otherwise allocate and release on each connection in turn and hold
+    // every slot for stream_setup_ns. Loopback is one source.
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock,
+                        tcp_config(kTcpListeners,
+                                   [](TurnHostConfig& config)
+                                   {
+                                       config.connections = 4U;
+                                       config.source_setups = 1U;
+                                   }));
+    REQUIRE(host.ready());
+    const auto turn = [&]
+    {
+        host.wait(host.poll());
+    };
+    const auto refused = [&]
+    {
+        StreamEnd end(allocator, host.tcp_listener(0U));
+        bool fin = true;
+        return end.closed_by_server(turn, clock.now, fin) && !fin;
+    };
+    // Under the cap: the release counts the connection again, so the next is refused.
+    StreamEnd first(allocator, host.tcp_listener(0U));
+    End* const firsts[] = {&first};
+    REQUIRE(allocate(host, clock, first));
+    first.client.release(clock.now);
+    REQUIRE(turn_until(host, clock, firsts, 1U, [&] { return first.client.state() == TurnClientState::Idle; }));
+    CHECK(host.connections_open() == 1U);
+    CHECK(refused());
+    CHECK(host.counters().source_refused == 1U);
+    // Allocated again it is off the count, and the next connection takes the source's place.
+    REQUIRE(allocate(host, clock, first));
+    StreamEnd second(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 2U; }));
+    // Its release finds the source at its cap: the delete's answer, then a FIN.
+    first.client.release(clock.now);
+    bool fin = false;
+    REQUIRE(first.closed_by_server(turn, clock.now, fin));
+    CHECK(fin);
+    CHECK(first.client.state() == TurnClientState::Idle); // the answer came before the FIN
+    CHECK(first.client.end() == TurnEnd::Deleted);
+    CHECK(host.counters().source_closed == 1U);
+    CHECK(host.counters().stream_timeouts == 0U);
+    CHECK(host.connections_open() == 1U);
+    CHECK(host.relays_open() == 0U);
+    // An allocation that expires does the same: the second's, the source's place taken meanwhile by a third.
+    REQUIRE(allocate(host, clock, second));
+    clock.now += u64{kTurnDefaultLifetimeS} * kSecond - 10U * kSecond;
+    StreamEnd third(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 2U; }));
+    clock.now += 11U * kSecond; // past the second's lifetime, inside the third's setup bound
+    REQUIRE(second.closed_by_server(turn, clock.now, fin));
+    CHECK(fin);
+    CHECK(host.counters().source_closed == 2U);
+    CHECK(host.counters().source_refused == 1U);
+    CHECK(host.counters().stream_timeouts == 0U);
+    CHECK(host.connections_open() == 1U);
+    CHECK(host.relays_open() == 0U);
+}
+
 namespace
 {
 // The host's UDP and TCP, its connections' writes held while `hold` is set: what the server writes stays in each
@@ -1824,9 +1889,13 @@ TEST_CASE("TURN server host: a port the host refuses is drawn again, as one it h
 
 namespace
 {
+using crd::net::testing::kScriptedBytes;
+using crd::net::testing::kScriptedUnlimited;
 using crd::net::testing::ScriptedDatagram;
+using crd::net::testing::ScriptedMessage;
 using crd::net::testing::ScriptedPoller;
 using crd::net::testing::ScriptedSend;
+using crd::net::testing::ScriptedStream;
 
 const Endpoint kScriptedListeners[2] = {{IpAddress::v4(192U, 0U, 2U, 1U), 3478U},
                                         {IpAddress::v4(192U, 0U, 2U, 1U), 3479U}};
@@ -1847,7 +1916,8 @@ TurnHostConfig scripted_config(u32 relays)
     return config;
 }
 
-// A TURN client whose datagrams reach the scripted listener's queue from its own address.
+// A TURN client whose datagrams reach the scripted listener's queue from its own address, or with `stream` set its
+// messages the open connections from its address, padded to four (section 3.1).
 class ScriptedClient final : public TurnClientOutput
 {
 public:
@@ -1867,6 +1937,19 @@ public:
 
     void to_server(u32, const Endpoint&, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
+        if (stream)
+        {
+            u8 padded[kScriptedBytes + 3U] = {};
+            std::memcpy(padded, bytes.data(), bytes.size());
+            for (ScriptedStream& connection : poller.streams)
+            {
+                if (connection.open && connection.peer == self)
+                {
+                    static_cast<void>(connection.deliver(ConstSpan<u8>(padded, turn_stream_bytes(bytes.size()))));
+                }
+            }
+            return;
+        }
         ScriptedDatagram datagram;
         datagram.peer = self;
         std::memcpy(datagram.bytes, bytes.data(), bytes.size());
@@ -1893,6 +1976,7 @@ public:
     ScriptedPoller& poller;
     Endpoint self;
     TurnClient client;
+    bool stream = false;
     u32 data_count = 0U;
     usize last_size = 0U;
     crd::containers::FixedArray<usize, 16> sizes; // each datagram's, in order
@@ -1940,6 +2024,18 @@ public:
             }
         }
         poller->sent.clear();
+        for (const ScriptedMessage& message : poller->messages)
+        {
+            for (const std::unique_ptr<ScriptedClient>& end : clients)
+            {
+                if (end->stream && message.peer == end->self)
+                {
+                    end->client.on_datagram(0U, kScriptedListeners[0], ConstSpan<u8>(message.bytes, message.size),
+                                            Ecn::NotEct, clock.now);
+                }
+            }
+        }
+        poller->messages.clear();
         for (const std::unique_ptr<ScriptedClient>& end : clients)
         {
             static_cast<void>(end->client.on_timers(clock.now));
@@ -2281,10 +2377,6 @@ TEST_CASE("TURN server host on an injected poller: a coalescing socket's trains 
 
 namespace
 {
-using crd::net::testing::kScriptedUnlimited;
-using crd::net::testing::ScriptedMessage;
-using crd::net::testing::ScriptedStream;
-
 const Endpoint kScriptedStrangers[3] = {{IpAddress::v4(198U, 51U, 100U, 20U), 1024U},
                                         {IpAddress::v4(198U, 51U, 100U, 21U), 1024U},
                                         {IpAddress::v4(198U, 51U, 100U, 22U), 1024U}};
@@ -2738,4 +2830,58 @@ TEST_CASE("TURN server host on an injected poller over TCP: a source is its addr
     CHECK(poller.misframed == 0U);
     CHECK(poller.unprompted_fins == 0U);
     CHECK(poller.faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller over TCP: one past its source's cap when its allocation ends is "
+          "reset if its socket has not taken its answer, and one at its client's end is not counted again",
+          "[net][turn-host][net-reach]")
+{
+    TurnHostConfig config = scripted_tcp_config(3U);
+    config.source_setups = 1U;
+    ScriptedWorld world(config);
+    REQUIRE(world.host->ready());
+    ScriptedPoller& poller = *world.poller;
+    world.clients[0]->stream = true;
+    poller.listeners[0].waiting.push_back(kScriptedClients[0]);
+    world.turn();
+    REQUIRE(poller.streams[0].open);
+    REQUIRE(world.allocate(0U));
+    // Another connection from the client's address holds its source's place.
+    poller.listeners[0].waiting.push_back(Endpoint{kScriptedClients[0].address, 1024U});
+    world.turn();
+    REQUIRE(poller.streams[1].open);
+    REQUIRE(world.host->connections_open() == 2U);
+    world.clients[0]->client.release(world.clock.now);
+
+    SECTION("its socket takes part of the delete's answer: a reset at the turn's end")
+    {
+        poller.streams[0].room = 12U;
+        world.turn();
+        CHECK_FALSE(poller.streams[0].open);
+        CHECK(poller.resets[0] == 1U);
+        CHECK(poller.fins[0] == 0U);
+        CHECK(world.host->counters().source_closed == 1U);
+        CHECK(world.host->connections_open() == 1U);
+    }
+    SECTION("its client's end read with the delete: it drains, its answer then a FIN")
+    {
+        poller.streams[0].room = 12U;
+        poller.streams[0].ended = true;
+        poller.streams[0].ends_with_bytes = true;
+        world.turn();
+        CHECK(poller.streams[0].open); // not counted again: no close past the cap
+        CHECK(poller.streams[0].interests == kStreamWritable);
+        CHECK(world.host->counters().source_closed == 0U);
+        poller.streams[0].room = kScriptedUnlimited;
+        world.turn();
+        CHECK_FALSE(poller.streams[0].open);
+        CHECK(poller.fins[0] == 1U);
+        CHECK(poller.resets[0] == 0U);
+        CHECK(world.clients[0]->client.state() == TurnClientState::Idle);
+        CHECK(world.host->counters().source_closed == 0U);
+    }
+    CHECK(poller.misframed == 0U);
+    CHECK(poller.unprompted_fins == 0U);
+    CHECK(poller.faults == 0U);
+    poller.releasing = true;
 }

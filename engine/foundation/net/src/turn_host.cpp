@@ -757,8 +757,8 @@ void TurnServerHost::accept(u32 index, u64 now_ns) noexcept
         const Endpoint client = socket->peer_endpoint();
         if (!count_source(client))
         {
-            m_sockets->close_stream(slot, true);
             ++m_counters.source_refused;
+            m_sockets->close_stream(slot, true);
             continue;
         }
         --m_free_connection_count;
@@ -1080,7 +1080,22 @@ void TurnServerHost::on_ended(u32 user, const TurnUsage& usage) noexcept
     }
     connection.allocated = false; // its setup bound runs again from now
     connection.unallocated_ns = m_now_ns;
+    // Counted again at the turn's end, once what the server answered is queued: a server's callback never closes it.
+    connection.recount = true;
+    list(slot);
     schedule(slot);
+}
+
+bool TurnServerHost::recount(u32 slot) noexcept
+{
+    Connection& connection = m_connections[slot];
+    connection.recount = false;
+    if (connection.allocated || connection.finished || connection.counted)
+    {
+        return true; // allocated again this turn, or at its client's end (it closes within stream_drain_ns)
+    }
+    connection.counted = count_source(connection.client);
+    return connection.counted;
 }
 
 bool TurnServerHost::count_source(const Endpoint& client) noexcept
@@ -1165,6 +1180,14 @@ void TurnServerHost::settle(u64 now_ns) noexcept
     {
         const u32 slot = m_listed[index];
         Connection& connection = m_connections[slot];
+        if (connection.socket != nullptr && connection.recount && !recount(slot))
+        {
+            // Its source holds source_setups not yet allocated: it goes as one past them would come (threat T13).
+            connection.listed = false;
+            ++m_counters.source_closed;
+            end(slot, false, now_ns);
+            continue;
+        }
         if (connection.socket != nullptr && !write(slot))
         {
             connection.listed = false;
