@@ -32,7 +32,7 @@
 //               trip, capped at smoothed_rtt, both back to RFC 9002's after 16 loss detections with no spurious loss.
 //               Both are capped, so a peer timing its ACKs to fake reordering can at worst leave a loss to the time
 //               threshold (T09).
-//   timestamps  draft-ietf-quic-receive-ts-03 (NET-PATH, design S73): QuicReceiveTimestampLog keeps the Application
+//   timestamps  draft-ietf-quic-receive-ts-04 (NET-PATH, design S73): QuicReceiveTimestampLog keeps the Application
 //               space's receive times until an ACK frame reports them (ACK_RECEIVE_TIMESTAMPS, only packets the frame
 //               acknowledges, the latest first); QuicPeerReceiveTimes reads a peer's report for the packets a frame
 //               acknowledges, for the congestion controller's receive times.
@@ -103,7 +103,7 @@ public:
     void record(u64 number, u64 received_ns) noexcept;
     // Fills `out` (kQuicMaxReceiveTimestamps entries) with the recorded packets that `ranges` acknowledge, the latest
     // received first and at most per_ack of them, as write_quic_ack takes them, and forgets every record (draft
-    // section 4.2: reporting is best effort). Returns how many it filled.
+    // section 7.1: reporting is best effort). Returns how many it filled.
     [[nodiscard]] usize take(cont::ConstSpan<QuicAckRange> ranges, cont::Span<QuicReceiveTimestamp> out) noexcept;
 
 private:
@@ -724,10 +724,11 @@ class QuicPeerReceiveTimes
 public:
     // Reads `ack`'s timestamps in units of 2^`exponent` microseconds (this side's receive_timestamps_exponent) for
     // the packets of the Application space `recovery` holds unacknowledged, at most kQuicMaxReceiveTimestamps (a
-    // frame reporting more was refused), each packet's first report. The draft's plausibility check (section 9): no
-    // one-way delay is longer than the time from its packet's sending to this frame's arrival at `now_ns`, so a frame
-    // whose one-way delays (receive less send time, on two clocks) spread wider than the time since the oldest of
-    // them was sent, or whose time does not fit in nanoseconds, gives none. Returns how many packets it gave a time.
+    // frame reporting more was refused), each packet's first report. The draft's plausibility check (section 7.3):
+    // two packets' receive times lie no further apart than the earlier one's sending and this frame's arrival at
+    // `now_ns`, so a frame whose latest receive time less its least one-way delay (receive less send time, on two
+    // clocks) passes `now_ns`, beyond one reported unit and 1/1024 of its span, or whose time does not fit in
+    // nanoseconds, gives none. Returns how many packets it gave a time.
     usize read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns) noexcept;
     // Packet `number`'s receive time from the frame read last; kNeverNs when it gave none.
     [[nodiscard]] u64 find(u64 number) const noexcept;

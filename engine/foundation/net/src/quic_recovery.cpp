@@ -171,6 +171,7 @@ usize QuicReceiveTimestampLog::take(cont::ConstSpan<QuicAckRange> ranges, cont::
         {
             continue;
         }
+        // Below 2^64 / 1000 microseconds, so never past section 6.1's 2^62 - 1 however it decodes.
         const u64 time = ((entry.received_ns - m_basis_ns) / kNanosPerMicro) >> m_exponent;
         usize slot = kept;
         while (slot > 0U && out[slot - 1U].time < time)
@@ -1720,7 +1721,7 @@ usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRec
     const u64 unit = kNanosPerMicro << min_u64(exponent, kQuicMaxReceiveTimestampsExponent);
     const u64 max_units = (u64{1} << 62U) / unit;
     i64 least = 0;
-    i64 most = 0;
+    u64 latest_ns = 0U;
     u64 oldest_ns = now_ns;
     QuicAckTimestamps walk(ack);
     QuicReceiveTimestamp stamp;
@@ -1753,13 +1754,18 @@ usize QuicPeerReceiveTimes::read(const QuicAck& ack, u64 exponent, const QuicRec
         m_entries[at] = Entry{stamp.number, received_ns};
         const i64 one_way = static_cast<i64>(received_ns) - static_cast<i64>(sent_ns);
         least = (m_count == 0U || one_way < least) ? one_way : least;
-        most = (m_count == 0U || one_way > most) ? one_way : most;
+        latest_ns = (received_ns > latest_ns) ? received_ns : latest_ns;
         oldest_ns = min_u64(oldest_ns, sent_ns);
         ++m_count;
     }
-    if (m_count != 0U && static_cast<u64>(most - least) > now_ns - oldest_ns)
+    // Section 7.3: a packet arrives after its sending and before this frame, the first to acknowledge it, so two
+    // packets' receive times lie at most the span from the earlier one's sending to now apart. Over every pair that is
+    // one bound: the latest receive time less the least one-way delay is at most now. Allowed: one reported unit (the
+    // times are truncated) and 1/1024 of the frame's span for the two clocks' rates.
+    const u64 allowance = unit + ((now_ns - oldest_ns) >> 10U);
+    if (m_count != 0U && static_cast<i64>(latest_ns) - least > static_cast<i64>(now_ns + allowance))
     {
-        m_count = 0U; // implausible (section 9)
+        m_count = 0U; // implausible
     }
     return m_count;
 }
