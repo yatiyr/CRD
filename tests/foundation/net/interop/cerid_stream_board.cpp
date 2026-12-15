@@ -228,7 +228,7 @@ void poller_client(memory::IAllocator& allocator, const Options& options, const 
     for (u32 slot = 0U; slot < slots && poller.ready(); ++slot)
     {
         SocketError error = SocketError::None;
-        sockets[slot] = poller.connect(slot, server, error);
+        sockets[slot] = poller.connect(slot, server, IpAddress{}, error);
         if (sockets[slot] == nullptr)
         {
             fail(shared, "a connection could not start");

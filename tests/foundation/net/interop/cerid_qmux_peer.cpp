@@ -320,7 +320,7 @@ int run_http2(crd::memory::IAllocator& allocator, const Options& options)
     if (options.client)
     {
         SocketError error = SocketError::None;
-        socket = poller.connect(0U, Endpoint{IpAddress::v4_loopback(), static_cast<crd::u16>(options.port)}, error);
+        socket = poller.connect(0U, Endpoint{IpAddress::v4_loopback(), static_cast<crd::u16>(options.port)}, IpAddress{}, error);
         if (socket == nullptr)
         {
             std::fputs("crd-qmux-peer: the connection could not be started\n", stderr);

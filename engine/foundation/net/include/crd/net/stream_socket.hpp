@@ -73,10 +73,17 @@ public:
     TcpSocket(const TcpSocket&) = delete;
     TcpSocket& operator=(const TcpSocket&) = delete;
 
-    // Starts connecting to `peer` (its family picks the socket's); `error` is None once connected or while connecting,
-    // and otherwise names why the socket is closed. connected() finishes the job.
-    [[nodiscard]] static TcpSocket connect(const Endpoint& peer, const TcpOptions& options,
+    // Starts connecting to `peer` (its family picks the socket's) from the host address `from` (an ICE base: RFC 8445
+    // section 5.1.1.1), or from the one the host chooses when it is unspecified; `error` is None once connected or
+    // while connecting, and otherwise names why the socket is closed: FamilyMismatch for a `from` of the other family,
+    // AddressUnavailable for one the host no longer has. connected() finishes the job.
+    [[nodiscard]] static TcpSocket connect(const Endpoint& peer, const IpAddress& from, const TcpOptions& options,
                                            SocketError& error) noexcept;
+    // From the address the host chooses.
+    [[nodiscard]] static TcpSocket connect(const Endpoint& peer, const TcpOptions& options, SocketError& error) noexcept
+    {
+        return connect(peer, IpAddress{}, options, error);
+    }
 
     // None once the connection stands, Busy while it is being made; any other error is the connection's end (the
     // socket stays open until close()).

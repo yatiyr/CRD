@@ -54,9 +54,11 @@ public:
     // Moves the next waiting connection into the free `slot`, reported when readable. Null when none was accepted, with
     // `error` Busy for none waiting or the host's reason.
     [[nodiscard]] virtual StreamSocket* accept(u32 slot, SocketError& error) noexcept = 0;
-    // Starts a connection to `peer` in the free `slot`, reported when writable (made or failed). Null, the slot free,
-    // when it could not start, with `error` naming why.
-    [[nodiscard]] virtual StreamSocket* connect(u32 slot, const Endpoint& peer, SocketError& error) noexcept = 0;
+    // Starts a connection to `peer` from the host address `from` (TcpSocket::connect: unspecified for the one the host
+    // chooses) in the free `slot`, reported when writable (made or failed). Null, the slot free, when it could not
+    // start, with `error` naming why.
+    [[nodiscard]] virtual StreamSocket* connect(u32 slot, const Endpoint& peer, const IpAddress& from,
+                                                SocketError& error) noexcept = 0;
     // None once a connect() stands, Busy while it is being made; any other error is why it failed.
     [[nodiscard]] virtual SocketError connected(u32 slot) noexcept = 0;
     // What the next wait() reports for `token`.
@@ -98,7 +100,8 @@ public:
     [[nodiscard]] bool queued() const noexcept;
 
     [[nodiscard]] StreamSocket* accept(u32 slot, SocketError& error) noexcept override;
-    [[nodiscard]] StreamSocket* connect(u32 slot, const Endpoint& peer, SocketError& error) noexcept override;
+    [[nodiscard]] StreamSocket* connect(u32 slot, const Endpoint& peer, const IpAddress& from,
+                                        SocketError& error) noexcept override;
     [[nodiscard]] SocketError connected(u32 slot) noexcept override;
     void interest(u32 token, u8 interests) noexcept override;
     void close(u32 slot, bool reset) noexcept override;

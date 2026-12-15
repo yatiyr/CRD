@@ -231,6 +231,27 @@ struct AfdWaiter
     return (result == 0) ? from_native(name) : Endpoint{};
 }
 
+// Binds a socket about to connect to the host address `from`, its port left to the connect: Linux's
+// IP_BIND_ADDRESS_NO_PORT and Windows' SO_REUSE_UNICASTPORT defer the port's choice to it, so a bound address keeps the
+// whole 4-tuple space a plain connect has (a host without either chooses the port at the bind).
+[[nodiscard]] SocketError bind_from(NativeSocket handle, const IpAddress& from, bool v6) noexcept
+{
+#if defined(IP_BIND_ADDRESS_NO_PORT)
+    static_cast<void>(set_option(handle, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, 1)); // a kernel before 4.2 binds a port
+#elif CRD_OS_WINDOWS && defined(SO_REUSE_UNICASTPORT)
+    static_cast<void>(set_option(handle, SOL_SOCKET, SO_REUSE_UNICASTPORT, 1)); // Windows 10 and later
+#endif
+    NativeAddress address;
+    const SocketError error = to_native(Endpoint{from, 0U}, v6, false, address);
+    if (error != SocketError::None)
+    {
+        return error;
+    }
+    return (::bind(handle, reinterpret_cast<const sockaddr*>(&address.storage), address.length) == 0)
+               ? SocketError::None
+               : map_error(last_error(), false);
+}
+
 #if CRD_OS_WINDOWS
 // A host call takes an int on Windows.
 [[nodiscard]] int call_size(usize bytes) noexcept
@@ -269,7 +290,8 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& other) noexcept
     return *this;
 }
 
-TcpSocket TcpSocket::connect(const Endpoint& peer, const TcpOptions& options, SocketError& error) noexcept
+TcpSocket TcpSocket::connect(const Endpoint& peer, const IpAddress& from, const TcpOptions& options,
+                             SocketError& error) noexcept
 {
     TcpSocket socket;
     if (!start_host())
@@ -291,6 +313,10 @@ TcpSocket TcpSocket::connect(const Endpoint& peer, const TcpOptions& options, So
     if (error == SocketError::None)
     {
         error = apply_options(handle, options);
+    }
+    if (error == SocketError::None && !from.is_unspecified())
+    {
+        error = bind_from(handle, from, v6);
     }
     if (error == SocketError::None)
     {

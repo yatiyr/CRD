@@ -242,7 +242,7 @@ QuicHandle QmuxHost::connect(const QmuxConnect& request, u64 now_ns, SocketError
         return QuicHandle{};
     }
     const u32 index = m_free;
-    StreamSocket* const socket = m_poller.connect(index, request.server, error);
+    StreamSocket* const socket = m_poller.connect(index, request.server, IpAddress{}, error);
     if (socket == nullptr)
     {
         ++m_counters.connect_refused;

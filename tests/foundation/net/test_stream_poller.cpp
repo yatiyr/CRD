@@ -81,7 +81,7 @@ struct Accepted
     Accepted() : poller(net.allocator, kSlots, &net.listener)
     {
         REQUIRE(poller.ready());
-        client = poller.connect(0U, net.address, error);
+        client = poller.connect(0U, net.address, IpAddress{}, error);
         REQUIRE(client != nullptr);
         REQUIRE(wait_for(poller, 0U, kStreamWritable) != 0U);
         REQUIRE(poller.connected(0U) == SocketError::None);
@@ -533,7 +533,7 @@ TEST_CASE("TcpPoller: the listener's interest pauses and resumes its reports", "
     REQUIRE(poller.ready());
     poller.interest(kStreamListener, 0U);
     SocketError error = SocketError::None;
-    REQUIRE(poller.connect(0U, net.address, error) != nullptr);
+    REQUIRE(poller.connect(0U, net.address, IpAddress{}, error) != nullptr);
     poller.interest(0U, kStreamReadable);
     StreamReady reports[kReports];
     CHECK(poller.wait(Span<StreamReady>(reports, kReports), 2'000'000U) == 0U);
@@ -714,7 +714,7 @@ TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()
     TcpPoller poller(allocator, kSlots, nullptr);
     REQUIRE(poller.ready());
     SocketError error = SocketError::None;
-    REQUIRE(poller.connect(2U, address, error) != nullptr);
+    REQUIRE(poller.connect(2U, address, IpAddress{}, error) != nullptr);
     REQUIRE(wait_for(poller, 2U, kStreamWritable) != 0U);
     SocketError answer = poller.connected(2U);
     for (usize turn = 0U; turn < 200U && answer == SocketError::Busy; ++turn)
@@ -829,7 +829,7 @@ TEST_CASE("TcpPoller: a closed slot is reused and only reports its new socket", 
     REQUIRE(wait_for(pair.poller, 1U, kStreamReadable) != 0U);
     pair.poller.close(1U, true);
     SocketError error = SocketError::None;
-    StreamSocket* const again = pair.poller.connect(1U, pair.net.address, error);
+    StreamSocket* const again = pair.poller.connect(1U, pair.net.address, IpAddress{}, error);
     REQUIRE(again != nullptr);
     CHECK(wait_for(pair.poller, 1U, kStreamWritable) != 0U);
     CHECK(pair.poller.connected(1U) == SocketError::None);
@@ -864,7 +864,7 @@ TEST_CASE("TcpPoller: a full report list starves nobody", "[net][tcp][poller]")
     StreamSocket* clients[3] = {};
     for (u32 index = 0U; index < 3U; ++index)
     {
-        clients[index] = poller.connect(index, net.address, error);
+        clients[index] = poller.connect(index, net.address, IpAddress{}, error);
         REQUIRE(clients[index] != nullptr);
         REQUIRE(wait_for(poller, index, kStreamWritable) != 0U);
         REQUIRE(poller.connected(index) == SocketError::None);
@@ -971,7 +971,7 @@ TEST_CASE("TcpPoller: short waits report what is still ready and what a new inte
     SECTION("a connection made under short waits only")
     {
         SocketError error = SocketError::None;
-        REQUIRE(pair.poller.connect(2U, pair.net.address, error) != nullptr);
+        REQUIRE(pair.poller.connect(2U, pair.net.address, IpAddress{}, error) != nullptr);
         u8 ready = 0U;
         for (int turn = 0; turn < 500 && ready == 0U; ++turn)
         {

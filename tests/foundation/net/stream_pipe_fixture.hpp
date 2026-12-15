@@ -189,8 +189,11 @@ public:
         return &link->server;
     }
 
-    [[nodiscard]] StreamSocket* connect(u32 slot, const Endpoint& peer, SocketError& error) noexcept override
+    // A connection from `from` leaves from that address (the poller's own when it is unspecified).
+    [[nodiscard]] StreamSocket* connect(u32 slot, const Endpoint& peer, const IpAddress& from,
+                                        SocketError& error) noexcept override
     {
+        last_from = from;
         error = m_network.connect_error;
         if (error != SocketError::None)
         {
@@ -205,8 +208,9 @@ public:
         }
         link->to_server.limit = m_network.limit;
         link->to_client.limit = m_network.limit;
-        link->client.bind(&link->to_client, &link->to_server, m_self, peer);
-        link->server.bind(&link->to_server, &link->to_client, peer, m_self);
+        const Endpoint self{from.is_unspecified() ? m_self.address : from, m_self.port};
+        link->client.bind(&link->to_client, &link->to_server, self, peer);
+        link->server.bind(&link->to_server, &link->to_client, peer, self);
         listener->m_queue[listener->m_waiting++] = link;
         m_slots[slot] = Slot{link, kStreamWritable, false, true};
         return &link->client;
@@ -287,6 +291,7 @@ public:
     usize resets = 0U;
     usize fins = 0U;
     u64 last_timeout_ns = 0U;
+    IpAddress last_from; // the address the last connect() asked to leave from
 
 private:
     struct Slot

@@ -98,9 +98,10 @@ public:
 
     [[nodiscard]] bool ready() const noexcept { return m_in != nullptr; }
 
-    // Starts a connection to `server` with empty buffers; false, Closed with end() Socket, when it could not start
-    // (`error` says why), or when not ready, Idle or Closed (`error` Closed).
-    [[nodiscard]] bool open(const Endpoint& server, SocketError& error) noexcept;
+    // Starts a connection to `server` from the host address `from` (StreamPoller::connect: an ICE base, or unspecified)
+    // with empty buffers; false, Closed with end() Socket, when it could not start (`error` says why), or when not
+    // ready, Idle or Closed (`error` Closed).
+    [[nodiscard]] bool open(const Endpoint& server, const IpAddress& from, SocketError& error) noexcept;
     // Queues `message` (a STUN message or ChannelData the client wrote, unpadded) whole, padded to four; false when it
     // was not: not Connecting or Open, dropped for room (an indication or ChannelData), or Refused.
     [[nodiscard]] bool send(cont::ConstSpan<u8> message) noexcept;

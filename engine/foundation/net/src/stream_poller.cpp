@@ -95,9 +95,9 @@ StreamSocket* TcpPoller::accept(u32 slot, SocketError& error) noexcept
     return &m_sockets[slot];
 }
 
-StreamSocket* TcpPoller::connect(u32 slot, const Endpoint& peer, SocketError& error) noexcept
+StreamSocket* TcpPoller::connect(u32 slot, const Endpoint& peer, const IpAddress& from, SocketError& error) noexcept
 {
-    TcpSocket socket = TcpSocket::connect(peer, m_options, error);
+    TcpSocket socket = TcpSocket::connect(peer, from, m_options, error);
     if (error != SocketError::None)
     {
         return nullptr;

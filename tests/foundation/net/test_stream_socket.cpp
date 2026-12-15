@@ -242,6 +242,47 @@ TEST_CASE("a TCP connection to a closed port is Refused", "[net][tcp]")
     CHECK(error == SocketError::Refused);
 }
 
+TEST_CASE("a TCP connection leaves from the host address it is given, and refuses one of the other family or not the "
+          "host's",
+          "[net][tcp]")
+{
+    SocketError error = SocketError::None;
+    TcpListenOptions options;
+    options.bind.address = IpAddress::v4_any(); // every loopback address reaches it
+    TcpListener listener = TcpListener::open(options, error);
+    REQUIRE(error == SocketError::None);
+    Endpoint to{IpAddress::v4_loopback(), listener.local_endpoint().port};
+    // Linux and Windows answer on all of 127.0.0.0/8, so an address the host would not choose itself shows the bind;
+    // macOS configures 127.0.0.1 alone.
+    const IpAddress from = (CRD_OS_MAC != 0) ? IpAddress::v4_loopback() : IpAddress::v4(127U, 0U, 0U, 2U);
+    TcpSocket client = TcpSocket::connect(to, from, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(listener.wait_readable(kPatience));
+    TcpSocket server = listener.accept(error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(client.wait(kStreamWritable, kPatience) != 0U);
+    REQUIRE(client.connected() == SocketError::None);
+    CHECK(client.local_endpoint().address == from);
+    CHECK(client.local_endpoint().port != 0U);
+    CHECK(server.peer_endpoint() == client.local_endpoint());
+
+    // A second connection from the same address to the same peer takes a port of its own.
+    TcpSocket second = TcpSocket::connect(to, from, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(second.wait(kStreamWritable, kPatience) != 0U);
+    REQUIRE(second.connected() == SocketError::None);
+    CHECK(second.local_endpoint().address == from);
+    CHECK(second.local_endpoint().port != client.local_endpoint().port);
+
+    // An IPv6 address for an IPv4 peer, and an address that is no host's (TEST-NET-1, RFC 5737).
+    TcpSocket mismatched = TcpSocket::connect(to, IpAddress::v6_loopback(), TcpOptions{}, error);
+    CHECK(error == SocketError::FamilyMismatch);
+    CHECK(!mismatched.is_open());
+    TcpSocket foreign = TcpSocket::connect(to, IpAddress::v4(192U, 0U, 2U, 1U), TcpOptions{}, error);
+    CHECK(error == SocketError::AddressUnavailable);
+    CHECK(!foreign.is_open());
+}
+
 TEST_CASE("a TCP listener holds its port and accepts Busy with none waiting", "[net][tcp]")
 {
     SocketError error = SocketError::None;

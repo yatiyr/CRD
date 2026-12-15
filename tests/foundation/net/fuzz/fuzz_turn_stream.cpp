@@ -114,7 +114,9 @@ public:
     {
         m_network.connected_error = fail ? SocketError::TimedOut : SocketError::None;
         SocketError error = SocketError::None;
-        if (!m_stream.open(kServer, error))
+        const bool opened = m_stream.open(kServer, kClient.address, error);
+        CRD_FUZZ_REQUIRE(m_client.last_from == kClient.address);
+        if (!opened)
         {
             CRD_FUZZ_REQUIRE(m_stream.state() != TurnStreamState::Closed || m_stream.end() == TurnStreamEnd::Socket);
             return;

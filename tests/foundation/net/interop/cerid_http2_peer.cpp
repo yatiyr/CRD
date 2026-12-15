@@ -921,7 +921,7 @@ int run_exchange(TcpPoller& poller, const Options& options, const Http2Config& c
     {
         SocketError error = SocketError::None;
         StreamSocket* const socket =
-            poller.connect(0U, Endpoint{IpAddress::v4_loopback(), static_cast<u16>(options.port)}, error);
+            poller.connect(0U, Endpoint{IpAddress::v4_loopback(), static_cast<u16>(options.port)}, IpAddress{}, error);
         if (socket == nullptr || !link.open(socket, config, &exchange, clock.monotonic_ns()))
         {
             std::fputs("crd-http2-peer: the connection could not be started\n", stderr);

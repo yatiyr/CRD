@@ -424,7 +424,7 @@ TEST_CASE("QmuxHost: an accepted connection that never speaks times out with a r
     hosts.start();
     PipePoller silent(hosts.network, Endpoint{IpAddress::v4_loopback(), 50001U});
     SocketError error = SocketError::None;
-    REQUIRE(silent.connect(0U, hosts.server_address, error) != nullptr);
+    REQUIRE(silent.connect(0U, hosts.server_address, IpAddress{}, error) != nullptr);
     hosts.turns(2U);
     CHECK(hosts.server->live() == 1U);
     CHECK(hosts.server_events.ended_count == 0U);
@@ -443,7 +443,7 @@ TEST_CASE("QmuxHost: garbage on a new connection ends it", "[net][qmux-host]")
     hosts.start();
     PipePoller raw(hosts.network, Endpoint{IpAddress::v4_loopback(), 50001U});
     SocketError error = SocketError::None;
-    StreamSocket* const socket = raw.connect(0U, hosts.server_address, error);
+    StreamSocket* const socket = raw.connect(0U, hosts.server_address, IpAddress{}, error);
     REQUIRE(socket != nullptr);
     hosts.turns(1U);
     const u8 garbage[64] = {0x16U, 0x03U, 0x01U, 0xFFU, 0xFFU};
@@ -910,7 +910,7 @@ TEST_CASE("QmuxHost: a connection that cannot be built is reset", "[net][qmux-ho
     hosts.allocator.refuse_after(hosts.allocator.calls());
     PipePoller raw(hosts.network, Endpoint{IpAddress::v4_loopback(), 50001U});
     SocketError error = SocketError::None;
-    REQUIRE(raw.connect(0U, hosts.server_address, error) != nullptr);
+    REQUIRE(raw.connect(0U, hosts.server_address, IpAddress{}, error) != nullptr);
     hosts.turns(1U);
     CHECK(hosts.server->counters().refused_start == 1U);
     CHECK(hosts.server->live() == 0U);

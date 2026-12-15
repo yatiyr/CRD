@@ -280,7 +280,7 @@ TEST_CASE("a TURN client over a TurnStream allocates, relays both ways and relea
 
     // The Allocate is queued while the connection is made, and leaves once it stands.
     SocketError error = SocketError::None;
-    REQUIRE(owner.stream.open(host.tcp_listener(0U), error));
+    REQUIRE(owner.stream.open(host.tcp_listener(0U), IpAddress{}, error));
     REQUIRE(owner.client.allocate(0U, clock.now) == TurnStart::Started);
     REQUIRE(turn_until(host, owner, clock, [&] { return owner.client.state() != TurnClientState::Allocating; }));
     REQUIRE(owner.client.state() == TurnClientState::Allocated);
@@ -377,7 +377,7 @@ TEST_CASE("a TurnStream's connection ended by the server host ends its client's 
     TcpPoller poller(allocator, 1U, nullptr);
     Owner owner(allocator, poller, host->tcp_listener(0U));
     SocketError error = SocketError::None;
-    REQUIRE(owner.stream.open(host->tcp_listener(0U), error));
+    REQUIRE(owner.stream.open(host->tcp_listener(0U), IpAddress{}, error));
     REQUIRE(owner.client.allocate(0U, clock.now) == TurnStart::Started);
     REQUIRE(turn_until(*host, owner, clock, [&] { return owner.client.state() == TurnClientState::Allocated; }));
 
@@ -413,7 +413,7 @@ TEST_CASE("a TurnStream to a port nothing listens on ends Socket, and its client
     TcpPoller poller(allocator, 1U, nullptr);
     Owner owner(allocator, poller, unused);
     SocketError error = SocketError::None;
-    if (owner.stream.open(unused, error))
+    if (owner.stream.open(unused, IpAddress{}, error))
     {
         REQUIRE(owner.client.allocate(0U, clock.now) == TurnStart::Started);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -444,7 +444,7 @@ TEST_CASE("a TurnStream's Allocate waits for its connection, and one never made 
     pipes.network.connects_hang = true;
     Owner owner(allocator, pipes.client, kServer);
     SocketError error = SocketError::None;
-    REQUIRE(owner.stream.open(kServer, error));
+    REQUIRE(owner.stream.open(kServer, IpAddress{}, error));
     REQUIRE(owner.client.allocate(0U, clock.now) == TurnStart::Started);
     CHECK(owner.stream.held() != 0U);
     CHECK(owner.stream.interests() == kStreamWritable);
@@ -475,13 +475,16 @@ TEST_CASE("a TurnStream writes what was queued while connecting whole and padded
     TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
     REQUIRE(stream.ready());
     SocketError error = SocketError::None;
-    REQUIRE(stream.open(kServer, error));
+    const IpAddress base = IpAddress::v4(192U, 0U, 2U, 7U); // the host candidate the connection leaves from
+    REQUIRE(stream.open(kServer, base, error));
+    CHECK(pipes.client.last_from == base);
     CHECK(stream.state() == TurnStreamState::Connecting);
     u8 request[28];
     u8 data[16];
     REQUIRE(stream.send(ConstSpan<u8>(request, stun(request, sizeof(request), kRequest, 1U))));
     REQUIRE(stream.send(ConstSpan<u8>(data, channel_data(data, 5U, 0xAAU))));
     PipeSocket& server = pipes.accept();
+    CHECK(server.peer_endpoint().address == base);
     stream.serve(kStreamWritable);
     CHECK(stream.state() == TurnStreamState::Connecting);
     CHECK(server.in()->size == 0U);
@@ -536,7 +539,7 @@ TEST_CASE("a TurnStream reads past a message longer than its buffer by its lengt
     config.receive_bytes = 1280U;
     TurnStream stream(allocator, config, pipes.client, 0U);
     SocketError error = SocketError::None;
-    REQUIRE(stream.open(kServer, error));
+    REQUIRE(stream.open(kServer, IpAddress{}, error));
     stream.serve(kStreamWritable);
     PipeSocket& server = pipes.accept();
     static u8 sent[72U * 1024U];
@@ -576,7 +579,7 @@ TEST_CASE("a TurnStream resets a connection whose bytes begin no message", "[net
         Pipes pipes;
         TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
         SocketError error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         PipeSocket& server = pipes.accept();
         u8 sent[44];
@@ -598,7 +601,7 @@ TEST_CASE("a TurnStream resets a connection whose bytes begin no message", "[net
         Pipes pipes;
         TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
         SocketError error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         PipeSocket& server = pipes.accept();
         u8 sent[24];
@@ -621,7 +624,7 @@ TEST_CASE("a TurnStream hands on every whole message before the server's end or 
         Pipes pipes;
         TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
         SocketError error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         PipeSocket& server = pipes.accept();
         u8 sent[64];
@@ -666,7 +669,7 @@ TEST_CASE("a TurnStream keeps room for requests past data, drops data whole, and
     TurnStream stream(allocator, config, pipes.client, 0U);
     REQUIRE(stream.ready());
     SocketError error = SocketError::None;
-    REQUIRE(stream.open(kServer, error));
+    REQUIRE(stream.open(kServer, IpAddress{}, error));
     stream.serve(kStreamWritable);
     PipeSocket& server = pipes.accept();
 
@@ -724,7 +727,7 @@ TEST_CASE("a TurnStream ends a connection a request finds no room on, and one it
         config.send_bytes = static_cast<u32>(kTurnRequestBytes) + kTurnStreamDataBytes;
         TurnStream stream(allocator, config, pipes.client, 0U);
         SocketError error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         static u8 request[2400];
         REQUIRE(stream.send(ConstSpan<u8>(request, stun(request, sizeof(request), kRequest, 1U))));
@@ -740,7 +743,7 @@ TEST_CASE("a TurnStream ends a connection a request finds no room on, and one it
         Pipes pipes;
         TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
         SocketError error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         pipes.client.link_of(0U)->client.write_error = SocketError::Reset;
         u8 request[20];
@@ -762,7 +765,7 @@ TEST_CASE("a TurnStream's connection that fails, its close, its reopening and it
         pipes.network.connect_error = SocketError::Refused;
         TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
         SocketError error = SocketError::None;
-        CHECK(!stream.open(kServer, error));
+        CHECK(!stream.open(kServer, IpAddress{}, error));
         CHECK(error == SocketError::Refused);
         CHECK((stream.state() == TurnStreamState::Closed && stream.end() == TurnStreamEnd::Socket));
         CHECK(stream.error() == SocketError::Refused);
@@ -770,15 +773,15 @@ TEST_CASE("a TurnStream's connection that fails, its close, its reopening and it
         CHECK(!stream.send(ConstSpan<u8>(request, stun(request, sizeof(request), kRequest, 1U))));
         pipes.network.connect_error = SocketError::None;
         pipes.network.connected_error = SocketError::TimedOut;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         CHECK((stream.state() == TurnStreamState::Closed && stream.error() == SocketError::TimedOut));
         CHECK(pipes.client.resets == 1U);
         // Made again: an open() starts with empty buffers.
         pipes.network.connected_error = SocketError::None;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         CHECK(stream.held() == 0U);
-        CHECK(!stream.open(kServer, error));
+        CHECK(!stream.open(kServer, IpAddress{}, error));
         CHECK(error == SocketError::Closed);
         stream.serve(kStreamWritable);
         CHECK(stream.state() == TurnStreamState::Open);
@@ -786,7 +789,7 @@ TEST_CASE("a TurnStream's connection that fails, its close, its reopening and it
         stream.close(false);
         CHECK((stream.end() == TurnStreamEnd::Closed && pipes.client.fins == 1U));
         pipes.network.limit = 0U;
-        REQUIRE(stream.open(kServer, error));
+        REQUIRE(stream.open(kServer, IpAddress{}, error));
         stream.serve(kStreamWritable);
         REQUIRE(stream.send(ConstSpan<u8>(request, sizeof(request))));
         stream.close(false);
@@ -800,7 +803,7 @@ TEST_CASE("a TurnStream's connection that fails, its close, its reopening and it
         {
             TurnStream stream(allocator, TurnStreamConfig{}, pipes.client, 0U);
             SocketError error = SocketError::None;
-            REQUIRE(stream.open(kServer, error));
+            REQUIRE(stream.open(kServer, IpAddress{}, error));
         }
         CHECK(pipes.client.resets == 1U);
     }
@@ -835,7 +838,7 @@ TEST_CASE("a TurnStream's connection that fails, its close, its reopening and it
             TurnStream stream(refusing, TurnStreamConfig{}, pipes.client, 0U);
             CHECK(!stream.ready());
             SocketError error = SocketError::None;
-            CHECK(!stream.open(kServer, error));
+            CHECK(!stream.open(kServer, IpAddress{}, error));
             CHECK(stream.state() == TurnStreamState::Idle);
         }
         CHECK(refusing.live() == 0U);
