@@ -710,6 +710,10 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
     // TickClock names the clocks, not the wait.
     i64 one_tick = 0;
     i64 two_tick = 0;
+#if CRD_OS_MAC
+    // nanosleep()'s shortest beside the kqueue timer's, the reference: a run then tells a late timer from late waits.
+    auto sleep = one;
+#endif
     for (usize round = 0U; round < 64U; ++round)
     {
         // The host's timer waits beside the two waits, before them in even rounds and after them in odd ones.
@@ -729,7 +733,16 @@ TEST_CASE("a UDP socket's and a set's waits end within a millisecond of a finer 
         one = (middle - start < one) ? middle - start : one;
         two_tick = (end - middle < two) ? tick_end - tick_middle : two_tick;
         two = (end - middle < two) ? end - middle : two;
+#if CRD_OS_MAC
+        const auto slept = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::nanoseconds(fine_ns));
+        const auto woke = std::chrono::steady_clock::now() - slept;
+        sleep = (woke < sleep) ? woke : sleep;
+#endif
     }
+#if CRD_OS_MAC
+    WARN("nanosleep()'s shortest " << std::chrono::nanoseconds(sleep).count() << " ns");
+#endif
     // Reported on a pass too: a lane's margin is read from every run, not only from a failing one.
     WARN("the host timer's shortest " << std::chrono::nanoseconds(host).count() << " ns; the shortest waits "
                                       << std::chrono::nanoseconds(one).count() << " and "

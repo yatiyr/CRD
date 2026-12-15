@@ -42,8 +42,7 @@
 //             has not then). With every slot held, a connection is accepted only to be reset, and so is one whose
 //             source (its address's source_ipv4_bits or source_ipv6_bits prefix, an IPv4-mapped address as IPv4) holds
 //             source_setups connections that have not yet allocated: one source cannot hold every slot for
-//             stream_setup_ns (threat T13). A connection counts from its accept to its first allocation or its close;
-//             what it holds after an allocation is its user's (TurnServerConfig::user_allocations).
+//             stream_setup_ns (threat T13). A connection counts from its accept to its first allocation or its close.
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -287,7 +286,7 @@ private:
     Endpoint m_bound[kTurnMaxListeners];
     u32 m_relays = 0U; // relayed slots, after the listeners'
     DatagramPoller* m_poller = nullptr;
-    SocketPoller* m_sockets = nullptr;  // with TCP listeners: m_poller as a SocketPoller
+    SocketPoller* m_sockets = nullptr; // with TCP listeners: m_poller as a SocketPoller
     HostPoller* m_own_poller = nullptr; // the host's UDP and TCP, when no poller was injected
     u32 m_listeners_open = 0U;
     TurnServer* m_server = nullptr;
