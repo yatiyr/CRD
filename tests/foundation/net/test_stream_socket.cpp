@@ -488,28 +488,56 @@ TEST_CASE("a TCP wait for room alone outlasts the peer's end and ends at its res
     REQUIRE(pair.server.shutdown_send() == SocketError::None);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     u8 bytes[16384] = {};
-    bool full = false;
-    for (usize turn = 0U; turn < 4096U && !full; ++turn)
+    // Written until a write takes less than it was handed and a wait for room alone reports nothing; what it took.
+    const auto fill = [&pair, &bytes]
     {
-        usize took = sizeof(bytes);
-        while (took == sizeof(bytes))
+        usize total = 0U;
+        bool full = false;
+        for (usize turn = 0U; turn < 4096U && !full; ++turn)
         {
-            took = pair.client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+            usize took = sizeof(bytes);
+            while (took == sizeof(bytes))
+            {
+                took = pair.client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+                total += took;
+            }
+            full = pair.client.wait(kStreamWritable, 2'000'000U) == 0U;
         }
-        full = pair.client.wait(kStreamWritable, 2'000'000U) == 0U;
-    }
-    REQUIRE(full);
+        REQUIRE(full);
+        return total;
+    };
+    REQUIRE(fill() != 0U);
+    // Three waits that report nothing, each to its time, and one asleep, never round the host's look again and again.
+    // A host may open room while the peer reads nothing (macOS's send autosizing: 49501507062), so a wait that
+    // reports must be for room a write takes, filled again, never the end, which a full socket could not write past.
     u8 ready = 0U;
-    for (usize turn = 0U; turn < 3U; ++turn)
+    usize quiet_waits = 0U;
+    for (usize turn = 0U; turn < 64U && quiet_waits < 3U; ++turn)
     {
-        CHECK(timed([&] { ready = pair.client.wait(kStreamWritable, wait_ns); }) >=
-              std::chrono::nanoseconds(wait_ns) - clock_floor);
-        CHECK(ready == 0U);
+        const auto spent = timed([&] { ready = pair.client.wait(kStreamWritable, wait_ns); });
+        if (ready != 0U)
+        {
+            REQUIRE(fill() != 0U);
+            continue;
+        }
+        CHECK(spent >= std::chrono::nanoseconds(wait_ns) - clock_floor);
+        ++quiet_waits;
     }
-    constexpr u64 sleep_ns = 200'000'000U; // asleep, never round the host's look again and again
-    const u64 cpu = crd::net::testing::thread_cpu_ns();
-    CHECK(pair.client.wait(kStreamWritable, sleep_ns) == 0U);
-    CHECK(crd::net::testing::thread_cpu_ns() - cpu < sleep_ns / 2U);
+    CHECK(quiet_waits == 3U);
+    constexpr u64 sleep_ns = 200'000'000U;
+    bool slept = false;
+    for (usize turn = 0U; turn < 16U && !slept; ++turn)
+    {
+        const u64 cpu = crd::net::testing::thread_cpu_ns();
+        if (pair.client.wait(kStreamWritable, sleep_ns) != 0U)
+        {
+            REQUIRE(fill() != 0U);
+            continue;
+        }
+        CHECK(crd::net::testing::thread_cpu_ns() - cpu < sleep_ns / 2U);
+        slept = true;
+    }
+    CHECK(slept);
     CHECK(timed([&] { ready = pair.client.wait(kStreamReadable | kStreamWritable, kPatience); }) < kPrompt);
     CHECK((ready & kStreamReadable) != 0U);
     // Room after the end ends the wait at once: the peer reads everything.
@@ -524,7 +552,9 @@ TEST_CASE("a TCP wait for room alone outlasts the peer's end and ends at its res
         ready = pair.client.wait(kStreamWritable, wait_ns);
     }
     CHECK(ready == kStreamWritable);
-    CHECK(pair.client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes != 0U);
+    // The room is taken until there is none again, so only the reset can end the wait below: with room left, a write
+    // could beat the reset to the socket (macOS: 49501507062).
+    CHECK(fill() != 0U);
     pair.server.abort();
     CHECK(timed([&] { ready = pair.client.wait(kStreamWritable, kPatience); }) < kPrompt);
     CHECK(ready == kStreamWritable);

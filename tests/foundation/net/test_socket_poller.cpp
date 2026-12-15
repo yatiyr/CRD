@@ -474,34 +474,61 @@ TEST_CASE("a host poller's stream waiting for room is not woken by the peer's en
     // Full: written until a write takes less than it was handed and a wait for room alone reports nothing.
     u8 bytes[16384] = {};
     poller.interest(SocketKind::Stream, 0U, kStreamWritable);
-    bool full = false;
-    for (usize turn = 0U; turn < 4096U && !full; ++turn)
+    // What it took.
+    const auto fill = [&poller, &bytes, accepted]
     {
-        usize took = sizeof(bytes);
-        while (took == sizeof(bytes))
+        usize total = 0U;
+        bool full = false;
+        for (usize turn = 0U; turn < 4096U && !full; ++turn)
         {
-            took = accepted->write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+            usize took = sizeof(bytes);
+            while (took == sizeof(bytes))
+            {
+                took = accepted->write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+                total += took;
+            }
+            SocketReady reports[kReports];
+            full = poller.wait(Span<SocketReady>(reports, kReports), 2'000'000U) == 0U;
         }
-        SocketReady reports[kReports];
-        full = poller.wait(Span<SocketReady>(reports, kReports), 2'000'000U) == 0U;
-    }
-    REQUIRE(full);
-    // Waits that report nothing, each to its time, and one long one asleep, never round the host's look again and
-    // again.
-    const auto quiet = [&poller, clock_floor]
+        REQUIRE(full);
+        return total;
+    };
+    REQUIRE(fill() != 0U);
+    // Three waits that report nothing, each to its time, and one long one asleep, never round the host's look again
+    // and again. A host may open room while the peer reads nothing (macOS's send autosizing: 49501507062), so a wait
+    // that reports must be for room a write takes, filled again, never the end, which a full stream could not write
+    // past.
+    const auto quiet = [&poller, &fill, clock_floor]
     {
         SocketReady reports[kReports];
-        for (usize turn = 0U; turn < 3U; ++turn)
+        usize quiet_waits = 0U;
+        for (usize turn = 0U; turn < 64U && quiet_waits < 3U; ++turn)
         {
             const auto start = std::chrono::steady_clock::now();
             const usize count = poller.wait(Span<SocketReady>(reports, kReports), kWaitNs);
             const auto spent = std::chrono::steady_clock::now() - start;
-            CHECK(count == 0U);
+            if (count != 0U)
+            {
+                REQUIRE(fill() != 0U);
+                continue;
+            }
             CHECK(spent >= std::chrono::nanoseconds(kWaitNs) - clock_floor);
+            ++quiet_waits;
         }
-        const u64 cpu = crd::net::testing::thread_cpu_ns();
-        CHECK(poller.wait(Span<SocketReady>(reports, kReports), kSleepNs) == 0U);
-        CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+        CHECK(quiet_waits == 3U);
+        bool slept = false;
+        for (usize turn = 0U; turn < 16U && !slept; ++turn)
+        {
+            const u64 cpu = crd::net::testing::thread_cpu_ns();
+            if (poller.wait(Span<SocketReady>(reports, kReports), kSleepNs) != 0U)
+            {
+                REQUIRE(fill() != 0U);
+                continue;
+            }
+            CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+            slept = true;
+        }
+        CHECK(slept);
     };
     if (ended)
     {
@@ -526,7 +553,9 @@ TEST_CASE("a host poller's stream waiting for room is not woken by the peer's en
             ready = (count == 1U && reports[0].kind == SocketKind::Stream) ? reports[0].ready : u8{0U};
         }
         CHECK(ready == kStreamWritable);
-        CHECK(accepted->write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes != 0U);
+        // The room is taken until there is none again, so only the reset can end the wait below: with room left, a
+        // write could beat the reset to the socket (macOS: 49501507062).
+        CHECK(fill() != 0U);
     }
     client.abort();
     const auto start = std::chrono::steady_clock::now();

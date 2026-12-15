@@ -629,22 +629,42 @@ TEST_CASE("TcpPoller: a slot waiting for room is not woken by the peer's end, on
         std::this_thread::sleep_for(kLater);
     }
     static_cast<void>(fill_until_full(pair));
-    // Waits that report nothing, each to its time, and one long one asleep: a wait that went round its host's look
-    // again and again would spend its time on the CPU.
+    // Three waits that report nothing, each to its time, and one long one asleep: a wait that went round its host's
+    // look again and again would spend its time on the CPU. A host may open room while the peer reads nothing (macOS
+    // grows a send buffer as the peer acknowledges, Linux's window grows: 49501507062), so a wait that reports must
+    // be for room a write takes (fill_until_full requires it, and fills again), never the end, which a full slot
+    // could not write past.
     const auto quiet = [&pair, clock_floor]
     {
         StreamReady reports[kReports];
-        for (usize turn = 0U; turn < 3U; ++turn)
+        usize quiet_waits = 0U;
+        for (usize turn = 0U; turn < 64U && quiet_waits < 3U; ++turn)
         {
             const auto start = std::chrono::steady_clock::now();
             const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), kWaitNs);
             const auto spent = std::chrono::steady_clock::now() - start;
-            CHECK(count == 0U);
+            if (count != 0U)
+            {
+                static_cast<void>(fill_until_full(pair));
+                continue;
+            }
             CHECK(spent >= std::chrono::nanoseconds(kWaitNs) - clock_floor);
+            ++quiet_waits;
         }
-        const u64 cpu = crd::net::testing::thread_cpu_ns();
-        CHECK(pair.poller.wait(Span<StreamReady>(reports, kReports), kSleepNs) == 0U);
-        CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+        CHECK(quiet_waits == 3U);
+        bool slept = false;
+        for (usize turn = 0U; turn < 16U && !slept; ++turn)
+        {
+            const u64 cpu = crd::net::testing::thread_cpu_ns();
+            if (pair.poller.wait(Span<StreamReady>(reports, kReports), kSleepNs) != 0U)
+            {
+                static_cast<void>(fill_until_full(pair));
+                continue;
+            }
+            CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+            slept = true;
+        }
+        CHECK(slept);
     };
     if (ended)
     {
@@ -668,7 +688,9 @@ TEST_CASE("TcpPoller: a slot waiting for room is not woken by the peer's end, on
             ready = short_wait(pair.poller, 0U);
         }
         CHECK(ready == kStreamWritable);
-        CHECK(pair.client->write(ConstSpan<u8>(sink, sizeof(sink))).bytes != 0U);
+        // The room is taken (fill_until_full's first write takes bytes) until there is none again, so only the reset
+        // can end the wait below: with room left, a write could beat the reset to the socket (macOS: 49501507062).
+        static_cast<void>(fill_until_full(pair));
     }
     // A reset is reported at once for the room the slot waits for, and named by the next write.
     pair.poller.close(1U, true);
