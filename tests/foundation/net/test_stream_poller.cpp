@@ -791,6 +791,20 @@ TEST_CASE("TcpPoller: its wait handle ends a loop's wait once a wait would repor
     REQUIRE(server->read(Span<u8>(half, sizeof(half))).bytes == sizeof(half));
     CHECK(half[3] == 8U);
     CHECK_FALSE(loop_wait(kWaitNs)); // all taken
+    // Bytes that come while the loop sleeps: its wait may take what readied the handle (the poll set's event), and
+    // woken() has the next wait look for them.
+    std::thread late(
+        [&]
+        {
+            std::this_thread::sleep_for(kLater);
+            static_cast<void>(client.write(ConstSpan<u8>(bytes, 2U)));
+        });
+    const bool slept = loop_wait(kLongWaitNs);
+    late.join();
+    REQUIRE(slept);
+    CHECK(take(0U) == kStreamReadable);
+    REQUIRE(server->read(Span<u8>(half, sizeof(half))).bytes == 2U);
+    CHECK_FALSE(loop_wait(kWaitNs));
     // The peer's end, while the slot reads: reported once, then read as the end.
     client.close();
     REQUIRE(loop_wait(kLongWaitNs));

@@ -281,6 +281,26 @@ TEST_CASE("a TCP connection leaves from the host address it is given, and refuse
     TcpSocket foreign = TcpSocket::connect(to, IpAddress::v4(192U, 0U, 2U, 1U), TcpOptions{}, error);
     CHECK(error == SocketError::AddressUnavailable);
     CHECK(!foreign.is_open());
+
+    // An IPv6 base: from ::1 to an IPv6 listener, and an IPv4 address for it.
+    TcpListenOptions six;
+    six.bind.address = IpAddress::v6_loopback();
+    six.dual_stack = false;
+    TcpListener listener6 = TcpListener::open(six, error);
+    REQUIRE(error == SocketError::None);
+    const Endpoint to6 = listener6.local_endpoint();
+    TcpSocket client6 = TcpSocket::connect(to6, IpAddress::v6_loopback(), TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(client6.wait(kStreamWritable, kPatience) != 0U);
+    REQUIRE(client6.connected() == SocketError::None);
+    CHECK(client6.local_endpoint().address == IpAddress::v6_loopback());
+    REQUIRE(listener6.wait_readable(kPatience));
+    TcpSocket server6 = listener6.accept(error);
+    REQUIRE(error == SocketError::None);
+    CHECK(server6.peer_endpoint() == client6.local_endpoint());
+    TcpSocket crossed = TcpSocket::connect(to6, IpAddress::v4_loopback(), TcpOptions{}, error);
+    CHECK(error == SocketError::FamilyMismatch);
+    CHECK(!crossed.is_open());
 }
 
 TEST_CASE("a TCP listener holds its port and accepts Busy with none waiting", "[net][tcp]")

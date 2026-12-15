@@ -600,7 +600,11 @@ struct Waits
 bool wait_turn(const SocketSet& sockets, MultiplexHandler* multiplex, u64 timeout_ns, u64& handles) noexcept
 {
     u64 also[kMaxWaitAlso] = {};
-    const u32 others = (multiplex != nullptr) ? multiplex->wait_handles(Span<u64>(also, kMaxWaitAlso)) : 0U;
+    u32 others = 0U;
+    if (multiplex != nullptr)
+    {
+        others = multiplex->wait_handles(crd::containers::Span<u64>(also, kMaxWaitAlso));
+    }
     for (u32 index = 0U; index < others; ++index)
     {
         handles += (also[index] != kNoWaitHandle) ? 1U : 0U;

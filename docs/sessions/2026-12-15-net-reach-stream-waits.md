@@ -27,6 +27,12 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Contract: [S53, waited on by an
   connection's own port, both refusals; with the bind skipped four checks fail) and `TcpPoller: its wait handle ends a
   loop's wait...` (nothing, a connection, taken, half read then the rest at once, all taken, the end, paused). The
   loop's wait case now runs two sources (the second alone ready: bit 2; a `kNoWaitHandle` keeps its place).
+- Follow-up commit: the wait-handle case gained bytes that come while the loop sleeps, and the connect case an IPv6
+  base (`::1`, and an IPv4 address for it). Under `CRD_NET_STREAM_QUEUE=0` three mutants each fail the case:
+  `woken()` empty, `SocketSet`'s report of the event a Windows wait took dropped, and `wait_handle()` without its look.
+  `crd-quic-board` (its own loop wait, now two sources) failed to compile on its unqualified `Span` after the first
+  push; fixed, and it, `crd-quic-peer`, `crd-qmux-peer`, `crd-http2-peer`, `crd-stream-board` and
+  `crd-fuzz-net-qmux-host` build on linux-gcc-public-checks (board and corpus run there and on win-debug).
 - The poll set's first version failed the new case twice (a gained interest's note, then a new socket's unasked room),
   which made `wait_handle()` look before it sets the event; 20 repeats then passed.
 - win-debug: `[poller],[io-loop],[ice-host],[tcp],[turn-stream],[qmux-host]` 180 cases pass, `[poller]` under
@@ -35,6 +41,9 @@ Row: [NET-REACH](../ROADMAP.md#slice-net-reach). Contract: [S53, waited on by an
 
 ## Next
 
-`IceHost`'s stream half: its `TurnStream` slots on a `TcpPoller` (its handle second in `wait_handles`), `to_stream`
+First macOS run of the two new cases: if kqueue's descriptor stays readable for a filter it requeued after a take,
+the case's quiet waits fail there and `wait_handle()` needs a held zero-wait scan. `IceHost`'s stream half: its `TurnStream` slots on a `TcpPoller` (its handle second in `wait_handles`), `to_stream`
 and `end_stream` into them, `on_stream_closed` after the turn, the relayed QUIC path's ChannelData through the
-connection, the refusal lifted with it; the board for any per-datagram change. Then TLS and DTLS.
+connection, the refusal lifted with it; since `IoLoop::wait` never asks `wait_handles` while UDP keeps the loop busy,
+the host serves its stream set in turns that do not wait too (a bounded rule); the board for any per-datagram change.
+Then TLS and DTLS.
