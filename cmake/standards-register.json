@@ -3,12 +3,12 @@
   "domain": "standards",
   "about": "NET-STD standards register: every protocol, extension, algorithm and format Cerid implements, plans or watches, with its specification and revision, its status in the committed snapshot, its IANA or Cerid codepoints, its owning module and the ROADMAP rows that implement it. A pinned entry (implemented or planned) fails scripts/check-registers.py (the crd-check-registers CTest and repository step) when its draft has expired or its RFC is obsoleted in the snapshot, and every entry fails past its review date. docs/design/registers.md is the contract; COMPLY.0 adds the legal domain in the same format.",
   "snapshot": {
-    "date": "2026-11-02",
-    "method": "Refreshed on 2026-11-02 by scripts/register-review.py from the approved source plan (72 records; report docs/sessions/2026-11-02-standards-register-light-review.md)."
+    "date": "2026-12-14",
+    "method": "Refreshed on 2026-12-14 by scripts/register-review.py from the approved source plan (85 records; report docs/sessions/2026-12-15-standards-register-light-review.md)."
   },
   "review": {
     "cadence": "A light scan after each IETF meeting (March, July and November) and a full re-research every year or when a light scan finds a pinned entry's status changed; scripts/register-review.py plans the source reads (a download the user approves), compares them with the register and proposes ROADMAP amendments for the user, never editing rows itself.",
-    "next": "2026-12-15",
+    "next": "2027-04-06",
     "lag_days": 25,
     "full_every_days": 365,
     "calendar": [
@@ -62,6 +62,12 @@
         "day": "2026-11-02",
         "scan": "light",
         "ref": "docs/sessions/2026-11-02-standards-register-light-review.md",
+        "triggers": []
+      },
+      {
+        "day": "2026-12-15",
+        "scan": "light",
+        "ref": "docs/sessions/2026-12-15-standards-register-light-review.md",
         "triggers": []
       }
     ]
@@ -660,7 +666,10 @@
         "verified": false
       },
       "review": "2027-10-27",
-      "evidence": ["tests/foundation/crypto/test_policy.cpp", "tests/foundation/crypto/test_register_ids.cpp"],
+      "evidence": [
+        "tests/foundation/crypto/test_policy.cpp",
+        "tests/foundation/crypto/test_register_ids.cpp"
+      ],
       "deprecation": null
     },
     {
@@ -836,8 +845,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 9438",
-        "status": "current",
-        "added": "2026-11-10"
+        "status": "current"
       },
       "cryptography": [],
       "source": {
@@ -869,8 +877,7 @@
         "ref": "draft-ietf-ccwg-bbr",
         "status": "active",
         "revision": "07",
-        "posted": "2026-11-02",
-        "added": "2026-11-10"
+        "posted": "2026-11-02"
       },
       "cryptography": [],
       "source": {
@@ -905,8 +912,7 @@
         "ref": "draft-briscoe-iccrg-prague-congestion-control",
         "status": "expired",
         "revision": "04",
-        "posted": "2024-07-24",
-        "added": "2026-11-10"
+        "posted": "2024-07-24"
       },
       "cryptography": [],
       "source": {
@@ -934,8 +940,7 @@
         "ref": "draft-ietf-ccwg-rfc8298bis-screamv2",
         "status": "active",
         "revision": "03",
-        "posted": "2026-11-02",
-        "added": "2026-11-10"
+        "posted": "2026-11-02"
       },
       "cryptography": [],
       "source": {
@@ -970,8 +975,7 @@
         "ref": "draft-ietf-rmcat-gcc",
         "status": "expired",
         "revision": "02",
-        "posted": "2016-07-08",
-        "added": "2026-11-10"
+        "posted": "2016-07-08"
       },
       "cryptography": [],
       "source": {
@@ -1026,8 +1030,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 9406",
-        "status": "current",
-        "added": "2026-11-10"
+        "status": "current"
       },
       "cryptography": [],
       "source": {
@@ -1057,8 +1060,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 6356",
-        "status": "current",
-        "added": "2026-11-21"
+        "status": "current"
       },
       "cryptography": [],
       "source": {
@@ -1141,7 +1143,11 @@
         "verified": true
       },
       "review": "2027-10-27",
-      "evidence": ["tests/foundation/net/test_quic_transport_parameters.cpp", "tests/foundation/net/test_quic_packet.cpp", "tests/foundation/net/test_quic_connection.cpp"],
+      "evidence": [
+        "tests/foundation/net/test_quic_transport_parameters.cpp",
+        "tests/foundation/net/test_quic_packet.cpp",
+        "tests/foundation/net/test_quic_connection.cpp"
+      ],
       "deprecation": null,
       "note": "Implemented by 4.2a (design S35, S36 and S39, 2026-11-08): grease_quic_bit sent in every connection's parameters, a cleared QUIC bit accepted once sent, and the bit cleared per packet from entropy toward a peer that sent it. Interop with a pinned peer is 4.2a's remaining item."
     },
@@ -1174,7 +1180,13 @@
         "verified": true
       },
       "review": "2027-10-27",
-      "evidence": ["tests/foundation/net/test_quic_transport_parameters.cpp", "tests/foundation/net/test_quic_connection.cpp", "tests/foundation/net/test_quic_packet.cpp", "tests/foundation/crypto/test_quic_handshake.cpp", "tests/foundation/net/fuzz/fuzz_quic_codec.cpp"],
+      "evidence": [
+        "tests/foundation/net/test_quic_transport_parameters.cpp",
+        "tests/foundation/net/test_quic_connection.cpp",
+        "tests/foundation/net/test_quic_packet.cpp",
+        "tests/foundation/crypto/test_quic_handshake.cpp",
+        "tests/foundation/net/fuzz/fuzz_quic_codec.cpp"
+      ],
       "deprecation": null,
       "note": "Implemented by 4.2a (design S35 and S44, 2026-11-08): version_information sent with a reserved version and checked both ways (RFC 9368 section 4, with figure 1's attempted version after Version Negotiation), and compatible negotiation between versions 1 and 2 (RFC 9369 section 4.1): the server switches while the ClientHello is read, the client learns from the first Initial in the negotiated version, and tickets and NEW_TOKEN tokens belong to the version a connection ran (section 5). Interop with a pinned peer is 4.2a's remaining item."
     },
@@ -1297,8 +1309,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 9113",
-        "status": "current",
-        "added": "2026-11-09"
+        "status": "current"
       },
       "cryptography": [],
       "source": {
@@ -1328,8 +1339,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 7541",
-        "status": "current",
-        "added": "2026-11-09"
+        "status": "current"
       },
       "cryptography": [],
       "source": {
@@ -1398,7 +1408,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null,
       "note": "Both :protocol spellings are accepted and the draft revision is negotiated (4.2a). Draft -17 read in full and its contract written (S59, 2026-11-09); it is in WG Last Call. HTTP/3's classification of its streams and the sessions are in (2026-11-09), with interop against web-transport-quinn on the legacy spelling and webtransport-go 0.13 on webtransport-h3 (draft -16's SETTINGS_WT_ENABLED codepoint beside -17's, section 7.1)."
@@ -1417,8 +1427,8 @@
         "type": "draft",
         "ref": "draft-ietf-webtrans-http2",
         "status": "active",
-        "revision": "15",
-        "posted": "2026-07-06"
+        "revision": "16",
+        "posted": "2026-11-02"
       },
       "cryptography": [],
       "source": {
@@ -1426,7 +1436,7 @@
         "read": "2026-10-27",
         "verified": false
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -1539,38 +1549,45 @@
         "ref": "draft-ietf-quic-qmux",
         "status": "active",
         "revision": "02",
-        "posted": "2026-07-06",
-        "added": "2026-11-09"
+        "posted": "2026-07-06"
       },
       "cryptography": [],
       "codepoints": [
         {
           "registry": "QUIC Frame Types",
           "name": "qx_transport_parameters",
-          "value": "0x3f5153300d0a0d0a"
+          "value": "0x3f5153300d0a0d0a",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "qx_ping_request",
-          "value": "0x348c67529ef8c7bd"
+          "value": "0x348c67529ef8c7bd",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "qx_ping_response",
-          "value": "0x348c67529ef8c7be"
+          "value": "0x348c67529ef8c7be",
+          "verified": false
         },
         {
           "registry": "QUIC Transport Parameters",
           "name": "max_record_size",
-          "value": "0x0571c59429cd0845"
+          "value": "0x0571c59429cd0845",
+          "verified": false
         }
       ],
+      "awaiting_iana": {
+        "recorded": "2026-12-15",
+        "decision": "docs/sessions/2026-12-15-net-std-december-light-review.md#decision"
+      },
       "source": {
         "ref": "docs/design/network-foundation.md#qmux",
         "read": "2026-11-09",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "tests/foundation/net/test_qmux.cpp",
         "tests/foundation/net/fuzz/fuzz_qmux.cpp",
@@ -1614,7 +1631,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "tests/foundation/net/test_quic_stream_set.cpp",
         "tests/foundation/net/test_quic_frame.cpp",
@@ -1636,8 +1653,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 10069",
-        "status": "current",
-        "added": "2026-11-21"
+        "status": "current"
       },
       "cryptography": [],
       "codepoints": [
@@ -1722,7 +1738,7 @@
         "read": "2026-11-21",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "engine/foundation/crypto/src/quic.cpp",
         "tests/foundation/crypto/test_quic.cpp",
@@ -1759,25 +1775,32 @@
         {
           "registry": "QUIC Transport Parameters",
           "name": "address_discovery",
-          "value": "0x9f81a176"
+          "value": "0x9f81a176",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "observed_address_v4",
-          "value": "0x9f81a6"
+          "value": "0x9f81a6",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "observed_address_v6",
-          "value": "0x9f81a7"
+          "value": "0x9f81a7",
+          "verified": false
         }
       ],
+      "awaiting_iana": {
+        "recorded": "2026-12-15",
+        "decision": "docs/sessions/2026-12-15-net-std-december-light-review.md#decision"
+      },
       "source": {
         "ref": "docs/research/2026-10-27-networking-and-crash-pipeline-2026-comparison.md#n06",
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "engine/foundation/net/src/quic_connection.cpp",
         "tests/foundation/net/test_quic_frame.cpp",
@@ -1829,7 +1852,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "engine/foundation/net/src/quic_recovery.cpp",
         "engine/foundation/net/src/quic_connection.cpp",
@@ -1864,30 +1887,38 @@
         {
           "registry": "QUIC Transport Parameters",
           "name": "max_receive_timestamps_per_ack",
-          "value": "0x4ac07"
+          "value": "0x4ac07",
+          "verified": false
         },
         {
           "registry": "QUIC Transport Parameters",
           "name": "receive_timestamps_exponent",
-          "value": "0x4ac26"
+          "value": "0x4ac26",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "ack_receive_timestamps",
-          "value": "0x3178307"
+          "value": "0x3178307",
+          "verified": false
         },
         {
           "registry": "QUIC Frame Types",
           "name": "ack_receive_timestamps_ecn",
-          "value": "0x3178308"
+          "value": "0x3178308",
+          "verified": false
         }
       ],
+      "awaiting_iana": {
+        "recorded": "2026-12-15",
+        "decision": "docs/sessions/2026-12-15-net-std-december-light-review.md#decision"
+      },
       "source": {
         "ref": "docs/research/2026-10-27-networking-and-crash-pipeline-2026-comparison.md#area-1-transport",
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [
         "engine/foundation/net/src/quic_recovery.cpp",
         "tests/foundation/net/test_quic_frame.cpp",
@@ -1924,7 +1955,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -1950,7 +1981,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -2024,7 +2055,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -2184,10 +2215,20 @@
       "kind": "guidance",
       "state": "planned",
       "owner": "net",
-      "rows": ["NET-REACH"],
-      "spec": {"type": "rfc", "ref": "RFC 8421", "status": "current", "added": "2026-12-07"},
+      "rows": [
+        "NET-REACH"
+      ],
+      "spec": {
+        "type": "rfc",
+        "ref": "RFC 8421",
+        "status": "current"
+      },
       "cryptography": [],
-      "source": {"ref": "docs/design/network-foundation.md#ice-gathering", "read": "2026-12-07", "verified": false},
+      "source": {
+        "ref": "docs/design/network-foundation.md#ice-gathering",
+        "read": "2026-12-07",
+        "verified": false
+      },
       "review": "2027-10-27",
       "evidence": [],
       "deprecation": null,
@@ -2206,8 +2247,7 @@
       "spec": {
         "type": "rfc",
         "ref": "RFC 7675",
-        "status": "current",
-        "added": "2026-12-07"
+        "status": "current"
       },
       "cryptography": [
         "authentication",
@@ -2993,7 +3033,10 @@
         "verified": true
       },
       "review": "2027-10-27",
-      "evidence": ["tests/foundation/crypto/test_tls.cpp", "tests/foundation/crypto/interop/tls_interop.py"],
+      "evidence": [
+        "tests/foundation/crypto/test_tls.cpp",
+        "tests/foundation/crypto/interop/tls_interop.py"
+      ],
       "deprecation": null
     },
     {
@@ -3041,7 +3084,10 @@
         "verified": true
       },
       "review": "2027-11-01",
-      "evidence": ["tests/foundation/crypto/test_tls.cpp", "tests/foundation/crypto/interop/tls_interop.py"],
+      "evidence": [
+        "tests/foundation/crypto/test_tls.cpp",
+        "tests/foundation/crypto/interop/tls_interop.py"
+      ],
       "deprecation": null,
       "note": "The TLS 1.3 signature schemes of the ML-DSA service certificates the crypto policy pins (pki.ml-dsa, RFC 9881); the 2026-11-01 full re-research found the gap."
     },
@@ -3575,8 +3621,8 @@
         "type": "draft",
         "ref": "draft-ietf-mls-pq-ciphersuites",
         "status": "iesg",
-        "revision": "07",
-        "posted": "2026-11-01"
+        "revision": "08",
+        "posted": "2026-11-19"
       },
       "cryptography": [
         "authentication",
@@ -3773,8 +3819,8 @@
         "type": "draft",
         "ref": "draft-ietf-plants-merkle-tree-certs",
         "status": "active",
-        "revision": "08",
-        "posted": "2026-11-02"
+        "revision": "09",
+        "posted": "2026-12-02"
       },
       "cryptography": [
         "authentication"
@@ -3784,7 +3830,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -3805,11 +3851,11 @@
       },
       "cryptography": [],
       "source": {
-        "ref": "docs/sessions/2026-11-01-net-std-first-refresh.md#read-by-hand",
-        "read": "2026-10-31",
+        "ref": "docs/sessions/2026-12-15-net-std-december-light-review.md#read-by-hand",
+        "read": "2026-12-15",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null,
       "note": "Final on 2026-10-27 (the 2024 draft is obsoleted): every quantum-vulnerable public-key algorithm (RSA, ECDSA, EdDSA, finite-field and elliptic-curve DH and MQV), whatever its strength, is deprecated after 2030 and disallowed after 2035; the network foundation's dated refusal of classical-only key exchange follows it."
@@ -3893,7 +3939,11 @@
         "verified": false
       },
       "review": "2027-10-27",
-      "evidence": ["tests/foundation/crypto/test_mls_group.cpp", "tests/foundation/crypto/test_mls_external.cpp", "tests/foundation/crypto/interop/mls_interop.py"],
+      "evidence": [
+        "tests/foundation/crypto/test_mls_group.cpp",
+        "tests/foundation/crypto/test_mls_external.cpp",
+        "tests/foundation/crypto/interop/mls_interop.py"
+      ],
       "deprecation": null
     },
     {
@@ -3969,7 +4019,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -3986,8 +4036,8 @@
         "type": "draft",
         "ref": "draft-ietf-moq-transport",
         "status": "active",
-        "revision": "22",
-        "posted": "2026-10-01"
+        "revision": "23",
+        "posted": "2026-11-02"
       },
       "cryptography": [],
       "source": {
@@ -3995,7 +4045,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -4021,7 +4071,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -4132,7 +4182,7 @@
         "read": "2026-10-27",
         "verified": true
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null,
       "note": "QUIC events are draft-ietf-quic-qlog-quic-events-13; NET-DEBUG pins both when it lands."
@@ -4159,7 +4209,7 @@
         "read": "2026-10-27",
         "verified": false
       },
-      "review": "2026-12-15",
+      "review": "2027-04-06",
       "evidence": [],
       "deprecation": null
     },
@@ -4208,7 +4258,11 @@
       "rows": [
         "NET.2"
       ],
-      "evidence": ["tests/foundation/crypto/test_provider.cpp", "tests/foundation/crypto/test_tls.cpp", "tests/foundation/crypto/test_policy.cpp"]
+      "evidence": [
+        "tests/foundation/crypto/test_provider.cpp",
+        "tests/foundation/crypto/test_tls.cpp",
+        "tests/foundation/crypto/test_policy.cpp"
+      ]
     },
     {
       "section": "2.3",
@@ -4230,7 +4284,10 @@
         "NET-STD",
         "NET.2"
       ],
-      "evidence": ["tests/foundation/crypto/test_tls.cpp", "tests/foundation/crypto/interop/tls_interop.py"]
+      "evidence": [
+        "tests/foundation/crypto/test_tls.cpp",
+        "tests/foundation/crypto/interop/tls_interop.py"
+      ]
     },
     {
       "section": "2.5",
@@ -4239,7 +4296,11 @@
       "rows": [
         "NET.2"
       ],
-      "evidence": ["tests/foundation/crypto/test_policy.cpp", "tests/foundation/crypto/test_policy_layers.cpp", "tests/foundation/crypto/test_tls.cpp"]
+      "evidence": [
+        "tests/foundation/crypto/test_policy.cpp",
+        "tests/foundation/crypto/test_policy_layers.cpp",
+        "tests/foundation/crypto/test_tls.cpp"
+      ]
     },
     {
       "section": "2.6",
@@ -4268,7 +4329,9 @@
       "rows": [
         "NET.2"
       ],
-      "evidence": ["tests/foundation/crypto/test_tls.cpp"]
+      "evidence": [
+        "tests/foundation/crypto/test_tls.cpp"
+      ]
     }
   ]
 }

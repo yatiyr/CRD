@@ -120,14 +120,6 @@ inline constexpr u64 kQuicTpVersionInformation = 0x0011ULL;
 inline constexpr u32 kQuicVersion2 = 0x6B3343CFU;
 // http.h3: TLS ALPN Protocol IDs, HTTP/3
 inline constexpr std::string_view kAlpnHttp3 = "h3";
-// quic.qmux: QUIC Frame Types, qx_transport_parameters
-inline constexpr u64 kQuicFrameQxTransportParameters = 0x3F5153300D0A0D0AULL;
-// quic.qmux: QUIC Frame Types, qx_ping_request
-inline constexpr u64 kQuicFrameQxPingRequest = 0x348C67529EF8C7BDULL;
-// quic.qmux: QUIC Frame Types, qx_ping_response
-inline constexpr u64 kQuicFrameQxPingResponse = 0x348C67529EF8C7BEULL;
-// quic.qmux: QUIC Transport Parameters, max_record_size
-inline constexpr u64 kQuicTpMaxRecordSize = 0x571C59429CD0845ULL;
 // quic.reliable-reset: QUIC Transport Parameters, reset_stream_at
 inline constexpr u64 kQuicTpResetStreamAt = 0x001DULL;
 // quic.reliable-reset: QUIC Frame Types, reset_stream_at
@@ -162,26 +154,12 @@ inline constexpr u64 kQuicErrorPathResourceLimitReached = 0x3E75ULL;
 inline constexpr u64 kQuicErrorPathUnstableOrPoor = 0x3E76ULL;
 // quic.multipath: QUIC Transport Error Codes, no_cid_available_for_path
 inline constexpr u64 kQuicErrorNoCidAvailableForPath = 0x3E77ULL;
-// quic.address-discovery: QUIC Transport Parameters, address_discovery
-inline constexpr u64 kQuicTpAddressDiscovery = 0x9F81A176ULL;
-// quic.address-discovery: QUIC Frame Types, observed_address_v4
-inline constexpr u64 kQuicFrameObservedAddressV4 = 0x9F81A6ULL;
-// quic.address-discovery: QUIC Frame Types, observed_address_v6
-inline constexpr u64 kQuicFrameObservedAddressV6 = 0x9F81A7ULL;
 // quic.ack-frequency: QUIC Transport Parameters, min_ack_delay
 inline constexpr u64 kQuicTpMinAckDelay = 0xFF04DE1BULL;
 // quic.ack-frequency: QUIC Frame Types, ack_frequency
 inline constexpr u64 kQuicFrameAckFrequency = 0x00AFULL;
 // quic.ack-frequency: QUIC Frame Types, immediate_ack
 inline constexpr u64 kQuicFrameImmediateAck = 0x001FULL;
-// quic.receive-timestamps: QUIC Transport Parameters, max_receive_timestamps_per_ack
-inline constexpr u64 kQuicTpMaxReceiveTimestampsPerAck = 0x4AC07ULL;
-// quic.receive-timestamps: QUIC Transport Parameters, receive_timestamps_exponent
-inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x4AC26ULL;
-// quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps
-inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
-// quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn
-inline constexpr u64 kQuicFrameAckReceiveTimestampsEcn = 0x3178308ULL;
 // reach.ice: STUN Attributes, PRIORITY
 inline constexpr u16 kStunAttributePriority = 0x0024U;
 // reach.ice: STUN Attributes, USE-CANDIDATE
@@ -297,5 +275,31 @@ inline constexpr u16 kStunErrorAllocationQuotaReached = 0x01E6U;
 // reach.turn: STUN Error Codes, Insufficient Capacity
 inline constexpr u16 kStunErrorInsufficientCapacity = 0x01FCU;
 } // namespace iana
+
+namespace iana::unverified
+{
+// quic.qmux: QUIC Frame Types, qx_transport_parameters
+inline constexpr u64 kQuicFrameQxTransportParameters = 0x3F5153300D0A0D0AULL;
+// quic.qmux: QUIC Frame Types, qx_ping_request
+inline constexpr u64 kQuicFrameQxPingRequest = 0x348C67529EF8C7BDULL;
+// quic.qmux: QUIC Frame Types, qx_ping_response
+inline constexpr u64 kQuicFrameQxPingResponse = 0x348C67529EF8C7BEULL;
+// quic.qmux: QUIC Transport Parameters, max_record_size
+inline constexpr u64 kQuicTpMaxRecordSize = 0x571C59429CD0845ULL;
+// quic.address-discovery: QUIC Transport Parameters, address_discovery
+inline constexpr u64 kQuicTpAddressDiscovery = 0x9F81A176ULL;
+// quic.address-discovery: QUIC Frame Types, observed_address_v4
+inline constexpr u64 kQuicFrameObservedAddressV4 = 0x9F81A6ULL;
+// quic.address-discovery: QUIC Frame Types, observed_address_v6
+inline constexpr u64 kQuicFrameObservedAddressV6 = 0x9F81A7ULL;
+// quic.receive-timestamps: QUIC Transport Parameters, max_receive_timestamps_per_ack
+inline constexpr u64 kQuicTpMaxReceiveTimestampsPerAck = 0x4AC07ULL;
+// quic.receive-timestamps: QUIC Transport Parameters, receive_timestamps_exponent
+inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x4AC26ULL;
+// quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps
+inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
+// quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn
+inline constexpr u64 kQuicFrameAckReceiveTimestampsEcn = 0x3178308ULL;
+} // namespace iana::unverified
 
 } // namespace crd::net

@@ -307,15 +307,15 @@ void emit(const QuicTransportParameters& p, QuicTransportParameterGrease grease,
     }
     if (p.max_receive_timestamps_per_ack != 0U)
     {
-        out.varint(iana::kQuicTpMaxReceiveTimestampsPerAck, p.max_receive_timestamps_per_ack);
+        out.varint(iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, p.max_receive_timestamps_per_ack);
         if (p.receive_timestamps_exponent != 0U)
         {
-            out.varint(iana::kQuicTpReceiveTimestampsExponent, p.receive_timestamps_exponent);
+            out.varint(iana::unverified::kQuicTpReceiveTimestampsExponent, p.receive_timestamps_exponent);
         }
     }
     if (p.address_discovery != QuicAddressDiscovery::Off)
     {
-        out.varint(iana::kQuicTpAddressDiscovery, static_cast<u64>(p.address_discovery) - 1U);
+        out.varint(iana::unverified::kQuicTpAddressDiscovery, static_cast<u64>(p.address_discovery) - 1U);
     }
     if (p.has_min_ack_delay)
     {
@@ -429,15 +429,15 @@ u32 seen_bit(u64 id) noexcept
     {
         return kSeenResetStreamAt;
     }
-    if (id == iana::kQuicTpMaxReceiveTimestampsPerAck)
+    if (id == iana::unverified::kQuicTpMaxReceiveTimestampsPerAck)
     {
         return kSeenReceiveTimes;
     }
-    if (id == iana::kQuicTpReceiveTimestampsExponent)
+    if (id == iana::unverified::kQuicTpReceiveTimestampsExponent)
     {
         return kSeenReceiveExponent;
     }
-    if (id == iana::kQuicTpAddressDiscovery)
+    if (id == iana::unverified::kQuicTpAddressDiscovery)
     {
         return kSeenAddressDiscovery;
     }
@@ -480,15 +480,15 @@ bool read_known(u64 id, cont::ConstSpan<u8> value, crypto::QuicSide side, QuicTr
         p.reset_stream_at = true;
         return value.empty(); // section 3 of the draft
     }
-    if (id == iana::kQuicTpMaxReceiveTimestampsPerAck)
+    if (id == iana::unverified::kQuicTpMaxReceiveTimestampsPerAck)
     {
         return read_exact_varint(value, p.max_receive_timestamps_per_ack);
     }
-    if (id == iana::kQuicTpReceiveTimestampsExponent)
+    if (id == iana::unverified::kQuicTpReceiveTimestampsExponent)
     {
         return read_exact_varint(value, p.receive_timestamps_exponent); // bounded once the maximum is known
     }
-    if (id == iana::kQuicTpAddressDiscovery)
+    if (id == iana::unverified::kQuicTpAddressDiscovery)
     {
         // Section 3 of the draft: 0, 1 or 2; any other value is TRANSPORT_PARAMETER_ERROR.
         u64 mode = 0U;

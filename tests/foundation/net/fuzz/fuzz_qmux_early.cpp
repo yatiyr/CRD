@@ -365,7 +365,7 @@ private:
         CRD_FUZZ_REQUIRE(raw.init(m_fleet.server, nullptr, {}, ConstSpan<u8>(kContext)) == TlsError::None);
         u8 frame[64];
         WireWriter writer{Span<u8>(frame)};
-        const u64 type = crd::net::iana::kQuicFrameQxTransportParameters;
+        const u64 type = crd::net::iana::unverified::kQuicFrameQxTransportParameters;
         put_quic_varint(writer, quic_varint_bytes(type) + quic_varint_bytes(sizeof(kLimits)) + sizeof(kLimits));
         put_quic_varint(writer, type);
         put_quic_varint(writer, sizeof(kLimits));

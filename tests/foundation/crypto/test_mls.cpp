@@ -49,7 +49,7 @@ std::optional<u32> optional_at(const JsonFile& file, u32 array, u32 index)
 
 TEST_CASE("MLS: the cipher suites of the profile", "[crypto][net-2][mls]")
 {
-    // RFC 9420 section 17.1 and draft-ietf-mls-pq-ciphersuites-07's tables, restated.
+    // RFC 9420 section 17.1 and draft-ietf-mls-pq-ciphersuites-08's tables, restated.
     namespace pq = iana::unverified;
     const mls::CipherSuite expected[] = {
         {iana::kMls128Dhkemx25519Aes128gcmSha256Ed25519, AlgorithmId::X25519, AlgorithmId::HkdfSha256,

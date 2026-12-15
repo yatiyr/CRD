@@ -205,7 +205,7 @@ struct Raw
         }
         Bytes frame = sized(inner.written() + 16U);
         WireWriter outer{Span<u8>(frame.data(), frame.size())};
-        put_quic_varint(outer, iana::kQuicFrameQxTransportParameters);
+        put_quic_varint(outer, iana::unverified::kQuicFrameQxTransportParameters);
         put_quic_varint(outer, inner.written());
         outer.put_bytes(ConstSpan<u8>(body.data(), inner.written()));
         frame.resize(outer.written());
@@ -248,7 +248,7 @@ struct Raw
                 WireReader probe(inside.rest());
                 u64 type = 0U;
                 REQUIRE(take_quic_varint(probe, type));
-                if (type == iana::kQuicFrameQxTransportParameters)
+                if (type == iana::unverified::kQuicFrameQxTransportParameters)
                 {
                     u64 length = 0U;
                     REQUIRE(take_quic_varint(probe, length));
@@ -256,7 +256,8 @@ struct Raw
                     REQUIRE(inside.take_bytes(probe.consumed() + static_cast<usize>(length), skipped));
                     continue;
                 }
-                if (type == iana::kQuicFrameQxPingRequest || type == iana::kQuicFrameQxPingResponse)
+                if (type == iana::unverified::kQuicFrameQxPingRequest ||
+                    type == iana::unverified::kQuicFrameQxPingResponse)
                 {
                     u64 sequence = 0U;
                     REQUIRE(take_quic_varint(probe, sequence));
@@ -516,7 +517,7 @@ TEST_CASE("QMux: a peer's first frame must be its transport parameters", "[net][
     SECTION("QX_PING first")
     {
         Raw raw;
-        raw.record(ping_frame(iana::kQuicFrameQxPingRequest, 0U));
+        raw.record(ping_frame(iana::unverified::kQuicFrameQxPingRequest, 0U));
         raw.expect_error(QuicTransportError::ProtocolViolation);
     }
 }
@@ -526,7 +527,7 @@ TEST_CASE("QMux: a second transport parameters frame is refused", "[net][qmux]")
     Raw raw;
     raw.open();
     raw.parameters({{0x04U, 1U}});
-    raw.expect_error(QuicTransportError::ProtocolViolation, iana::kQuicFrameQxTransportParameters);
+    raw.expect_error(QuicTransportError::ProtocolViolation, iana::unverified::kQuicFrameQxTransportParameters);
 }
 
 TEST_CASE("QMux: every QUIC parameter that speaks of paths or IDs is refused", "[net][qmux]")
@@ -545,13 +546,13 @@ TEST_CASE("QMux: parameters are held to their encodings and limits", "[net][qmux
     SECTION("max_record_size below the default")
     {
         Raw raw;
-        raw.parameters({{iana::kQuicTpMaxRecordSize, kQmuxMaxRecord - 1U}});
+        raw.parameters({{iana::unverified::kQuicTpMaxRecordSize, kQmuxMaxRecord - 1U}});
         raw.expect_error(QuicTransportError::TransportParameterError);
     }
     SECTION("max_record_size at and above the default")
     {
         Raw raw;
-        raw.parameters({{iana::kQuicTpMaxRecordSize, kQmuxMaxRecord}});
+        raw.parameters({{iana::unverified::kQuicTpMaxRecordSize, kQmuxMaxRecord}});
         CHECK(raw.server.peer_parameters_known());
         CHECK(raw.server.state() == QmuxState::Established);
     }
@@ -573,7 +574,7 @@ TEST_CASE("QMux: parameters are held to their encodings and limits", "[net][qmux
         const u8 body[] = {0x04U, 0x02U, 0x01U, 0x00U};
         Bytes frame = sized(16U);
         WireWriter writer{Span<u8>(frame.data(), frame.size())};
-        put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+        put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
         put_quic_varint(writer, sizeof(body));
         writer.put_bytes(ConstSpan<u8>(body));
         frame.resize(writer.written());
@@ -592,7 +593,7 @@ TEST_CASE("QMux: parameters are held to their encodings and limits", "[net][qmux
         Raw raw;
         Bytes frame = sized(16U);
         WireWriter writer{Span<u8>(frame.data(), frame.size())};
-        put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+        put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
         put_quic_varint(writer, 200U);
         frame.resize(writer.written());
         raw.record(frame);
@@ -729,23 +730,23 @@ TEST_CASE("QMux: QX_PING is answered, and held to its sequence", "[net][qmux]")
     {
         Raw raw;
         raw.open();
-        Bytes pings = ping_frame(iana::kQuicFrameQxPingRequest, 3U);
-        const Bytes second = ping_frame(iana::kQuicFrameQxPingRequest, 9U);
+        Bytes pings = ping_frame(iana::unverified::kQuicFrameQxPingRequest, 3U);
+        const Bytes second = ping_frame(iana::unverified::kQuicFrameQxPingRequest, 9U);
         for (const u8 byte : second)
         {
             pings.push_back(byte);
         }
         raw.record(pings);
         CHECK(raw.server.state() == QmuxState::Established);
-        raw.record(ping_frame(iana::kQuicFrameQxPingRequest, 9U));
-        raw.expect_error(QuicTransportError::ProtocolViolation, iana::kQuicFrameQxPingRequest);
+        raw.record(ping_frame(iana::unverified::kQuicFrameQxPingRequest, 9U));
+        raw.expect_error(QuicTransportError::ProtocolViolation, iana::unverified::kQuicFrameQxPingRequest);
     }
     SECTION("a response to a request never sent")
     {
         Raw raw;
         raw.open();
-        raw.record(ping_frame(iana::kQuicFrameQxPingResponse, 5U));
-        raw.expect_error(QuicTransportError::ProtocolViolation, iana::kQuicFrameQxPingResponse);
+        raw.record(ping_frame(iana::unverified::kQuicFrameQxPingResponse, 5U));
+        raw.expect_error(QuicTransportError::ProtocolViolation, iana::unverified::kQuicFrameQxPingResponse);
     }
 }
 

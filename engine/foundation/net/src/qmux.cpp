@@ -65,7 +65,7 @@ constexpr usize kParametersRoom = 128U;
             return static_cast<u32>(id);
         case iana::kQuicTpMaxDatagramFrameSize:
             return 16U;
-        case iana::kQuicTpMaxRecordSize:
+        case iana::unverified::kQuicTpMaxRecordSize:
             return 17U;
         default:
             return 64U;
@@ -133,7 +133,7 @@ constexpr usize kParametersRoom = 128U;
                 break; // max_record_size: this side never sends more than the default
         }
         if (((id == 0x08U || id == 0x09U) && number > kQuicMaxStreams) ||
-            (id == iana::kQuicTpMaxRecordSize && number < kQmuxMaxRecord))
+            (id == iana::unverified::kQuicTpMaxRecordSize && number < kQmuxMaxRecord))
         {
             return QuicTransportError::TransportParameterError;
         }
@@ -548,7 +548,7 @@ bool QmuxConnection::on_record(cont::ConstSpan<u8> record, bool early, u64 now_n
             return false;
         }
         m_frame_type = type;
-        if (type == iana::kQuicFrameQxTransportParameters)
+        if (type == iana::unverified::kQuicFrameQxTransportParameters)
         {
             u64 length = 0U;
             cont::ConstSpan<u8> parameters;
@@ -573,7 +573,8 @@ bool QmuxConnection::on_record(cont::ConstSpan<u8> record, bool early, u64 now_n
             fail(QuicTransportError::ProtocolViolation); // section 5: the first frame
             return false;
         }
-        else if (type == iana::kQuicFrameQxPingRequest || type == iana::kQuicFrameQxPingResponse)
+        else if (type == iana::unverified::kQuicFrameQxPingRequest ||
+                 type == iana::unverified::kQuicFrameQxPingResponse)
         {
             u64 sequence = 0U;
             if (!take_quic_varint(probe, sequence))
@@ -643,7 +644,7 @@ void QmuxConnection::apply_peer_limits(const QuicTransportParameters& peer) noex
 
 bool QmuxConnection::on_ping(u64 type, u64 sequence, u64 now_ns) noexcept
 {
-    if (type == iana::kQuicFrameQxPingRequest)
+    if (type == iana::unverified::kQuicFrameQxPingRequest)
     {
         if (m_peer_pinged && sequence <= m_pong_sequence)
         {
@@ -1007,9 +1008,10 @@ usize QmuxConnection::write_parameters(cont::Span<u8> out) noexcept
     {
         body += (parameter.value != 0U) ? parameter_bytes(parameter.id, parameter.value) : 0U;
     }
-    const usize bytes = quic_varint_bytes(iana::kQuicFrameQxTransportParameters) + quic_varint_bytes(body) + body;
+    const usize bytes =
+        quic_varint_bytes(iana::unverified::kQuicFrameQxTransportParameters) + quic_varint_bytes(body) + body;
     cont::WireWriter writer(out.first(bytes));
-    put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+    put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
     put_quic_varint(writer, body);
     for (const auto& parameter : table)
     {
@@ -1043,12 +1045,14 @@ usize QmuxConnection::build_record(u64 now_ns) noexcept
     }
     if (m_pong_owed)
     {
-        used += write_ping(iana::kQuicFrameQxPingResponse, m_pong_sequence, cont::Span<u8>(frames + used, room - used));
+        used += write_ping(iana::unverified::kQuicFrameQxPingResponse, m_pong_sequence,
+                           cont::Span<u8>(frames + used, room - used));
         m_pong_owed = false;
     }
     if (m_ping_owed)
     {
-        used += write_ping(iana::kQuicFrameQxPingRequest, m_ping_next, cont::Span<u8>(frames + used, room - used));
+        used += write_ping(iana::unverified::kQuicFrameQxPingRequest, m_ping_next,
+                           cont::Span<u8>(frames + used, room - used));
         ++m_ping_next;
         m_ping_sent_ns = now_ns;
         m_ping_owed = false;

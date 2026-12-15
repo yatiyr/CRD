@@ -80,16 +80,16 @@ private:
             CRD_FUZZ_REQUIRE(take_quic_varint(probe, type));
             if (!m_first_seen)
             {
-                CRD_FUZZ_REQUIRE(type == iana::kQuicFrameQxTransportParameters);
+                CRD_FUZZ_REQUIRE(type == iana::unverified::kQuicFrameQxTransportParameters);
                 m_first_seen = true;
             }
-            if (type == iana::kQuicFrameQxTransportParameters || type == iana::kQuicFrameQxPingRequest ||
-                type == iana::kQuicFrameQxPingResponse)
+            if (type == iana::unverified::kQuicFrameQxTransportParameters ||
+                type == iana::unverified::kQuicFrameQxPingRequest || type == iana::unverified::kQuicFrameQxPingResponse)
             {
                 u64 value = 0U;
                 CRD_FUZZ_REQUIRE(take_quic_varint(probe, value));
                 containers::ConstSpan<u8> skipped;
-                const bool parameters = type == iana::kQuicFrameQxTransportParameters;
+                const bool parameters = type == iana::unverified::kQuicFrameQxTransportParameters;
                 const usize extra = parameters ? static_cast<usize>(value) : 0U;
                 CRD_FUZZ_REQUIRE(in.take_bytes(probe.consumed() + extra, skipped));
                 continue;

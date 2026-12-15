@@ -338,7 +338,7 @@ Bytes parameters_frame()
     Bytes frame;
     frame.resize(16U);
     WireWriter writer{Span<u8>(frame.data(), frame.size())};
-    put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+    put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
     put_quic_varint(writer, 0U);
     frame.resize(writer.written());
     return frame;
@@ -1231,7 +1231,7 @@ TEST_CASE("WebSocket: the server's records are unfragmented, unmasked Binary mes
     Bytes type;
     type.resize(8U);
     WireWriter writer{Span<u8>(type.data(), type.size())};
-    put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+    put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
     CHECK(same(ConstSpan<u8>(said[0].payload.data(), 8U), view(type)));
 }
 
@@ -1616,8 +1616,8 @@ TEST_CASE("WebSocket: a client's opening handshake and frames", "[net][websocket
                 std::memcpy(&mask, header.mask, sizeof(mask));
                 // Unmasked, a record starts with a frame type: the parameters first, then the pings.
                 ws_mask(Span<u8>(raw.plain.data() + at + header.header_bytes, header.payload_bytes), header.mask);
-                const u64 expected =
-                    !found && &mask == masks ? iana::kQuicFrameQxTransportParameters : iana::kQuicFrameQxPingRequest;
+                const u64 expected = !found && &mask == masks ? iana::unverified::kQuicFrameQxTransportParameters
+                                                              : iana::unverified::kQuicFrameQxPingRequest;
                 crd::containers::WireReader reader(
                     ConstSpan<u8>(raw.plain.data() + at + header.header_bytes, header.payload_bytes));
                 u64 type = 0U;

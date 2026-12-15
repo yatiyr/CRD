@@ -28,7 +28,7 @@ constexpr CipherSuite kSuites[] = {
      AlgorithmId::Chacha20Poly1305, AlgorithmId::Ed25519},
     {iana::kMls256Dhkemp384Aes256gcmSha384P384, AlgorithmId::Secp384r1, AlgorithmId::HkdfSha384,
      AlgorithmId::Aes256Gcm, AlgorithmId::EcdsaSecp384r1Sha384},
-    // draft-ietf-mls-pq-ciphersuites-07 (decision M2): codepoints IANA does not list yet, so the register marks them
+    // draft-ietf-mls-pq-ciphersuites-08 (decision M2): codepoints IANA does not list yet, so the register marks them
     // unverified and the names say so here.
     {iana::unverified::kMls128Mlkem768x25519Aes128gcmSha256Ed25519, AlgorithmId::X25519Mlkem768,
      AlgorithmId::HkdfSha256, AlgorithmId::Aes128Gcm, AlgorithmId::Ed25519},

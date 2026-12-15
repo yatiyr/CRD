@@ -223,8 +223,9 @@ usize reserved_parameters(ConstSpan<u8> bytes, u64* last = nullptr)
         REQUIRE(take_quic_varint(in, parameter));
         REQUIRE(take_quic_varint(in, length));
         REQUIRE(in.take_bytes(static_cast<usize>(length), value));
-        const bool reserved = parameter % 31U == 27U && parameter != iana::kQuicTpMaxReceiveTimestampsPerAck &&
-                              parameter != iana::kQuicTpReceiveTimestampsExponent;
+        const bool reserved = parameter % 31U == 27U &&
+                              parameter != iana::unverified::kQuicTpMaxReceiveTimestampsPerAck &&
+                              parameter != iana::unverified::kQuicTpReceiveTimestampsExponent;
         count += reserved ? 1U : 0U;
         if (reserved && last != nullptr)
         {
@@ -371,16 +372,16 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     add("reset_stream_at with a value", QuicSide::Client).add(iana::kQuicTpResetStreamAt, ConstSpan<u8>(one, 1U));
     add("max_datagram_frame_size empty", QuicSide::Client).add(iana::kQuicTpMaxDatagramFrameSize, ConstSpan<u8>{});
     add("max_receive_timestamps_per_ack empty", QuicSide::Client)
-        .add(iana::kQuicTpMaxReceiveTimestampsPerAck, ConstSpan<u8>{});
+        .add(iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, ConstSpan<u8>{});
     {
         Encoded& e = add("receive_timestamps_exponent 21 with timestamps", QuicSide::Client);
-        e.add_varint(iana::kQuicTpMaxReceiveTimestampsPerAck, 4U);
-        e.add_varint(iana::kQuicTpReceiveTimestampsExponent, 21U);
+        e.add_varint(iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, 4U);
+        e.add_varint(iana::unverified::kQuicTpReceiveTimestampsExponent, 21U);
     }
-    add("address_discovery 3", QuicSide::Client).add_varint(iana::kQuicTpAddressDiscovery, 3U);
+    add("address_discovery 3", QuicSide::Client).add_varint(iana::unverified::kQuicTpAddressDiscovery, 3U);
     add("address_discovery 2^62 - 1", QuicSide::Server)
-        .add_varint(iana::kQuicTpAddressDiscovery, crd::net::kQuicMaxVarint);
-    add("address_discovery empty", QuicSide::Client).add(iana::kQuicTpAddressDiscovery, ConstSpan<u8>{});
+        .add_varint(iana::unverified::kQuicTpAddressDiscovery, crd::net::kQuicMaxVarint);
+    add("address_discovery empty", QuicSide::Client).add(iana::unverified::kQuicTpAddressDiscovery, ConstSpan<u8>{});
     // RFC 10069 section 2.1: a path ID past 2^32 - 1, a malformed value or a repeat.
     add("initial_max_path_id 2^32", QuicSide::Client).add_varint(iana::kQuicTpInitialMaxPathId, u64{1} << 32U);
     add("initial_max_path_id 2^62 - 1", QuicSide::Server)
@@ -412,13 +413,13 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     }
     {
         Encoded& e = add("address_discovery repeated", QuicSide::Server);
-        e.add_varint(iana::kQuicTpAddressDiscovery, 1U);
-        e.add_varint(iana::kQuicTpAddressDiscovery, 1U);
+        e.add_varint(iana::unverified::kQuicTpAddressDiscovery, 1U);
+        e.add_varint(iana::unverified::kQuicTpAddressDiscovery, 1U);
     }
     {
         Encoded& e = add("receive_timestamps_exponent repeated", QuicSide::Client);
-        e.add_varint(iana::kQuicTpReceiveTimestampsExponent, 1U);
-        e.add_varint(iana::kQuicTpReceiveTimestampsExponent, 1U);
+        e.add_varint(iana::unverified::kQuicTpReceiveTimestampsExponent, 1U);
+        e.add_varint(iana::unverified::kQuicTpReceiveTimestampsExponent, 1U);
     }
     {
         u8 address[41] = {};
@@ -471,11 +472,11 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
         Encoded timestamps;
         if (maximum != 0U)
         {
-            timestamps.add_varint(iana::kQuicTpMaxReceiveTimestampsPerAck, maximum);
+            timestamps.add_varint(iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, maximum);
         }
         else
         {
-            timestamps.add_varint(iana::kQuicTpReceiveTimestampsExponent, 63U);
+            timestamps.add_varint(iana::unverified::kQuicTpReceiveTimestampsExponent, 63U);
         }
         REQUIRE(read_quic_transport_parameters(timestamps.view(), QuicSide::Client, out) ==
                 QuicTransportError::NoError);
@@ -490,7 +491,7 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     for (u64 value = 0U; value < 3U; ++value)
     {
         Encoded discovery;
-        discovery.add_varint(iana::kQuicTpAddressDiscovery, value);
+        discovery.add_varint(iana::unverified::kQuicTpAddressDiscovery, value);
         for (const QuicSide side : {QuicSide::Client, QuicSide::Server})
         {
             REQUIRE(read_quic_transport_parameters(discovery.view(), side, out) == QuicTransportError::NoError);
@@ -519,7 +520,8 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     CHECK_FALSE(quic_wants_addresses(QuicAddressDiscovery::Off));
 
     // Entropy picking either draft identifier for the reserved parameter moves it to the next free slot.
-    for (const u64 picked : {iana::kQuicTpMaxReceiveTimestampsPerAck, iana::kQuicTpReceiveTimestampsExponent})
+    for (const u64 picked :
+         {iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, iana::unverified::kQuicTpReceiveTimestampsExponent})
     {
         u8 written[64] = {};
         const QuicTransportParameterGrease grease{((picked - 27U) / 31U) << 4U};
@@ -528,7 +530,7 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
         REQUIRE(bytes != 0U);
         u64 reserved = 0U;
         CHECK(reserved_parameters(ConstSpan<u8>(written, bytes), &reserved) == 1U);
-        CHECK(reserved == iana::kQuicTpReceiveTimestampsExponent + 31U);
+        CHECK(reserved == iana::unverified::kQuicTpReceiveTimestampsExponent + 31U);
         QuicTransportParameters read;
         CHECK(read_quic_transport_parameters(ConstSpan<u8>(written, bytes), QuicSide::Client, read) ==
               QuicTransportError::NoError);

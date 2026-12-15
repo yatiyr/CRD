@@ -231,8 +231,8 @@ usize reserved_parameters(ConstSpan<u8> bytes)
         ConstSpan<u8> value;
         CRD_FUZZ_REQUIRE(take_quic_varint(in, id) && take_quic_varint(in, length) &&
                          in.take_bytes(static_cast<usize>(length), value));
-        count += (id % 31U == 27U && id != iana::kQuicTpMaxReceiveTimestampsPerAck &&
-                  id != iana::kQuicTpReceiveTimestampsExponent)
+        count += (id % 31U == 27U && id != iana::unverified::kQuicTpMaxReceiveTimestampsPerAck &&
+                  id != iana::unverified::kQuicTpReceiveTimestampsExponent)
                      ? 1U
                      : 0U;
     }

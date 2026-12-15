@@ -1159,7 +1159,7 @@ TEST_CASE("WebSocket tunnels: fragments with control frames between them, a Ping
     // The parameters frame in two fragments, a masked Ping between them.
     u8 parameters[16];
     cont::WireWriter writer{Span<u8>(parameters, sizeof(parameters))};
-    put_quic_varint(writer, iana::kQuicFrameQxTransportParameters);
+    put_quic_varint(writer, iana::unverified::kQuicFrameQxTransportParameters);
     put_quic_varint(writer, 0U);
     const usize size = writer.written();
     const auto frame_of = [](WsOpcode opcode, bool fin, ConstSpan<u8> payload, bool masked)
