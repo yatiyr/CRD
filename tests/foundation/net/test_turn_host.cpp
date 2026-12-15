@@ -67,32 +67,23 @@ UdpSocket open_loopback(u16 port = 0U, const IpAddress& address = IpAddress::v4_
     return UdpSocket::open(options, error);
 }
 
-// A TURN client on a loopback socket of its own, and what reached it.
-class ClientEnd final : public TurnClientOutput
+// A TURN client and what reached it; ClientEnd's over a loopback UDP socket, StreamEnd's over a TCP connection.
+class End : public TurnClientOutput
 {
 public:
-    ClientEnd(CountingAllocator& allocator, const Endpoint& server, TurnPorts ports = TurnPorts::Any,
-              ConstSpan<u8> token = {}, const IpAddress& address = IpAddress::v4_loopback(),
-              TurnFamilies families = TurnFamilies::Default)
-        : socket(open_loopback(0U, address)), client(allocator, config(server, ports, token, families), *this)
-    {
-        REQUIRE(socket.is_open());
-        REQUIRE(client.ready());
-    }
+    End(CountingAllocator& allocator, const TurnClientConfig& config) : client(allocator, config, *this) {}
+    ~End() override = default;
+    End(const End&) = delete;
+    End& operator=(const End&) = delete;
 
-    static TurnClientConfig config(const Endpoint& server, TurnPorts ports, ConstSpan<u8> token, TurnFamilies families)
+    static TurnClientConfig config(const Endpoint& server, TurnPorts ports = TurnPorts::Any, ConstSpan<u8> token = {},
+                                   TurnFamilies families = TurnFamilies::Default)
     {
         TurnClientConfig out = first_user_entry(server, AddressFamily::V4, true);
         out.ports = ports;
         out.token = token;
         out.families = families;
         return out;
-    }
-
-    void to_server(u32, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
-    {
-        const OutgoingDatagram datagram{bytes, server, ecn};
-        static_cast<void>(socket.send(ConstSpan<OutgoingDatagram>(&datagram, 1U)));
     }
 
     void on_data(const Endpoint& peer, ConstSpan<u8> data, Ecn) noexcept override
@@ -120,20 +111,9 @@ public:
         bound = error.code == 0U && error.outcome == StunOutcome::Answered;
     }
 
-    // Hands the client what its socket holds, then its timers.
-    void pump(u64 now)
-    {
-        u8 storage[kBytes];
-        ReceivedDatagram slot;
-        slot.storage = Span<u8>(storage, sizeof(storage));
-        while (socket.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U)
-        {
-            client.on_datagram(0U, slot.peer, ConstSpan<u8>(storage, slot.size), slot.ecn, now);
-        }
-        static_cast<void>(client.on_timers(now));
-    }
+    // Hands the client what reached it, then its timers.
+    virtual void pump(u64 now) = 0;
 
-    UdpSocket socket;
     TurnClient client;
     Endpoint last_peer;
     u8 last[64] = {};
@@ -146,9 +126,147 @@ public:
     bool bound = false;
 };
 
+class ClientEnd final : public End
+{
+public:
+    ClientEnd(CountingAllocator& allocator, const Endpoint& server, TurnPorts ports = TurnPorts::Any,
+              ConstSpan<u8> token = {}, const IpAddress& address = IpAddress::v4_loopback(),
+              TurnFamilies families = TurnFamilies::Default)
+        : End(allocator, config(server, ports, token, families)), socket(open_loopback(0U, address))
+    {
+        REQUIRE(socket.is_open());
+        REQUIRE(client.ready());
+    }
+
+    void to_server(u32, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
+    {
+        const OutgoingDatagram datagram{bytes, server, ecn};
+        static_cast<void>(socket.send(ConstSpan<OutgoingDatagram>(&datagram, 1U)));
+    }
+
+    void pump(u64 now) override
+    {
+        u8 storage[kBytes];
+        ReceivedDatagram slot;
+        slot.storage = Span<u8>(storage, sizeof(storage));
+        while (socket.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U)
+        {
+            client.on_datagram(0U, slot.peer, ConstSpan<u8>(storage, slot.size), slot.ecn, now);
+        }
+        static_cast<void>(client.on_timers(now));
+    }
+
+    UdpSocket socket;
+};
+
+// Over TCP (section 3.1): what the client writes goes on the stream padded to four, what comes is framed message by
+// message (turn_frame), never Invalid.
+class StreamEnd final : public End
+{
+public:
+    StreamEnd(CountingAllocator& allocator, const Endpoint& server, const TcpOptions& options = {})
+        : End(allocator, config(server)), client_server(server)
+    {
+        SocketError refused = SocketError::None;
+        socket = TcpSocket::connect(server, options, refused);
+        REQUIRE(refused == SocketError::None);
+        REQUIRE(client.ready());
+    }
+
+    void to_server(u32, const Endpoint&, ConstSpan<u8> bytes, Ecn) noexcept override
+    {
+        const u8 padding[3] = {};
+        write_all(bytes);
+        write_all(ConstSpan<u8>(padding, turn_stream_bytes(bytes.size()) - bytes.size()));
+    }
+
+    void write_all(ConstSpan<u8> bytes) noexcept
+    {
+        usize at = 0U;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (at < bytes.size() && std::chrono::steady_clock::now() < deadline)
+        {
+            if (socket.connected() == SocketError::Busy)
+            {
+                static_cast<void>(socket.wait(kStreamWritable, 1'000'000U));
+                continue;
+            }
+            const StreamResult result = socket.write(bytes.subspan(at, bytes.size() - at));
+            at += result.bytes;
+            if (result.error == SocketError::Busy)
+            {
+                static_cast<void>(socket.wait(kStreamWritable, 1'000'000U));
+            }
+            else if (result.error != SocketError::None)
+            {
+                break;
+            }
+        }
+        written += at;
+    }
+
+    void pump(u64 now) override
+    {
+        while (!ended && error == SocketError::None)
+        {
+            const StreamResult result = socket.read(Span<u8>(stream + held, sizeof(stream) - held));
+            held += result.bytes;
+            ended = result.ended;
+            error = (result.error == SocketError::Busy) ? SocketError::None : result.error;
+            usize at = 0U;
+            for (;;)
+            {
+                const TurnFrame frame = turn_frame(ConstSpan<u8>(stream + at, held - at));
+                invalid = invalid || frame.kind == TurnFrameKind::Invalid;
+                if (frame.kind != TurnFrameKind::Stun && frame.kind != TurnFrameKind::ChannelData)
+                {
+                    break;
+                }
+                client.on_datagram(0U, client_server, ConstSpan<u8>(stream + at, frame.bytes), Ecn::NotEct, now);
+                answers += (frame.kind == TurnFrameKind::Stun && (stream[at] & 0x01U) != 0U) ? 1U : 0U;
+                at += frame.bytes;
+                ++messages;
+            }
+            std::memmove(stream, stream + at, held - at);
+            held -= at;
+            if (result.bytes == 0U || invalid)
+            {
+                break;
+            }
+        }
+        static_cast<void>(client.on_timers(now));
+    }
+
+    // Whether the server ended the connection, cleanly (`fin`) or by a reset, within two seconds of host turns.
+    template <typename Turn>
+    bool closed_by_server(Turn turn, u64 now, bool& fin)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ended && error == SocketError::None && std::chrono::steady_clock::now() < deadline)
+        {
+            turn();
+            static_cast<void>(socket.wait(kStreamReadable, 1'000'000U));
+            pump(now);
+        }
+        fin = ended;
+        return ended || error != SocketError::None;
+    }
+
+    Endpoint client_server; // the server's address the client names, as a datagram's source
+    TcpSocket socket;
+    u8 stream[2U * kBytes] = {};
+    usize held = 0U;
+    usize written = 0U;
+    u32 messages = 0U;
+    u32 answers = 0U; // of them, responses
+    bool ended = false;
+    bool invalid = false;
+    SocketError error = SocketError::None;
+};
+
 // Turns the host and the clients until `done` holds, at most two seconds of the host's real time.
 template <typename Done>
-bool turn_until(TurnServerHost& host, TestClock& clock, ClientEnd* const* clients, usize count, Done done)
+bool turn_until(TurnServerHost& host, TestClock& clock, End* const* clients, usize count, Done done)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!done())
@@ -167,13 +285,13 @@ bool turn_until(TurnServerHost& host, TestClock& clock, ClientEnd* const* client
     return true;
 }
 
-bool allocate(TurnServerHost& host, TestClock& clock, ClientEnd& end)
+bool allocate(TurnServerHost& host, TestClock& clock, End& end)
 {
     if (end.client.allocate(0U, clock.now) != TurnStart::Started)
     {
         return false;
     }
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     return turn_until(host, clock, clients, 1U, [&] { return end.client.state() != TurnClientState::Allocating; }) &&
            end.client.state() == TurnClientState::Allocated;
 }
@@ -228,7 +346,7 @@ TEST_CASE("TURN server host: an allocation on a drawn port relays both ways over
     REQUIRE(peer.is_open());
     const Endpoint peer_address = peer.local_endpoint();
     REQUIRE(end.client.permit(peer_address.address, clock.now));
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
     const u8 hello[5] = {'h', 'e', 'l', 'l', 'o'};
     const OutgoingDatagram to_relay{ConstSpan<u8>(hello, sizeof(hello)), relayed, Ecn::NotEct};
@@ -287,7 +405,7 @@ void relay_trains(bool coalesce, u32 slot_bytes, usize size)
     const Endpoint peer_address = peer.local_endpoint();
     const u16 channel = end.client.bind(peer_address, clock.now);
     REQUIRE(channel != 0U);
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.bound; }));
     const bool cut = size + 4U > slot_bytes; // the client's ChannelData; the peer's datagram is 4 bytes shorter
 
@@ -485,7 +603,7 @@ TEST_CASE("TURN server host: a train relayed to one peer leaves in one segmented
     REQUIRE(peer.is_open());
     const u16 channel = end.client.bind(peer.local_endpoint(), clock.now);
     REQUIRE(channel != 0U);
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.bound; }));
     u8 messages[count][bytes + 4U] = {};
     OutgoingDatagram train[count];
@@ -555,7 +673,7 @@ TEST_CASE("TURN server host: relayed ports are drawn at random from the range, e
         port = end.client.relayed(AddressFamily::V4).port;
         CHECK((port >= 52000U && port <= 53023U));
         end.client.release(clock.now);
-        ClientEnd* const clients[] = {&end};
+        End* const clients[] = {&end};
         REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.client.state() == TurnClientState::Idle; }));
     }
     u32 distinct = 0U;
@@ -630,7 +748,7 @@ TEST_CASE("TURN server host: a port the host holds is drawn again, and a range w
         REQUIRE(allocate(host, clock, served));
         CHECK(served.client.relayed(AddressFamily::V4).port == next);
         served.client.release(clock.now);
-        ClientEnd* const clients[] = {&served};
+        End* const clients[] = {&served};
         REQUIRE(turn_until(host, clock, clients, 1U, [&] { return served.client.state() == TurnClientState::Idle; }));
     }
     CHECK(host.counters().relays_refused == 0U);
@@ -663,7 +781,7 @@ TEST_CASE("TURN server host: DF follows each Send's DONT-FRAGMENT on its relayed
     UdpSocket peer = open_loopback();
     const Endpoint peer_address = peer.local_endpoint();
     REQUIRE(end.client.permit(peer_address.address, clock.now));
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
     const u8 data[4] = {1U, 2U, 3U, 4U};
     u8 got[kBytes] = {};
@@ -717,7 +835,7 @@ TEST_CASE("TURN server host: IPv6 relays, a dual allocation, an advertised addre
     const Endpoint peer6_address = peer6.local_endpoint();
     REQUIRE(dual.client.permit(peer4_address.address, clock.now));
     REQUIRE(dual.client.permit(peer6_address.address, clock.now));
-    ClientEnd* const clients[] = {&dual};
+    End* const clients[] = {&dual};
     REQUIRE(
         turn_until(host, clock, clients, 1U, [&] { return dual.client.permitted(peer6_address.address, clock.now); }));
     const u8 hello[2] = {6U, 4U};
@@ -753,7 +871,7 @@ TEST_CASE("TURN server host: IPv6 relays, a dual allocation, an advertised addre
     ClientEnd v6(allocator, host.listener(1U), TurnPorts::Any, {}, IpAddress::v6_loopback());
     REQUIRE(allocate(host, clock, v6));
     REQUIRE(v6.client.permit(peer4_address.address, clock.now));
-    ClientEnd* const v6_clients[] = {&v6};
+    End* const v6_clients[] = {&v6};
     REQUIRE(turn_until(host, clock, v6_clients, 1U, [&] { return v6.permitted; }));
     REQUIRE(v6.client.send(peer4_address, ConstSpan<u8>(hello, sizeof(hello)), Ecn::NotEct, v6.client.dont_fragment(),
                            clock.now) == TurnSend::Sent);
@@ -781,7 +899,7 @@ TEST_CASE("TURN server host: a peer's closed port reaches the client as an ICMP 
     ClientEnd end(allocator, host.listener(0U), TurnPorts::Any, {}, IpAddress::v4_loopback(),
                   v6 ? TurnFamilies::Dual : TurnFamilies::Default);
     REQUIRE(allocate(host, clock, end));
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     // Only a host whose sockets read ICMP errors relays them (UdpOptions::icmp_reports: Linux).
     UdpOptions probe;
     probe.bind = listener;
@@ -906,6 +1024,423 @@ TEST_CASE("TURN server host: its configuration's bounds", "[net][turn-host][net-
     }
 }
 
+namespace
+{
+// A host with one UDP and one TCP listener on the loopback, `change` applied to its configuration first.
+template <typename Change>
+TurnHostConfig tcp_config(const Endpoint* listener, Change change)
+{
+    TurnHostConfig config = host_config(listener);
+    config.tcp_listeners = ConstSpan<Endpoint>(listener + 1, 1U);
+    change(config);
+    return config;
+}
+
+const Endpoint kTcpListeners[2] = {Endpoint{IpAddress::v4_loopback(), 0U}, Endpoint{IpAddress::v4_loopback(), 0U}};
+
+// Turns the host for `ms` milliseconds of real time, its clock still.
+void turn_for(TurnServerHost& host, int ms)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        static_cast<void>(host.poll());
+        host.wait(0U);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+// A STUN Binding request of `bytes` in all (20 and up, a whole of fours), its padding an optional attribute.
+usize binding_request(u8* out, usize bytes, u8 id)
+{
+    std::memset(out, 0, bytes);
+    out[1] = 0x01U; // Binding request
+    out[2] = static_cast<u8>((bytes - 20U) >> 8U);
+    out[3] = static_cast<u8>(bytes - 20U);
+    out[4] = 0x21U;
+    out[5] = 0x12U;
+    out[6] = 0xA4U;
+    out[7] = 0x42U;
+    out[8] = id;
+    if (bytes > 20U)
+    {
+        out[20] = 0x80U; // comprehension-optional: ignored by the server
+        out[21] = 0x77U;
+        out[22] = static_cast<u8>((bytes - 24U) >> 8U);
+        out[23] = static_cast<u8>(bytes - 24U);
+    }
+    return bytes;
+}
+} // namespace
+
+TEST_CASE("TURN server host over TCP: an allocation relays both ways, Not-ECT towards the peer, until its connection "
+          "closes",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock, tcp_config(kTcpListeners, [](TurnHostConfig&) {}));
+    REQUIRE(host.ready());
+    REQUIRE(host.tcp_listener(0U).port != 0U);
+    StreamEnd end(allocator, host.tcp_listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    CHECK(host.connections_open() == 1U);
+    CHECK(host.counters().accepted == 1U);
+    const Endpoint relayed = end.client.relayed(AddressFamily::V4);
+    CHECK(host.relays_open() == 1U);
+
+    // A Send over the stream reaches the peer Not-ECT whatever the client asked (section 15), and a peer's datagram
+    // reaches the client as a Data indication on the stream.
+    UdpSocket peer = open_loopback();
+    REQUIRE(peer.is_open());
+    const Endpoint peer_address = peer.local_endpoint();
+    REQUIRE(end.client.permit(peer_address.address, clock.now));
+    End* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
+    const u8 data[5] = {'s', 't', 'r', 'e', 'a'};
+    REQUIRE(end.client.send(peer_address, ConstSpan<u8>(data, sizeof(data)), Ecn::Ect1, false, clock.now) ==
+            TurnSend::Sent);
+    u8 got[kBytes] = {};
+    ReceivedDatagram slot;
+    const auto read_peer = [&]
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            static_cast<void>(host.poll());
+            slot = ReceivedDatagram{};
+            slot.storage = Span<u8>(got, kBytes);
+            if (peer.receive(Span<ReceivedDatagram>(&slot, 1U)).count == 1U)
+            {
+                return slot.size;
+            }
+            static_cast<void>(peer.wait_readable(1'000'000U));
+        }
+        return usize{0U};
+    };
+    REQUIRE(read_peer() == sizeof(data));
+    CHECK((slot.peer == relayed && slot.ecn == Ecn::NotEct && std::memcmp(got, data, sizeof(data)) == 0));
+    const OutgoingDatagram to_relay{ConstSpan<u8>(data, 3U), relayed, Ecn::Ect0};
+    REQUIRE(peer.send(ConstSpan<OutgoingDatagram>(&to_relay, 1U)).count == 1U);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.data_count == 1U; }));
+    CHECK((end.last_peer == peer_address && end.received == 3U));
+
+    // A channel: ChannelData both ways, padded to four on the stream (3 and 5 data bytes).
+    REQUIRE(end.client.bind(peer_address, clock.now) != 0U);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.bound; }));
+    REQUIRE(peer.send(ConstSpan<OutgoingDatagram>(&to_relay, 1U)).count == 1U);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.data_count == 2U; }));
+    CHECK(end.received == 3U);
+    REQUIRE(end.client.send(peer_address, ConstSpan<u8>(data, sizeof(data)), Ecn::Ect1, false, clock.now) ==
+            TurnSend::Sent);
+    REQUIRE(read_peer() == sizeof(data));
+    CHECK(slot.ecn == Ecn::NotEct);
+    CHECK(!end.invalid);
+    CHECK(end.written % 4U == 0U);
+
+    // The client's close ends the allocation: its relayed socket closes, nothing relays after.
+    end.socket.close();
+    REQUIRE(turn_until(host, clock, clients, 0U, [&] { return host.connections_open() == 0U; }));
+    CHECK(host.relays_open() == 0U);
+    CHECK(host.server().allocations() == 0U);
+    CHECK(host.server().counters().closed == 1U);
+    CHECK(host.counters().stream_closed == 1U);
+    CHECK(host.counters().stream_timeouts == 0U);
+}
+
+TEST_CASE("TURN server host over TCP: a connection without an allocation, or inside one message, is closed at its "
+          "bound",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock, tcp_config(kTcpListeners, [](TurnHostConfig&) {}));
+    REQUIRE(host.ready());
+    const auto turn = [&] { host.wait(host.poll()); };
+
+    // No allocation: open until stream_setup_ns, then reset.
+    StreamEnd idle(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 1U; }));
+    clock.now += 29U * kSecond;
+    static_cast<void>(host.poll());
+    CHECK(host.connections_open() == 1U);
+    clock.now += kSecond;
+    bool fin = true;
+    REQUIRE(idle.closed_by_server(turn, clock.now, fin));
+    CHECK_FALSE(fin);
+    CHECK(host.counters().stream_timeouts == 1U);
+
+    // Ten bytes of a message, never the rest: open until stream_frame_ns from its first byte.
+    StreamEnd slow(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 1U; }));
+    u8 request[64] = {};
+    binding_request(request, 20U, 1U);
+    slow.write_all(ConstSpan<u8>(request, 10U));
+    turn_for(host, 50);
+    CHECK(host.counters().stream_received == 0U);
+    clock.now += 9U * kSecond;
+    static_cast<void>(host.poll());
+    CHECK(host.connections_open() == 1U);
+    clock.now += kSecond;
+    REQUIRE(slow.closed_by_server(turn, clock.now, fin));
+    CHECK(host.counters().stream_timeouts == 2U);
+
+    // An allocation holds its connection past stream_setup_ns; its end starts the bound again.
+    StreamEnd held(allocator, host.tcp_listener(0U));
+    REQUIRE(allocate(host, clock, held));
+    clock.now += 60U * kSecond;
+    End* const clients[] = {&held};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return held.client.state() == TurnClientState::Allocated; }));
+    CHECK(host.connections_open() == 1U);
+    held.client.release(clock.now);
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return held.client.state() == TurnClientState::Idle; }));
+    CHECK(host.relays_open() == 0U);
+    clock.now += 29U * kSecond;
+    static_cast<void>(host.poll());
+    CHECK(host.connections_open() == 1U);
+    clock.now += kSecond;
+    REQUIRE(held.closed_by_server(turn, clock.now, fin));
+    CHECK(host.counters().stream_timeouts == 3U);
+    CHECK(host.connections_open() == 0U);
+}
+
+TEST_CASE("TURN server host over TCP: a stream no message can be read from closes, and a message longer than the "
+          "connection reads is read past",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock,
+                        tcp_config(kTcpListeners, [](TurnHostConfig& config) { config.stream_message_bytes = 1280U; }));
+    REQUIRE(host.ready());
+    const auto turn = [&] { host.wait(host.poll()); };
+
+    // 2,000 bytes of a Binding request, then one of 20: the first is dropped, the second answered.
+    StreamEnd end(allocator, host.tcp_listener(0U));
+    u8 request[2048] = {};
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 2000U, 1U)));
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 2U)));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.server().counters().bindings == 1U; }));
+    CHECK(host.counters().stream_oversize == 1U);
+    CHECK(host.counters().stream_received == 2U);
+    End* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.answers == 1U; }));
+    CHECK(!end.invalid);
+
+    // A first byte no TURN message has (0xC0): the connection is reset.
+    const u8 junk[4] = {0xC0U, 0U, 0U, 0U};
+    end.write_all(ConstSpan<u8>(junk, sizeof(junk)));
+    bool fin = true;
+    REQUIRE(end.closed_by_server(turn, clock.now, fin));
+    CHECK_FALSE(fin);
+    CHECK(host.counters().stream_invalid == 1U);
+    CHECK(host.connections_open() == 0U);
+}
+
+TEST_CASE("TURN server host over TCP: with every connection slot held a new connection is reset as it comes",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock,
+                        tcp_config(kTcpListeners, [](TurnHostConfig& config) { config.connections = 1U; }));
+    REQUIRE(host.ready());
+    StreamEnd first(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 1U; }));
+    StreamEnd second(allocator, host.tcp_listener(0U));
+    bool fin = true;
+    REQUIRE(second.closed_by_server([&] { host.wait(host.poll()); }, clock.now, fin));
+    CHECK_FALSE(fin);
+    CHECK(host.counters().stream_refused == 1U);
+    CHECK(host.counters().accepted == 1U);
+    // The slot freed takes the next one.
+    first.socket.close();
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 0U; }));
+    StreamEnd third(allocator, host.tcp_listener(0U));
+    REQUIRE(allocate(host, clock, third));
+    CHECK(host.counters().accepted == 2U);
+}
+
+namespace
+{
+// The host's UDP and TCP, its connections' writes held while `hold` is set: what the server writes stays in each
+// connection's send buffer, exactly as a client that reads nothing makes it once the socket's buffers are full.
+class HoldingPoller final : public SocketPoller
+{
+public:
+    class Held final : public StreamSocket
+    {
+    public:
+        [[nodiscard]] Endpoint local_endpoint() const noexcept override { return inner->local_endpoint(); }
+        [[nodiscard]] Endpoint peer_endpoint() const noexcept override { return inner->peer_endpoint(); }
+        [[nodiscard]] StreamResult read(Span<u8> out) noexcept override { return inner->read(out); }
+        [[nodiscard]] StreamResult write(ConstSpan<u8> bytes) noexcept override
+        {
+            return owner->hold ? StreamResult{0U, SocketError::Busy, false} : inner->write(bytes);
+        }
+        [[nodiscard]] SocketError shutdown_send() noexcept override { return inner->shutdown_send(); }
+        [[nodiscard]] u8 wait(u8 interests, u64 timeout_ns) noexcept override
+        {
+            return inner->wait(interests, timeout_ns);
+        }
+
+        HoldingPoller* owner = nullptr;
+        StreamSocket* inner = nullptr;
+    };
+
+    HoldingPoller(CountingAllocator& allocator, u32 slots, u32 streams) : host(allocator, slots, streams, 1U)
+    {
+        REQUIRE(streams <= kMostStreams);
+    }
+
+    [[nodiscard]] DatagramSocket* open(u32 slot, const UdpOptions& options, SocketError& error) noexcept override
+    {
+        return host.open(slot, options, error);
+    }
+    [[nodiscard]] DatagramSocket* socket(u32 slot) noexcept override { return host.socket(slot); }
+    [[nodiscard]] BatchResult receive(u32 slot, Span<ReceivedDatagram> slots) noexcept override
+    {
+        return host.receive(slot, slots);
+    }
+    void close(u32 slot) noexcept override { host.close(slot); }
+    [[nodiscard]] usize wait(Span<u32> out, u64 timeout_ns) noexcept override { return host.wait(out, timeout_ns); }
+    [[nodiscard]] bool listen(u32 index, const TcpListenOptions& options, Endpoint& bound,
+                              SocketError& error) noexcept override
+    {
+        return host.listen(index, options, bound, error);
+    }
+    void unlisten(u32 index) noexcept override { host.unlisten(index); }
+    [[nodiscard]] StreamSocket* accept(u32 listener, u32 slot, SocketError& error) noexcept override
+    {
+        StreamSocket* const inner = host.accept(listener, slot, error);
+        if (inner == nullptr)
+        {
+            return nullptr;
+        }
+        held[slot].owner = this;
+        held[slot].inner = inner;
+        return &held[slot];
+    }
+    void interest(SocketKind kind, u32 index, u8 interests) noexcept override { host.interest(kind, index, interests); }
+    void close_stream(u32 slot, bool reset) noexcept override { host.close_stream(slot, reset); }
+    [[nodiscard]] usize wait(Span<SocketReady> out, u64 timeout_ns) noexcept override
+    {
+        return host.wait(out, timeout_ns);
+    }
+
+    static constexpr u32 kMostStreams = 8U;
+    HostPoller host;
+    Held held[kMostStreams];
+    bool hold = false;
+};
+} // namespace
+
+TEST_CASE("TURN server host over TCP: a client that does not read loses relayed data in whole messages, and its "
+          "answers keep their room",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    const TurnHostConfig config = tcp_config(kTcpListeners,
+                                             [](TurnHostConfig& change)
+                                             {
+                                                 change.connections = 2U;
+                                                 change.relays = 2U;
+                                                 change.stream_send_bytes = 2U * kTurnStreamAnswerBytes;
+                                             });
+    HoldingPoller poller(allocator, 1U + config.relays, config.connections + 1U);
+    REQUIRE(poller.host.ready());
+    TurnServerHost host(allocator, clock, config, poller);
+    REQUIRE(host.ready());
+    StreamEnd end(allocator, host.tcp_listener(0U));
+    REQUIRE(allocate(host, clock, end));
+    const Endpoint relayed = end.client.relayed(AddressFamily::V4);
+    UdpSocket peer = open_loopback();
+    REQUIRE(peer.is_open());
+    REQUIRE(end.client.permit(peer.local_endpoint().address, clock.now));
+    End* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
+
+    // 20 Data indications of 1,036 bytes on the stream (1,000 data bytes) while nothing is written: relayed data is
+    // queued only while 4,096 bytes stay free of 8,192, so three are, and the rest are dropped whole.
+    poller.hold = true;
+    const u64 answers_queued = host.counters().stream_queued;
+    const u64 received = host.counters().received;
+    u8 data[1000] = {};
+    const OutgoingDatagram to_relay{ConstSpan<u8>(data, sizeof(data)), relayed, Ecn::NotEct};
+    for (u32 index = 0U; index < 20U; ++index)
+    {
+        data[0] = static_cast<u8>(index);
+        REQUIRE(peer.send(ConstSpan<OutgoingDatagram>(&to_relay, 1U)).count == 1U);
+    }
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.counters().received == received + 20U; }));
+    CHECK(host.counters().stream_queued == answers_queued + 3U);
+    CHECK(host.counters().stream_dropped == 17U);
+
+    // A request meanwhile is read and answered into the room kept for answers.
+    const u32 before = end.answers;
+    u8 request[32] = {};
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 8U)));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.server().counters().bindings == 1U; }));
+    CHECK(host.counters().stream_queued == answers_queued + 4U);
+
+    // Written now: every message whole and in order, the three data and the answer.
+    poller.hold = false;
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.answers == before + 1U; }));
+    CHECK(!end.invalid);
+    CHECK(end.data_count == 3U);
+    CHECK(end.last[0] == 2U);
+    end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 9U)));
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.answers == before + 2U; }));
+    CHECK(host.connections_open() == 1U);
+}
+
+TEST_CASE("TURN server host over TCP: its configuration's bounds, and storage refused at every step",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    CHECK(TurnServerHost(allocator, clock, tcp_config(kTcpListeners, [](TurnHostConfig&) {})).ready());
+    const auto refused = [&](auto change)
+    {
+        return !TurnServerHost(allocator, clock, tcp_config(kTcpListeners, change)).ready();
+    };
+    CHECK(refused([](TurnHostConfig& config) { config.connections = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.connections = kTurnMaxConnections + 1U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_message_bytes = 1279U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_message_bytes = kStunMaxBytes + 1U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_send_bytes = 2U * kTurnStreamAnswerBytes - 1U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_send_bytes = (u32{1} << 24U) + 1U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_setup_ns = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.stream_frame_ns = 0U; }));
+    CHECK(!refused([](TurnHostConfig& config) { config.connections = 1U; }));
+    // A TCP listener another socket holds.
+    SocketError error = SocketError::None;
+    TcpListenOptions options;
+    options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
+    TcpListener holder = TcpListener::open(options, error);
+    REQUIRE(holder.is_open());
+    const Endpoint held[2] = {Endpoint{IpAddress::v4_loopback(), 0U}, holder.local_endpoint()};
+    CHECK(!TurnServerHost(allocator, clock, tcp_config(held, [](TurnHostConfig&) {})).ready());
+    // Storage the allocator refuses, at every step, and nothing left behind.
+    CountingAllocator counting;
+    {
+        const TurnServerHost host(counting, clock, tcp_config(kTcpListeners, [](TurnHostConfig&) {}));
+        REQUIRE(host.ready());
+    }
+    CHECK(counting.live() == 0U);
+    for (usize refuse = 0U; refuse < counting.calls(); ++refuse)
+    {
+        CountingAllocator refusing;
+        refusing.refuse_call(refuse);
+        {
+            const TurnServerHost host(refusing, clock, tcp_config(kTcpListeners, [](TurnHostConfig&) {}));
+            CHECK(!host.ready());
+        }
+        CHECK(refusing.live() == 0U);
+    }
+}
+
 #if CRD_OS_LINUX
 TEST_CASE("TURN server host: a Send without DONT-FRAGMENT fragments past a narrow hop, and with it the router's "
           "Packet Too Big reaches the client as ICMP",
@@ -929,7 +1464,7 @@ TEST_CASE("TURN server host: a Send without DONT-FRAGMENT fragments past a narro
     UdpSocket far = path.open(RouterPath::Far, false);
     const Endpoint far_address = far.local_endpoint();
     REQUIRE(end.client.permit(far_address.address, clock.now));
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
 
     // 1400 bytes over a 1280-byte hop: without DF the router fragments it and the far host reads it whole.
@@ -972,7 +1507,7 @@ TEST_CASE("TURN server host: every ICMP error the path sends a relayed datagram 
     REQUIRE(host.ready());
     ClientEnd end(allocator, host.listener(0U), TurnPorts::Any, {}, listener.address, TurnFamilies::Dual);
     REQUIRE(allocate(host, clock, end));
-    ClientEnd* const clients[] = {&end};
+    End* const clients[] = {&end};
     path.fates(true);
     u32 errors = 0U;
     for (const bool v6 : {false, true})
@@ -1126,7 +1661,7 @@ TEST_CASE("TURN server host: a port the host refuses is drawn again, as one it h
         REQUIRE(allocate(host, clock, served));
         CHECK(served.client.relayed(AddressFamily::V4).port == free_port);
         served.client.release(clock.now);
-        ClientEnd* const clients[] = {&served};
+        End* const clients[] = {&served};
         REQUIRE(turn_until(host, clock, clients, 1U, [&] { return served.client.state() == TurnClientState::Idle; }));
     }
     CHECK(host.counters().port_taken != 0U);

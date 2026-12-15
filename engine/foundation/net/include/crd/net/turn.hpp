@@ -205,6 +205,8 @@ public:
 // What one allocation relayed, for relay-cost accounting (counted as UDP payload bytes).
 struct TurnUsage
 {
+    Endpoint client; // the 5-tuple: the client's address on `listener`
+    u16 listener = 0U;
     u64 started_ns = 0U;
     u64 ended_ns = 0U;
     u64 to_peer_bytes = 0U;
@@ -296,6 +298,8 @@ public:
     // can refresh or use it any more (RFC 8489 section 6.2.2: what a client learns over a connection lasts while it
     // is open).
     void on_closed(u16 listener, const Endpoint& client, u64 now_ns) noexcept;
+    // Whether `client`'s 5-tuple on `listener` holds an allocation (one past its lifetime until on_timers ends it).
+    [[nodiscard]] bool allocated(u16 listener, const Endpoint& client) const noexcept;
     // Expires allocations, permissions, channels and reservations due by `now_ns`; when to run again (kNeverNs: never).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept;
 

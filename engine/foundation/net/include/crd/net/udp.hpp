@@ -371,7 +371,7 @@ public:
 #endif
 
 private:
-    friend class UdpPoller; // watches m_handle in its ready set
+    friend class HostPoller; // watches m_handle in its ready set
 
     static constexpr u64 kNoHandle = kNoWaitHandle;
 

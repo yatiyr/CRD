@@ -70,7 +70,7 @@ add_executable(crd-net-tests
     test_stream_socket.cpp
     test_ticket_cache.cpp
     test_udp.cpp
-    test_udp_poller.cpp
+    test_socket_poller.cpp
     test_udp_ring.cpp
     test_udp_rio.cpp
     test_udp_zero_copy.cpp
@@ -128,12 +128,12 @@ endif()
 if(WIN32)
     add_test(NAME crd-net-stream-afd-poll
              COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]"
-                     "[#test_udp_poller],[#test_turn_host]")
+                     "[#test_socket_poller],[#test_turn_host]")
     set_tests_properties(crd-net-stream-afd-poll PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=afd")
     add_test(NAME crd-net-stream-poll-set
              COMMAND crd-net-tests --filenames-as-tags
-                     "[#test_stream_poller],[#test_qmux_host],[#test_stream_socket],[#test_udp_poller]"
+                     "[#test_stream_poller],[#test_qmux_host],[#test_stream_socket],[#test_socket_poller]"
                      "[#test_turn_host]")
     set_tests_properties(crd-net-stream-poll-set PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=0")

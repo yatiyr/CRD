@@ -96,6 +96,7 @@ public:
 
 private:
     friend class TcpListener;
+    friend class HostPoller;
     friend class TcpPoller;
 
     static constexpr u64 kNoHandle = ~u64{0};
@@ -147,6 +148,7 @@ public:
     [[nodiscard]] bool wait_readable(u64 timeout_ns) noexcept;
 
 private:
+    friend class HostPoller;
     friend class TcpPoller;
 
     static constexpr u64 kNoHandle = ~u64{0};

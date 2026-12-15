@@ -511,6 +511,11 @@ u32 TurnServer::find(u16 listener, const Endpoint& client) const noexcept
     return m_tuples.find(key);
 }
 
+bool TurnServer::allocated(u16 listener, const Endpoint& client) const noexcept
+{
+    return m_ready && find(listener, client) != kNoConnection;
+}
+
 u32 TurnServer::find_live(u16 listener, const Endpoint& client, u64 now_ns) noexcept
 {
     // What expired before on_timers ran is gone for a request too: a Refresh never revives it, and a new Allocate on
@@ -909,6 +914,8 @@ void TurnServer::allocate(Request& request) noexcept
     allocation.user = request.verdict.user;
     allocation.user_slot = slot;
     allocation.transaction = message.id();
+    allocation.usage.client = request.client;
+    allocation.usage.listener = request.listener;
     allocation.usage.started_ns = request.now_ns;
     const u64 expiry = request.now_ns + seconds_ns(lifetime_of(message));
     for (u32 family = 0U; family < kFamilies; ++family)

@@ -1,7 +1,7 @@
 #pragma once
 
 // crd-net -- the host's ready set: which of many numbered sockets are ready, at the cost of what is ready, shared by
-// the stream host (stream_poller.cpp) and the datagram set (udp_poller.cpp) (4.2a and NET-REACH;
+// the stream host (stream_poller.cpp) and the host poller (socket_poller.cpp) (4.2a and NET-REACH;
 // docs/design/network-foundation.md#stream-host and #turn-host). Private to crd-net's sources.
 //
 //   level     readiness is level-triggered: a token whose socket stays ready is reported again by the next wait(), so

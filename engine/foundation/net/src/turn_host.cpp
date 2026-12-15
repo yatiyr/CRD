@@ -24,6 +24,9 @@ constexpr usize kStageHeadroom = 128U;
 // fills. Its datagrams lie end to end in kStageBytes.
 constexpr usize kStageDatagrams = 2U * kMaxTrainDatagrams;
 constexpr usize kStageBytes = 2U * (kMaxTrainBytes + kMaxTrainDatagrams * kStageHeadroom);
+// How long a TCP listener whose accept the host refused for a reason of its own (no descriptor left) rests: a level
+// readiness would report it again at once.
+constexpr u64 kListenerRestNs = 100000000U;
 // The IP and UDP headers beside a UDP payload: a Packet Too Big report's payload bytes as the next hop's MTU.
 constexpr u32 kV4Headers = 28U;
 constexpr u32 kV6Headers = 48U;
@@ -54,6 +57,24 @@ constexpr u32 kV6Headers = 48U;
            (!config.coalesce_receive || (config.train_slots >= 1U && config.train_slots <= kMaxTrainDatagrams)) &&
            (relayed(config, AddressFamily::V4) || relayed(config, AddressFamily::V6));
 }
+
+[[nodiscard]] bool valid_streams(const TurnHostConfig& config, bool sockets) noexcept
+{
+    if (config.tcp_listeners.empty())
+    {
+        return true;
+    }
+    return sockets && config.tcp_listeners.size() <= kTurnMaxListeners && config.connections >= 1U &&
+           config.connections <= kTurnMaxConnections && config.stream_message_bytes >= 1280U &&
+           config.stream_message_bytes <= kStunMaxBytes && config.stream_send_bytes >= 2U * kTurnStreamAnswerBytes &&
+           config.stream_send_bytes <= (u32{1} << 24U) && config.stream_setup_ns != 0U && config.stream_frame_ns != 0U;
+}
+
+// Whether a message the server writes is an answer (a response or error response), not relayed data.
+[[nodiscard]] bool answer(cont::ConstSpan<u8> bytes) noexcept
+{
+    return bytes.size() >= 2U && bytes[0] < 0x40U && (bytes[0] & 0x01U) != 0U; // the class's C1 bit
+}
 } // namespace
 
 TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock,
@@ -70,17 +91,32 @@ TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClo
     start(false);
 }
 
+TurnServerHost::TurnServerHost(memory::IAllocator& allocator, const TransportClock& clock, const TurnHostConfig& config,
+                               SocketPoller& poller) noexcept
+    : m_allocator(allocator), m_clock(clock), m_config(config), m_poller(&poller), m_sockets(&poller)
+{
+    start(false);
+}
+
 void TurnServerHost::start(bool own) noexcept
 {
-    if (!valid(m_config))
+    if (!valid(m_config) || !valid_streams(m_config, own || m_sockets != nullptr))
     {
         m_poller = nullptr;
+        m_sockets = nullptr;
         return;
     }
     const TurnHostConfig& config = m_config;
     const cont::ConstSpan<Endpoint> listeners = config.listeners; // the caller's: not kept
+    const cont::ConstSpan<Endpoint> tcp_listeners = config.tcp_listeners;
     m_config.listeners = {};
+    m_config.tcp_listeners = {};
     m_listeners = static_cast<u32>(listeners.size());
+    m_tcp_listeners = static_cast<u32>(tcp_listeners.size());
+    if (m_tcp_listeners == 0U)
+    {
+        m_sockets = nullptr; // a datagram set's wait
+    }
     m_config.server.ipv4 = relayed(config, AddressFamily::V4);
     m_config.server.ipv6 = relayed(config, AddressFamily::V6);
     m_relays = (config.relays != 0U) ? config.relays : 2U * config.server.allocations + config.server.reservations;
@@ -90,7 +126,7 @@ void TurnServerHost::start(bool own) noexcept
     m_receive_bytes = memory::try_construct_array<u8>(m_allocator, usize{config.batch} * config.slot_bytes);
     m_staged = memory::try_construct_array<OutgoingDatagram>(m_allocator, kStageDatagrams);
     m_stage_bytes = memory::try_construct_array<u8>(m_allocator, kStageBytes);
-    m_readable = memory::try_construct_array<u32>(m_allocator, kReadableSlots);
+    m_ready = memory::try_construct_array<SocketReady>(m_allocator, kReadableSlots);
     const usize trains = config.coalesce_receive ? config.train_slots : 0U;
     if (trains != 0U)
     {
@@ -99,11 +135,14 @@ void TurnServerHost::start(bool own) noexcept
     }
     if (own)
     {
-        m_own_poller = memory::construct<UdpPoller>(m_allocator, m_allocator, m_listeners + m_relays);
+        const u32 streams = (m_tcp_listeners != 0U) ? config.connections + 1U : 0U;
+        m_own_poller = memory::construct<HostPoller>(m_allocator, m_allocator, m_listeners + m_relays, streams,
+                                                     m_tcp_listeners);
         m_poller = (m_own_poller != nullptr && m_own_poller->ready()) ? m_own_poller : nullptr;
+        m_sockets = (m_tcp_listeners != 0U && m_poller != nullptr) ? m_own_poller : nullptr;
     }
     if (m_relays == 0U || m_poller == nullptr || m_free == nullptr || m_forbids == nullptr || m_received == nullptr ||
-        m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr || m_readable == nullptr ||
+        m_receive_bytes == nullptr || m_staged == nullptr || m_stage_bytes == nullptr || m_ready == nullptr ||
         (trains != 0U && (m_trains == nullptr || m_train_bytes == nullptr)))
     {
         release();
@@ -133,6 +172,11 @@ void TurnServerHost::start(bool own) noexcept
         // Data indications and ChannelData carry peers' data: section 14 takes their DF as 0.
         static_cast<void>(socket->forbid_fragments(false));
         m_bound[index] = socket->local_endpoint();
+    }
+    if (m_tcp_listeners != 0U && !start_streams(tcp_listeners))
+    {
+        release();
+        return;
     }
     TurnRelays& relays = *this; // the bases are private: converted here, where they are reachable
     TurnServerOutput& output = *this;
@@ -165,12 +209,81 @@ TurnServerHost::~TurnServerHost()
     release();
 }
 
+bool TurnServerHost::start_streams(cont::ConstSpan<Endpoint> listeners) noexcept
+{
+    const u32 count = m_config.connections;
+    m_connections = memory::try_construct_array<Connection>(m_allocator, count);
+    m_in_bytes = memory::try_construct_array<u8>(m_allocator, usize{count} * m_config.stream_message_bytes);
+    m_out_bytes = memory::try_construct_array<u8>(m_allocator, usize{count} * m_config.stream_send_bytes);
+    m_free_connections = memory::try_construct_array<u32>(m_allocator, count);
+    m_listed = memory::try_construct_array<u32>(m_allocator, count);
+    m_due = memory::try_construct_array<u32>(m_allocator, count);
+    m_stream_deadlines = memory::construct<DeadlineHeap>(m_allocator, m_allocator);
+    if (m_connections == nullptr || m_in_bytes == nullptr || m_out_bytes == nullptr || m_free_connections == nullptr ||
+        m_listed == nullptr || m_due == nullptr || m_stream_deadlines == nullptr || !m_stream_deadlines->init(count))
+    {
+        return false;
+    }
+    for (u32 index = 0U; index < count; ++index)
+    {
+        m_connections[index].in = m_in_bytes + usize{index} * m_config.stream_message_bytes;
+        m_connections[index].out = m_out_bytes + usize{index} * m_config.stream_send_bytes;
+        m_free_connections[index] = count - 1U - index; // the lowest slot on top
+    }
+    m_free_connection_count = count;
+    for (u32 index = 0U; index < m_tcp_listeners; ++index)
+    {
+        TcpListenOptions options;
+        options.bind = listeners[index];
+        options.dual_stack = m_config.dual_stack;
+        options.connection = m_config.tcp_socket;
+        SocketError error = SocketError::None;
+        if (!m_sockets->listen(index, options, m_tcp_bound[index], error))
+        {
+            return false;
+        }
+        ++m_tcp_listening;
+    }
+    return true;
+}
+
 void TurnServerHost::release() noexcept
 {
-    // The server ends its allocations through close() and to_client(), so it goes while the poller stands.
+    // The server ends its allocations through close(), to_client() and on_ended(), so it goes while the poller and the
+    // connections stand; their ends then change nothing.
+    m_ending = true;
     memory::destroy(m_allocator, m_server);
     m_server = nullptr;
     flush();
+    for (u32 index = 0U; m_connections != nullptr && index < m_config.connections; ++index)
+    {
+        if (m_connections[index].socket != nullptr)
+        {
+            m_sockets->close_stream(index, false);
+        }
+    }
+    for (u32 index = 0U; index < m_tcp_listening; ++index)
+    {
+        m_sockets->unlisten(index);
+    }
+    m_tcp_listening = 0U;
+    const u32 connections = (m_tcp_listeners != 0U) ? m_config.connections : 0U;
+    memory::destroy_array(m_allocator, m_connections, connections);
+    memory::destroy_array(m_allocator, m_in_bytes, usize{connections} * m_config.stream_message_bytes);
+    memory::destroy_array(m_allocator, m_out_bytes, usize{connections} * m_config.stream_send_bytes);
+    memory::destroy_array(m_allocator, m_free_connections, connections);
+    memory::destroy_array(m_allocator, m_listed, connections);
+    memory::destroy_array(m_allocator, m_due, connections);
+    memory::destroy(m_allocator, m_stream_deadlines);
+    m_connections = nullptr;
+    m_in_bytes = nullptr;
+    m_out_bytes = nullptr;
+    m_free_connections = nullptr;
+    m_free_connection_count = 0U;
+    m_listed = nullptr;
+    m_listed_count = 0U;
+    m_due = nullptr;
+    m_stream_deadlines = nullptr;
     for (u32 index = 0U; index < m_listeners_open; ++index)
     {
         m_poller->close(index);
@@ -183,11 +296,12 @@ void TurnServerHost::release() noexcept
     memory::destroy_array(m_allocator, m_receive_bytes, usize{m_config.batch} * m_config.slot_bytes);
     memory::destroy_array(m_allocator, m_staged, kStageDatagrams);
     memory::destroy_array(m_allocator, m_stage_bytes, kStageBytes);
-    memory::destroy_array(m_allocator, m_readable, kReadableSlots);
+    memory::destroy_array(m_allocator, m_ready, kReadableSlots);
     const usize trains = m_config.coalesce_receive ? m_config.train_slots : 0U;
     memory::destroy_array(m_allocator, m_trains, trains);
     memory::destroy_array(m_allocator, m_train_bytes, trains * kMaxTrainBytes);
     m_poller = nullptr;
+    m_sockets = nullptr;
     m_own_poller = nullptr;
     m_free = nullptr;
     m_forbids = nullptr;
@@ -195,7 +309,7 @@ void TurnServerHost::release() noexcept
     m_receive_bytes = nullptr;
     m_staged = nullptr;
     m_stage_bytes = nullptr;
-    m_readable = nullptr;
+    m_ready = nullptr;
     m_trains = nullptr;
     m_train_bytes = nullptr;
 }
@@ -203,6 +317,11 @@ void TurnServerHost::release() noexcept
 Endpoint TurnServerHost::listener(u32 index) const noexcept
 {
     return (index < m_listeners) ? m_bound[index] : Endpoint{};
+}
+
+Endpoint TurnServerHost::tcp_listener(u32 index) const noexcept
+{
+    return (index < m_tcp_listening) ? m_tcp_bound[index] : Endpoint{};
 }
 
 // ---- Relayed addresses ----
@@ -333,7 +452,12 @@ void TurnServerHost::close(u32 relay) noexcept
 
 void TurnServerHost::to_client(u16 listener, const Endpoint& client, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
 {
-    stage(listener, client, bytes, ecn);
+    if (listener < kTurnMaxListeners)
+    {
+        stage(listener, client, bytes, ecn);
+        return;
+    }
+    queue(listener - kTurnMaxListeners, bytes);
 }
 
 void TurnServerHost::to_peer(u32 relay, const Endpoint& peer, cont::ConstSpan<u8> bytes, Ecn ecn,
@@ -493,25 +617,82 @@ void TurnServerHost::hand(u32 slot, const ReceivedDatagram& datagram, u64 now_ns
     }
 }
 
+void TurnServerHost::fill(u64 timeout_ns) noexcept
+{
+    if (m_sockets != nullptr)
+    {
+        m_ready_count = static_cast<u32>(m_sockets->wait(cont::Span<SocketReady>(m_ready, kReadableSlots), timeout_ns));
+        return;
+    }
+    u32 slots[kReadableSlots];
+    m_ready_count = static_cast<u32>(m_poller->wait(cont::Span<u32>(slots, kReadableSlots), timeout_ns));
+    for (u32 index = 0U; index < m_ready_count; ++index)
+    {
+        m_ready[index] = SocketReady{slots[index], kStreamReadable, SocketKind::Datagram};
+    }
+}
+
 u64 TurnServerHost::poll() noexcept
 {
     ++m_counters.polls;
     const u64 now_ns = m_clock.monotonic_ns();
-    if (m_readable_count == 0U)
+    m_now_ns = now_ns;
+    // Connections whose whole messages waited for an answer's room or the next turn.
+    const u32 listed = m_listed_count;
+    for (u32 index = 0U; index < listed; ++index)
     {
-        m_readable_count = static_cast<u32>(m_poller->wait(cont::Span<u32>(m_readable, kReadableSlots), 0U));
+        serve_stream(m_listed[index], 0U, now_ns);
     }
-    for (u32 index = 0U; index < m_readable_count; ++index)
+    if (m_ready_count == 0U)
     {
+        fill(0U);
+    }
+    for (u32 index = 0U; index < m_ready_count; ++index)
+    {
+        const SocketReady& report = m_ready[index];
+        if (report.kind == SocketKind::Listener)
+        {
+            accept(report.index, now_ns);
+            continue;
+        }
+        if (report.kind == SocketKind::Stream)
+        {
+            serve_stream(report.index, report.ready, now_ns);
+            continue;
+        }
         // A slot closed earlier this turn (an allocation that ended) is read no more.
-        DatagramSocket* socket = m_poller->socket(m_readable[index]);
+        DatagramSocket* socket = m_poller->socket(report.index);
         if (socket != nullptr)
         {
-            serve(*socket, m_readable[index], now_ns);
+            serve(*socket, report.index, now_ns);
         }
     }
-    m_readable_count = 0U;
+    m_ready_count = 0U;
     m_next_timer_ns = m_server->on_timers(now_ns);
+    if (m_tcp_listeners != 0U)
+    {
+        const u32 due = m_stream_deadlines->take_due(now_ns, cont::Span<u32>(m_due, m_config.connections));
+        for (u32 index = 0U; index < due; ++index)
+        {
+            expire(m_due[index], now_ns);
+        }
+        for (u32 index = 0U; index < m_tcp_listening; ++index)
+        {
+            u64& until = m_paused_until_ns[index];
+            if (until != 0U && until <= now_ns)
+            {
+                until = 0U;
+                m_sockets->interest(SocketKind::Listener, index, kStreamReadable);
+            }
+            if (until != 0U && until < m_next_timer_ns)
+            {
+                m_next_timer_ns = until;
+            }
+        }
+        settle(now_ns);
+        const u64 next = (m_listed_count != 0U) ? now_ns : m_stream_deadlines->next_due();
+        m_next_timer_ns = (next < m_next_timer_ns) ? next : m_next_timer_ns;
+    }
     flush();
     return m_next_timer_ns;
 }
@@ -521,10 +702,360 @@ void TurnServerHost::wait(u64 until_ns) noexcept
     const u64 now_ns = m_clock.monotonic_ns();
     u64 timeout_ns = (until_ns > now_ns) ? until_ns - now_ns : 0U;
     timeout_ns = (timeout_ns < m_config.max_wait_ns) ? timeout_ns : m_config.max_wait_ns;
-    if (m_readable_count == 0U && timeout_ns != 0U)
+    if (m_ready_count == 0U && timeout_ns != 0U)
     {
-        m_readable_count = static_cast<u32>(m_poller->wait(cont::Span<u32>(m_readable, kReadableSlots), timeout_ns));
+        fill(timeout_ns);
     }
+}
+
+// ---- Streams ----
+
+void TurnServerHost::accept(u32 index, u64 now_ns) noexcept
+{
+    for (u32 taken = 0U; taken < m_config.batch; ++taken)
+    {
+        // With every slot held, the spare slot takes a connection only to reset it, so its client learns at once.
+        const bool spare = m_free_connection_count == 0U;
+        const u32 slot = spare ? m_config.connections : m_free_connections[m_free_connection_count - 1U];
+        SocketError error = SocketError::None;
+        StreamSocket* socket = m_sockets->accept(index, slot, error);
+        if (socket == nullptr)
+        {
+            if (error != SocketError::Busy)
+            {
+                // No descriptor left, or a socket the set refused: the listener rests, or its level readiness would
+                // end every wait at once.
+                ++m_counters.accept_errors;
+                m_paused_until_ns[index] = now_ns + kListenerRestNs;
+                m_sockets->interest(SocketKind::Listener, index, 0U);
+            }
+            return;
+        }
+        if (spare)
+        {
+            m_sockets->close_stream(slot, true);
+            ++m_counters.stream_refused;
+            continue;
+        }
+        --m_free_connection_count;
+        Connection& connection = m_connections[slot];
+        connection.socket = socket;
+        connection.client = socket->peer_endpoint();
+        connection.unallocated_ns = now_ns;
+        connection.interests = kStreamReadable;
+        schedule(slot);
+        ++m_counters.accepted;
+    }
+}
+
+void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
+{
+    Connection& connection = m_connections[slot];
+    if (connection.socket == nullptr)
+    {
+        return; // closed earlier this turn
+    }
+    if ((ready & kStreamWritable) != 0U && !write(slot))
+    {
+        end(slot, true, now_ns);
+        return;
+    }
+    // Messages read before, then what came; batch * batches_per_poll of them a turn.
+    m_budget = u64{m_config.batch} * m_config.batches_per_poll;
+    if (!parse(slot, now_ns))
+    {
+        ++m_counters.stream_invalid;
+        end(slot, true, now_ns);
+        return;
+    }
+    const u32 capacity = m_config.stream_message_bytes;
+    while ((ready & kStreamReadable) != 0U && m_budget != 0U && room(connection))
+    {
+        u8* const place = connection.in + connection.in_bytes;
+        const usize space = capacity - connection.in_bytes;
+        const StreamResult result = connection.socket->read(cont::Span<u8>(place, space));
+        usize got = result.bytes;
+        if (connection.skip != 0U && got != 0U)
+        {
+            // What is left of a message longer than `in`, read past.
+            const usize past = (connection.skip < got) ? connection.skip : got;
+            std::memmove(place, place + past, got - past);
+            got -= past;
+            connection.skip -= static_cast<u32>(past);
+        }
+        connection.in_bytes += static_cast<u32>(got);
+        if (!parse(slot, now_ns))
+        {
+            ++m_counters.stream_invalid;
+            end(slot, true, now_ns);
+            return;
+        }
+        if (result.ended || (result.error != SocketError::None && result.error != SocketError::Busy))
+        {
+            end(slot, !result.ended, now_ns); // the client's end: what was written for it leaves first
+            return;
+        }
+        if (result.bytes < space)
+        {
+            break; // drained: a level readiness reports what comes next
+        }
+    }
+    want(slot);
+    schedule(slot);
+}
+
+bool TurnServerHost::room(const Connection& connection) const noexcept
+{
+    return m_config.stream_send_bytes - (connection.out_end - connection.out_start) >= kTurnStreamAnswerBytes;
+}
+
+bool TurnServerHost::parse(u32 slot, u64 now_ns) noexcept
+{
+    Connection& connection = m_connections[slot];
+    usize at = 0U;
+    bool valid = true;
+    while (at < connection.in_bytes)
+    {
+        const TurnFrame frame = turn_frame(cont::ConstSpan<u8>(connection.in + at, connection.in_bytes - at));
+        if (frame.kind == TurnFrameKind::Invalid)
+        {
+            valid = false;
+            break;
+        }
+        if (frame.kind == TurnFrameKind::Partial)
+        {
+            if (frame.bytes > m_config.stream_message_bytes)
+            {
+                // Longer than `in` holds: its length is known, so the stream is read past it.
+                connection.skip = static_cast<u32>(frame.bytes - (connection.in_bytes - at));
+                at = connection.in_bytes;
+                ++m_counters.stream_received;
+                ++m_counters.stream_oversize;
+            }
+            break;
+        }
+        if (m_budget == 0U || !room(connection))
+        {
+            list(slot); // whole messages wait for the next turn or an answer's room
+            break;
+        }
+        m_server->on_client(server_listener(slot), connection.client,
+                            cont::ConstSpan<u8>(connection.in + at, frame.bytes), Ecn::NotEct, now_ns);
+        at += frame.bytes;
+        --m_budget;
+        ++m_counters.stream_received;
+        if (!connection.allocated && m_server->allocated(server_listener(slot), connection.client))
+        {
+            connection.allocated = true;
+        }
+    }
+    if (!valid)
+    {
+        return false;
+    }
+    if (at != 0U)
+    {
+        std::memmove(connection.in, connection.in + at, connection.in_bytes - at);
+        connection.in_bytes -= static_cast<u32>(at);
+    }
+    // A message begun and not whole (or being read past) bounds the connection's time.
+    const bool partial = connection.skip != 0U ||
+                         (connection.in_bytes != 0U &&
+                          turn_frame(cont::ConstSpan<u8>(connection.in, connection.in_bytes)).kind ==
+                              TurnFrameKind::Partial);
+    if (!partial)
+    {
+        connection.partial_ns = 0U;
+    }
+    else if (at != 0U || connection.partial_ns == 0U)
+    {
+        connection.partial_ns = now_ns;
+    }
+    return true;
+}
+
+void TurnServerHost::queue(u32 slot, cont::ConstSpan<u8> bytes) noexcept
+{
+    Connection& connection = m_connections[slot];
+    const usize framed = turn_stream_bytes(bytes.size());
+    const usize held = connection.out_end - connection.out_start;
+    const usize reserve = answer(bytes) ? 0U : kTurnStreamAnswerBytes;
+    if (connection.socket == nullptr || connection.ending || framed + reserve > m_config.stream_send_bytes - held)
+    {
+        ++m_counters.stream_dropped; // whole: the socket never sees part of it
+        return;
+    }
+    if (connection.out_end + framed > m_config.stream_send_bytes)
+    {
+        std::memmove(connection.out, connection.out + connection.out_start, held);
+        connection.out_start = 0U;
+        connection.out_end = static_cast<u32>(held);
+    }
+    u8* const place = connection.out + connection.out_end;
+    std::memcpy(place, bytes.data(), bytes.size());
+    std::memset(place + bytes.size(), 0, framed - bytes.size()); // section 12.5's padding
+    connection.out_end += static_cast<u32>(framed);
+    ++m_counters.stream_queued;
+    list(slot);
+}
+
+bool TurnServerHost::write(u32 slot) noexcept
+{
+    Connection& connection = m_connections[slot];
+    while (connection.out_start < connection.out_end)
+    {
+        const StreamResult result = connection.socket->write(
+            cont::ConstSpan<u8>(connection.out + connection.out_start, connection.out_end - connection.out_start));
+        connection.out_start += static_cast<u32>(result.bytes);
+        if (result.error == SocketError::Busy || (result.error == SocketError::None && result.bytes == 0U))
+        {
+            break;
+        }
+        if (result.error != SocketError::None)
+        {
+            return false;
+        }
+    }
+    if (connection.out_start == connection.out_end)
+    {
+        connection.out_start = 0U;
+        connection.out_end = 0U;
+    }
+    return true;
+}
+
+void TurnServerHost::want(u32 slot) noexcept
+{
+    Connection& connection = m_connections[slot];
+    const u8 interests = static_cast<u8>((room(connection) ? kStreamReadable : 0U) |
+                                         (connection.out_start != connection.out_end ? kStreamWritable : 0U));
+    if (interests != connection.interests)
+    {
+        connection.interests = interests;
+        m_sockets->interest(SocketKind::Stream, slot, interests);
+    }
+}
+
+void TurnServerHost::schedule(u32 slot) noexcept
+{
+    const Connection& connection = m_connections[slot];
+    u64 due = kNeverNs;
+    if (!connection.allocated)
+    {
+        due = connection.unallocated_ns + m_config.stream_setup_ns;
+    }
+    if (connection.partial_ns != 0U)
+    {
+        const u64 frame = connection.partial_ns + m_config.stream_frame_ns;
+        due = (frame < due) ? frame : due;
+    }
+    if (due == kNeverNs)
+    {
+        m_stream_deadlines->unschedule(slot);
+    }
+    else
+    {
+        m_stream_deadlines->schedule(slot, due);
+    }
+}
+
+void TurnServerHost::expire(u32 slot, u64 now_ns) noexcept
+{
+    const Connection& connection = m_connections[slot];
+    if (connection.socket == nullptr)
+    {
+        return;
+    }
+    const bool frame = connection.partial_ns != 0U && now_ns - connection.partial_ns >= m_config.stream_frame_ns;
+    const bool setup = !connection.allocated && now_ns - connection.unallocated_ns >= m_config.stream_setup_ns;
+    if (frame || setup)
+    {
+        ++m_counters.stream_timeouts;
+        end(slot, true, now_ns);
+        return;
+    }
+    schedule(slot);
+}
+
+void TurnServerHost::on_ended(u32 user, const TurnUsage& usage) noexcept
+{
+    static_cast<void>(user);
+    if (m_ending || usage.listener < kTurnMaxListeners)
+    {
+        return;
+    }
+    const u32 slot = usage.listener - kTurnMaxListeners;
+    Connection& connection = m_connections[slot];
+    if (connection.socket == nullptr || connection.ending || !(connection.client == usage.client))
+    {
+        return;
+    }
+    connection.allocated = false; // its setup bound runs again from now
+    connection.unallocated_ns = m_now_ns;
+    schedule(slot);
+}
+
+void TurnServerHost::end(u32 slot, bool reset, u64 now_ns) noexcept
+{
+    Connection& connection = m_connections[slot];
+    if (connection.socket == nullptr)
+    {
+        return;
+    }
+    connection.ending = true;
+    // A FIN follows what was written for the client; a reset drops it.
+    const bool fin = !reset && write(slot);
+    m_server->on_closed(server_listener(slot), connection.client, now_ns);
+    m_stream_deadlines->unschedule(slot);
+    m_sockets->close_stream(slot, !fin);
+    u8* const in = connection.in;
+    u8* const out = connection.out;
+    const bool listed = connection.listed;
+    connection = Connection{};
+    connection.in = in;
+    connection.out = out;
+    connection.listed = listed;
+    m_free_connections[m_free_connection_count++] = slot;
+    ++m_counters.stream_closed;
+}
+
+void TurnServerHost::list(u32 slot) noexcept
+{
+    Connection& connection = m_connections[slot];
+    if (!connection.listed)
+    {
+        connection.listed = true;
+        m_listed[m_listed_count++] = slot;
+    }
+}
+
+void TurnServerHost::settle(u64 now_ns) noexcept
+{
+    // Each listed connection's bytes go to its socket; one keeps its place when whole messages wait that it now has
+    // room to answer, served at the next turn's start.
+    u32 kept = 0U;
+    for (u32 index = 0U; index < m_listed_count; ++index)
+    {
+        const u32 slot = m_listed[index];
+        Connection& connection = m_connections[slot];
+        if (connection.socket != nullptr && !write(slot))
+        {
+            connection.listed = false;
+            end(slot, true, now_ns);
+            continue;
+        }
+        if (connection.socket != nullptr)
+        {
+            want(slot);
+            if (connection.in_bytes != 0U && connection.partial_ns == 0U && room(connection))
+            {
+                m_listed[kept++] = slot;
+                continue;
+            }
+        }
+        connection.listed = false;
+    }
+    m_listed_count = kept;
 }
 
 void TurnServerHost::run(const std::atomic<bool>& stop) noexcept
