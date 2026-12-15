@@ -61,6 +61,9 @@ enum class RingRefusal : u8
 
 // A socket the host cannot wait on together with others (DatagramSocket::wait_handle).
 inline constexpr u64 kNoWaitHandle = ~u64{0};
+// The most other sources a SocketSet's wait also waits on (wait_readable's `also`): a loop's multiplexed handler's,
+// such as an ICE host's address watch and its TURN connections (MultiplexHandler::wait_handles).
+inline constexpr u32 kMaxWaitAlso = 2U;
 // The most sockets one loop and its host serve together: one per path a QUIC connection knows (kQuicMaxPaths).
 inline constexpr u32 kMaxSetSockets = 4U;
 // A train: datagrams to one peer with one ECN codepoint, each the first's size but the last, which may be shorter, that
@@ -439,10 +442,11 @@ public:
     // again, and returns false after that slice: its caller turns and waits again. Closed sockets take no part: a set
     // with none open waits on `also` alone, or for the time.
     [[nodiscard]] bool wait_readable(u64 timeout_ns) const noexcept;
-    // The same wait, also ended by `also`, another source's wait handle (DatagramSocket::wait_handle's kinds; on
-    // Windows an event that stays set until its source takes what set it): true with `also_ready` set when it is
-    // ready, which a set the host cannot wait on whole asks at each look of its slice. kNoWaitHandle: the wait above.
-    [[nodiscard]] bool wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const noexcept;
+    // The same wait, also ended by `also`, other sources' wait handles (at most kMaxWaitAlso; DatagramSocket::
+    // wait_handle's kinds, kNoWaitHandle for none; on Windows an event, a waitable timer or a completion port): true
+    // with bit i of `also_ready` set for each `also[i]` found ready, which a set the host cannot wait on whole asks at
+    // each look of its slice. A Windows auto-reset event that is reported was taken: its source looks for itself.
+    [[nodiscard]] bool wait_readable(u64 timeout_ns, cont::ConstSpan<u64> also, u32& also_ready) const noexcept;
 
 private:
     DatagramSocket* m_sockets[kMaxSetSockets] = {};

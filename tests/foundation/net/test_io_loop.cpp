@@ -238,8 +238,17 @@ public:
     [[nodiscard]] u32 channel_sockets() const noexcept override { return channels; }
     [[nodiscard]] bool turn_server(const Endpoint& peer) const noexcept override { return peer == server; }
 
-    [[nodiscard]] u64 wait_handle() const noexcept override { return handle; }
-    void on_wake() noexcept override { ++wakes; }
+    [[nodiscard]] u32 wait_handles(Span<u64> out) noexcept override
+    {
+        out[0] = handle;
+        out[1] = other;
+        return 2U;
+    }
+    void on_wake(u32 bits) noexcept override
+    {
+        ++wakes;
+        woken = bits;
+    }
     void on_slot(u32 slot, SlotTurn turn, u64) noexcept override
     {
         if (turns < kKept)
@@ -260,8 +269,10 @@ public:
     usize stuns = 0U;
     usize timer_calls = 0U;
     u64 next_timer = kNeverNs;
-    u64 handle = kNoWaitHandle; // a source of its own the loop's wait waits on (the host address watch's)
+    u64 handle = kNoWaitHandle; // sources of its own the loop's wait waits on (the host address watch's)
+    u64 other = kNoWaitHandle;  // (and its TURN connections')
     usize wakes = 0U;
+    u32 woken = 0U; // the last wake's sources
     u32 channels = 0U;       // the sockets it names as relaying
     u32 stun_names = ~0U;    // what a STUN datagram has it name then (~0U: no change)
     u32 channel_names = ~0U; // and channel data
@@ -1867,17 +1878,19 @@ TEST_CASE("A free slot of real UDP sockets takes no part in the set's features o
     REQUIRE(error == SocketError::None);
     DatagramSocket* const three[] = {&first, &slot, &second};
     const SocketSet trio{ConstSpan<DatagramSocket*>(three)};
-    bool also_ready = true;
+    u32 also_ready = ~0U;
+    const u64 other_handle = other.wait_handle();
+    const ConstSpan<u64> also(&other_handle, 1U);
     started = clock.monotonic_ns();
     CHECK_FALSE(trio.wait_readable(20U * kMs));
-    CHECK_FALSE(trio.wait_readable(20U * kMs, other.wait_handle(), also_ready));
-    CHECK_FALSE(also_ready);
+    CHECK_FALSE(trio.wait_readable(20U * kMs, also, also_ready));
+    CHECK(also_ready == 0U);
     CHECK(clock.monotonic_ns() - started >= 30U * kMs);
     const u8 noise[1] = {0U};
     const OutgoingDatagram to_other{ConstSpan<u8>(noise, 1U), other.local_endpoint()};
     REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&to_other, 1U)).count == 1U);
-    CHECK(trio.wait_readable(10U * kSecond, other.wait_handle(), also_ready));
-    CHECK(also_ready);
+    CHECK(trio.wait_readable(10U * kSecond, also, also_ready));
+    CHECK(also_ready == 1U);
     const OutgoingDatagram to_second{ConstSpan<u8>(noise, 1U), second.local_endpoint()};
     REQUIRE(client.send(ConstSpan<OutgoingDatagram>(&to_second, 1U)).count == 1U);
     CHECK(trio.wait_readable(10U * kSecond));
@@ -1943,10 +1956,15 @@ TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, 
         INFO("sockets: " << count);
         UdpSocket first = open();
         UdpSocket second = open();
-        UdpSocket source = open(); // the handler's own source: any waitable handle
+        UdpSocket quiet = open();  // the handler's first source, never ready
+        UdpSocket source = open(); // and its second: any waitable handle
         RecordingMultiplex multiplex;
-        multiplex.handle = source.wait_handle();
+        multiplex.handle = quiet.wait_handle();
+        multiplex.other = source.wait_handle();
         REQUIRE(multiplex.handle != kNoWaitHandle);
+        REQUIRE(multiplex.other != kNoWaitHandle);
+        const u64 both[] = {multiplex.handle, multiplex.other};
+        const ConstSpan<u64> sources(both, 2U);
         DatagramSocket* const sockets[] = {&first, &second};
         const SocketSet set{ConstSpan<DatagramSocket*>(sockets, count)};
         CountingAllocator allocator;
@@ -1961,9 +1979,9 @@ TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, 
         REQUIRE(loop.ready());
 
         // Nothing ready: each wait runs to its time and wakes nothing; a time already past waits for nothing.
-        bool also = true;
-        CHECK_FALSE(set.wait_readable(20U * kMs, multiplex.handle, also));
-        CHECK_FALSE(also);
+        u32 also = ~0U;
+        CHECK_FALSE(set.wait_readable(20U * kMs, sources, also));
+        CHECK(also == 0U);
         u64 start = clock.monotonic_ns();
         loop.wait(start + 20U * kMs);
         CHECK(clock.monotonic_ns() - start >= 15U * kMs);
@@ -1980,15 +1998,19 @@ TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, 
         // on its handle alone: Apple's loopback delivers it after send() returns.
         poke(source);
         UdpSocket idle = open();
-        bool arrived = false;
-        REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, multiplex.handle, arrived));
-        REQUIRE(arrived);
-        CHECK(set.wait_readable(10U * kSecond, multiplex.handle, also));
-        CHECK(also);
+        u32 arrived = 0U;
+        REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, ConstSpan<u64>(&multiplex.other, 1U), arrived));
+        REQUIRE(arrived == 1U);
+        CHECK(set.wait_readable(10U * kSecond, sources, also));
+        CHECK(also == 2U); // the second source alone
+        const u64 skipped[] = {kNoWaitHandle, multiplex.other};
+        CHECK(set.wait_readable(10U * kSecond, ConstSpan<u64>(skipped, 2U), also));
+        CHECK(also == 2U); // a source left out keeps its place
         start = clock.monotonic_ns();
         loop.wait(start + 20U * kSecond);
         CHECK(clock.monotonic_ns() - start < 10U * kSecond);
         CHECK(multiplex.wakes == 1U);
+        CHECK(multiplex.woken == 2U);
     }
 
     // Simulated sockets, which the host cannot wait on: the source is asked at each look of the slice.
@@ -2003,11 +2025,12 @@ TEST_CASE("A loop's wait also ends at its reachability layer's own wait handle, 
     rig.socket.waits = 0U;
     poke(source);
     UdpSocket idle = open();
-    bool arrived = false; // waited for on its handle alone: the source's own wait could arm a ring receive (udp.hpp)
-    REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, multiplex.handle, arrived));
-    REQUIRE(arrived);
+    u32 arrived = 0U; // waited for on its handle alone: the source's own wait could arm a ring receive (udp.hpp)
+    REQUIRE(SocketSet(idle).wait_readable(10U * kSecond, ConstSpan<u64>(&multiplex.handle, 1U), arrived));
+    REQUIRE(arrived == 1U);
     rig.loop.wait(rig.clock.now + kSecond);
     CHECK(multiplex.wakes == 1U);
+    CHECK(multiplex.woken == 1U);
     CHECK(rig.socket.waits == 1U); // asked once without waiting, then the source answered
 }
 

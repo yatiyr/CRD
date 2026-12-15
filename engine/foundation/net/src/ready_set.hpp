@@ -68,6 +68,12 @@ public:
     // Waits until a token is ready or `timeout_ns` passes and fills `out`, one report a token (an error reports its
     // interests); the count, 0 when the time passed or a signal interrupted the wait.
     [[nodiscard]] usize wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept;
+    // A handle another wait may wait on beside its own sources (StreamPoller::wait_handle) until a wait() would report
+    // something: the epoll or kqueue descriptor, on Windows the completion port or the poll set's event, readied for
+    // it (AFD's polls made, the event set when a look is owed). Asked right before each such wait.
+    [[nodiscard]] u64 wait_handle() noexcept;
+    // That wait found the handle ready: the next wait() looks (the poll set's auto-reset event it took).
+    void woken() noexcept;
 
 private:
     struct Native; // the host's set

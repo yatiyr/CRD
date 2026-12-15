@@ -1165,14 +1165,19 @@ void IceHost::poll_session(u32 session, u64 now_ns) noexcept
     report(session, now_ns);
 }
 
-u64 IceHost::wait_handle() const noexcept
+u32 IceHost::wait_handles(cont::Span<u64> out) noexcept
 {
-    return (m_watch != nullptr) ? m_watch->wait_handle() : kNoWaitHandle;
+    if (m_watch == nullptr)
+    {
+        return 0U;
+    }
+    out[0] = m_watch->wait_handle();
+    return 1U;
 }
 
-void IceHost::on_wake() noexcept
+void IceHost::on_wake(u32 woken) noexcept
 {
-    if (m_watch != nullptr)
+    if (m_watch != nullptr && (woken & 1U) != 0U)
     {
         m_watch->notice();
     }

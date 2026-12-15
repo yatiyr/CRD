@@ -69,6 +69,14 @@ public:
     // Waits until something is ready or `timeout_ns` passes and fills `out`; the count, 0 when the time passed or a
     // signal interrupted the wait. A socket's bytes left for later are reported again.
     [[nodiscard]] virtual usize wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept = 0;
+    // A handle the owner's own wait may wait on beside its other sources (SocketSet::wait_readable's `also`; an I/O
+    // loop's, MultiplexHandler::wait_handles) instead of wait()'s, ready once a wait(out, 0) would report something,
+    // what was reported and left for later included; kNoWaitHandle (the default) for a set no host wait takes (a
+    // test's pipes, NET-SIM's streams), whose owner turns to ask it. Asked right before each such wait, which it
+    // readies itself for.
+    [[nodiscard]] virtual u64 wait_handle() noexcept { return kNoWaitHandle; }
+    // The owner's wait found wait_handle() ready: the next wait() looks for what made it so.
+    virtual void woken() noexcept {}
 
 protected:
     StreamPoller() = default;
@@ -106,6 +114,10 @@ public:
     void interest(u32 token, u8 interests) noexcept override;
     void close(u32 slot, bool reset) noexcept override;
     [[nodiscard]] usize wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept override;
+    // The ready set's handle (ReadySet::wait_handle): epoll's or kqueue's descriptor, on Windows the completion port or
+    // the poll set's event.
+    [[nodiscard]] u64 wait_handle() noexcept override;
+    void woken() noexcept override;
 
 private:
     // The ready set's token of a slot or kStreamListener, and on Windows the note of a token's socket (ready_set.hpp).

@@ -1339,7 +1339,7 @@ bool UdpSocket::wait_readable(u64 timeout_ns) noexcept
         static_cast<void>(rio_watch(*m_rio)); // set at once if a completion waits
     }
     const HANDLE event = event_of(wait_handle());
-    return wait_events(&event, 1U, timeout_ns);
+    return wait_events(&event, 1U, timeout_ns) == 0U;
 #else
     const short events = wait_native(native(m_handle), kPollReadable, timeout_ns);
     if (events != 0)
@@ -1751,14 +1751,25 @@ SocketFeatures SocketSet::features() const noexcept
 
 bool SocketSet::wait_readable(u64 timeout_ns) const noexcept
 {
-    bool also_ready = false;
-    return wait_readable(timeout_ns, kNoWaitHandle, also_ready);
+    u32 also_ready = 0U;
+    return wait_readable(timeout_ns, cont::ConstSpan<u64>(), also_ready);
 }
 
-bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const noexcept
+bool SocketSet::wait_readable(u64 timeout_ns, cont::ConstSpan<u64> also, u32& also_ready) const noexcept
 {
-    also_ready = false;
-    const bool other = also != kNoWaitHandle;
+    also_ready = 0U;
+    // The other sources, in their order, kNoWaitHandle left out; bit i of `also_ready` names also[source[i]].
+    u64 other[kMaxWaitAlso] = {};
+    u32 source[kMaxWaitAlso] = {};
+    u32 others = 0U;
+    for (u32 index = 0U; index < also.size() && index < kMaxWaitAlso; ++index)
+    {
+        if (also[index] != kNoWaitHandle)
+        {
+            other[others] = also[index];
+            source[others++] = index;
+        }
+    }
     DatagramSocket* live[kMaxSetSockets] = {};
     u32 opened = 0U;
     for (u32 index = 0U; index < m_count; ++index)
@@ -1768,12 +1779,12 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
             live[opened++] = m_sockets[index];
         }
     }
-    if (opened == 1U && !other)
+    if (opened == 1U && others == 0U)
     {
         return live[0]->wait_readable(timeout_ns);
     }
-    // `also` waits last, after the sockets.
-    const u32 count = opened + (other ? 1U : 0U);
+    // The other sources wait last, after the sockets.
+    const u32 count = opened + others;
 #if CRD_OS_WINDOWS
     HANDLE events[kMaxWaitSources] = {};
     bool host = true;
@@ -1783,16 +1794,32 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
         host = host && handle != kNoWaitHandle;
         events[index] = event_of(handle);
     }
-    events[opened] = other ? event_of(also) : nullptr;
-    const auto also_now = [&]() noexcept
+    for (u32 index = 0U; index < others; ++index)
     {
-        return other && ::WaitForSingleObject(events[opened], 0U) == WAIT_OBJECT_0;
+        events[opened + index] = event_of(other[index]);
+    }
+    // Each other source set now, but `taken`, which the wait itself took (an auto-reset event's wait resets it).
+    const auto others_now = [&](usize taken) noexcept
+    {
+        u32 ready = 0U;
+        for (u32 index = 0U; index < others; ++index)
+        {
+            if (opened + index == taken || ::WaitForSingleObject(events[opened + index], 0U) == WAIT_OBJECT_0)
+            {
+                ready |= 1U << source[index];
+            }
+        }
+        return ready;
     };
     if (host)
     {
-        const bool woken = wait_events(events, count, timeout_ns);
-        also_ready = woken && also_now();
-        return woken;
+        const usize woken = wait_events(events, count, timeout_ns);
+        if (woken == count)
+        {
+            return false;
+        }
+        also_ready = others_now(woken);
+        return true;
     }
 #else
     NativePoll entries[kMaxWaitSources] = {};
@@ -1804,11 +1831,22 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
         entries[index].fd = native(handle);
         entries[index].events = kPollReadable;
     }
-    entries[opened].fd = other ? native(also) : kInvalidSocket;
-    entries[opened].events = kPollReadable;
-    const auto also_now = [&]() noexcept
+    for (u32 index = 0U; index < others; ++index)
     {
-        return other && wait_native(entries[opened].fd, kPollReadable, 0U) != 0;
+        entries[opened + index].fd = native(other[index]);
+        entries[opened + index].events = kPollReadable;
+    }
+    const auto others_now = [&](usize /*taken*/) noexcept
+    {
+        u32 ready = 0U;
+        for (u32 index = 0U; index < others; ++index)
+        {
+            if (wait_native(entries[opened + index].fd, kPollReadable, 0U) != 0)
+            {
+                ready |= 1U << source[index];
+            }
+        }
+        return ready;
     };
     if (host)
     {
@@ -1836,8 +1874,14 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
                     woken = live[index]->waited(handles[index], (entries[index].revents & POLLERR) != 0) || woken;
                 }
             }
-            also_ready = other && entries[opened].revents != 0;
-            if (woken || also_ready)
+            for (u32 index = 0U; index < others; ++index)
+            {
+                if (entries[opened + index].revents != 0)
+                {
+                    also_ready |= 1U << source[index];
+                }
+            }
+            if (woken || also_ready != 0U)
             {
                 return true;
             }
@@ -1849,6 +1893,7 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
     }
 #endif
     // Not host: an open socket has no wait handle, so at least one is open.
+    constexpr usize none_taken = kMaxWaitSources;
     for (u32 index = 0U; index < opened; ++index)
     {
         if (live[index]->wait_readable(0U))
@@ -1856,8 +1901,8 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
             return true;
         }
     }
-    also_ready = also_now();
-    if (also_ready || live[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
+    also_ready = others_now(none_taken);
+    if (also_ready != 0U || live[0]->wait_readable((timeout_ns < kSimulatedSliceNs) ? timeout_ns : kSimulatedSliceNs))
     {
         return true;
     }
@@ -1868,8 +1913,8 @@ bool SocketSet::wait_readable(u64 timeout_ns, u64 also, bool& also_ready) const 
             return true;
         }
     }
-    also_ready = also_now();
-    return also_ready;
+    also_ready = others_now(none_taken);
+    return also_ready != 0U;
 }
 
 } // namespace crd::net

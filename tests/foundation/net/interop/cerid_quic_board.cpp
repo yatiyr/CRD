@@ -595,17 +595,21 @@ struct Waits
     u64 handles = 0U;
 };
 
-// One wait of the loop's, as IoLoop::wait waits: on the set and on `multiplex`'s wait handle (null: none), whose
+// One wait of the loop's, as IoLoop::wait waits: on the set and on `multiplex`'s wait handles (null: none), whose
 // on_wake() a ready handle calls. True when a datagram is waiting.
 bool wait_turn(const SocketSet& sockets, MultiplexHandler* multiplex, u64 timeout_ns, u64& handles) noexcept
 {
-    const u64 also = (multiplex != nullptr) ? multiplex->wait_handle() : kNoWaitHandle;
-    handles += (also != kNoWaitHandle) ? 1U : 0U;
-    bool woken = false;
-    const bool readable = sockets.wait_readable(timeout_ns, also, woken);
-    if (woken)
+    u64 also[kMaxWaitAlso] = {};
+    const u32 others = (multiplex != nullptr) ? multiplex->wait_handles(Span<u64>(also, kMaxWaitAlso)) : 0U;
+    for (u32 index = 0U; index < others; ++index)
     {
-        multiplex->on_wake();
+        handles += (also[index] != kNoWaitHandle) ? 1U : 0U;
+    }
+    u32 woken = 0U;
+    const bool readable = sockets.wait_readable(timeout_ns, ConstSpan<u64>(also, others), woken);
+    if (woken != 0U)
+    {
+        multiplex->on_wake(woken);
     }
     return readable;
 }

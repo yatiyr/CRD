@@ -727,6 +727,79 @@ TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()
     poller.close(2U, true);
 }
 
+TEST_CASE("TcpPoller: its wait handle ends a loop's wait once a wait would report, what was left for later included, "
+          "and no wait once all was taken",
+          "[net][tcp][poller]")
+{
+    Listening net;
+    TcpPoller poller(net.allocator, kSlots, &net.listener);
+    REQUIRE(poller.ready());
+    UdpOptions options;
+    options.bind = Endpoint{IpAddress::v4_loopback(), 0U};
+    SocketError error = SocketError::None;
+    UdpSocket quiet = UdpSocket::open(options, error);
+    REQUIRE(error == SocketError::None);
+    const SocketSet set(quiet);
+    // One wait of an I/O loop's: on its sockets and on the poller's handle, asked right before it, then woken().
+    const auto loop_wait = [&](u64 timeout_ns)
+    {
+        const u64 handle = poller.wait_handle();
+        REQUIRE(handle != kNoWaitHandle);
+        u32 ready = 0U;
+        const bool woke = set.wait_readable(timeout_ns, ConstSpan<u64>(&handle, 1U), ready);
+        CHECK(woke == (ready == 1U)); // the UDP socket stays quiet
+        if (ready != 0U)
+        {
+            poller.woken();
+        }
+        return ready != 0U;
+    };
+    // What a wait that does not sleep reports for `token`.
+    const auto take = [&](u32 token)
+    {
+        StreamReady reports[kReports];
+        const usize count = poller.wait(Span<StreamReady>(reports, kReports), 0U);
+        u8 ready = 0U;
+        for (usize at = 0U; at < count; ++at)
+        {
+            ready = (reports[at].token == token) ? reports[at].ready : ready;
+        }
+        return ready;
+    };
+
+    CHECK_FALSE(loop_wait(kWaitNs)); // nothing to report: the wait runs to its time
+    TcpSocket client = TcpSocket::connect(net.address, TcpOptions{}, error);
+    REQUIRE(error == SocketError::None);
+    REQUIRE(loop_wait(kLongWaitNs)); // a connection waits at the listener
+    CHECK(take(kStreamListener) == kStreamReadable);
+    StreamSocket* const server = poller.accept(0U, error);
+    REQUIRE(server != nullptr);
+    CHECK_FALSE(loop_wait(kWaitNs)); // taken: nothing ends a wait
+    REQUIRE(client.wait(kStreamWritable, kLongWaitNs) != 0U);
+    REQUIRE(client.connected() == SocketError::None);
+    const u8 bytes[8] = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    REQUIRE(client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes == sizeof(bytes));
+    REQUIRE(loop_wait(kLongWaitNs));
+    CHECK(take(0U) == kStreamReadable);
+    u8 half[4] = {};
+    REQUIRE(server->read(Span<u8>(half, sizeof(half))).bytes == sizeof(half));
+    // Half was read: what was left ends the next wait at once, and is reported.
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(loop_wait(kLongWaitNs));
+    CHECK(std::chrono::steady_clock::now() - start < kPrompt);
+    CHECK(take(0U) == kStreamReadable);
+    REQUIRE(server->read(Span<u8>(half, sizeof(half))).bytes == sizeof(half));
+    CHECK(half[3] == 8U);
+    CHECK_FALSE(loop_wait(kWaitNs)); // all taken
+    // The peer's end, while the slot reads: reported once, then read as the end.
+    client.close();
+    REQUIRE(loop_wait(kLongWaitNs));
+    CHECK(take(0U) == kStreamReadable);
+    CHECK(server->read(Span<u8>(half, sizeof(half))).ended);
+    poller.interest(0U, 0U); // the end read, the slot asks for nothing more: no wait ends for it
+    CHECK_FALSE(loop_wait(kWaitNs));
+}
+
 TEST_CASE("TcpPoller: the host keeps the ready set", "[net][tcp][poller]")
 {
     Listening net;

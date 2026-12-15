@@ -146,6 +146,13 @@ bool ReadySet::queued() const noexcept
     return true;
 }
 
+u64 ReadySet::wait_handle() noexcept
+{
+    return static_cast<u64>(m_native->epoll); // readable while an event waits, as wait() itself sleeps on it
+}
+
+void ReadySet::woken() noexcept {}
+
 #elif CRD_OS_MAC
 
 namespace
@@ -333,6 +340,22 @@ bool ReadySet::queued() const noexcept
 {
     return true;
 }
+
+u64 ReadySet::wait_handle() noexcept
+{
+    // A timer a socket woke an earlier wait() before is taken out first, so the queue is readable for sockets alone.
+    Native& set = *m_native;
+    if (set.timed)
+    {
+        const struct kevent removal =
+            kqueue_change(kTimerIdent, static_cast<i16>(EVFILT_TIMER), static_cast<u16>(EV_DELETE), 0U, 0);
+        static_cast<void>(::kevent(set.queue, &removal, 1, nullptr, 0, nullptr));
+        set.timed = false;
+    }
+    return static_cast<u64>(set.queue);
+}
+
+void ReadySet::woken() noexcept {}
 
 #else
 
@@ -540,6 +563,7 @@ struct ReadySet::Native
     u32* owing = nullptr;
     u32 owing_count = 0U;
     bool blind = false; // the last look failed
+    bool woken = false; // a wait outside the set took the event (ReadySet::woken): the next wait looks
     // Entries the last look saw that WSAPoll() reports for nothing they ask (the peer's end to one that does not
     // read): while there are any, a wait in WSAPoll() would end at once, so the wait sleeps on the event alone (a
     // reset or room sets it).
@@ -718,7 +742,7 @@ usize ReadySet::Native::take(u8* interests, u32 watched, cont::Span<StreamReady>
     for (;;)
     {
         arm_listed(interests); // before any sleep: what the last take or the host's turn listed
-        if (fine_ns != 0U && !wait_events(&port, 1U, fine_ns))
+        if (fine_ns != 0U && wait_events(&port, 1U, fine_ns) != 0U)
         {
             return 0U;
         }
@@ -1030,7 +1054,7 @@ usize ReadySet::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
         {
             break;
         }
-        if (left == 0U || !wait_events(&set.event, 1U, left))
+        if (left == 0U || wait_events(&set.event, 1U, left) != 0U)
         {
             return 0U;
         }
@@ -1060,6 +1084,33 @@ bool ReadySet::queued() const noexcept
     return m_native != nullptr && m_native->port != nullptr;
 }
 
+u64 ReadySet::wait_handle() noexcept
+{
+    // A port is set while it holds a completion, which a wait on it leaves queued (Native::take waits on it so):
+    // AFD's polls the host's turn listed are made first. The poll set's auto-reset event is set by a socket's new
+    // readiness, asked for or not (a new socket's room): when it is set, or a look is owed (a socket seen ready and
+    // not yet taken, an interest gained, a wait outside that took the event), it is taken and a look made now, and
+    // the event set again when that saw what a wait reports, so the wait ends at once for that alone. A failed look
+    // sleeps on the event, as wait() does.
+    Native& set = *m_native;
+    if (set.port != nullptr)
+    {
+        set.arm_listed(m_interests);
+        return static_cast<u64>(reinterpret_cast<uintptr_t>(set.port));
+    }
+    const bool signalled = ::WaitForSingleObject(set.event, 0U) == WAIT_OBJECT_0; // takes it
+    if ((signalled || set.woken || (!set.blind && owed())) && look(0) > 0)
+    {
+        static_cast<void>(::WSASetEvent(set.event));
+    }
+    return static_cast<u64>(reinterpret_cast<uintptr_t>(set.event));
+}
+
+void ReadySet::woken() noexcept
+{
+    m_native->woken = m_native->port == nullptr;
+}
+
 // Notes `readiness` of `token` that may not set the event, so the next wait looks before it sleeps.
 void ReadySet::owe(u32 token, u8 readiness) noexcept
 {
@@ -1076,7 +1127,7 @@ void ReadySet::owe(u32 token, u8 readiness) noexcept
 bool ReadySet::owed() noexcept
 {
     const Native& set = *m_native;
-    if (set.blind)
+    if (set.blind || set.woken)
     {
         return true;
     }
@@ -1104,6 +1155,7 @@ int ReadySet::look(int timeout_ms) noexcept
         m_note_of(m_owner, set.owing[at]) = 0U;
     }
     set.owing_count = 0U;
+    set.woken = false;
     const int fired = (set.count != 0U) ? ::WSAPoll(set.entries, set.count, timeout_ms) : 0;
     set.blind = fired < 0;
     set.hung = 0U;

@@ -263,10 +263,12 @@ public:
     // Runs what is due at `now_ns` after the ingress handler's timers, each turn; returns when it next needs to run,
     // kNeverNs for no timer.
     [[nodiscard]] virtual u64 on_timers(u64 now_ns) noexcept = 0;
-    // A source of the handler's own the loop's wait also waits on (DatagramSocket::wait_handle's kinds: the host
-    // address watch's, S84), kNoWaitHandle for none; when it is ready, on_wake() is called and the next turn runs.
-    [[nodiscard]] virtual u64 wait_handle() const noexcept { return kNoWaitHandle; }
-    virtual void on_wake() noexcept {}
+    // Sources of the handler's own the loop's wait also waits on (SocketSet::wait_readable's `also`: the host address
+    // watch's, S84, and its TURN connections' stream set), at most kMaxWaitAlso written to `out`, kNoWaitHandle for
+    // none; the count written. Asked right before each wait, so a source readies itself for it (StreamPoller::
+    // wait_handle). When any is ready, on_wake() is called with bit i set for out[i] and the next turn runs.
+    [[nodiscard]] virtual u32 wait_handles(cont::Span<u64> /*out*/) noexcept { return 0U; }
+    virtual void on_wake(u32 /*woken*/) noexcept {}
     // The loop's verdict on a socket of IoLoopConfig::multiplexed at the start of its turn (S84 decision 7): a free
     // slot that opened in place is read from now on (Taken) or never until it closes (Refused), or a socket that was
     // read closed in place and is a free slot again (Closed). Each change is told once.
@@ -479,7 +481,7 @@ public:
     // One turn (see the file comment); returns the monotonic time it next needs to run.
     [[nodiscard]] u64 poll() noexcept;
     // Waits until the monotonic time `until_ns` (at most max_wait_ns; a millisecond while answers wait for the host), a
-    // datagram on any socket, or the MultiplexHandler's wait handle, whose on_wake() it then calls: what run() does
+    // datagram on any socket, or one of the MultiplexHandler's wait handles, whose on_wake() it then calls: what run() does
     // between turns, for an executor of its own.
     void wait(u64 until_ns) noexcept;
     // Turns until `stop` is set, waiting (wait()) between turns until the time poll() named.

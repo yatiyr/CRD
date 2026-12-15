@@ -278,8 +278,9 @@ inline constexpr short kPollReadable = POLLIN;
 inline constexpr short kPollWritable = POLLOUT;
 #endif
 
-// What one host wait waits on at most: a SocketSet's sockets and one other source (SocketSet::wait_readable's `also`).
-inline constexpr u32 kMaxWaitSources = kMaxSetSockets + 1U;
+// What one host wait waits on at most: a SocketSet's sockets and the other sources SocketSet::wait_readable's `also`
+// names.
+inline constexpr u32 kMaxWaitSources = kMaxSetSockets + kMaxWaitAlso;
 
 // `timeout_ns` rounded up to the milliseconds a host wait takes.
 [[nodiscard]] inline int wait_milliseconds(u64 timeout_ns) noexcept
@@ -471,11 +472,11 @@ constexpr DWORD kHighResolutionTimer = 0x00000002U;
     return timer.handle;
 }
 
-// Waits until one of the `count` events (kMaxWaitSources at most) is set or `timeout_ns` passes; false when the time
-// passed. The thread's high-resolution timer joins the wait, so it ends within the timer's precision of its time; a
-// failed wait reports one set, so the next calls report what went wrong; a wait that ends early waits again for what is
-// left, as wait_native() does.
-[[nodiscard]] inline bool wait_events(const HANDLE* events, usize count, u64 timeout_ns) noexcept
+// Waits until one of the `count` events (kMaxWaitSources at most) is set or `timeout_ns` passes: the index of the one
+// that ended it (an auto-reset event's wait took it), `count` when the time passed. The thread's high-resolution timer
+// joins the wait, so it ends within the timer's precision of its time; a failed wait reports the first set, so the next
+// calls report what went wrong; a wait that ends early waits again for what is left, as wait_native() does.
+[[nodiscard]] inline usize wait_events(const HANDLE* events, usize count, u64 timeout_ns) noexcept
 {
     static_assert(kMaxWaitSources < MAXIMUM_WAIT_OBJECTS, "the timer joins a full wait");
     HANDLE handles[kMaxWaitSources + 1U] = {};
@@ -500,14 +501,18 @@ constexpr DWORD kHighResolutionTimer = 0x00000002U;
             ready = ::WaitForMultipleObjects(static_cast<DWORD>(waited), handles, FALSE,
                                              static_cast<DWORD>(wait_milliseconds(left)));
         }
+        if (ready < static_cast<DWORD>(WAIT_OBJECT_0 + count))
+        {
+            return static_cast<usize>(ready - WAIT_OBJECT_0);
+        }
         if (ready != WAIT_TIMEOUT && ready != static_cast<DWORD>(WAIT_OBJECT_0 + count))
         {
-            return true;
+            return 0U; // failed: the first, whose calls report it
         }
         const u64 spent = static_cast<u64>(time::TickClock::now_ns() - start);
         if (spent >= timeout_ns)
         {
-            return false;
+            return count;
         }
         left = timeout_ns - spent;
     }

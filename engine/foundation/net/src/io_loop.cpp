@@ -472,12 +472,17 @@ void IoLoop::wait(u64 until_ns) noexcept
     {
         span = kAnswerRetryNs;
     }
-    const u64 also = (m_config.multiplexed != 0U) ? m_multiplex->wait_handle() : kNoWaitHandle;
-    bool woken = false;
-    (void)m_sockets.wait_readable(span, also, woken);
-    if (woken)
+    u64 also[kMaxWaitAlso] = {};
+    u32 others = 0U;
+    if (m_config.multiplexed != 0U)
     {
-        m_multiplex->on_wake();
+        others = m_multiplex->wait_handles(cont::Span<u64>(also, kMaxWaitAlso));
+    }
+    u32 woken = 0U;
+    (void)m_sockets.wait_readable(span, cont::ConstSpan<u64>(also, others), woken);
+    if (woken != 0U)
+    {
+        m_multiplex->on_wake(woken);
     }
 }
 

@@ -154,7 +154,7 @@ struct AfdWaiter
     if (status >= 0)
     {
         if (status == static_cast<LONG>(STATUS_PENDING) &&
-            (!wait_events(&kWaiter.event, 1U, timeout_ns) || ::WaitForSingleObject(kWaiter.event, 0U) != WAIT_OBJECT_0))
+            (wait_events(&kWaiter.event, 1U, timeout_ns) != 0U || ::WaitForSingleObject(kWaiter.event, 0U) != WAIT_OBJECT_0))
         {
             // The time passed (or the wait failed): the poll is cancelled and taken back, as the driver writes its
             // block and reply until it sets the event. One that completed meanwhile reports what it saw.

@@ -1905,7 +1905,9 @@ TEST_CASE("ICE host: a degraded watch is read at the loop's turns, every reread_
     config.watch = &watch;
     IceHost ice(allocator, SocketSet(ConstSpan<DatagramSocket*>(list, 2U)), events, config);
     REQUIRE(ice.ready());
-    CHECK(ice.wait_handle() == kNoWaitHandle);
+    u64 handles[kMaxWaitAlso] = {};
+    REQUIRE(ice.wait_handles(Span<u64>(handles, kMaxWaitAlso)) == 1U);
+    CHECK(handles[0] == kNoWaitHandle);
     u64 next = ice.on_timers(1U * kSecond);
     if (!watch.complete() || watch.counters().read_failures != 0U)
     {
@@ -1920,7 +1922,7 @@ TEST_CASE("ICE host: a degraded watch is read at the loop's turns, every reread_
     CHECK(next == 1U * kSecond + 10U * kMs);
     static_cast<void>(ice.on_timers(1U * kSecond + 10U * kMs));
     CHECK(watch.counters().reads == 2U);
-    ice.on_wake(); // the embedder's hint: read at the next turn, before the re-read is due
+    ice.on_wake(1U); // the embedder's hint: read at the next turn, before the re-read is due
     static_cast<void>(ice.on_timers(1U * kSecond + 11U * kMs));
     CHECK(watch.counters().reads == 3U);
     CHECK(ice.counters().bases_lost == 1U);

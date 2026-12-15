@@ -264,7 +264,7 @@ bool HostAddressWatch::wait(u64 timeout_ns) const noexcept
     }
 #if CRD_OS_WINDOWS
     const HANDLE event = event_of(m_handle);
-    return wait_events(&event, 1U, timeout_ns);
+    return wait_events(&event, 1U, timeout_ns) == 0U;
 #else
     return wait_native(native(m_handle), kPollReadable, timeout_ns) != 0;
 #endif

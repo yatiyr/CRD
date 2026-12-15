@@ -145,4 +145,14 @@ usize TcpPoller::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
     return filled;
 }
 
+u64 TcpPoller::wait_handle() noexcept
+{
+    return m_set->wait_handle();
+}
+
+void TcpPoller::woken() noexcept
+{
+    m_set->woken();
+}
+
 } // namespace crd::net

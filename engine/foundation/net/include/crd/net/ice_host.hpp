@@ -158,7 +158,7 @@ struct IceHostConfig
     IceFloor* floor = nullptr;
     // The host's addresses (S84), read by the host at the loop's turns, which outlives it: each read that changes them
     // reaches on_addresses(). A watch's notices reach the host through the loop's wait (IoLoop::wait and run(), on
-    // wait_handle()); an executor that turns the loop without it waits on wait_handle() itself and calls on_wake(), or
+    // wait_handles()); an executor that turns the loop without it waits on them itself and calls on_wake(), or
     // gives a degraded watch (HostWatchConfig::notices false), read every reread_ns at the turns. Null: the
     // application calls on_addresses() itself.
     HostAddressWatch* watch = nullptr;
@@ -312,8 +312,8 @@ public:
     // Reads the watch first when it noticed a change (or degraded, when its re-read is due).
     [[nodiscard]] u64 on_timers(u64 now_ns) noexcept override;
     // The watch's handle, which the loop waits on beside the sockets; on_wake() has its next turn read it.
-    [[nodiscard]] u64 wait_handle() const noexcept override;
-    void on_wake() noexcept override;
+    [[nodiscard]] u32 wait_handles(cont::Span<u64> out) noexcept override;
+    void on_wake(u32 woken) noexcept override;
     // A slot the host opened becomes a base once Taken (its candidate offered to the sessions gathering) or is closed
     // again once Refused; a reclaimed socket is free once Closed; another base closed in place is lost and free (its
     // address, while the host still has it, is wanted again at the next read).
