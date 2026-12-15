@@ -167,6 +167,10 @@ public:
         check(base, bytes, true);
         if (!open[entry])
         {
+            // A connection begins with its allocation's Allocate: never resumed by a refresh on another 5-tuple.
+            StunMessage message;
+            CRD_FUZZ_REQUIRE(message.parse(bytes) == StunRefusal::None && message.method() == kStunMethodAllocate &&
+                             message.klass() == StunClass::Request);
             open[entry] = true;
             from[entry] = base;
             server_of[entry] = index;
@@ -657,9 +661,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     const ConstSpan<u8> payload = input.bytes(input.byte() % 96U);
                     std::memcpy(bytes, payload.data(), payload.size());
                     IceRelayed out;
+                    const u32 source = (choice >> 1U) % 3U;
                     const IceRelayResult result =
-                        relay.on_datagram(kBase[choice & 1U], kServers[(choice >> 1U) % 3U],
-                                          ConstSpan<u8>(bytes, payload.size()), Ecn::NotEct, run.now, out);
+                        relay.on_datagram(kBase[choice & 1U], kServers[source], ConstSpan<u8>(bytes, payload.size()),
+                                          Ecn::NotEct, run.now, out);
+                    // A stream server's allocations take nothing of a datagram from its address.
+                    CRD_FUZZ_REQUIRE(source == 2U || !run.streamed[source] || result == IceRelayResult::Ignored);
                     if (result == IceRelayResult::Data)
                     {
                         const int at = run.find(out.base);
@@ -763,6 +770,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     break;
             }
             run.drain(relay);
+            // A connection stands only from a base the relay holds: a lost or closed one's are reset with it.
+            for (u32 entry = 0U; entry < kEntries; ++entry)
+            {
+                CRD_FUZZ_REQUIRE(!run.open[entry] || (run.holds(run.from[entry]) && !run.lost(run.from[entry])));
+            }
             // A peer's permission is Granted only when it was asked for, and its channel a route only while a joined
             // user selected it.
             for (usize index = 0U; index < run.known_count; ++index)

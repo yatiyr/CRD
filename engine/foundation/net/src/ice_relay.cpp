@@ -1106,8 +1106,11 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
     if (state == TurnClientState::Idle && streamed(relay) && !m_quiet)
     {
         // The allocation ended and its connection with it: reset after a request unanswered for Ti (the connection
-        // does not work), a FIN after any other end (deleted, expired, lost, refused).
+        // does not work), a FIN after any other end (deleted, expired, lost, refused). The server ends what the
+        // connection carried with it (S85 decision 10), so no 5-tuple of it is kept against the next allocation's,
+        // which goes on a new connection (a delete refused keeps one over UDP).
         m_output.end_stream(static_cast<u32>(index), relay.client->end() == TurnEnd::Closed);
+        relay.client->on_closed(0U);
     }
     if (state == TurnClientState::Allocated && relay.phase == Phase::Allocating)
     {

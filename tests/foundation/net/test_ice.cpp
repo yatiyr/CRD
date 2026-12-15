@@ -1909,7 +1909,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
         {
             if (open[entry] && tuple[entry] == client)
             {
-                stream_put(stream_down, entry, bytes);
+                stream_put(stream_down, entry, forge.rewrite(bytes, faults));
                 return;
             }
         }
@@ -3096,9 +3096,21 @@ TEST_CASE("ICE relay over a stream server: a server without the resources is ask
         CHECK(shared.pump.ends[0].reset);
         CHECK(shared.next(0U).kind == IceRelayEventKind::Lost);
         CHECK(shared.server->allocations() == 0U); // the server learns the reset
+        // A session joining after has it made anew on a new connection.
+        shared.pump.deaf = false;
+        relay.leave(0U, shared.now);
+        REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+        shared.run(kSecond);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Candidate);
+        CHECK(shared.pump.connections == 2U);
+        CHECK(shared.server->allocations() == 1U);
     }
 
-    // The relay's release: the delete goes on the connection, and its answer ends the connection with a FIN.
+    // The relay's release: the delete goes on the connection, and its answer ends the connection with a FIN. The
+    // second time the delete is refused (403), which over UDP keeps the 5-tuple from an Allocate until the server's
+    // copy would have expired; over a stream the close ended that copy, and the next allocation is on a new
+    // connection.
+    for (const bool refused : {false, true})
     {
         Shared shared(1U, limits);
         IceRelay& relay = *shared.relay;
@@ -3106,14 +3118,21 @@ TEST_CASE("ICE relay over a stream server: a server without the resources is ask
         REQUIRE(relay.add_base(shared.host));
         shared.run(kSecond);
         CHECK(shared.next(0U).kind == IceRelayEventKind::Candidate);
+        REQUIRE((!refused || shared.pump.forge.arm(kStunMethodRefresh, kStunErrorForbidden, 1U)));
         relay.release(shared.now);
         CHECK(shared.pump.ends.empty()); // not before the delete is answered
         shared.pump.exchange(relay, *shared.server, shared.now);
         REQUIRE(shared.pump.ends.size() == 1U);
         CHECK(!shared.pump.ends[0].reset);
         CHECK(shared.server->allocations() == 0U);
-        CHECK(shared.server->counters().closed == 0U); // deleted by its request, not ended by the close
+        CHECK(shared.server->counters().closed == 0U); // the server took the delete; its answer was forged
         CHECK(shared.pump.connections == 1U);
+        CHECK(shared.pump.forge.count == 0U);
+        REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+        shared.run(kSecond);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Candidate);
+        CHECK(shared.pump.connections == 2U);
+        CHECK(shared.server->allocations() == 1U);
     }
 
     // The base's address leaves: its connection is reset at once, and the allocation ends with it. When the address
