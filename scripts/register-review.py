@@ -1470,15 +1470,19 @@ def judge_codepoint(point, records, document):
 
     A record that carries no name (QUIC Versions) confirms the value when it cites `document`, the entry's spec. A
     record registering a family of values under one name confirms a value of its span named as the family, or as the
-    family followed by a qualifier (`path_ack_ecn` in PATH_ACK's 0x3e-0x3f), word by word."""
+    family followed by a qualifier (`path_ack_ecn` in PATH_ACK's 0x3e-0x3f), word by word, unless another record
+    holds that name (`ack_frequency` is never ACK's)."""
     value = point_value(point)
     name = normal_name(point['name'])
     words = name_words(point['name'])
+    named_elsewhere = any(name in record.names and not record.span for record in records)
     by_value = []
     for record in records:
         if record.span and isinstance(value, int) and record.span[0] <= value <= record.span[1]:
             first, last, families = record.span
             if any(words[:len(family)] == family for family in families):
+                if named_elsewhere:
+                    return 'mismatch', f'IANA assigns {point["name"]} another value'
                 return 'verified', f' (in the family IANA registers at {first:#x}-{last:#x})'
             by_value.append((record.names, record.documents))
         elif value in record.values:
@@ -1970,8 +1974,8 @@ def command_compare(args, root):
         # An entry whose record the run read is reviewed by it: a review it owed by the run's day moves to the next
         # one the schedule owes, and one added since the last snapshot from its own page is now the snapshot's. An
         # entry read by hand, a legal instrument included (`read` records it), moves with its reading, never by a run.
-        read = {entry_id for source in plan['sources'] if source['id'] in review.bodies
-                for entry_id in source['entries']}
+        read = {entry_id for source in plan['sources'] if source['id'] in review.bodies and
+                source['kind'] in {'rfc-editor', 'datatracker'} for entry_id in source['entries']}
         for entry in register['entries']:
             if entry['id'] not in read or 'spec' not in entry:
                 continue

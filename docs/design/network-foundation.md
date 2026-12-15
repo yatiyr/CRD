@@ -3398,7 +3398,8 @@ MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 (mandatory to implement), 0x0002 ML
 0x0003 MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 and 0x0007 MLS_256_DHKEMP384_AES256GCM_SHA384_P384 (the
 high-assurance suite). 0x0004 to 0x0006 need X448, Ed448 or P-521, which no provider in the policy implements, and
 are refused. The suites' hash is their KDF's (`kdf_hash`), as is the MAC's. The post-quantum suites of
-draft-ietf-mls-pq-ciphersuites-07 (`mls.pq-ciphersuites`, pinned 2026-11-02) are in the table since 2026-11-02, over
+draft-ietf-mls-pq-ciphersuites-08 (`mls.pq-ciphersuites`, pinned 2026-11-02 at -07, re-pinned 2026-12-15 at -08 with
+the same codepoints) are in the table since 2026-11-02, over
 HPKE's KEMs (H2): 0x0010 and 0x0011 (X-Wing, Ed25519; AES-128-GCM with SHA-256, AES-256-GCM with SHA-384), 0x0012
 and 0x0013 (MLKEM768-P256, ECDSA P-256; the same two), 0x0014 (MLKEM1024-P384, ECDSA P-384), 0x0015 to 0x0017
 (ML-KEM-768 with Ed25519 and with ECDSA P-256, ML-KEM-1024 with ECDSA P-384; AES-256-GCM, SHA-384), and 0x0020 to

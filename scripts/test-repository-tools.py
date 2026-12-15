@@ -12313,7 +12313,11 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
             # Added since the last snapshot from their own pages: the run's fetch day takes over the one it read.
             implemented['spec'] = dict(implemented['spec'], added='2026-12-16')
             {entry['id']: entry for entry in entries}['quic.reliable-reset']['spec']['added'] = '2026-12-17'
-            {entry['id']: entry for entry in entries}['ops.trace-context']['spec']['added'] = '2026-11-21'
+            trace = {entry['id']: entry for entry in entries}['ops.trace-context']
+            trace['spec']['added'] = '2026-11-21'
+            # Its codepoint puts it among the IANA file's entries; that read is no reading of the document.
+            trace['codepoints'] = [{'registry': 'QUIC Transport Parameters', 'name': 'version_information',
+                                    'value': '0x11'}]
             self.write_tree(root, self.register(entries))
             tracker = json.loads(self.records()['draft-ietf-webtrans-http3'])
             newer = json.dumps(dict(tracker, rev='17', rev_history=[{'rev': '17', 'published': '2026-12-01T08:00:00Z'}]))
@@ -12508,6 +12512,7 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
             '<record><value>0x3e-0x3f</value><name>PATH_ACK</name><xref type="rfc" data="rfc10069"/></record>'
             '<record><value>0x3e75</value><name>PATH_ABANDON</name><xref type="rfc" data="rfc10069"/></record>'
             '<record><value>0x40-0x4f</value><name>Unassigned</name></record>'
+            '<record><value>0xaf</value><name>ACK_FREQUENCY</name><xref type="rfc" data="rfc9999"/></record>'
             '</registry></registry>', ['QUIC Frame Types'])['QUIC Frame Types']
         self.assertEqual((0x3e, 0x3f, frozenset({('path', 'ack')})), frames[1].span)
         self.assertEqual(set(), frames[1].values)
@@ -12526,6 +12531,8 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
         self.assertEqual('mismatch', verdict('path_ack', '0x40')[0])
         self.assertEqual(('name', "IANA names 0x3f ['pathack'] and cites ['RFC 10069']"), verdict('datagram', '0x3f'))
         self.assertEqual('name', verdict('path_acknowledged', '0x3f')[0])
+        # A name IANA registers elsewhere is that record's, never a family member by its first words.
+        self.assertEqual('mismatch', verdict('ack_frequency', '0x02')[0])
         self.assertEqual('absent', verdict('observed_address', '0x41')[0])
 
 

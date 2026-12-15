@@ -80,9 +80,11 @@ adds the fields [below](#legal-domain).
 - **Finished work is proven.** An entry still `planned` when every one of its rows is Done fails; an `implemented`
   entry needs existing evidence and only verified codepoints; a checklist item whose rows are all Done needs evidence.
 - <a id="awaiting-iana"></a>**A draft's codepoints may ship before IANA lists them, on record.** User order
-  2026-11-03 (the MLS post-quantum suites): an `implemented` entry may keep unverified codepoints only under
-  `awaiting_iana`, which needs a pinned draft (an RFC's codepoints are IANA's), at least one unverified IANA codepoint,
-  a day not after today and an existing decision. The constants stay in `iana::unverified`. Every review checks them:
+  2026-11-03 (the MLS post-quantum suites), applied on 2026-12-15 to the QUIC drafts the network module pins
+  ([decision](../sessions/2026-12-15-net-std-december-light-review.md#decision)): an `implemented` entry may keep
+  unverified codepoints only under `awaiting_iana`, which needs a pinned draft (an RFC's codepoints are IANA's), at
+  least one unverified IANA codepoint, a day not after today and an existing decision. The constants stay in
+  `iana::unverified`. Every review checks them:
   an absent codepoint is expected, another value IANA assigns is proposed as a switch and triggers a full
   re-research (a wire change), a new draft revision asks for them to be re-read, and once IANA confirms the last one
   the record is dropped, so the constants move to `iana` and their users must name the assigned ones.
@@ -548,20 +550,20 @@ EUR-Lex or Steamworks change found between them is recorded as a run with its tr
    published as an RFC), an RFC obsoleted, and each IANA codepoint confirmed, named differently, assigned another value
    or absent (a record IANA registers over a span for one family of values, RFC 9000's ACK at 0x02-0x03 or RFC 10069's
    PATH_ACK at 0x3e-0x3f, confirms a value of its span named as the family or as the family and a qualifier, word by
-   word: `path_ack_ecn`), with its "Recommended" value where the registry has the column (a pinned codepoint that becomes `D`
-   triggers a full re-research); for a legal instrument, its text's SHA-256 against the digest recorded when it was read in its
-   consolidated form (never read, or changed since). The report lists the register changes, the instruments to read
-   in their consolidated text, the **proposed ROADMAP amendments for the user**, the pinned
-   entries whose status changed (each triggers a full re-research), the sources not read and the items read by hand.
-   `--apply` writes the register changes (statuses, revisions, a confirmed codepoint loses `verified: false`, the
-   Recommended values, the snapshot day), records the run with its triggers and moves `next`; it never opens the
-   ROADMAP for writing. An `implemented` draft's pin names the revision its code implements, so a new revision of it
-   is a proposal to read it against the code, with the day the pinned one expires, and the pin moves with the code,
-   never by a review. Each entry whose record the run read and whose own `review` fell due by the run's day moves to
-   the new `next`, and one added since the last snapshot (`spec.added`) joins the new one; an entry read by hand
-   moves with its reading. A codepoint IANA contradicts is a proposal, never applied: the generated headers change only
-   by review. `--scan full` compares only a full plan, and applied it records `--ref`, the re-research document,
-   which must cite the report; the report lists the documents read in full.
+   word: `path_ack_ecn`, unless another record holds that name), with its "Recommended" value where the registry has the
+   column (a pinned codepoint that becomes `D` triggers a full re-research); for a legal instrument, its text's SHA-256
+   against the digest recorded when it was read in its consolidated form (never read, or changed since). The report
+   lists the register changes, the instruments to read in their consolidated text, the **proposed ROADMAP amendments for
+   the user**, the pinned entries whose status changed (each triggers a full re-research), the sources not read and the
+   items read by hand. `--apply` writes the register changes (statuses, revisions, a confirmed codepoint loses
+   `verified: false`, the Recommended values, the snapshot day), records the run with its triggers and moves `next`; it
+   never opens the ROADMAP for writing. An `implemented` draft's pin names the revision its code implements, so a new
+   revision of it is a proposal to read it against the code, with the day the pinned one expires, and the pin moves with
+   the code, never by a review. Each entry whose RFC Editor or datatracker record the run read and whose own `review`
+   fell due by the run's day moves to the new `next`, and one added since the last snapshot (`spec.added`) joins the new
+   one; an entry read by hand moves with its reading. A codepoint IANA contradicts is a proposal, never applied: the
+   generated headers change only by review. `--scan full` compares only a full plan, and applied it records `--ref`, the
+   re-research document, which must cite the report; the report lists the documents read in full.
 5. `record --scan <scan> --ref <document#anchor> [--day <day>] [--trigger <entry>]` records a run made by hand (a
    full re-research document, or a gazette change with the pinned entries it changed, which owe a full re-research)
    and moves `next`.

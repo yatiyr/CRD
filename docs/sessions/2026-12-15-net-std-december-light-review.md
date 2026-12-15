@@ -16,6 +16,9 @@ Contract: [snapshot and review](../design/registers.md#snapshot-and-review).
   Such a revision is now a proposal with the day the pinned one expires. Each entry the run read whose own review was
   due moves to the new `next`, and one added since the last snapshot joins it; an entry read by hand moves with
   its reading. Four mutants fail the new test.
+- **Follow-up fixes:** only an RFC Editor or datatracker read counts as reading an entry; an IANA file naming a
+  hand-read entry's codepoint does not. A family's first words never confirm a name IANA holds elsewhere
+  (`ack_frequency` at 0x02 is a mismatch). Each case failed on the first push.
 
 <a id="decision"></a>
 ## Decision: QUIC draft codepoints awaiting IANA
@@ -30,7 +33,7 @@ mechanism of the user order of 2026-11-03, applied under the user's 2026-11-01 w
 ## Read by hand
 
 - **draft-ietf-mls-pq-ciphersuites-08** (21152 bytes, SHA-256 `57db5481…156072`) against -07 (`d91e3145…846b08`):
-  editorial only (wording, RFC 9846 replacing the rfc8446bis reference). Codepoints unchanged, so the pin moves to -08.
+  editorial only (wording; RFC 9846 replaces the rfc8446bis reference). Codepoints unchanged: the pin moves to -08.
 - **draft-ietf-quic-receive-ts-04** (`a57d416c…6574a3`) against -03 (`03387cf5…4e8e75`) is a wire change:
   - new transport parameter codepoints 0x1fed5311 and 0x1fed5312;
   - Additional Timestamp Delta Count (count minus one);
@@ -42,6 +45,22 @@ mechanism of the user order of 2026-11-03, applied under the user's 2026-11-01 w
   is unchanged: deprecated after 2030 and disallowed after 2035, and the federal dates 2030-12-31, 2031-12-31 and
   2030-01-02. Its review moves with this reading.
 
+## Evidence
+
+- `check-registers.py --today 2026-12-16`: only the Sudan entry. The register's own and every entry's review are
+  due on 2027-04-06. `test-repository-tools.py`: the register classes pass; the full run fails only on Sudan (one
+  CiEvidence case errored once and passed alone: this host's known misexecution).
+- The constant renames change no generated code. linux-gcc-debug built `crd-net-tests` and the qmux and
+  quic-codec fuzz targets, and passed `[qmux]`, `[qmux-early]`, `[quic-tp]`, `[quic-frame]`, `[websocket]` and
+  `[ws-tunnel]` (142 cases), the fuzz corpora and `crd-check-generated`. win-clang-cl and win-debug built
+  `crd-net-tests` and `crd-crypto-tests` with no warning, and win-clang-cl passed `[qmux]`, `[quic-tp]` and
+  `[quic-frame]`.
+
 ## Next
 
-Receive timestamps -04 in `crd-net`, before 2027-01-21. Then NET-REACH: TURN over TCP and TLS listeners.
+Pinned drafts that fail before the next scan unless a person moves them:
+- 2027-01-07: `quic.qmux` -02 and `crypto.hpke-pq` -05 expire (no newer revision on 2026-12-14);
+- 2027-01-21: `quic.receive-timestamps` -03 expires (move the code to -04 first);
+- 2027-02-10: the reviews of `cc.bbr`, `cc.prague`, `cc.scream` and `cc.gcc` fall due;
+- 2027-02-16: `quic.address-discovery` -01 expires.
+Then NET-REACH: TURN over TCP and TLS listeners.
