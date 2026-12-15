@@ -2127,3 +2127,216 @@ TEST_CASE("TURN server host on an injected poller: a coalescing socket's trains 
         CHECK(world.poller->faults == 0U);
     }
 }
+
+namespace
+{
+using crd::net::testing::ScriptedMessage;
+using crd::net::testing::ScriptedStream;
+
+const Endpoint kScriptedStrangers[3] = {{IpAddress::v4(198U, 51U, 100U, 20U), 1024U},
+                                        {IpAddress::v4(198U, 51U, 100U, 21U), 1024U},
+                                        {IpAddress::v4(198U, 51U, 100U, 22U), 1024U}};
+
+// A scripted host with a TCP listener on the first UDP one's address, one message a connection a turn.
+TurnHostConfig scripted_tcp_config(u32 connections)
+{
+    TurnHostConfig config = scripted_config(2U);
+    config.tcp_listeners = ConstSpan<Endpoint>(kScriptedListeners, 1U);
+    config.connections = connections;
+    config.batch = 1U;
+    config.batches_per_poll = 1U;
+    config.stream_send_bytes = 2U * kTurnStreamAnswerBytes;
+    return config;
+}
+
+// A Binding request with transaction ID byte `id`, which the server answers without credentials.
+void binding_request(ScriptedStream& stream, u8 id)
+{
+    u8 request[20] = {0x00U, 0x01U, 0x00U, 0x00U, 0x21U, 0x12U, 0xA4U, 0x42U};
+    request[8] = id;
+    REQUIRE(stream.deliver(ConstSpan<u8>(request, sizeof(request))) == sizeof(request));
+}
+
+// The transaction ID byte of the answer the stream's socket took `index`-th.
+u8 answered(const ScriptedPoller& poller, usize index)
+{
+    const ScriptedMessage& message = poller.messages[index];
+    return (message.size >= 20U) ? message.bytes[8] : u8{0U};
+}
+} // namespace
+
+TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn's budget wait for the next turns, a "
+          "refused accept rests the listener, a refused write resets, and a FIN ends only a stream that all left",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    const std::unique_ptr<ScriptedPoller> scripted = std::make_unique<ScriptedPoller>(1U); // too large for a stack
+    ScriptedPoller& poller = *scripted;
+    bool ends = false; // the section whose host's end is checked below
+
+    SECTION("three requests read at once: one answered a turn, with nothing more to read")
+    {
+        TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
+        REQUIRE(host.ready());
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+        static_cast<void>(host.poll());
+        REQUIRE(host.connections_open() == 1U);
+        binding_request(poller.streams[0], 1U);
+        binding_request(poller.streams[0], 2U);
+        binding_request(poller.streams[0], 3U);
+        for (u8 turn = 1U; turn <= 4U; ++turn)
+        {
+            static_cast<void>(host.poll());
+            const u8 answers = (turn < 3U) ? turn : u8{3U};
+            CHECK(poller.streams[0].inbound_size == 0U); // all three read by the first turn
+            CHECK(host.counters().stream_received == answers);
+            REQUIRE(poller.messages.size() == answers);
+            CHECK(answered(poller, answers - 1U) == answers);
+        }
+        CHECK(host.counters().stream_queued == 3U);
+        CHECK(poller.writes_unblocked == 0U); // each answer written at its turn's end, no room asked for
+        poller.releasing = true;
+    }
+    SECTION("a connection served twice in a turn, waiting and readable, hands on one message all the same")
+    {
+        TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
+        REQUIRE(host.ready());
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+        static_cast<void>(host.poll());
+        binding_request(poller.streams[0], 1U);
+        binding_request(poller.streams[0], 2U);
+        static_cast<void>(host.poll());
+        binding_request(poller.streams[0], 3U); // readable while the second waits
+        for (u8 turn = 2U; turn <= 3U; ++turn)
+        {
+            static_cast<void>(host.poll());
+            CHECK(host.counters().stream_received == turn);
+            REQUIRE(poller.messages.size() == turn);
+            CHECK(answered(poller, turn - 1U) == turn);
+        }
+        poller.releasing = true;
+    }
+    SECTION("the client's end behind three requests: each answered in its turn, then a FIN")
+    {
+        // The end alone, or with the last bytes (StreamResult allows it): read at once, the connection reads no more
+        // and closes with the last answer; alone, it is read once nothing waits.
+        for (const bool with_bytes : {false, true})
+        {
+            const std::unique_ptr<ScriptedPoller> own = std::make_unique<ScriptedPoller>(1U);
+            ScriptedPoller& ending = *own;
+            {
+                TurnServerHost host(allocator, clock, scripted_tcp_config(1U), ending);
+                REQUIRE(host.ready());
+                ending.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+                static_cast<void>(host.poll());
+                binding_request(ending.streams[0], 1U);
+                binding_request(ending.streams[0], 2U);
+                binding_request(ending.streams[0], 3U);
+                ending.streams[0].ended = true;
+                ending.streams[0].ends_with_bytes = with_bytes;
+                for (u8 turn = 1U; turn <= 3U; ++turn)
+                {
+                    static_cast<void>(host.poll());
+                    CHECK(host.counters().stream_received == turn);
+                    REQUIRE(ending.messages.size() == turn);
+                    CHECK(answered(ending, turn - 1U) == turn);
+                    CHECK(ending.streams[0].open == (!with_bytes || turn < 3U));
+                    CHECK((!with_bytes || !ending.streams[0].open || ending.streams[0].interests == 0U));
+                }
+                static_cast<void>(host.poll());
+                CHECK(!ending.streams[0].open);
+                CHECK(ending.messages.size() == 3U);
+                CHECK(host.counters().stream_closed == 1U);
+            }
+            CHECK(ending.fins[0] == 1U);
+            CHECK(ending.resets[0] == 0U);
+            CHECK(ending.misframed == 0U);
+            CHECK(ending.unprompted_fins == 0U);
+            CHECK(ending.faults == 0U);
+        }
+        poller.releasing = true;
+    }
+    SECTION("a refused accept rests the listener 100 ms, then it listens and accepts")
+    {
+        TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
+        REQUIRE(host.ready());
+        poller.listeners[0].errors.push_back(SocketError::Resources);
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+        const u64 refused_ns = clock.now;
+        CHECK(host.poll() <= refused_ns + 100'000'000U); // a turn when it rests no longer
+        CHECK(host.counters().accept_errors == 1U);
+        CHECK(poller.listeners[0].interests == 0U);
+        clock.now = refused_ns + 99'999'999U;
+        static_cast<void>(host.poll());
+        CHECK(poller.listeners[0].interests == 0U);
+        CHECK(host.connections_open() == 0U);
+        clock.now = refused_ns + 100'000'000U;
+        static_cast<void>(host.poll());
+        CHECK(poller.listeners[0].interests == kStreamReadable);
+        static_cast<void>(host.poll());
+        CHECK(host.counters().accepted == 1U);
+        CHECK(host.counters().accept_errors == 1U);
+        poller.releasing = true;
+    }
+    SECTION("a write refused for good resets the connection, and nothing touches it after")
+    {
+        TurnServerHost host(allocator, clock, scripted_tcp_config(1U), poller);
+        REQUIRE(host.ready());
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+        static_cast<void>(host.poll());
+        poller.streams[0].refuse_write = true;
+        binding_request(poller.streams[0], 1U);
+        static_cast<void>(host.poll());
+        CHECK(poller.resets[0] == 1U);
+        CHECK(poller.fins[0] == 0U);
+        CHECK(host.counters().stream_closed == 1U);
+        CHECK(host.connections_open() == 0U);
+        poller.releasing = true;
+    }
+    SECTION("a FIN only once the socket took all: the client's end and the host's")
+    {
+        TurnServerHost host(allocator, clock, scripted_tcp_config(3U), poller);
+        REQUIRE(host.ready());
+        for (const Endpoint& stranger : kScriptedStrangers)
+        {
+            poller.listeners[0].waiting.push_back(stranger);
+            static_cast<void>(host.poll()); // one connection a turn
+        }
+        REQUIRE(host.connections_open() == 3U);
+        poller.streams[0].room = 12U; // part of an answer
+        poller.streams[2].room = 12U;
+        for (u8 slot = 0U; slot < 3U; ++slot)
+        {
+            binding_request(poller.streams[slot], static_cast<u8>(slot + 1U));
+        }
+        static_cast<void>(host.poll());
+        CHECK(poller.messages.size() == 1U); // slot 1's whole; slots 0 and 2 hold 12 bytes of theirs
+        CHECK(poller.streams[0].frame_size == 12U);
+        CHECK(poller.streams[0].interests == (kStreamReadable | kStreamWritable));
+        poller.streams[0].ended = true;
+        poller.streams[1].ended = true;
+        static_cast<void>(host.poll());
+        CHECK(poller.resets[0] == 1U); // its answer cut: never a FIN after part of a message
+        CHECK(poller.fins[0] == 0U);
+        CHECK(poller.fins[1] == 1U);
+        poller.listeners[0].waiting.push_back(kScriptedStrangers[1]);
+        static_cast<void>(host.poll());
+        REQUIRE(poller.streams[1].open); // slot 1 again
+        binding_request(poller.streams[1], 4U);
+        static_cast<void>(host.poll());
+        CHECK(poller.streams[1].frame_size == 0U);
+        poller.releasing = true;
+        ends = true;
+    }
+    if (ends)
+    {
+        // The host went: slot 1 had all it held taken, slot 2 part.
+        CHECK(poller.fins[1] == 2U);
+        CHECK(poller.resets[2] == 1U);
+        CHECK(poller.fins[2] == 0U);
+    }
+    CHECK(poller.misframed == 0U);
+    CHECK(poller.unprompted_fins == 0U);
+    CHECK(poller.faults == 0U);
+}

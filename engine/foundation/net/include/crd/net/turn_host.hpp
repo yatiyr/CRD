@@ -36,7 +36,8 @@
 //             while they do. A connection closes on the client's end or reset, a stream no message can be read from
 //             (Invalid), a failed write, stream_setup_ns without an allocation (from its accept, or its
 //             allocation's end) or stream_frame_ns inside one unfinished message, and its close ends its allocation
-//             (TurnServer::on_closed). With every slot held, a connection is accepted only to be reset.
+//             (TurnServer::on_closed). After the client's end its whole messages are still handed on, then it ends
+//             with a FIN once its socket took all it held (as at the host's end), a reset otherwise. With every slot held, a connection is accepted only to be reset.
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -182,7 +183,11 @@ private:
         u32 out_end = 0U;
         u64 unallocated_ns = 0U; // since when it has had no allocation
         u64 partial_ns = 0U;     // when the unfinished message's first byte came; 0 for none
+        u64 served = 0U;         // the turn (TurnHostCounters::polls) it was last served in
+        u64 budget = 0U;         // messages it may still hand on in that turn
         u8 interests = 0U;       // what the poller reports for it
+        bool blocked = false;    // its socket took less than it held: writes wait for room
+        bool finished = false;   // the client's end was read: it closes once no whole message waits
         bool allocated = false;
         bool ending = false; // its close is under way: its allocation's end changes nothing
         bool listed = false; // in m_listed (list()), kept across a slot's reuse until settle() takes it out
@@ -215,9 +220,15 @@ private:
     void queue(u32 slot, cont::ConstSpan<u8> bytes) noexcept;
     // Hands what connection `slot` holds to its socket, as much as it takes now; false when it refused it for good.
     [[nodiscard]] bool write(u32 slot) noexcept;
+    // Whether the socket took all `slot` holds now, so a FIN can end its stream: a message cut where the socket stopped
+    // taking, or whole ones it never took, go with a reset instead, so the client never reads a FIN as their end.
+    [[nodiscard]] bool written(u32 slot) noexcept;
+    // Whether a whole message waits in `connection` for the server.
+    [[nodiscard]] static bool waiting(const Connection& connection) noexcept;
     // Whether an answer has room beside what `connection` holds for its socket: it is read only then.
     [[nodiscard]] bool room(const Connection& connection) const noexcept;
-    // Asks the poller for what `slot` waits on: reads while an answer has room, writes while bytes wait.
+    // Asks the poller for what `slot` waits on: reads while an answer has room and the client has not ended, writes
+    // while a write left bytes (those queued since are written at the turn's end, settle()).
     void want(u32 slot) noexcept;
     // Its next bound's time, or none.
     void schedule(u32 slot) noexcept;
@@ -291,7 +302,6 @@ private:
     u32* m_due = nullptr;
     DeadlineHeap* m_stream_deadlines = nullptr;
     u64 m_now_ns = 0U;
-    u64 m_budget = 0U; // messages a connection may still hand on this turn
     bool m_ending = false; // the server is going: its allocations' ends change no connection
     TurnHostCounters m_counters;
 };

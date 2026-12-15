@@ -259,7 +259,7 @@ void TurnServerHost::release() noexcept
     {
         if (m_connections[index].socket != nullptr)
         {
-            m_sockets->close_stream(index, false);
+            m_sockets->close_stream(index, !written(index));
         }
     }
     for (u32 index = 0U; index < m_tcp_listening; ++index)
@@ -760,8 +760,12 @@ void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
         end(slot, true, now_ns);
         return;
     }
-    // Messages read before, then what came; batch * batches_per_poll of them a turn.
-    m_budget = u64{m_config.batch} * m_config.batches_per_poll;
+    // Messages read before, then what came; batch * batches_per_poll of them a turn, however often it is served.
+    if (connection.served != m_counters.polls)
+    {
+        connection.served = m_counters.polls;
+        connection.budget = u64{m_config.batch} * m_config.batches_per_poll;
+    }
     if (!parse(slot, now_ns))
     {
         ++m_counters.stream_invalid;
@@ -769,7 +773,7 @@ void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
         return;
     }
     const u32 capacity = m_config.stream_message_bytes;
-    while ((ready & kStreamReadable) != 0U && m_budget != 0U && room(connection))
+    while ((ready & kStreamReadable) != 0U && connection.budget != 0U && room(connection))
     {
         u8* const place = connection.in + connection.in_bytes;
         const usize space = capacity - connection.in_bytes;
@@ -790,18 +794,32 @@ void TurnServerHost::serve_stream(u32 slot, u8 ready, u64 now_ns) noexcept
             end(slot, true, now_ns);
             return;
         }
-        if (result.ended || (result.error != SocketError::None && result.error != SocketError::Busy))
+        if (result.error != SocketError::None && result.error != SocketError::Busy)
         {
-            end(slot, !result.ended, now_ns); // the client's end: what was written for it leaves first
+            end(slot, true, now_ns);
             return;
         }
-        if (result.bytes < space)
+        connection.finished = connection.finished || result.ended;
+        if (result.ended || result.bytes < space)
         {
             break; // drained: a level readiness reports what comes next
         }
     }
+    // The client's end: what it sent whole is handed on first, within the turns' budgets, then what was written for
+    // it leaves before the FIN.
+    if (connection.finished && !waiting(connection))
+    {
+        end(slot, false, now_ns);
+        return;
+    }
     want(slot);
     schedule(slot);
+}
+
+bool TurnServerHost::waiting(const Connection& connection) noexcept
+{
+    return connection.in_bytes != 0U && connection.skip == 0U &&
+           turn_frame(cont::ConstSpan<u8>(connection.in, connection.in_bytes)).kind != TurnFrameKind::Partial;
 }
 
 bool TurnServerHost::room(const Connection& connection) const noexcept
@@ -834,7 +852,7 @@ bool TurnServerHost::parse(u32 slot, u64 now_ns) noexcept
             }
             break;
         }
-        if (m_budget == 0U || !room(connection))
+        if (connection.budget == 0U || !room(connection))
         {
             list(slot); // whole messages wait for the next turn or an answer's room
             break;
@@ -842,7 +860,7 @@ bool TurnServerHost::parse(u32 slot, u64 now_ns) noexcept
         m_server->on_client(server_listener(slot), connection.client,
                             cont::ConstSpan<u8>(connection.in + at, frame.bytes), Ecn::NotEct, now_ns);
         at += frame.bytes;
-        --m_budget;
+        --connection.budget;
         ++m_counters.stream_received;
         if (!connection.allocated && m_server->allocated(server_listener(slot), connection.client))
         {
@@ -916,7 +934,8 @@ bool TurnServerHost::write(u32 slot) noexcept
             return false;
         }
     }
-    if (connection.out_start == connection.out_end)
+    connection.blocked = connection.out_start != connection.out_end;
+    if (!connection.blocked)
     {
         connection.out_start = 0U;
         connection.out_end = 0U;
@@ -924,11 +943,17 @@ bool TurnServerHost::write(u32 slot) noexcept
     return true;
 }
 
+bool TurnServerHost::written(u32 slot) noexcept
+{
+    return write(slot) && m_connections[slot].out_end == 0U;
+}
+
 void TurnServerHost::want(u32 slot) noexcept
 {
     Connection& connection = m_connections[slot];
-    const u8 interests = static_cast<u8>((room(connection) ? kStreamReadable : 0U) |
-                                         (connection.out_start != connection.out_end ? kStreamWritable : 0U));
+    const u8 interests =
+        static_cast<u8>(((room(connection) && !connection.finished) ? kStreamReadable : 0U) |
+                        (connection.blocked ? kStreamWritable : 0U));
     if (interests != connection.interests)
     {
         connection.interests = interests;
@@ -1003,8 +1028,7 @@ void TurnServerHost::end(u32 slot, bool reset, u64 now_ns) noexcept
         return;
     }
     connection.ending = true;
-    // A FIN follows what was written for the client; a reset drops it.
-    const bool fin = !reset && write(slot);
+    const bool fin = !reset && written(slot);
     m_server->on_closed(server_listener(slot), connection.client, now_ns);
     m_stream_deadlines->unschedule(slot);
     m_sockets->close_stream(slot, !fin);
