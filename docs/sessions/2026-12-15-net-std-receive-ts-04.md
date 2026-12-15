@@ -19,19 +19,20 @@ named: the code and pin move from -03 (expires 2027-01-21) to -04 together. Desi
   (`reads_no_reserved_identifier`) replaces the GREASE writer's skip loop.
 - **Errors:** a frame never asked for is PROTOCOL_VIOLATION (section 6; it was FRAME_ENCODING_ERROR). A time past
   2^62 - 1 us is FRAME_ENCODING_ERROR (section 6.1), and the 2^62 ns limit stays the MAY-ignore case.
-- **Section 7.3:** a frame is refused when its latest receive time less its least one-way delay passes now, beyond one
-  unit and 1/1024 of the span. The recovery fuzzer's oracle states the same bound.
+- **Section 7.3, written and reverted:** the tighter bound (the latest receive time less the least one-way delay at
+  most now) holds only when `now` is no older than the frame's arrival. `IoLoop::poll` samples its time once before
+  its receives, so a datagram arriving during the turn reads an older `now`, and honest frames could be refused there.
+  -03's spread check stays until receive times are fresh (S73).
 
 ## Evidence
 
 - linux-gcc-debug: the full `crd-net-tests` (1574 cases, 8 skipped) and the three corpora pass, and the section 8
   examples match byte for byte. The generated seeds are committed, four under their existing SHA-1 names. A new codec
   seed holds section 8's second example.
-- **Honest frames refused:** none. HEAD, instrumented, refused 6 frames in the suite, all crafted (one connection case
-  and five recovery cases), and 1 in the recovery corpus (synthetic times, which -03's check refuses too).
-- **On -03's check:** the new 7.3 cases fail (four checks).
-- **Mutants caught:** -03's count in the reader (the new codec seed), the allowance without its unit (four checks),
-  and the 6.1 bound unshifted (the 2^42-unit case).
+- **The reverted bound (bf62b2736):** on exact simulated clocks it refused no honest frame. Instrumented, it refused
+  6 in the suite, all crafted, and 1 in the recovery corpus (synthetic times, which -03 refuses too). On -03's check
+  its four new checks failed.
+- **Mutants caught:** -03's count in the reader (the new codec seed) and the 6.1 bound unshifted (the 2^42-unit case).
 - win-clang-cl, win-debug and linux-gcc-release (LTO) build `crd-net-tests` with no warning and pass the affected
   tags. win-clang-cl builds and replays the three fuzz targets.
 - LLVM 22.1.8 tidy is clean on the eleven changed sources. The lane guards pass except `crd-check-registers` (Sudan).
@@ -43,4 +44,5 @@ named: the code and pin move from -03 (expires 2027-01-21) to -04 together. Desi
 
 PATH_ACK_RECEIVE_TIMESTAMPS (section 5, 0x03178309 and 0x0317830a) is owed now that RFC 10069 multipath is in. Until it
 lands, a peer that sends one on a connection that negotiated both extensions gets FRAME_ENCODING_ERROR. It needs the
-codec types, a read per path and a log per path. Then NET-REACH: TURN over TCP and TLS listeners.
+codec types, a read per path and a log per path. Then section 7.3 on receive times no older than their datagram
+(measured on the board), then NET-REACH: TURN over TCP and TLS listeners.
