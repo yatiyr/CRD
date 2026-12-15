@@ -24,12 +24,12 @@ Follows [TURN's client over a stream](2026-12-15-net-reach-turn-client-stream.md
 ## Evidence
 
 - `test_turn_stream.cpp` `[turn-stream]` (11 cases, 527 assertions): S86's client over `TcpPoller` against the server
-  host's TCP listener (Allocate queued while connecting, Send, Data, ChannelData both ways padded, an hour of
-  refreshes with no retransmission, each minute's requests answered before the clock moves, the delete and a FIN the
-  host frees); the host's end ending the allocation `Closed`; a refused connect; a connect never made ending at Ti
-  exactly, reset; over pipes: writes after the connection, messages split at every byte, oversize STUN and
-  65,535-byte ChannelData read past, five kinds of invalid bytes, FIN and reset ends with a cut message, backpressure with the request's room, `Refused`, a failed
-  write, reopening, the bounds and refused storage.
+  host's TCP listener (Allocate queued while connecting, Send, Data, ChannelData both ways padded, an hour of refreshes
+  with no retransmission, each minute's requests answered before the clock moves, the delete and a FIN the host frees);
+  the host's end ending the allocation `Closed`; a refused connect; a connect never made ending at Ti exactly, reset;
+  over pipes: writes after the connection, messages split at every byte, oversize STUN and 65,535-byte ChannelData read
+  past, five kinds of invalid bytes, FIN and reset ends with a cut message, backpressure with the request's room,
+  `Refused`, a failed write, reopening, the bounds and refused storage.
 - Six mutants each fail cases: zero padding, no request room, no read-past, FIN on `Invalid`, an end dropping what
   was read, a write error ignored. A seventh (writing on a connect reported without room) was equivalent under the
   seam's contract; the redundant readiness it covered was removed.
