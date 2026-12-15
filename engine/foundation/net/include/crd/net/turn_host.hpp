@@ -39,7 +39,11 @@
 //             (TurnServer::on_closed). After the client's end its whole messages are still handed on, then its
 //             allocation ends, nothing more is queued and what it holds is written as room comes: a FIN once its
 //             socket took all of it, a reset if stream_drain_ns after the end it has not (and at the host's end if it
-//             has not then). With every slot held, a connection is accepted only to be reset.
+//             has not then). With every slot held, a connection is accepted only to be reset, and so is one whose
+//             source (its address's source_ipv4_bits or source_ipv6_bits prefix, an IPv4-mapped address as IPv4) holds
+//             source_setups connections that have not yet allocated: one source cannot hold every slot for
+//             stream_setup_ns (threat T13). A connection counts from its accept to its first allocation or its close;
+//             what it holds after an allocation is its user's (TurnServerConfig::user_allocations).
 //   executor  poll() is one bounded turn that never blocks; wait() waits until a socket is readable or a time; run()
 //             turns on a thread of its own until stopped. The host starts no thread.
 //   memory    the poller's slots, the free relayed slots, the receive slots and the send stage come from the injected
@@ -61,6 +65,7 @@ class IAllocator;
 
 namespace crd::net
 {
+class ConnectionIdTable;
 
 inline constexpr u32 kTurnMaxListeners = 8U;
 // Stream connections at once at most: connection c is the server's listener kTurnMaxListeners + c, a u16.
@@ -94,13 +99,16 @@ struct TurnHostConfig
     u64 max_wait_ns = 100000000U; // the longest run() waits without a turn
     // TURN over TCP (section 3.1): 0 to kTurnMaxListeners addresses the server also answers on as stream listeners.
     cont::ConstSpan<Endpoint> tcp_listeners;
-    TcpOptions tcp_socket;               // each connection's socket buffers
-    u32 connections = 256U;              // stream connections at once, 1 to kTurnMaxConnections
-    u32 stream_message_bytes = 4096U;    // the longest message a connection reads, 1280 to kStunMaxBytes
-    u32 stream_send_bytes = 32768U;      // what a connection holds for its socket: 2 * kTurnStreamAnswerBytes to 16 MiB
-    u64 stream_setup_ns = 30000000000U;  // without an allocation this long, a connection closes
-    u64 stream_frame_ns = 10000000000U;  // inside one unfinished message this long, a connection closes
-    u64 stream_drain_ns = 10000000000U;  // after its client's end, this long to answer and write all, or it is reset
+    TcpOptions tcp_socket;              // each connection's socket buffers
+    u32 connections = 256U;             // stream connections at once, 1 to kTurnMaxConnections
+    u32 stream_message_bytes = 4096U;   // the longest message a connection reads, 1280 to kStunMaxBytes
+    u32 stream_send_bytes = 32768U;     // what a connection holds for its socket: 2 * kTurnStreamAnswerBytes to 16 MiB
+    u64 stream_setup_ns = 30000000000U; // without an allocation this long, a connection closes
+    u64 stream_frame_ns = 10000000000U; // inside one unfinished message this long, a connection closes
+    u64 stream_drain_ns = 10000000000U; // after its client's end, this long to answer and write all, or it is reset
+    u32 source_setups = 16U;            // one source's connections not yet allocated, 1 to kTurnMaxConnections
+    u32 source_ipv4_bits = 32U;         // a source: its address's prefix, 1 to 32 bits
+    u32 source_ipv6_bits = 64U;         // and 1 to 128
 };
 
 struct TurnHostCounters
@@ -110,22 +118,23 @@ struct TurnHostCounters
     u64 truncated = 0U; // of them, longer than slot_bytes: dropped
     u64 trains = 0U;    // the trains coalescing sockets joined, each of their datagrams in `received`
     u64 receive_errors = 0U;
-    u64 sent = 0U;           // datagrams the host took
-    u64 send_dropped = 0U;   // datagrams the host refused or could not take now, or that asked DF it refused
-    u64 relays_opened = 0U;  // relayed sockets bound
-    u64 port_taken = 0U;     // draws that met a port the host held or kept from applications
-    u64 relays_refused = 0U; // relayed addresses not opened: no slot, no port within port_draws, or the host refused
-    u64 df_switches = 0U;    // relayed sockets switched between DF and fragmentation
-    u64 accepted = 0U;         // stream connections taken
-    u64 stream_refused = 0U;   // connections reset as they came, every slot held
-    u64 stream_closed = 0U;    // connections ended (by the client, an error, a bound or the host)
-    u64 stream_invalid = 0U;   // of them, on a stream no message can be read from
-    u64 stream_timeouts = 0U;  // of them, past stream_setup_ns, stream_frame_ns or stream_drain_ns
-    u64 stream_received = 0U;  // messages read from connections
-    u64 stream_oversize = 0U;  // of them, longer than stream_message_bytes: read past and dropped
-    u64 stream_queued = 0U;    // messages queued for clients
-    u64 stream_dropped = 0U;   // messages a connection had no room for (relayed data first, never a fitting answer)
-    u64 accept_errors = 0U;    // accepts the host refused for a reason of its own, each pausing the listener a while
+    u64 sent = 0U;            // datagrams the host took
+    u64 send_dropped = 0U;    // datagrams the host refused or could not take now, or that asked DF it refused
+    u64 relays_opened = 0U;   // relayed sockets bound
+    u64 port_taken = 0U;      // draws that met a port the host held or kept from applications
+    u64 relays_refused = 0U;  // relayed addresses not opened: no slot, no port within port_draws, or the host refused
+    u64 df_switches = 0U;     // relayed sockets switched between DF and fragmentation
+    u64 accepted = 0U;        // stream connections taken
+    u64 stream_refused = 0U;  // connections reset as they came, every slot held
+    u64 source_refused = 0U;  // connections reset as they came, their source holding source_setups not yet allocated
+    u64 stream_closed = 0U;   // connections ended (by the client, an error, a bound or the host)
+    u64 stream_invalid = 0U;  // of them, on a stream no message can be read from
+    u64 stream_timeouts = 0U; // of them, past stream_setup_ns, stream_frame_ns or stream_drain_ns
+    u64 stream_received = 0U; // messages read from connections
+    u64 stream_oversize = 0U; // of them, longer than stream_message_bytes: read past and dropped
+    u64 stream_queued = 0U;   // messages queued for clients
+    u64 stream_dropped = 0U;  // messages a connection had no room for (relayed data first, never a fitting answer)
+    u64 accept_errors = 0U;   // accepts the host refused for a reason of its own, each pausing the listener a while
 };
 
 class TurnServerHost final : private TurnRelays, private TurnServerOutput
@@ -193,8 +202,9 @@ private:
         u64 finished_ns = 0U;    // when the client's end was read
         bool finished = false;   // the client's end was read: it drains once no whole message waits
         bool allocated = false;
-        bool ending = false; // draining or closing: its allocation ended, nothing more is queued for it
-        bool listed = false; // in m_listed (list()), kept across a slot's reuse until settle() takes it out
+        bool counted = false; // one of its source's connections not yet allocated (m_sources)
+        bool ending = false;  // draining or closing: its allocation ended, nothing more is queued for it
+        bool listed = false;  // in m_listed (list()), kept across a slot's reuse until settle() takes it out
     };
 
     // TurnRelays.
@@ -241,6 +251,10 @@ private:
     void schedule(u32 slot) noexcept;
     // A connection whose time came: closed past a bound, or scheduled again.
     void expire(u32 slot, u64 now_ns) noexcept;
+    // Counts a connection from `client` against its source; false when the source holds source_setups already.
+    [[nodiscard]] bool count_source(const Endpoint& client) noexcept;
+    // Takes connection `slot` off its source's count, once.
+    void uncount_source(u32 slot) noexcept;
     // Ends connection `slot` and its allocation, its slot free again.
     void end(u32 slot, bool reset, u64 now_ns) noexcept;
     // Writes what the listed connections hold, keeping listed those with whole messages they now have room for.
@@ -273,7 +287,7 @@ private:
     Endpoint m_bound[kTurnMaxListeners];
     u32 m_relays = 0U; // relayed slots, after the listeners'
     DatagramPoller* m_poller = nullptr;
-    SocketPoller* m_sockets = nullptr; // with TCP listeners: m_poller as a SocketPoller
+    SocketPoller* m_sockets = nullptr;  // with TCP listeners: m_poller as a SocketPoller
     HostPoller* m_own_poller = nullptr; // the host's UDP and TCP, when no poller was injected
     u32 m_listeners_open = 0U;
     TurnServer* m_server = nullptr;
@@ -308,6 +322,7 @@ private:
     u32 m_listed_count = 0U;
     u32* m_due = nullptr;
     DeadlineHeap* m_stream_deadlines = nullptr;
+    ConnectionIdTable* m_sources = nullptr; // a source prefix's bytes to its connections not yet allocated
     u64 m_now_ns = 0U;
     bool m_ending = false; // the server is going: its allocations' ends change no connection
     TurnHostCounters m_counters;

@@ -5,6 +5,7 @@
 #include <crd/crypto/provider.hpp>
 #include <crd/memory/allocator.hpp>
 #include <crd/memory/construct.hpp>
+#include <crd/net/connection_table.hpp>
 #include <crd/net/quota.hpp>
 #include <crd/net/turn_host.hpp>
 
@@ -68,7 +69,17 @@ constexpr u32 kV6Headers = 48U;
            config.connections <= kTurnMaxConnections && config.stream_message_bytes >= 1280U &&
            config.stream_message_bytes <= kStunMaxBytes && config.stream_send_bytes >= 2U * kTurnStreamAnswerBytes &&
            config.stream_send_bytes <= (u32{1} << 24U) && config.stream_setup_ns != 0U &&
-           config.stream_frame_ns != 0U && config.stream_drain_ns != 0U;
+           config.stream_frame_ns != 0U && config.stream_drain_ns != 0U && config.source_setups >= 1U &&
+           config.source_setups <= kTurnMaxConnections && config.source_ipv4_bits >= 1U &&
+           config.source_ipv4_bits <= 32U && config.source_ipv6_bits >= 1U && config.source_ipv6_bits <= 128U;
+}
+
+// The prefix a stream connection's source is counted under, an IPv4-mapped address's as the IPv4 address it carries:
+// four bytes against sixteen, so the families never share a count.
+[[nodiscard]] IpAddress source_of(const TurnHostConfig& config, const IpAddress& client) noexcept
+{
+    const IpAddress address = client.unmapped();
+    return address.prefix((address.family == AddressFamily::V4) ? config.source_ipv4_bits : config.source_ipv6_bits);
 }
 
 // Whether a message the server writes is an answer (a response or error response), not relayed data.
@@ -220,8 +231,11 @@ bool TurnServerHost::start_streams(cont::ConstSpan<Endpoint> listeners) noexcept
     m_listed = memory::try_construct_array<u32>(m_allocator, count);
     m_due = memory::try_construct_array<u32>(m_allocator, count);
     m_stream_deadlines = memory::construct<DeadlineHeap>(m_allocator, m_allocator);
+    // At most one key a counted connection: a table of `count` never fills.
+    m_sources = memory::construct<ConnectionIdTable>(m_allocator, m_allocator, count);
     if (m_connections == nullptr || m_in_bytes == nullptr || m_out_bytes == nullptr || m_free_connections == nullptr ||
-        m_listed == nullptr || m_due == nullptr || m_stream_deadlines == nullptr || !m_stream_deadlines->init(count))
+        m_listed == nullptr || m_due == nullptr || m_stream_deadlines == nullptr || !m_stream_deadlines->init(count) ||
+        m_sources == nullptr || !m_sources->ready())
     {
         return false;
     }
@@ -276,6 +290,7 @@ void TurnServerHost::release() noexcept
     memory::destroy_array(m_allocator, m_listed, connections);
     memory::destroy_array(m_allocator, m_due, connections);
     memory::destroy(m_allocator, m_stream_deadlines);
+    memory::destroy(m_allocator, m_sources);
     m_connections = nullptr;
     m_in_bytes = nullptr;
     m_out_bytes = nullptr;
@@ -285,6 +300,7 @@ void TurnServerHost::release() noexcept
     m_listed_count = 0U;
     m_due = nullptr;
     m_stream_deadlines = nullptr;
+    m_sources = nullptr;
     for (u32 index = 0U; index < m_listeners_open; ++index)
     {
         m_poller->close(index);
@@ -738,10 +754,18 @@ void TurnServerHost::accept(u32 index, u64 now_ns) noexcept
             ++m_counters.stream_refused;
             continue;
         }
+        const Endpoint client = socket->peer_endpoint();
+        if (!count_source(client))
+        {
+            m_sockets->close_stream(slot, true);
+            ++m_counters.source_refused;
+            continue;
+        }
         --m_free_connection_count;
         Connection& connection = m_connections[slot];
         connection.socket = socket;
-        connection.client = socket->peer_endpoint();
+        connection.client = client;
+        connection.counted = true;
         connection.unallocated_ns = now_ns;
         connection.interests = kStreamReadable;
         schedule(slot);
@@ -897,6 +921,7 @@ bool TurnServerHost::parse(u32 slot, u64 now_ns) noexcept
         if (!connection.allocated && m_server->allocated(server_listener(slot), connection.client))
         {
             connection.allocated = true;
+            uncount_source(slot);
         }
     }
     if (!valid)
@@ -1058,6 +1083,41 @@ void TurnServerHost::on_ended(u32 user, const TurnUsage& usage) noexcept
     schedule(slot);
 }
 
+bool TurnServerHost::count_source(const Endpoint& client) noexcept
+{
+    const IpAddress source = source_of(m_config, client.address);
+    const cont::ConstSpan<u8> bytes = source.view();
+    const u32 held = m_sources->find(bytes);
+    if (held == kNoConnection)
+    {
+        return m_sources->insert(bytes, 1U) == RouteError::None;
+    }
+    if (held >= m_config.source_setups)
+    {
+        return false;
+    }
+    m_sources->erase(bytes);
+    return m_sources->insert(bytes, held + 1U) == RouteError::None;
+}
+
+void TurnServerHost::uncount_source(u32 slot) noexcept
+{
+    Connection& connection = m_connections[slot];
+    if (!connection.counted)
+    {
+        return;
+    }
+    connection.counted = false;
+    const IpAddress source = source_of(m_config, connection.client.address);
+    const cont::ConstSpan<u8> bytes = source.view();
+    const u32 held = m_sources->find(bytes);
+    m_sources->erase(bytes);
+    if (held != kNoConnection && held > 1U)
+    {
+        static_cast<void>(m_sources->insert(bytes, held - 1U));
+    }
+}
+
 void TurnServerHost::end(u32 slot, bool reset, u64 now_ns) noexcept
 {
     Connection& connection = m_connections[slot];
@@ -1074,6 +1134,7 @@ void TurnServerHost::end(u32 slot, bool reset, u64 now_ns) noexcept
     }
     m_stream_deadlines->unschedule(slot);
     m_sockets->close_stream(slot, !fin);
+    uncount_source(slot);
     u8* const in = connection.in;
     u8* const out = connection.out;
     const bool listed = connection.listed;

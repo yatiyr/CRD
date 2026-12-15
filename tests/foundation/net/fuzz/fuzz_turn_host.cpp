@@ -4,8 +4,9 @@
 //
 // Input: five configuration bytes (relays, the port range and its draws, batch and batches a turn, EVEN-PORT per
 // client, whether sockets switch DF, whether the host asks to coalesce, whether the poller does and train slots; their
-// high bits a TCP listener, its connections, their send buffer and longest message, their bounds, whether the second
-// client comes over a connection and whether writes are freed before the host goes), then a program: two TURN clients'
+// high bits a TCP listener, its connections, their send buffer and longest message, their bounds, whether a source
+// holds one connection not yet allocated, whether the second client comes over a connection and whether writes are
+// freed before the host goes), then a program: two TURN clients'
 // Allocates, permissions, channels, Send indications with and without DF and releases; bursts of a peer's datagrams to
 // any relayed slot, some longer than a slot, which a coalescing socket joins into trains the host splits; ICMP errors;
 // forged datagrams on the listener; turns and time; and every refusal the host meets: opens refused (a port taken or
@@ -29,9 +30,11 @@
 //     last switch to allow fragmentation was refused;
 //   - a turn allocates nothing, and every socket is closed once the host ends;
 //   - streams: the poller's contract (no accept into a held slot, nothing on a free one or after a write refused for
-//     good, which closes it with a reset; room asked for exactly while a write is blocked); accepted, stream_refused,
-//     accept_errors and stream_closed the connections the poller handed, those into the spare slot (each reset at
-//     once), the accepts it refused and those closed, and connections_open the open ones; every connection's bytes
+//     good, which closes it with a reset; room asked for exactly while a write is blocked); accepted, source_refused,
+//     stream_refused, accept_errors and stream_closed the connections the poller handed into free slots (those its
+//     source refused each reset at once), those into the spare slot (each reset at once), the accepts it refused and
+//     those closed, and connections_open the open ones; no source holding more than source_setups open connections
+//     never allocated for and not at their client's end; every connection's bytes
 //     whole messages, ChannelData padded with zeros, a FIN only at a message's end, after the client's end was read or
 //     as the host goes; the listener resting 100 ms after a refused accept and listening again after; a connection the
 //     server never allocated for closed stream_setup_ns after its accept; once writes are free again, no connection
@@ -315,9 +318,24 @@ struct World
                 }
             }
         }
-        CRD_FUZZ_REQUIRE(counters.accepted == accepted);
-        CRD_FUZZ_REQUIRE(counters.stream_closed == closed);
+        // A connection its source refused is taken into a free slot and reset at once.
+        CRD_FUZZ_REQUIRE(counters.accepted + counters.source_refused == accepted);
+        CRD_FUZZ_REQUIRE(counters.stream_closed + counters.source_refused == closed);
         CRD_FUZZ_REQUIRE(host->connections_open() == open);
+        // A source's connections not yet allocated, at most source_setups: those never seen allocated, not at their
+        // client's end (a drain may end an allocation made in the same turn), are among them.
+        for (u32 slot = 0U; slot < connections; ++slot)
+        {
+            u32 held = 0U;
+            for (u32 other = 0U; other < connections; ++other)
+            {
+                const Tracked& seen = tracked[other];
+                held += (seen.live && !seen.allocated && !seen.ended && seen.peer.address == tracked[slot].peer.address)
+                            ? 1U
+                            : 0U;
+            }
+            CRD_FUZZ_REQUIRE(!tracked[slot].live || held <= source_setups);
+        }
         // The spare slot: each connection taken into it is reset at once.
         CRD_FUZZ_REQUIRE(!scripted.streams[connections].open);
         CRD_FUZZ_REQUIRE(counters.stream_refused == scripted.accepts[connections]);
@@ -474,6 +492,7 @@ struct World
     u32 connections = 0U; // the host's; the spare slot is this one
     u64 setup_ns = 0U;
     u64 drain_ns = 0U;
+    u32 source_setups = 0U;
     Tracked tracked[kScriptedStreams];
     u64 rested = 0U;  // refused accepts seen
     u64 rest_ns = 0U; // when the last of them came
@@ -778,7 +797,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         config.stream_setup_ns = (1U + ((batch >> 3U) & 3U)) * 1'000'000'000U;
         config.stream_frame_ns = (1U + ((batch >> 5U) & 3U)) * 500U * kMs;
         config.stream_drain_ns = (1U + ((draws >> 5U) & 3U)) * 500U * kMs;
+        if ((draws & 0x80U) != 0U)
+        {
+            config.source_setups = 1U;
+        }
         world.connections = config.connections;
+        world.source_setups = config.source_setups;
         world.setup_ns = config.stream_setup_ns;
         world.drain_ns = config.stream_drain_ns;
     }
@@ -960,8 +984,9 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .add({6U, 0x18U, 0U, 40U, 6U, 4U, 0U, 9U, 0U, 0U, 0U, 0U, 0U, 0U});
     // TCP configuration: range 0x1F a listener, one connection and a send buffer of four answers (0x3F two, 0x5F
     // three; 0x80 a buffer of two answers); draws 0x08 the second client over a connection, 0x10 messages of 1,280
-    // bytes, 0x20 to 0x60 the drain bound 1 to 2 s; batch 0x08 to 0x18 the setup bound 2 to 4 s, 0x20 to 0x60 the
-    // frame bound 1 to 2 s, 0x80 no turns with writes free before the host goes.
+    // bytes, 0x20 to 0x60 the drain bound 1 to 2 s, 0x80 one connection not yet allocated a source; batch 0x08 to 0x18
+    // the setup bound 2 to 4 s, 0x20 to 0x60 the frame bound 1 to 2 s, 0x80 no turns with writes free before the host
+    // goes.
     // The second client allocates over its connection, relays both ways and releases.
     seeds[count].name = "tcp-client-relays";
     seeds[count++].program.add({4U, 0x1FU, 0x0BU, 0U, 0U}).connect().allocate(1U).add({3U, 1U,    0U, 0U, 0U, 0U,
@@ -1097,6 +1122,20 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         .turn()
         .turn()
         .add({0x12U, 0U, 1U, 0x16U, 0U})
+        .turn();
+    // A source holds one connection not yet allocated: the first stranger's second (stranger 4, its address on another
+    // port) is reset as it comes and another stranger's taken; the first's end frees its place for the next.
+    seeds[count].name = "tcp-source-setups";
+    seeds[count++]
+        .program.add({4U, 0x5FU, 0x83U, 0U, 0U})
+        .connect(1U)
+        .connect(4U)
+        .connect(2U)
+        .binding(0U, 1U)
+        .add({0x15U, 0U})
+        .turn()
+        .connect(4U)
+        .binding(0U, 2U)
         .turn();
     for (usize index = 0U; index < count; ++index)
     {

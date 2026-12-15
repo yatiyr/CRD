@@ -1261,6 +1261,60 @@ TEST_CASE("TURN server host over TCP: with every connection slot held a new conn
     CHECK(host.counters().accepted == 2U);
 }
 
+TEST_CASE("TURN server host over TCP: one source holds source_setups connections not yet allocated, the next reset "
+          "as it comes, and a first allocation or a close frees its place",
+          "[net][turn-host][net-reach]")
+{
+    // Threat T13: without the bound one source could hold every slot for stream_setup_ns at a time. Loopback is one
+    // source.
+    CountingAllocator allocator;
+    TestClock clock;
+    TurnServerHost host(allocator, clock,
+                        tcp_config(kTcpListeners,
+                                   [](TurnHostConfig& config)
+                                   {
+                                       config.connections = 4U;
+                                       config.source_setups = 2U;
+                                   }));
+    REQUIRE(host.ready());
+    const auto turn = [&]
+    {
+        host.wait(host.poll());
+    };
+    const auto refused = [&]
+    {
+        StreamEnd end(allocator, host.tcp_listener(0U));
+        bool fin = true;
+        return end.closed_by_server(turn, clock.now, fin) && !fin;
+    };
+    StreamEnd first(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 1U; }));
+    StreamEnd second(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 2U; }));
+    CHECK(refused());
+    CHECK(host.counters().source_refused == 1U);
+    CHECK(host.counters().stream_refused == 0U);
+    CHECK(host.counters().accepted == 2U);
+    CHECK(host.connections_open() == 2U);
+    // The first connection's allocation takes it off the count: one more is taken, the next refused.
+    REQUIRE(allocate(host, clock, first));
+    StreamEnd third(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 3U; }));
+    CHECK(refused());
+    CHECK(host.counters().source_refused == 2U);
+    // A close takes the second off: one more is taken.
+    second.socket.close();
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 2U; }));
+    StreamEnd fourth(allocator, host.tcp_listener(0U));
+    REQUIRE(turn_until(host, clock, nullptr, 0U, [&] { return host.connections_open() == 3U; }));
+    CHECK(host.counters().accepted == 4U);
+    CHECK(host.counters().source_refused == 2U);
+    // The allocated connection still relays: its count was its alone.
+    End* const clients[] = {&first};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return first.client.state() == TurnClientState::Allocated; }));
+    CHECK(host.relays_open() == 1U);
+}
+
 namespace
 {
 // The host's UDP and TCP, its connections' writes held while `hold` is set: what the server writes stays in each
@@ -1497,7 +1551,20 @@ TEST_CASE("TURN server host over TCP: its configuration's bounds, and storage re
     CHECK(refused([](TurnHostConfig& config) { config.stream_setup_ns = 0U; }));
     CHECK(refused([](TurnHostConfig& config) { config.stream_frame_ns = 0U; }));
     CHECK(refused([](TurnHostConfig& config) { config.stream_drain_ns = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_setups = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_setups = kTurnMaxConnections + 1U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_ipv4_bits = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_ipv4_bits = 33U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_ipv6_bits = 0U; }));
+    CHECK(refused([](TurnHostConfig& config) { config.source_ipv6_bits = 129U; }));
     CHECK(!refused([](TurnHostConfig& config) { config.connections = 1U; }));
+    CHECK(!refused(
+        [](TurnHostConfig& config)
+        {
+            config.source_setups = kTurnMaxConnections;
+            config.source_ipv4_bits = 1U;
+            config.source_ipv6_bits = 128U;
+        }));
     // A TCP listener another socket holds.
     SocketError error = SocketError::None;
     TcpListenOptions options;
@@ -2589,6 +2656,84 @@ TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn
         CHECK(poller.fins[1] == 2U);
         CHECK(poller.resets[2] == 1U);
         CHECK(poller.fins[2] == 0U);
+    }
+    CHECK(poller.misframed == 0U);
+    CHECK(poller.unprompted_fins == 0U);
+    CHECK(poller.faults == 0U);
+}
+
+TEST_CASE("TURN server host on an injected poller over TCP: a source is its address's prefix, an IPv4-mapped address "
+          "the IPv4 address it carries, and a refused connection leaves its slot free",
+          "[net][turn-host][net-reach]")
+{
+    CountingAllocator allocator;
+    TestClock clock;
+    const std::unique_ptr<ScriptedPoller> scripted = std::make_unique<ScriptedPoller>(1U);
+    ScriptedPoller& poller = *scripted;
+    const u8 net_a1[16] = {0x20U, 0x01U, 0x0DU, 0xB8U, 0U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    const u8 net_a2[16] = {0x20U, 0x01U, 0x0DU, 0xB8U, 0U, 0U, 0U, 1U, 0xFFU, 0U, 0U, 0U, 0U, 0U, 0U, 2U};
+    const u8 net_b1[16] = {0x20U, 0x01U, 0x0DU, 0xB8U, 0U, 0U, 0U, 2U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U};
+    const Endpoint v6_a1{IpAddress::v6(net_a1), 1024U};
+    const Endpoint v6_a2{IpAddress::v6(net_a2), 1024U}; // the same /64
+    const Endpoint v6_b1{IpAddress::v6(net_b1), 1024U};
+    const Endpoint other_port{kScriptedStrangers[0].address, 1025U};
+    const Endpoint mapped{kScriptedStrangers[0].address.mapped(), 1026U};
+    // Each connection waiting is offered at the next turn: whether it was taken.
+    const auto offer = [&](TurnServerHost& host, const Endpoint& peer)
+    {
+        const u64 accepted = host.counters().accepted;
+        poller.listeners[0].waiting.push_back(peer);
+        static_cast<void>(host.poll());
+        return host.counters().accepted == accepted + 1U;
+    };
+
+    SECTION("one a source: /32 and /64 by default")
+    {
+        TurnHostConfig config = scripted_tcp_config(3U);
+        config.source_setups = 1U;
+        TurnServerHost host(allocator, clock, config, poller);
+        REQUIRE(host.ready());
+        CHECK(offer(host, kScriptedStrangers[0])); // slot 0
+        CHECK_FALSE(offer(host, other_port));      // into slot 1, reset at once
+        CHECK(poller.resets[1] == 1U);
+        CHECK_FALSE(poller.streams[1].open);
+        CHECK_FALSE(offer(host, mapped));
+        CHECK(poller.resets[1] == 2U);
+        CHECK(offer(host, kScriptedStrangers[1])); // slot 1, free again
+        CHECK(offer(host, v6_a1));                 // slot 2
+        CHECK(host.connections_open() == 3U);
+        // The first stranger's end frees its place and its slot.
+        poller.streams[0].ended = true;
+        static_cast<void>(host.poll());
+        REQUIRE_FALSE(poller.streams[0].open);
+        CHECK(poller.fins[0] == 1U);
+        CHECK_FALSE(offer(host, v6_a2)); // its /64 holds one
+        CHECK(poller.resets[0] == 1U);
+        CHECK(offer(host, other_port)); // slot 0
+        poller.streams[1].ended = true;
+        static_cast<void>(host.poll());
+        CHECK(offer(host, v6_b1)); // another /64, slot 1
+        CHECK(host.counters().accepted == 5U);
+        CHECK(host.counters().source_refused == 3U);
+        CHECK(host.counters().stream_refused == 0U);
+        CHECK(host.connections_open() == 3U);
+        poller.releasing = true; // the host goes with its connections open
+    }
+    SECTION("configured prefixes: an IPv4 /24 is one source, IPv6 /128s are each their own")
+    {
+        TurnHostConfig config = scripted_tcp_config(3U);
+        config.source_setups = 1U;
+        config.source_ipv4_bits = 24U;
+        config.source_ipv6_bits = 128U;
+        TurnServerHost host(allocator, clock, config, poller);
+        REQUIRE(host.ready());
+        CHECK(offer(host, kScriptedStrangers[0]));
+        CHECK_FALSE(offer(host, kScriptedStrangers[1])); // 198.51.100.0/24
+        CHECK(offer(host, v6_a1));
+        CHECK(offer(host, v6_a2));
+        CHECK(host.counters().source_refused == 1U);
+        CHECK(host.connections_open() == 3U);
+        poller.releasing = true;
     }
     CHECK(poller.misframed == 0U);
     CHECK(poller.unprompted_fins == 0U);
