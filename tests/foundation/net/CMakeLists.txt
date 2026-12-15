@@ -66,6 +66,7 @@ add_executable(crd-net-tests
     test_stun.cpp
     test_turn.cpp
     test_turn_host.cpp
+    test_turn_stream.cpp
     test_stream_poller.cpp
     test_stream_socket.cpp
     test_ticket_cache.cpp
@@ -128,13 +129,13 @@ endif()
 if(WIN32)
     add_test(NAME crd-net-stream-afd-poll
              COMMAND crd-net-tests --filenames-as-tags "[#test_stream_poller],[#test_qmux_host]"
-                     "[#test_socket_poller],[#test_turn_host]")
+                     "[#test_socket_poller],[#test_turn_host],[#test_turn_stream]")
     set_tests_properties(crd-net-stream-afd-poll PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=afd")
     add_test(NAME crd-net-stream-poll-set
              COMMAND crd-net-tests --filenames-as-tags
                      "[#test_stream_poller],[#test_qmux_host],[#test_stream_socket],[#test_socket_poller]"
-                     "[#test_turn_host]")
+                     "[#test_turn_host],[#test_turn_stream]")
     set_tests_properties(crd-net-stream-poll-set PROPERTIES TIMEOUT 600 LABELS "net"
                          ENVIRONMENT "CRD_NET_STREAM_QUEUE=0")
 endif()

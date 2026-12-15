@@ -58,6 +58,16 @@ crd_fuzz_target(crd-fuzz-net-turn-client
 crd_fuzz_target(crd-fuzz-net-turn-host
     SOURCES fuzz_turn_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-host")
 target_include_directories(crd-fuzz-net-turn-host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+#   crd-fuzz-net-turn-stream  a TURN client's connection over a pipe whose server end is the program's: requests,
+#                       indications and ChannelData of any size, the server's messages whole, oversize, cut or raw in
+#                       any split, its reads, stalls, end and resets, failed writes and connects, closes and reopenings:
+#                       exactly the server's messages up to the buffer handed on in order, Invalid exactly where its
+#                       bytes begin none, nothing whole left at its end, the server reading what send() took whole and
+#                       padded, send()'s room rule for requests and data, interests as the stream's state, no ready
+#                       slot served twice without progress, nothing allocated after construction.
+crd_fuzz_target(crd-fuzz-net-turn-stream
+    SOURCES fuzz_turn_stream.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-stream")
+target_include_directories(crd-fuzz-net-turn-stream PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(TARGET crd-fuzz-net-turn-host-libfuzzer)
     target_include_directories(crd-fuzz-net-turn-host-libfuzzer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 endif()
