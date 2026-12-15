@@ -13,7 +13,7 @@
 // that contract (a slot opened twice or closed while free, a read or a send on a closed socket, a call on a stream
 // after a write refused for good, a message cut or never whole on a stream, a FIN the peer's end did not prompt, room
 // asked for with no write blocked) is counted in `faults`, `misframed`, `unprompted_fins` and `writes_unblocked`, and
-// a stream or listener a wait would report again unchanged since its last report is named by spinning(). No test
+// a stream or listener the last two waits reported unchanged and still unchanged is named by spinning(). No test
 // framework: the fuzz target takes it too.
 
 #include <crd/containers/fixed_array.hpp>

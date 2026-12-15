@@ -512,6 +512,19 @@ TEST_CASE("a TCP wait for room alone outlasts the peer's end and ends at its res
     CHECK(crd::net::testing::thread_cpu_ns() - cpu < sleep_ns / 2U);
     CHECK(timed([&] { ready = pair.client.wait(kStreamReadable | kStreamWritable, kPatience); }) < kPrompt);
     CHECK((ready & kStreamReadable) != 0U);
+    // Room after the end ends the wait at once: the peer reads everything.
+    static u8 sink[65536];
+    const auto drained = std::chrono::steady_clock::now();
+    ready = 0U;
+    while (ready == 0U && std::chrono::steady_clock::now() - drained < kPrompt)
+    {
+        while (pair.server.read(Span<u8>(sink, sizeof(sink))).bytes != 0U)
+        {
+        }
+        ready = pair.client.wait(kStreamWritable, wait_ns);
+    }
+    CHECK(ready == kStreamWritable);
+    CHECK(pair.client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes != 0U);
     pair.server.abort();
     CHECK(timed([&] { ready = pair.client.wait(kStreamWritable, kPatience); }) < kPrompt);
     CHECK(ready == kStreamWritable);

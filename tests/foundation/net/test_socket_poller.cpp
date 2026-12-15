@@ -512,6 +512,21 @@ TEST_CASE("a host poller's stream waiting for room is not woken by the peer's en
         CHECK(accepted->read(Span<u8>(got, sizeof(got))).ended);
         poller.interest(SocketKind::Stream, 0U, kStreamWritable);
         quiet();
+        // Room after the end wakes the stream at once: the peer reads everything.
+        static u8 sink[65536];
+        const auto drained = std::chrono::steady_clock::now();
+        u8 ready = 0U;
+        while (ready == 0U && std::chrono::steady_clock::now() - drained < std::chrono::seconds(1))
+        {
+            while (client.read(Span<u8>(sink, sizeof(sink))).bytes != 0U)
+            {
+            }
+            SocketReady reports[kReports];
+            const usize count = poller.wait(Span<SocketReady>(reports, kReports), kWaitNs);
+            ready = (count == 1U && reports[0].kind == SocketKind::Stream) ? reports[0].ready : u8{0U};
+        }
+        CHECK(ready == kStreamWritable);
+        CHECK(accepted->write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes != 0U);
     }
     client.abort();
     const auto start = std::chrono::steady_clock::now();

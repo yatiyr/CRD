@@ -656,6 +656,19 @@ TEST_CASE("TcpPoller: a slot waiting for room is not woken by the peer's end, on
         CHECK(pair.client->read(Span<u8>(got)).ended);
         pair.poller.interest(0U, kStreamWritable);
         quiet();
+        // Room after the end wakes the slot at once: the peer reads everything.
+        static u8 sink[65536];
+        const auto drained = std::chrono::steady_clock::now();
+        u8 ready = 0U;
+        while (ready == 0U && std::chrono::steady_clock::now() - drained < kPrompt)
+        {
+            while (pair.server->read(Span<u8>(sink, sizeof(sink))).bytes != 0U)
+            {
+            }
+            ready = short_wait(pair.poller, 0U);
+        }
+        CHECK(ready == kStreamWritable);
+        CHECK(pair.client->write(ConstSpan<u8>(sink, sizeof(sink))).bytes != 0U);
     }
     // A reset is reported at once for the room the slot waits for, and named by the next write.
     pair.poller.close(1U, true);
