@@ -29,6 +29,7 @@ public:
 // (deliver_train) fills the next receive's first slot, as a coalescing host's does. With offers.lent_send the host
 // reads every datagram numbered from `released` on (the test moves it), and a waiting sends_released() releases all.
 // With `open` false it is a closed socket, a set's free slot: receive() fails with Closed, counted in `receives`.
+// With `arrivals` set, each receive's datagrams arrived during the turn, at the clock it moves on.
 class VirtualSocket final : public DatagramSocket
 {
 public:
@@ -108,6 +109,10 @@ public:
         {
             result.error = SocketError::Failed;
         }
+        if (arrivals != nullptr && result.count != 0U)
+        {
+            arrivals->now += arrival_step_ns; // they arrived while the turn ran, the last just before this returned
+        }
         return result;
     }
 
@@ -181,6 +186,8 @@ public:
     bool refuse_next = false;
     bool fail_receive = false;
     bool open = true;
+    TestClock* arrivals = nullptr; // set: each receive that hands datagrams on moves it on by arrival_step_ns first
+    u64 arrival_step_ns = 0U;
     usize receives = 0U;
     SocketFeatures offers;
     usize send_calls = 0U;

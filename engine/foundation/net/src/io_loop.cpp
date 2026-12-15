@@ -430,7 +430,7 @@ u64 IoLoop::poll() noexcept
         while (m_counters.received - start < budget)
         {
             BatchResult result;
-            const bool full = receive_batch(socket, now, unix_seconds, result);
+            const bool full = receive_batch(socket, unix_seconds, result);
             if (result.error == SocketError::Closed && !m_sockets[socket].is_open())
             {
                 m_closed |= 1U << socket; // closed in place: a free slot again
@@ -545,7 +545,7 @@ bool IoLoop::take_up(u32 socket, u64 now_ns) noexcept
     return true;
 }
 
-bool IoLoop::receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept
+bool IoLoop::receive_batch(u32 socket, u64 unix_seconds, BatchResult& result) noexcept
 {
     const bool trains = (m_coalescing & (1U << socket)) != 0U;
     const bool lent = (m_lending & (1U << socket)) != 0U;
@@ -560,6 +560,9 @@ bool IoLoop::receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult
         slots[index].storage = cont::Span<u8>(); // each slot asks for the socket's own buffer
     }
     result = m_sockets[socket].receive(cont::Span<ReceivedDatagram>(slots, count));
+    // Read after the receive, so no datagram of the batch arrived later: a connection's receive time and its reading
+    // of the peer's (draft-ietf-quic-receive-ts-04 section 7.3, S73) are never older than the datagram.
+    const u64 now_ns = (result.count != 0U) ? m_clock.monotonic_ns() : 0U;
     for (usize index = 0U; index < result.count; ++index)
     {
         ReceivedDatagram& slot = slots[index];

@@ -372,9 +372,11 @@ if(CRD_BUILD_QUIC_VS_MSQUIC)
                      --cerid "$<TARGET_FILE:crd-quic-peer>" --msquic "$<TARGET_FILE:crd-msquic-quic-peer>")
     set_tests_properties(crd-net-quic-interop-msquic PROPERTIES TIMEOUT 600 LABELS "net;quic-interop")
     # The board's short round: every arm completes with equal parameters, the crossed pairs too (each server with the
-    # other's client); the numbers are a release tree's (docs/bench).
+    # other's client), and the timestamped arm's ends refuse none of each other's receive timestamp reports (section
+    # 7.3's bound on a real host's clock); the numbers are a release tree's (docs/bench).
     add_test(NAME crd-net-quic-board-check
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/interop/quic_board.py" --check --cross
+                     --receive-timestamps
                      --cerid "$<TARGET_FILE:crd-quic-board>" --msquic "$<TARGET_FILE:crd-msquic-quic-board>")
     set_tests_properties(crd-net-quic-board-check PROPERTIES TIMEOUT 300 LABELS "net;quic-interop")
     # And the guarded arm's: each end shares its socket with STUN, runs ICE over two sessions first, and its connection

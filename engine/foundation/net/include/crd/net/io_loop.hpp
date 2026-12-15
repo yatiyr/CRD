@@ -4,7 +4,9 @@
 // docs/design/network-foundation.md#ingress).
 //
 //   clock     the loop reads time only through a TransportClock: HostClock in a process, NET-SIM's virtual clock in a
-//             simulation, a test's own in a test. Nothing in the transport reads a host clock.
+//             simulation, a test's own in a test. Nothing in the transport reads a host clock. Each receive's
+//             datagrams are handed on at a time read after it returned, never older than their arrival: a QUIC
+//             connection's receive times and its reading of the peer's rest on it (S73).
 //   sockets   a loop serves the sockets of a SocketSet (udp.hpp): each turn reads every socket in order, each datagram
 //             naming the one it arrived on (ReceivedDatagram::socket), and a stateless answer leaves by that socket.
 //             A closed socket (a free slot, S84 decision 7) is not read: the turn costs it one look until it opens
@@ -492,8 +494,9 @@ private:
     [[nodiscard]] bool take_up(u32 socket, u64 now_ns) noexcept;
     // Tells the multiplex handler the loop's verdict on `socket` when it shares the socket.
     void tell_slot(u32 socket, SlotTurn turn, u64 now_ns) noexcept;
-    // One receive from `socket`; true when it filled every slot, so the host may hold more.
-    [[nodiscard]] bool receive_batch(u32 socket, u64 now_ns, u64 unix_seconds, BatchResult& result) noexcept;
+    // One receive from `socket`, its datagrams handed on at the clock's time after it; true when it filled every slot,
+    // so the host may hold more.
+    [[nodiscard]] bool receive_batch(u32 socket, u64 unix_seconds, BatchResult& result) noexcept;
     void deliver(ReceivedDatagram& datagram, u64 now_ns, u64 unix_seconds) noexcept;
     // A Packet Too Big report to the ingress handler: one on a TURN server's leg quoting a relayed socket's datagram
     // as that relayed socket's (MultiplexHandler::relayed_too_big).

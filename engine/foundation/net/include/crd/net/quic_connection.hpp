@@ -501,6 +501,7 @@ struct QuicConnectionCounters
     u64 path_probes = 0U;     // PMTU probe datagrams sent
     u64 probe_fills = 0U;     // 1-RTT packets padded to their datagram for the controller's bandwidth probe
     u64 receive_timestamps = 0U; // acknowledged packets the peer's timestamped ACK and PATH_ACK frames timed
+    u64 timestamps_refused = 0U; // of those frames, the ones refused as implausible (S73, section 7.3)
     u64 migrations = 0U;         // moves of the datagrams to another path, following the peer or reverting
     u64 path_validations = 0U;   // paths a PATH_RESPONSE validated
     u64 paths_opened = 0U;       // path IDs whose number space opened in a slot of their own (RFC 10069)

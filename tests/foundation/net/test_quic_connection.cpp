@@ -2147,6 +2147,7 @@ TEST_CASE("QUIC connection: ACK_RECEIVE_TIMESTAMPS only where asked for, in 1-RT
         {
             CHECK(run.server.state() == QuicConnectionState::Established);
             CHECK(run.server.counters().receive_timestamps == 0U);
+            CHECK(run.server.counters().timestamps_refused == 1U);
         }
     }
     // Asked for four: one timestamp is taken; five are past the maximum.
@@ -2159,6 +2160,7 @@ TEST_CASE("QUIC connection: ACK_RECEIVE_TIMESTAMPS only where asked for, in 1-RT
         send_timed_ack(run, QuicPacketType::OneRtt, {0U}, 5000U, 0U);
         CHECK(run.server.state() == QuicConnectionState::Established);
         CHECK(run.server.counters().receive_timestamps == 1U);
+        CHECK(run.server.counters().timestamps_refused == 0U);
         run.server.ping();
         run.drain();
         send_timed_ack(run, QuicPacketType::OneRtt, {0U, 0U, 0U, 0U, 0U}, 9000U, 1U);
@@ -2176,6 +2178,7 @@ TEST_CASE("QUIC connection: ACK_RECEIVE_TIMESTAMPS only where asked for, in 1-RT
         send_timed_ack(run, QuicPacketType::OneRtt, {0U, 1U}, 2000000U, 1000000U);
         CHECK(run.server.state() == QuicConnectionState::Established);
         CHECK(run.server.counters().receive_timestamps == 0U);
+        CHECK(run.server.counters().timestamps_refused == 1U);
     }
     // In a Handshake packet: the draft's frame belongs to 1-RTT packets.
     {
@@ -8254,6 +8257,7 @@ TEST_CASE("QUIC connection: with receive timestamps asked both ways, path ID 1's
             CHECK(sent_first * 10U < sent_second * 8U);
             CHECK(timed * 10U >= sent_second * 8U);
             CHECK(timed <= sent_first + sent_second);
+            CHECK(pair.client.counters().timestamps_refused == 0U); // honest reports on one exact clock
             CHECK(pair.client.state() == QuicConnectionState::Established);
             CHECK(pair.server.state() == QuicConnectionState::Established);
         }

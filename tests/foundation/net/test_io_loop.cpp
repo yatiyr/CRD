@@ -84,8 +84,12 @@ public:
     }
 
     [[nodiscard]] bool on_unrouted(const IngressDecision& decision, const ReceivedDatagram& datagram,
-                                   u64) noexcept override
+                                   u64 now_ns) noexcept override
     {
+        if (unrouted < kKept)
+        {
+            unrouted_ns[unrouted] = now_ns;
+        }
         ++unrouted;
         last_socket = datagram.socket;
         per_socket[datagram.socket % 2U] += 1U;
@@ -121,6 +125,7 @@ public:
     usize admits = 0U;
     usize earlies = 0U;
     usize unrouted = 0U;
+    u64 unrouted_ns[kKept] = {}; // the time each of the first kKept unrouted datagrams was handed on at
     usize too_big = 0U;
     u32 last_limit = 0U;
     bool claim_unrouted = false; // on_unrouted takes every short header for no connection
@@ -480,6 +485,33 @@ TEST_CASE("A turn reads at most batches_per_poll batches, so timers run under a 
     rig.socket.fail_receive = true;
     (void)rig.loop.poll();
     CHECK(rig.loop.counters().receive_errors == 1U);
+}
+
+TEST_CASE("Each receive's datagrams are handed on at a time read after it, never older than their arrival",
+          "[net][io-loop][receive-timestamps]")
+{
+    // 20 datagrams arriving during the turn: the socket's three receives take 8, 8 and 4, each batch's last arriving
+    // 1 us after the receive before it returned. A time read once before the receives would hand every one on 1 to 3
+    // us before it arrived (S73: a connection's receive times and its section 7.3 bound rest on it).
+    IoLoopConfig config;
+    config.batch = 8U;
+    config.batches_per_poll = 4U;
+    Rig rig(config);
+    rig.socket.arrivals = &rig.clock;
+    rig.socket.arrival_step_ns = 1000U;
+    const u8 unknown[16] = {1};
+    for (usize index = 0U; index < 20U; ++index)
+    {
+        rig.socket.deliver(short_packet(view_of(unknown, 16U)), kClient);
+    }
+    const u64 start = rig.clock.now;
+    (void)rig.loop.poll();
+    REQUIRE(rig.handler.unrouted == 20U);
+    CHECK(rig.socket.receives == 3U);
+    for (usize index = 0U; index < 20U; ++index)
+    {
+        CHECK(rig.handler.unrouted_ns[index] == start + (((index / 8U) + 1U) * 1000U));
+    }
 }
 
 TEST_CASE("A coalescing socket's turn is bounded in datagrams, so a peer that does not segment fills it as plain "

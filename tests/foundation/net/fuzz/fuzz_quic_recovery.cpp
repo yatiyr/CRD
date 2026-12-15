@@ -34,9 +34,11 @@
 // Application ACK frame (a PATH_ACK frame past slot 0) reports at most the asked-for count of packets it acknowledges,
 // each received by its own slot since the slot last opened, with its arrival time from the first arrival on any slot
 // less a nanosecond in the asked-for unit, the times never rising; the sender's reading of a report times only its
-// slot's packets outstanding or lost, and only when their one-way delays spread no wider than the time since the
-// oldest of them was sent. Paths: every slot keeps its own numbers, estimate, thresholds, probe count and
-// bytes in flight, and an operation on one leaves every other slot's exactly as it was; a slot not open refuses every
+// slot's packets outstanding or lost, and only when section 7.3's bound holds: the latest receive time less the least
+// one-way delay is at most now, beyond one unit and 1/1024 of the time since the oldest was sent; a report it refuses
+// says so (refused()), and one it reads times every first report of a packet it holds, at most 32. Paths: every slot
+// keeps its own numbers, estimate, thresholds, probe count and bytes in flight, and an operation on one leaves every
+// other slot's exactly as it was; a slot not open refuses every
 // operation (NoPath) and reads empty; closing a slot declares each of its outstanding packets lost, outside every
 // estimate, and the slot then starts from nothing when it opens again; slot 0 closes only after the handshake's
 // spaces. Stopping a slot other than 0 declares each of its outstanding
@@ -539,8 +541,8 @@ void op_send(World& w, QuicSpace id, usize path, u8 p)
     }
 }
 
-// The sender's reading of a report: only packets outstanding or lost get a time, the received one, and their one-way
-// delays spread no wider than the time since the oldest of them was sent.
+// The sender's reading of a report: only packets outstanding or lost get a time, the received one, and section 7.3's
+// bound holds over them.
 void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack, usize path)
 {
     static QuicPeerReceiveTimes times;
@@ -549,7 +551,7 @@ void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack, usize pat
     const u64 unit = 1000U << w.exponent;
     usize found = 0U;
     crd::i64 least = 0;
-    crd::i64 most = 0;
+    u64 latest = 0U;
     u64 oldest = w.now;
     QuicAckTimestamps walk(ack);
     QuicReceiveTimestamp stamp;
@@ -566,13 +568,57 @@ void check_peer_times(World& w, ModelSpace& space, const QuicAck& ack, usize pat
         CRD_FUZZ_REQUIRE(received == stamp.time * unit);
         const crd::i64 one_way = static_cast<crd::i64>(received) - static_cast<crd::i64>(sent->sent_ns);
         least = (found == 0U || one_way < least) ? one_way : least;
-        most = (found == 0U || one_way > most) ? one_way : most;
+        latest = (received > latest) ? received : latest;
         oldest = (sent->sent_ns < oldest) ? sent->sent_ns : oldest;
         ++found;
     }
     CRD_FUZZ_REQUIRE(found == given);
-    CRD_FUZZ_REQUIRE(found == 0U || static_cast<u64>(most - least) <= w.now - oldest);
+    CRD_FUZZ_REQUIRE(found == 0U || static_cast<crd::i64>(latest) - least <=
+                                        static_cast<crd::i64>(w.now + unit + ((w.now - oldest) >> 10U)));
+    // The model's verdict: the first report of each packet the model has outstanding or lost and the space still holds,
+    // at most kQuicMaxReceiveTimestamps, refused whole when a time passes 2^62 ns or section 7.3's bound fails over
+    // them; otherwise every one is timed.
+    u64 numbers[kQuicMaxReceiveTimestamps] = {};
+    usize kept = 0U;
+    bool refused = false;
+    least = 0;
+    latest = 0U;
+    oldest = w.now;
+    QuicAckTimestamps again(ack);
+    while (kept < kQuicMaxReceiveTimestamps && again.next(stamp))
+    {
+        const Sent* const sent = space.find(stamp.number);
+        if (sent == nullptr || (sent->state != kOut && sent->state != kLost) ||
+            w.recovery.unacknowledged_sent_ns(QuicSpace::Application, stamp.number, path) != sent->sent_ns)
+        {
+            continue;
+        }
+        if (stamp.time > (u64{1} << 62U) / unit)
+        {
+            refused = true;
+            break;
+        }
+        bool repeated = false;
+        for (usize index = 0U; index < kept; ++index)
+        {
+            repeated = repeated || numbers[index] == stamp.number;
+        }
+        if (repeated)
+        {
+            continue;
+        }
+        numbers[kept++] = stamp.number;
+        const crd::i64 one_way = static_cast<crd::i64>(stamp.time * unit) - static_cast<crd::i64>(sent->sent_ns);
+        least = (kept == 1U || one_way < least) ? one_way : least;
+        latest = (stamp.time * unit > latest) ? stamp.time * unit : latest;
+        oldest = (sent->sent_ns < oldest) ? sent->sent_ns : oldest;
+    }
+    refused = refused || (kept != 0U && static_cast<crd::i64>(latest) - least >
+                                            static_cast<crd::i64>(w.now + unit + ((w.now - oldest) >> 10U)));
+    CRD_FUZZ_REQUIRE(times.refused() == refused);
+    CRD_FUZZ_REQUIRE(given == (refused ? 0U : kept));
     times.clear();
+    CRD_FUZZ_REQUIRE(!times.refused());
 }
 
 void op_ack(World& w, QuicSpace id, usize path, usize via, u8 p, const u8* more, usize more_bytes)

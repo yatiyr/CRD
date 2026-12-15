@@ -1902,6 +1902,9 @@ void run_script(QuicVersion version, bool switching, bool early, bool keyed, Con
         exchange_datagrams(pair, offered ? 1U : 0U);
         stateless_reset(pair);
     }
+    // Honest ends on one exact clock: section 7.3's bound refuses none of their receive timestamp reports (S73).
+    CRD_FUZZ_REQUIRE(pair.client.counters().timestamps_refused == 0U &&
+                     pair.server.counters().timestamps_refused == 0U);
     // Nothing allocates after construction but the stream and CRYPTO buffers (the connection's memory contract).
     CRD_FUZZ_REQUIRE(pair.allocator.allocations() - allocations ==
                      usize{pair.client.buffer_allocations()} + pair.server.buffer_allocations());

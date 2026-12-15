@@ -321,6 +321,33 @@ class Crossed(unittest.TestCase):
         quic_board.check(self.cerid, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
                                               dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
 
+    def test_timestamped_ends_proven_unrefused(self):
+        arm = quic_board.Arm('crd-net, timestamped', 'crd', offload=True, trims=True, receive_timestamps=32)
+
+        def ends(client_changed=None, server_changed=None):
+            client = dict(report(True), bytes_sent='4096', work_ns='9', timed='40', timestamps_refused='0')
+            server = dict(report(True), bytes_received='4096', timed='0', timestamps_refused='0')
+            client.update(client_changed or {})
+            server.update(server_changed or {})
+            return client, server
+
+        quic_board.check(arm, (0, 0), ends(), 1, 4096, False, 1, '')
+        # An end that refused a report, or reported neither count, and a client that sent bytes with none of its
+        # packets timed, fail the run.
+        for name, changed, message in (('server', {'timestamps_refused': '1'}, 'the server refused 1'),
+                                       ('client', {'timestamps_refused': '3'}, 'the client refused 3'),
+                                       ('server', {'timed': ''}, 'the server reported timed=None'),
+                                       ('client', {'timestamps_refused': ''}, 'the client reported timed=40'),
+                                       ('client', {'timed': '0'}, 'none of its packets was timed')):
+            client, server = ends(changed if name == 'client' else None, changed if name == 'server' else None)
+            with self.subTest(name=name, changed=changed), self.assertRaisesRegex(AssertionError, message):
+                quic_board.check(arm, (0, 0), (client, server), 1, 4096, False, 1, '')
+        # A client that sent no bytes owes no timed packet, and an arm that does not ask is not held to the counts.
+        quic_board.check(arm, (0, 0), ends({'timed': '0', 'bytes_sent': '0'}, {'bytes_received': '0'}), 1, 0, False,
+                         1, '')
+        quic_board.check(self.cerid, (0, 0), (dict(report(True), bytes_sent='4096', work_ns='9'),
+                                              dict(report(True), bytes_received='4096')), 1, 4096, False, 1, '')
+
     def test_sleeps_column_and_waits_rows(self):
         arms = [self.cerid, self.msquic, self.cerid_client, self.msquic_client]
         owns = {self.cerid.name: (True, True), self.msquic.name: (False, False),
@@ -430,6 +457,18 @@ class Crossed(unittest.TestCase):
     def version_of(self, arm, role):
         command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
         return command[command.index('--congestion-version') + 1] if '--congestion-version' in command else None
+
+    def test_timestamped_arm_asks_at_both_ends(self):
+        arms = self.arms_of('--workload', 'bytes', '--receive-timestamps')
+        self.assertEqual(list(arms), ['crd-net', 'crd-net, timestamped', 'crd-net, no offload'])
+        for name, arm in arms.items():
+            for role in ('server', 'client'):
+                with self.subTest(arm=name, role=role):
+                    command = arm.command(role, 4433, 1, 1, 4096, 65536, False)
+                    asks = name == 'crd-net, timestamped'
+                    self.assertEqual('--receive-timestamps' in command, asks)
+                    if asks:
+                        self.assertEqual(command[command.index('--receive-timestamps') + 1], '32')
 
     def test_version_arms_pair_one_program(self):
         arms = self.arms_of('--cerid-version', '13', '--baseline-version', '12')

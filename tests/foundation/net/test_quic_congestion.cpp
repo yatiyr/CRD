@@ -2853,6 +2853,7 @@ TEST_CASE("QUIC receive timestamps: reported only when both ends ask, and held o
         INFO("seed " << seed);
         CHECK(pair.client.state() == QuicConnectionState::Established);
         CHECK(pair.client.counters().receive_timestamps > 100U);
+        CHECK(pair.client.counters().timestamps_refused == 0U); // honest reports under loss, duplication and jitter
     }
 }
 

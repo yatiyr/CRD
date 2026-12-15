@@ -59,7 +59,10 @@ crd-net's ends alone. `--baseline` adds another build's crd-quic-board as its ow
 one host; `--cerid-version` and `--baseline-version` run crd-net's arms and the baseline's at a congestion interface
 version (CongestionPolicy::version; without --baseline the baseline arm is --cerid's own program), so one program's
 two versions pair with no build or layout between them; `--ack-frequency` adds an offload arm whose ends ask each
-other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--cross` adds two crossed pairs, each
+other for their acknowledgement frequency (draft-ietf-quic-ack-frequency-14); `--receive-timestamps` adds an offload
+arm whose ends ask each other for 32 receive timestamps an ACK frame (draft-ietf-quic-receive-ts-04), and each end must
+report none of the other's reports refused by section 7.3's bound, and a client that sent bytes some of its packets
+timed (S73, NET-STD, 2026-12-15); `--cross` adds two crossed pairs, each
 implementation's server with the other's client, which show how a pair's summed cost moves with each end;
 `--guarded N` adds an offload arm whose crd-net ends share their sockets with STUN and run ICE first, N sessions an end,
 the last paired, and guard the connection by RFC 7675 consent (QuicHost::guard_paths): every datagram asks for consent,
@@ -259,7 +262,7 @@ class Link:
 class Arm:
     def __init__(self, name, program, offload=None, group=True, trims=False, sent_packets=0, fixed=False,
                  ack_frequency=False, server=None, host_buffer=False, version=0, guarded=0, free_slots=0,
-                 open_sockets=0, relay_paths=False, turn=None, watch=False):
+                 open_sockets=0, relay_paths=False, turn=None, watch=False, receive_timestamps=0):
         self.name = name
         self.program = program
         self.offload = offload  # None: the program has no switch, and is not crd-net's
@@ -277,6 +280,7 @@ class Arm:
         self.relay_paths = relay_paths  # a guarded end's QUIC host takes its IceHost as its relay
         self.turn = turn  # None, or the arm's TURN use: one of TURNS
         self.watch = watch  # a guarded end's IceHost watches the host's addresses, its handle in each wait
+        self.receive_timestamps = receive_timestamps  # crd-net's ends ask for that many an ACK frame, 0 for none
 
     def end(self, role):
         """The arm whose program and settings run `role`."""
@@ -309,6 +313,8 @@ class Arm:
             command += ['--tune', '0']
         if end.ack_frequency:
             command += ['--ack-frequency', '1']
+        if end.receive_timestamps:
+            command += ['--receive-timestamps', str(end.receive_timestamps)]
         if end.host_buffer:
             command += ['--receive-buffer', '0']
         if end.version:
@@ -521,6 +527,19 @@ def check_open_sockets(arm, name, report):
                              f'not {want} each')
 
 
+def check_timestamps(arm, name, report, sent):
+    """A timestamped end refused none of the other's receive timestamp reports (section 7.3's bound holds for honest
+    reports on a real host's clock), and a client that sent bytes had some of its packets timed."""
+    timed, refused = report.get('timed', ''), report.get('timestamps_refused', '')
+    if not (timed.isdigit() and refused.isdigit()):
+        raise AssertionError(f'{arm.name}: the {name} reported timed={timed or None}, '
+                             f'timestamps_refused={refused or None}')
+    if refused != '0':
+        raise AssertionError(f"{arm.name}: the {name} refused {refused} of the other end's receive timestamp reports")
+    if name == 'client' and sent and timed == '0':
+        raise AssertionError(f'{arm.name}: the client sent {sent} bytes and none of its packets was timed')
+
+
 def check(arm, statuses, reports, connections, size, hold, bursts, detail):
     client, server = reports
     if any(os.waitstatus_to_exitcode(status) != 0 for status in statuses):
@@ -546,6 +565,8 @@ def check(arm, statuses, reports, connections, size, hold, bursts, detail):
             check_guarded(arm, name, report, connections)
         if end.open_sockets:
             check_open_sockets(arm, name, report)
+        if end.receive_timestamps:
+            check_timestamps(arm, name, report, size * bursts)
         if hold and report.get('peak_live') != str(connections):
             raise AssertionError(f'{arm.name}: the {name} held {report.get("peak_live")} connections at once, not '
                                  f'{connections}: {detail}')
@@ -887,6 +908,9 @@ def parser():
     parser.add_argument('--cross', action='store_true',
                         help="two arms that pair crd-net's program with msquic's (needs --msquic): each server with "
                         "the other's client")
+    parser.add_argument('--receive-timestamps', action='store_true',
+                        help="an offload arm whose ends ask each other for 32 receive timestamps an ACK frame, none "
+                             "of whose reports either end may refuse")
     parser.add_argument('--ack-frequency', action='store_true',
                         help="an arm whose crd-net ends ask each other for their acknowledgement frequency (with "
                         "--cross, also msquic's client against that asking server)")
@@ -980,6 +1004,9 @@ def main():
                  ack_frequency=True, version=version)
     if arguments.ack_frequency:
         arms.insert(1, asking)
+    if arguments.receive_timestamps:
+        arms.insert(1, Arm('crd-net, timestamped', arguments.cerid, offload=True, trims=True, sent_packets=sent,
+                           fixed=fixed, version=version, receive_timestamps=32))
     if arguments.host_buffer:
         arms.insert(1, Arm("crd-net, host's buffer", arguments.cerid, offload=True, trims=True, sent_packets=sent,
                            fixed=fixed, host_buffer=True, version=version))

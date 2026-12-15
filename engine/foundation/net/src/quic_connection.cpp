@@ -1712,6 +1712,7 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
         // The frame's path ID's packets, read in its own slot (section 5).
         m_counters.receive_timestamps +=
             m_peer_times.read(frame.ack, m_config.parameters.receive_timestamps_exponent, *m_recovery, now_ns, slot);
+        m_counters.timestamps_refused += m_peer_times.refused() ? 1U : 0U;
     }
     const usize via = application ? m_receive_slot : 0U;
     m_event_ns = now_ns;

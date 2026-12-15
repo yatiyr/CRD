@@ -34,6 +34,10 @@
 //                records a packet): 0, the default, keeps the engine's for the controller (quic_sent_limits())
 //   ack-frequency  1: each end sends min_ack_delay, so each asks the other for its acknowledgement frequency
 //                (QuicConnectionConfig::ack_frequency, draft-ietf-quic-ack-frequency-14); 0, the default, neither
+//   receive-timestamps N (1 to kQuicMaxReceiveTimestamps): each end asks for N receive timestamps an ACK frame
+//                (draft-ietf-quic-receive-ts-04), so each reports them and reads the other's, and reports `timed`
+//                (packets the peer's reports timed) and `timestamps_refused` (reports section 7.3 refused); 0, the
+//                default, neither
 //   receive-buffer the socket's receive buffer asked of the host (UdpOptions::receive_buffer_bytes): by default the
 //                engine's, the most the host grants, as msquic's socket asks (INT32_MAX); 0 keeps the host's default
 //   guarded      N (1 to kIceMaxSessions, one connection): each end's socket is shared with STUN (RFC 9443) and an
@@ -183,6 +187,7 @@ struct Options
     u64 sent_packets = 0U; // 0: QuicConnectionConfig's
     bool tune = true;
     bool ack_frequency = false;
+    u64 receive_timestamps = 0U; // asked for an ACK frame; 0: none
     u64 receive_buffer = kMostSocketBuffer;
     u64 congestion_version = kCongestionInterfaceVersion; // an earlier one runs as a policy of that version would
     u64 guarded = 0U;                                     // ICE sessions on each end's shared socket; 0: none
@@ -278,6 +283,8 @@ public:
         m_threshold = congestion.slow_start_threshold > m_threshold ? congestion.slow_start_threshold : m_threshold;
         m_reductions = congestion.reductions > m_reductions ? congestion.reductions : m_reductions;
         m_acks_sent += connection.counters().acks_sent;
+        m_timed += connection.counters().receive_timestamps;
+        m_timestamps_refused += connection.counters().timestamps_refused;
         const u64 smoothed = connection.recovery().rtt().smoothed_ns;
         m_smoothed_rtt_ns = smoothed > m_smoothed_rtt_ns ? smoothed : m_smoothed_rtt_ns;
         Work& work = m_work[handle.slot];
@@ -356,6 +363,11 @@ public:
                     static_cast<unsigned long long>(m_reductions));
         std::printf("smoothed_rtt_ns=%llu\nacks_sent=%llu\n", static_cast<unsigned long long>(m_smoothed_rtt_ns),
                     static_cast<unsigned long long>(m_acks_sent));
+        if (m_options.receive_timestamps != 0U)
+        {
+            std::printf("timed=%llu\ntimestamps_refused=%llu\n", static_cast<unsigned long long>(m_timed),
+                        static_cast<unsigned long long>(m_timestamps_refused));
+        }
         if (m_options.client)
         {
             std::printf("work_ns=%llu\n", static_cast<unsigned long long>(m_work_ns));
@@ -522,6 +534,8 @@ private:
     u64 m_threshold = 0U;
     u64 m_reductions = 0U;
     u64 m_acks_sent = 0U;
+    u64 m_timed = 0U;              // packets the peer's receive timestamps timed
+    u64 m_timestamps_refused = 0U; // the peer's reports refused as implausible
     u64 m_smoothed_rtt_ns = 0U;
     u64 m_begin_ns = 0U; // a client's loop start (begin())
     u64 m_work_ns = 0U;  // and its time to the last connection's work done
@@ -562,6 +576,7 @@ QuicConnectionConfig connection_config(const Options& options, const TlsContext&
         config.sent_frames = static_cast<u32>(options.sent_packets * 8U); // the defaults' eight frames a packet
     }
     config.ack_frequency = options.ack_frequency;
+    config.parameters.max_receive_timestamps_per_ack = options.receive_timestamps;
     config.grease_quic_bit = options.guarded == 0U; // never on a socket shared with STUN (RFC 9443 section 3)
     config.congestion.version = static_cast<u32>(options.congestion_version);
     return config;
@@ -1182,9 +1197,9 @@ int usage()
 {
     std::fputs("usage: crd-quic-board --role client|server --port N --seed HEX --group NAME --connections N "
                "[--parallel N] [--bytes N] [--window N] [--offload 0|1] [--hold 0|1] [--bursts N --gap MS] "
-               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-buffer N] [--guarded N] "
-               "[--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--watch 0|1] [--turn N [--relay-only 0|1] "
-               "[--relay-df 0|1]] [--peer-candidate SDP]\n"
+               "[--sent-packets N] [--tune 0|1] [--ack-frequency 0|1] [--receive-timestamps N] [--receive-buffer N] "
+               "[--guarded N] [--open-sockets N] [--free-slots N] [--relay-paths 0|1] [--watch 0|1] [--turn N "
+               "[--relay-only 0|1] [--relay-df 0|1]] [--peer-candidate SDP]\n"
                "       crd-quic-board --role turn --port N [--coalesce 0|1]\n",
                stderr);
     return 2;
@@ -1247,6 +1262,10 @@ bool parse(int argc, char** argv, Options& options)
         else if (std::strcmp(name, "--ack-frequency") == 0)
         {
             options.ack_frequency = number != 0U;
+        }
+        else if (std::strcmp(name, "--receive-timestamps") == 0 && number <= kQuicMaxReceiveTimestamps)
+        {
+            options.receive_timestamps = number;
         }
         else if (std::strcmp(name, "--receive-buffer") == 0)
         {
