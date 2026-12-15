@@ -27,6 +27,10 @@ check-registers.review_due computes from them; the guard fails once that day pas
   read     records the consolidated version, day and SHA-256 of the instruments a person read from a fetch the run
            compared (legal domain): the entries' articles were read against their obligations, which the --ref
            document records; each is dropped from the calendar events that schedule its reading.
+  interim  records the interim reading of an instrument adopted but not yet published (a Security Council resolution
+           before the UN releases its text) from a page of another official source reporting its operative text (the
+           UN's press release), which a person saved: the reading holds until its recheck day, by which the
+           instrument's own text is read (`read`) and the interim dropped.
 
   python scripts/register-review.py due [--register R] [--today YYYY-MM-DD]
   python scripts/register-review.py plan --out sources.json [--scan full]
@@ -36,6 +40,8 @@ check-registers.review_due computes from them; the guard fails once that day pas
   python scripts/register-review.py record --scan full --ref <document#anchor> [--day YYYY-MM-DD] [--trigger ID]
   python scripts/register-review.py --register cmake/legal-register.json read --fetched DIR --ref <document#anchor>
          --entry ID [--entry ID ...]
+  python scripts/register-review.py --register cmake/legal-register.json interim --file PAGE --url URL --entry ID
+         --recheck YYYY-MM-DD --ref <document#anchor>
 
 --register cmake/legal-register.json selects the legal domain.
 
@@ -331,6 +337,20 @@ def resolve_gazette(match):
              'url': match.string}]
 
 
+# A UN press release (press.un.org, Meetings Coverage and Press Releases): its page names its symbol (`SC/16536` for a
+# Security Council meeting) and the day it was issued, the first day the page states. It is read as the interim
+# source of a resolution the UN has adopted but not yet published (`interim`, 2026-12-15): the host answers a script
+# with a JavaScript challenge, so a person saves the page and `interim` reads the saved bytes.
+UN_PRESS = re.compile(r'https://press\.un\.org/en/(?P<year>\d{4})/(?P<symbol>(?P<organ>sc|ga|sg)(?P<number>[1-9]\d*))'
+                      r'\.doc\.htm')
+
+
+def resolve_un_press(match):
+    act = f'{match["organ"].upper()}/{match["number"]}'
+    return [{'id': f'un-press-{match["symbol"]}', 'kind': 'primary', 'reader': 'un-press', 'act': act,
+             'url': match.string}]
+
+
 RESOLVERS = (
     (re.compile(r'https://www\.mevzuat\.gov\.tr/mevzuat\?MevzuatNo=(?P<number>\d+)&MevzuatTur=(?P<kind>\d+)'
                 r'&MevzuatTertip=(?P<tertip>\d+)'), resolve_mevzuat),
@@ -347,6 +367,7 @@ RESOLVERS = (
     (re.compile(re.escape(f'https://www.gov.uk{UK_REGIMES}')), resolve_uk_regimes),
     (re.compile(r'https://digitallibrary\.un\.org/record/(?P<record>[1-9]\d*)'), resolve_un_library),
     (re.compile(re.escape(UN_LIST)), resolve_un_list),
+    (UN_PRESS, resolve_un_press),
     (re.compile(r'https://www\.resmigazete\.gov\.tr/eskiler/(?P<year>\d{4})/(?P<month>\d{2})/'
                 r'(?P<stem>(?P=year)(?P=month)\d{2}(?:M[1-9]\d*)?)-(?P<item>[1-9]\d*)\.(?P<format>pdf|htm)'),
      resolve_gazette),
@@ -1241,6 +1262,25 @@ def read_un_resolution(body, source, version):
     return version
 
 
+ENGLISH_MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October',
+                  'November', 'December')
+ENGLISH_DAY = re.compile(r'\b([1-9]|[12]\d|3[01]) (' + '|'.join(ENGLISH_MONTHS) + r') (\d{4})\b')
+
+
+def read_un_press(body, source, version):
+    """`Press release SC/16536 of 2026-12-11`: the page must name its symbol, and its first day must fall in the year
+    its address files it under (a challenge page names neither)."""
+    text = text_of(body)
+    if not re.search(r'(?<![\w/])' + re.escape(source['act']) + r'(?!\d)', text):
+        raise Unreadable(f'not the UN press release {source["act"]}')
+    found = ENGLISH_DAY.search(text)
+    day = found and calendar_day(found[1], ENGLISH_MONTHS.index(found[2]) + 1, found[3])
+    year = UN_PRESS.fullmatch(source['url'])
+    if day is None or year is None or str(day.year) != year['year']:
+        raise Unreadable(f'the UN press release {source["act"]} names no day of the year its address files it under')
+    return f'Press release {source["act"]} of {day}'
+
+
 # The Security Council Consolidated List (2026-11-01): `CONSOLIDATED_LIST` holds `INDIVIDUALS/INDIVIDUAL` and
 # `ENTITIES/ENTITY`, each with its regime's list type (`UN_LIST_TYPE`). The list types are the Council's sanctions
 # regimes with a list, each kept by the Committee the resolution named here establishes; a regime whose measures attach
@@ -1282,7 +1322,8 @@ READERS = {'mevzuat': read_mevzuat, 'legislation-gov-uk': read_legislation_gov_u
            'legislation-gov-uk-published': read_legislation_gov_uk_published, 'cellar': read_cellar,
            'ecfr': read_ecfr, 'pdf': read_pdf, 'gazette': read_gazette, 'federal-register': read_federal_register,
            'sanctions-map': read_sanctions_map, 'gov-uk-regimes': read_uk_regimes,
-           'gov-uk-document': read_gov_uk_document, 'un-resolution': read_un_resolution, 'un-sc-list': read_un_list}
+           'gov-uk-document': read_gov_uk_document, 'un-resolution': read_un_resolution, 'un-sc-list': read_un_list,
+           'un-press': read_un_press}
 # record(body, source) -> the bytes of the instrument within its document, whose SHA-256 is the text read; the whole
 # document for a reader without one.
 RECORDS = {'ecfr': ecfr_record, 'sanctions-map': sanctions_map_record, 'gov-uk-regimes': uk_regimes_record,
@@ -2079,6 +2120,61 @@ def command_read(args, root):
     return 0
 
 
+def command_interim(args, root):
+    """Records the interim reading of an instrument adopted but not yet published, from a page of another official
+    source that a person saved (`--file`, the bytes as served from `--url`): the page's reader names the document and
+    the page must name the instrument; the entry keeps the reading until `--recheck`, by which its own text is read.
+    Prints the page's sentences naming the instrument or a day its measures run until: the operative text the
+    entry's obligation, effective day and sunset are written from."""
+    path = root / args.register
+    register = load_register(path)
+    if register['domain'] != 'legal':
+        raise ReviewError('interim records an instrument of the legal register')
+    entry = next((each for each in register['entries'] if each['id'] == args.entry), None)
+    if entry is None or 'instrument' not in entry:
+        raise ReviewError(f'{args.entry}: no instrument of the register')
+    if entry['instrument']['consolidated'] is not None:
+        raise ReviewError(f'{args.entry}: {entry["instrument"]["name"]} was read in its own text; no interim reading')
+    sources = [source for source in resolve_primary(args.url) if source['kind'] == 'primary' and 'reader' in source]
+    if len(sources) != 1 or sources[0]['reader'] not in INTERIM_READERS:
+        raise ReviewError(f'{args.url} is no page an interim reading is read from ({", ".join(INTERIM_READERS)})')
+    day, recheck = today_of(args), _registers.parse_day(args.recheck)
+    if recheck is None or len(args.recheck) != 10 or \
+            not day < recheck <= day + datetime.timedelta(days=_registers.INTERIM_DAYS):
+        raise ReviewError(f'--recheck is a YYYY-MM-DD day 1 to {_registers.INTERIM_DAYS} days after {day}')
+    body = Path(args.file).read_bytes()
+    named = _registers.UN_RESOLUTION_NAME.fullmatch(entry['instrument']['name'])
+    try:
+        document = READERS[sources[0]['reader']](body, sources[0], None)
+        markup = re.sub(r'(?is)<(script|style)\b.*?</\1\s*>', ' ', decoded(body, 'UTF-8'))
+    except Unreadable as error:
+        raise ReviewError(f'{args.file}: {error}') from error
+    instrument = re.compile(rf'\bresolution {named[1]} \({named[2]}\)', re.IGNORECASE) if named else \
+        re.compile(re.escape(entry['instrument']['name']))
+    # The page's sentences, never across a block (a heading, a paragraph, a list item or a cell).
+    blocks = re.split(r'(?i)</?(?:p|div|h[1-6]|li|td|th|tr|br|section|article|header|footer)\b[^>]*>', markup)
+    sentences = [sentence for block in blocks for sentence in re.split(r'(?<=[.;])\s+', visible(block)) if sentence]
+    if not any(instrument.search(each) for each in sentences):
+        raise ReviewError(f'{args.file}: {document} never names {entry["instrument"]["name"]}')
+    operative = [each for each in sentences if instrument.search(each) or
+                 (re.search(r'\buntil\b', each) and ENGLISH_DAY.search(each))]
+    ref, _ = document_ref(root, args.ref)
+    digest = hashlib.sha256(body).hexdigest()
+    entry['interim'] = {'source': args.url, 'document': document, 'read': str(day), 'sha256': digest,
+                        'recheck': str(recheck)}
+    entry['source'] = {'ref': ref, 'read': str(day), 'verified': True}
+    write_json(path, register)
+    print(f'{args.entry}: read {entry["instrument"]["name"]} in the interim from {document} ({len(body)} bytes, '
+          f'SHA-256 {digest}) on {day}; recheck by {recheck}')
+    for sentence in operative:
+        print(f'  {sentence}')
+    return 0
+
+
+# The readers of the pages an interim reading is read from.
+INTERIM_READERS = ('un-press',)
+
+
 def main(argv=None):
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
@@ -2114,9 +2210,17 @@ def main(argv=None):
                       'optional #anchor')
     read.add_argument('--entry', action='append', required=True, help='a legal entry whose articles were read '
                       '(repeatable)')
+    interim = commands.add_parser('interim', help='record the interim reading of an instrument not yet published, '
+                                  'from a page of another official source a person saved')
+    interim.add_argument('--file', required=True, help='the saved page, its bytes as served')
+    interim.add_argument('--url', required=True, help='the address the page was saved from')
+    interim.add_argument('--entry', required=True, help='the legal entry of the instrument')
+    interim.add_argument('--recheck', required=True, help='the day by which the instrument itself is read')
+    interim.add_argument('--ref', required=True, help='the document recording the reading, relative to root, with an '
+                         'optional #anchor')
     args = parser.parse_args(argv)
     handlers = {'due': command_due, 'plan': command_plan, 'fetch': command_fetch, 'compare': command_compare,
-                'record': command_record, 'read': command_read}
+                'record': command_record, 'read': command_read, 'interim': command_interim}
     try:
         return handlers[args.command](args, Path(args.root).resolve())
     except ReviewError as error:

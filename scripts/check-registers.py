@@ -31,7 +31,9 @@ The guard fails, among the format errors, on:
   - in the legal domain: a binding obligation (in force, not past its sunset, and applying to a live scope) without an
     active check; a primary source outside its jurisdiction's official hosts; an entry whose rows are all Done, or
     which is implemented, before its instrument was read in its consolidated text, unless a scan the schedule still
-    owes reads it (user decision 2026-11-01: reading follows the review cadence); a scope still planned when its
+    owes reads it (user decision 2026-11-01: reading follows the review cadence); an interim reading of an instrument
+    not yet published (another official source reporting its text) past its recheck day, kept once the instrument
+    was read, or off its jurisdiction's official hosts; a scope still planned when its
     rows are Done; a topic without a Turkish entry; an outstanding counsel item (an entry or an export's head
     classification whose counsel is needed and not yet reviewed) that no open counsel review asks about, an open
     review asking about an item whose counsel is not outstanding, and a counsel answer that no answered review records
@@ -88,7 +90,8 @@ DOMAINS = {
     'legal': {
         'register_keys': {'jurisdictions', 'scopes', 'rule_generations', 'crypto_classifications',
                           'counsel_reviews', 'sanctions_lists'},
-        'entry_keys': {'topic', 'instrument', 'obligation', 'applies_to', 'check', 'effective', 'sunset', 'counsel'},
+        'entry_keys': {'topic', 'instrument', 'obligation', 'applies_to', 'check', 'effective', 'sunset', 'counsel',
+                       'interim'},
         'kinds': {'obligation', 'user-action'},
     },
 }
@@ -125,6 +128,11 @@ UN_RESOLUTION_NAME = re.compile(r'Security Council resolution ([1-9]\d*) \((\d{4
 JURISDICTION = re.compile(r'^(?:[A-Z]{2}(?:-[A-Z0-9]{1,3})?|INT|PLATFORM)$')
 HOST = re.compile(r'^[a-z0-9-]+(?:\.[a-z0-9-]+)+$')
 SHA256 = re.compile(r'^[0-9a-f]{64}$')
+# An instrument adopted but not yet published (a Security Council resolution before the UN releases its text) is read
+# in the interim from another primary source of its jurisdiction that reports its operative text (the UN's own press
+# release), for at most INTERIM_DAYS: by its recheck day the instrument's own text is read and the interim dropped.
+INTERIM_KEYS = {'source', 'document', 'read', 'sha256', 'recheck'}
+INTERIM_DAYS = 31
 SCOPE_KINDS = {'product', 'flow', 'channel'}
 SCOPE_STATES = {'planned', 'live'}
 CHECK_STATES = {'active', 'planned'}
@@ -457,6 +465,41 @@ def instrument_errors(where, entry, register, context):
     return errors
 
 
+def interim_errors(where, entry, register, context):
+    """An interim reading (INTERIM_KEYS): an https source on an official host of the instrument's jurisdiction, the
+    document its reader named, the day read and the SHA-256 of the bytes read, and a recheck day at most INTERIM_DAYS
+    after it. It holds only while the instrument's own text is unread, and fails once its recheck day has passed."""
+    interim = entry.get('interim')
+    if interim is None:
+        return []
+    if not isinstance(interim, dict) or set(interim) != INTERIM_KEYS or \
+            not all(isinstance(interim.get(key), str) and interim[key] for key in INTERIM_KEYS):
+        return [f'{where}: interim has {", ".join(sorted(INTERIM_KEYS))}, each a text']
+    errors = date_errors(where, 'interim.read', interim['read']) + date_errors(where, 'interim.recheck',
+                                                                               interim['recheck'])
+    if not SHA256.match(interim['sha256']):
+        errors.append(f'{where}: interim.sha256 is the SHA-256 of the bytes read')
+    instrument = entry.get('instrument') if isinstance(entry.get('instrument'), dict) else {}
+    jurisdiction = (register.get('jurisdictions') or {}).get(instrument.get('jurisdiction'))
+    host = host_of(interim['source'])
+    if host is None or not isinstance(jurisdiction, dict) or \
+            not any(host == official or host.endswith('.' + official) for official in jurisdiction.get('hosts', [])):
+        errors.append(f'{where}: interim.source {interim["source"]!r} is no https URL on an official host of '
+                      f'{instrument.get("jurisdiction")}')
+    if instrument.get('consolidated') is not None:
+        errors.append(f'{where}: {instrument.get("name")} was read in its own text, so drop the interim reading')
+    read, recheck = parse_day(interim['read']), parse_day(interim['recheck'])
+    if read and read > context.today:
+        errors.append(f'{where}: interim.read {interim["read"]} is after today')
+    if read and recheck and not read < recheck <= read + datetime.timedelta(days=INTERIM_DAYS):
+        errors.append(f'{where}: interim.recheck {interim["recheck"]} is 1 to {INTERIM_DAYS} days after it was read '
+                      f'({interim["read"]})')
+    elif recheck and recheck < context.today:
+        errors.append(f'{where}: the interim reading of {instrument.get("name")} ({interim["document"]}) lapsed on '
+                      f'{interim["recheck"]}; read the instrument itself (scripts/register-review.py read)')
+    return errors
+
+
 def check_errors(where, check, context):
     """The check that proves the obligation: active (it exists in the tree and runs, so CI fails when it fails) or
     planned (its ref is the ROADMAP row that adds it)."""
@@ -479,6 +522,7 @@ def legal_entry_errors(where, entry, register, context):
     if entry.get('topic') not in TOPICS:
         errors.append(f'{where}: topic must be one of {sorted(TOPICS)}')
     errors += instrument_errors(where, entry, register, context)
+    errors += interim_errors(where, entry, register, context)
     if not isinstance(entry.get('obligation'), str) or not entry['obligation']:
         errors.append(f'{where}: obligation states the duty in plain words')
     scopes = {scope.get('id') for scope in register.get('scopes') or [] if isinstance(scope, dict)}

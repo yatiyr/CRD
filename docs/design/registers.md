@@ -109,6 +109,7 @@ publisher, the user's Turkish company, takes after implementation and qualificat
 |---|---|
 | `topic` | `privacy`, `children`, `security`, `accessibility`, `export-control`, `ai`, `online-safety`, `consumer`, `age-rating`, `intellectual-property`, `communications`, `tax`, `payments`, `e-signature` or `platform` |
 | `instrument` | `name`, `article`, `type` (law, regulation, directive, by-law, decision, executive order, determination, resolution (a Security Council resolution, named `Security Council resolution <number> (<year>)` and read as its symbol), code of practice, guidance, treaty, policy, licence), `jurisdiction`, `primary` (the https URL of the official text on one of the jurisdiction's official hosts) and `consolidated` (null until read; then the consolidated `version`, the day it was `read` and the `sha256` of the text read) |
+| `interim` | Optional, for an instrument adopted but not yet published (a Security Council resolution before the UN releases its text): `source` (the https page of another official source of the jurisdiction that reports its operative text, the UN's own press release), `document` (the release its reader names, `Press release SC/16536 of <day>`), the day it was `read`, the `sha256` of the bytes read and `recheck`, 1 to 31 days after reading, by which the instrument's own text is read and the interim dropped. It is never the instrument's `consolidated` reading; the guard fails from the day after `recheck`, and when kept beside a reading of the instrument. `register-review.py interim` records it from the page a person saved (press.un.org answers a script with a JavaScript challenge) ([session](../sessions/2026-12-15-comply-interim-readings.md)) |
 | `obligation` | The duty in plain words |
 | `applies_to` | The scopes (products, data flows, channels) it governs |
 | `check` | `ref`, `name` and `state`: `active` cites the test, script or CI step that proves it (it runs in every tree, so CI fails when it fails); `planned` cites the ROADMAP row that adds it |
@@ -383,7 +384,9 @@ elsewhere).
   the same texts is the next generation. One rule set (`embargo_errors`) refuses a malformed generation in the importer
   and the guard, and a destination whose entry has ended on the day (its `sunset` reached): a measure the authority
   renews for a period (the Security Council's arms embargoes) rests on the renewal in force, whose sunset is the end of
-  the period, so the guard and the import ask for the next renewal on that day. A generation whose reading is still
+  the period, so the guard and the import ask for the next renewal on that day. A renewal adopted but not yet
+  published rests on its `interim` reading, labelled `interim reading: <document>` in the generation's texts, until
+  its recheck day; the guard and the import refuse it after that day. A generation whose reading is still
   `open` is authored and guarded but never written (`OpenReading`): a screening naming its authority finds the list
   missing and fails closed, instead of clearing a place a text not yet read may restrict.
   `us.ofac.embargo` is 31 CFR chapter V and the Executive orders 589.201(e) and 587.201(b) incorporate, as read on

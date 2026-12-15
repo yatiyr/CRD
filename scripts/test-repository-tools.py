@@ -7766,6 +7766,27 @@ class RegisterFixture:
     def instrument(self, **changes):
         return dict(self.legal_entry()['instrument'], **changes)
 
+    PRESS = 'https://press.un.org/en/2026/sc16536.doc.htm'
+    INTERIM = {'source': PRESS, 'document': 'Press release SC/16536 of 2026-10-24', 'read': '2026-10-25',
+               'sha256': 'ef' * 32, 'recheck': '2026-11-20'}
+
+    def interim_entry(self, **changes):
+        """A Security Council resolution adopted but not yet published, read in the interim from the UN's press
+        release until 2026-11-20."""
+        entry = self.legal_entry(
+            id='int.res-2841', instrument=self.instrument(
+                name='Security Council resolution 2841 (2026)', article='Paragraph 1', type='resolution',
+                jurisdiction='INT', primary='https://docs.un.org/en/S/RES/2841(2026)'),
+            interim=dict(self.INTERIM), source={'ref': 'docs/research.md#n83', 'read': '2026-10-25', 'verified': True})
+        entry.update(changes)
+        return entry
+
+    def international_register(self, entries):
+        """The legal fixture with the UN's jurisdiction and these entries beside the Turkish one."""
+        register = self.legal_register([self.legal_entry(), *entries])
+        register['jurisdictions']['INT'] = {'name': 'International bodies', 'hosts': ['un.org']}
+        return register
+
     def scope(self, **changes):
         scope = {'id': 'flow.crash-reports', 'kind': 'flow', 'title': 'Crash reports leaving a machine',
                  'state': 'planned', 'rows': ['NET.2'], 'evidence': []}
@@ -8945,6 +8966,48 @@ class CryptoInventory(RegisterFixture, unittest.TestCase):
                           self.run_tool(root, '--review', 'cerid-package')[1])
 
 
+class InterimReadings(RegisterFixture, unittest.TestCase):
+    """check-registers.py: an instrument adopted but not yet published is read in the interim from another official
+    source reporting its text, for at most 31 days, and the guard fails from the day after its recheck day."""
+
+    def test_an_interim_reading_holds_until_its_recheck_day(self):
+        legal = self.international_register([self.interim_entry()])
+        for today in ('2026-11-01', '2026-11-20'):
+            code, output = self.run_legal(legal, today)
+            self.assertEqual(0, code, output)
+        self.assert_legal_fails(legal, 'legal entry int.res-2841: the interim reading of Security Council resolution '
+                                '2841 (2026) (Press release SC/16536 of 2026-10-24) lapsed on 2026-11-20; read the '
+                                'instrument itself (scripts/register-review.py read)', today='2026-11-21')
+
+    def test_an_interim_reading_is_bounded_official_and_dropped_once_the_instrument_is_read(self):
+        where = 'legal entry int.res-2841'
+        read = {'version': 'S/RES/2841 (2026) of 2026-10-24, English text of 9 bytes', 'read': '2026-10-30',
+                'sha256': 'ab' * 32}
+        for changes, message in (
+                ({'interim': dict(self.INTERIM, recheck='2026-11-26')},
+                 f'{where}: interim.recheck 2026-11-26 is 1 to 31 days after it was read (2026-10-25)'),
+                ({'interim': dict(self.INTERIM, recheck='2026-10-25')},
+                 f'{where}: interim.recheck 2026-10-25 is 1 to 31 days after it was read (2026-10-25)'),
+                ({'interim': dict(self.INTERIM, source='https://example.org/sc16536')},
+                 f"{where}: interim.source 'https://example.org/sc16536' is no https URL on an official host of INT"),
+                ({'interim': dict(self.INTERIM, source='http://press.un.org/en/2026/sc16536.doc.htm')},
+                 'is no https URL on an official host of INT'),
+                ({'interim': dict(self.INTERIM, read='2026-11-05', recheck='2026-11-20')},
+                 f'{where}: interim.read 2026-11-05 is after today'),
+                ({'interim': dict(self.INTERIM, sha256='ab')}, f'{where}: interim.sha256 is the SHA-256'),
+                ({'interim': {key: value for key, value in self.INTERIM.items() if key != 'document'}},
+                 f'{where}: interim has document, read, recheck, sha256, source, each a text'),
+                ({'interim': dict(self.INTERIM, recheck=None)},
+                 f'{where}: interim has document, read, recheck, sha256, source, each a text'),
+                ({'instrument': self.instrument(name='Security Council resolution 2841 (2026)', type='resolution',
+                                                jurisdiction='INT', primary='https://docs.un.org/en/S/RES/2841(2026)',
+                                                consolidated=read)},
+                 f'{where}: Security Council resolution 2841 (2026) was read in its own text, so drop the interim '
+                 'reading')):
+            with self.subTest(message=message):
+                self.assert_legal_fails(self.international_register([self.interim_entry(**changes)]), message)
+
+
 class SanctionsLists(RegisterFixture, unittest.TestCase):
     """scripts/import-sanctions.py and the legal register's sanctions_lists (COMPLY.1): the official files are read
     by format (OFAC, the EU's FSF, the UN Security Council, the UK Sanctions List) into cerid-sanctions/1 generations,
@@ -9125,6 +9188,42 @@ class SanctionsLists(RegisterFixture, unittest.TestCase):
                                                                 '2026-11-01')[1])
             with self.assertRaisesRegex(sanctions_import.SanctionsError, "'tr.order' ended on 2026-11-02"):
                 sanctions_import.import_embargo('tr.masak.embargo', record, register, out, '2026-11-02')
+
+    def test_a_destination_rests_on_an_interim_reading_until_its_recheck_day(self):
+        # A renewal adopted but not yet published is read in the interim from another official source reporting its
+        # text: the destination rests on that reading, labelled as such, until the recheck day; reading the renewal's
+        # own text (and dropping the interim) is a new reading, so a new generation.
+        interim = {'source': 'https://www.mevzuat.gov.tr/duyuru/1', 'document': 'Announcement 1 of 2026-10-24',
+                   'read': '2026-10-25', 'sha256': 'ef' * 32, 'recheck': '2026-11-20'}
+        renewal = self.legal_entry(id='tr.order', instrument=self.instrument(name='Order 1', primary=self.KVKK.replace(
+            '6698', '6699')), interim=interim, source={'ref': 'docs/research.md#n83', 'read': '2026-10-25',
+                                                       'verified': True})
+        record = self.umbrella_embargo()
+        where = "legal register: sanctions_lists: embargoes: tr.masak.embargo: CU: entry 'tr.order' rests on an " \
+            'interim reading: Announcement 1 of 2026-10-24 that lapsed on 2026-11-20; read the instrument itself'
+        for today, lapsed in (('2026-11-01', False), ('2026-11-20', False), ('2026-11-21', True)):
+            code, output = self.run_lists(self.embargoes(record), entries=[self.screening_entry(), renewal],
+                                          today=today)
+            self.assertEqual((int(lapsed), lapsed), (code, where in output), output)
+        self.assertIn("legal entry tr.order: the interim reading of Order 1 (Announcement 1 of 2026-10-24) lapsed on "
+                      '2026-11-20', output)
+        register = {'entries': [self.screening_entry(), renewal]}
+        self.assertEqual({'tr.order': {'version': 'interim reading: Announcement 1 of 2026-10-24', 'read': '2026-10-25',
+                                       'sha256': 'ef' * 32, 'url': 'https://www.mevzuat.gov.tr/duyuru/1'}},
+                         sanctions_import.embargo_texts(record, register))
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual((20261025000000, 3, '2026-10-25'), self.import_masak(record, register, out))
+            with self.assertRaisesRegex(sanctions_import.SanctionsError, 'lapsed on 2026-11-20'):
+                sanctions_import.import_embargo('tr.masak.embargo', record, register, out, '2026-11-21')
+            # An unverified source holds no reading, interim or not.
+            unverified = dict(renewal, source=dict(renewal['source'], verified=False))
+            with self.assertRaisesRegex(sanctions_import.SanctionsError, 'is not an instrument read from'):
+                self.import_masak(record, {'entries': [self.screening_entry(), unverified]}, out)
+            read = dict(renewal, instrument=dict(renewal['instrument'], consolidated=dict(self.READ,
+                                                                                         read='2026-11-02')))
+            del read['interim']
+            self.assertEqual(20261102000000, self.import_masak(record, {'entries': [self.screening_entry(), read]},
+                                                               out)[0])
 
     def test_every_embargo_names_a_read_screening_entry_iso_regions_measures_and_provisions(self):
         where = 'legal register: sanctions_lists: embargoes: tr.masak.embargo'
@@ -10259,6 +10358,85 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
                                      '--trigger', 'eu.nothing', today='2026-12-17')
             self.assertEqual(2, code)
             self.assertIn("unknown triggering entries ['eu.nothing']", output)
+
+    # A UN press release as its page reads (its symbol and day above the text) and the challenge page press.un.org
+    # answered a script with on 2026-12-15 instead.
+    PRESS_PAGE = ('<html><head><title>Security Council Extends Sudan Sanctions | Meetings Coverage and Press Releases'
+                  '</title><script>var day = "1 January 2025";</script></head><body><div>24 October 2026</div>'
+                  '<div>SC/16536</div><h1>Security Council Extends Sudan Sanctions Regime</h1><p>The Security '
+                  'Council today extended the Darfur arms embargo, unanimously adopting resolution 2841 (2026). The '
+                  'measures remain in force until 12 September 2027.</p><p>The meeting began at 10&#160;a.m.</p>'
+                  '</body></html>')
+    CHALLENGE_PAGE = ('<html><head><title>Client Challenge</title></head><body><noscript>JavaScript is disabled in '
+                      'your browser.</noscript><script>challenge("SC/16536")</script></body></html>')
+
+    def test_interim_records_a_saved_press_release_and_refuses_anything_else(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            entry = self.interim_entry(source={'ref': 'docs/research.md#n83', 'read': '2026-10-24', 'verified': False})
+            del entry['interim']
+            read = self.interim_entry(id='int.res-2840', instrument=self.instrument(
+                name='Security Council resolution 2840 (2026)', type='resolution', jurisdiction='INT',
+                primary='https://docs.un.org/en/S/RES/2840(2026)',
+                consolidated={'version': 'S/RES/2840 (2026) of 2026-10-01, English text of 9 bytes',
+                              'read': '2026-10-02', 'sha256': 'ab' * 32}))
+            del read['interim']
+            self.write_tree(root, self.register(self.entries()), self.international_register([entry, read]))
+            (root / 'docs' / 'reading.md').write_text('<a id="sc16536"></a>Read SC/16536.\n', encoding='utf-8')
+            pages = {name: root / f'{name}.htm' for name in ('press', 'challenge', 'other')}
+            pages['press'].write_text(self.PRESS_PAGE, encoding='utf-8')
+            pages['challenge'].write_text(self.CHALLENGE_PAGE, encoding='utf-8')
+            pages['other'].write_text(self.PRESS_PAGE.replace('2841', '2842'), encoding='utf-8')
+            path = root / 'cmake' / 'legal-register.json'
+            before = path.read_bytes()
+
+            def interim(page, entry_id='int.res-2841', url=self.PRESS, recheck='2026-11-20'):
+                return self.tool(root, '--register', 'cmake/legal-register.json', 'interim', '--file', str(page),
+                                 '--url', url, '--entry', entry_id, '--recheck', recheck, '--ref',
+                                 'docs/reading.md#sc16536', today='2026-10-25')
+
+            for (page, entry_id, url, recheck), message in (
+                    ((pages['challenge'], 'int.res-2841', self.PRESS, '2026-11-20'),
+                     'not the UN press release SC/16536'),
+                    ((pages['press'], 'int.res-2841', self.PRESS.replace('2026', '2025'), '2026-11-20'),
+                     'the UN press release SC/16536 names no day of the year its address files it under'),
+                    ((pages['other'], 'int.res-2841', self.PRESS, '2026-11-20'),
+                     'Press release SC/16536 of 2026-10-24 never names Security Council resolution 2841 (2026)'),
+                    ((pages['press'], 'int.res-2841', 'https://docs.un.org/en/S/RES/2841(2026)', '2026-11-20'),
+                     'is no page an interim reading is read from (un-press)'),
+                    ((pages['press'], 'int.res-2841', self.PRESS, '2026-11-26'),
+                     '--recheck is a YYYY-MM-DD day 1 to 31 days after 2026-10-25'),
+                    ((pages['press'], 'int.res-2841', self.PRESS, '2026-10-25'),
+                     '--recheck is a YYYY-MM-DD day 1 to 31 days after 2026-10-25'),
+                    ((pages['press'], 'int.res-2840', self.PRESS, '2026-11-20'),
+                     'int.res-2840: Security Council resolution 2840 (2026) was read in its own text; no interim '
+                     'reading'),
+                    ((pages['press'], 'tr.nothing', self.PRESS, '2026-11-20'), 'tr.nothing: no instrument')):
+                with self.subTest(message=message):
+                    code, output = interim(page, entry_id, url, recheck)
+                    self.assertEqual(2, code, output)
+                    self.assertIn(message, output)
+                    self.assertEqual(before, path.read_bytes())
+            code, output = interim(pages['press'])
+            self.assertEqual(0, code, output)
+            body = pages['press'].read_bytes()
+            digest = hashlib.sha256(body).hexdigest()
+            self.assertIn(f'int.res-2841: read Security Council resolution 2841 (2026) in the interim from Press '
+                          f'release SC/16536 of 2026-10-24 ({len(body)} bytes, SHA-256 {digest}) on 2026-10-25; '
+                          'recheck by 2026-11-20', output)
+            self.assertIn('  The Security Council today extended the Darfur arms embargo, unanimously adopting '
+                          'resolution 2841 (2026).\n  The measures remain in force until 12 September 2027.\n', output)
+            self.assertNotIn('meeting began', output)
+            written = next(each for each in json.loads(path.read_text(encoding='utf-8'))['entries']
+                           if each['id'] == 'int.res-2841')
+            self.assertEqual((dict(self.INTERIM, sha256=digest),
+                              {'ref': 'docs/reading.md#sc16536', 'read': '2026-10-25', 'verified': True}),
+                             (written['interim'], written['source']))
+            code, output = self.guard(root, '2026-11-01')
+            self.assertEqual(0, code, output)
+            code, output = self.guard(root, '2026-11-21')
+            self.assertEqual(1, code, output)
+            self.assertIn('lapsed on 2026-11-20', output)
 
     def test_read_records_what_a_person_read_and_refuses_anything_it_cannot_prove(self):
         with tempfile.TemporaryDirectory() as scratch:

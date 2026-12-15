@@ -1211,6 +1211,21 @@ def read_instrument(register, entry_id):
     return None
 
 
+def reading_of(register, entry_id):
+    """The text an entry's measure rests on: its instrument's own text read from its primary source, else the interim
+    reading of an instrument not yet published (`interim`, from another official source reporting its text, until
+    its recheck day), else None. {version, read, sha256, url}, plus `recheck` for an interim reading."""
+    instrument = read_instrument(register, entry_id)
+    if instrument is not None:
+        return dict(instrument['consolidated'], url=instrument['primary'])
+    entry = entry_of(register, entry_id) or {}
+    interim = entry.get('interim')
+    if isinstance(interim, dict) and (entry.get('source') or {}).get('verified'):
+        return {'version': f'interim reading: {interim.get("document")}', 'read': interim.get('read'),
+                'sha256': interim.get('sha256'), 'url': interim.get('source'), 'recheck': interim.get('recheck')}
+    return None
+
+
 def embargo_errors(authority, record, register, today):
     """What keeps an authored embargo generation from being written on `today` (an ISO day): its shape, a text read
     from its primary source and in force (a measure renewed for a period rests on the renewal, whose sunset is the
@@ -1247,15 +1262,18 @@ def embargo_errors(authority, record, register, today):
             errors.append(f'{where} is no ISO 3166-1 country or ISO 3166-2 subdivision of one {TOOL} knows')
         if destination['measure'] not in MEASURES:
             errors.append(f'{where}: measure is {", ".join(MEASURES[:-1])} or {MEASURES[-1]}')
-        instrument = read_instrument(register, destination['entry'])
-        if instrument is None:
+        reading = reading_of(register, destination['entry'])
+        if reading is None:
             errors.append(f'{where}: entry {destination["entry"]!r} is not an instrument read from its primary source '
                           '(scripts/register-review.py read records it)')
-        elif jurisdiction is not None and instrument.get('jurisdiction') != jurisdiction:
+        elif jurisdiction is not None and jurisdiction_of_entry(register, destination['entry']) != jurisdiction:
             errors.append(f'{where}: entry {destination["entry"]!r} is an instrument of '
-                          f'{instrument.get("jurisdiction")}, not of {jurisdiction}')
+                          f'{jurisdiction_of_entry(register, destination["entry"])}, not of {jurisdiction}')
+        elif isinstance(reading.get('recheck'), str) and reading['recheck'] < today:
+            errors.append(f'{where}: entry {destination["entry"]!r} rests on an {reading["version"]} that lapsed on '
+                          f'{reading["recheck"]}; read the instrument itself')
         sunset = (entry_of(register, destination['entry']) or {}).get('sunset')
-        if instrument is not None and isinstance(sunset, str) and sunset <= today:
+        if reading is not None and isinstance(sunset, str) and sunset <= today:
             errors.append(f'{where}: entry {destination["entry"]!r} ended on {sunset}; read the resolution or act '
                           'that renews or replaces its measure, or drop the destination')
         if any(len(destination[key].encode('utf-8')) > MAX_TEXT for key in DESTINATION_KEYS):
@@ -1267,11 +1285,12 @@ def embargo_errors(authority, record, register, today):
 
 
 def embargo_texts(record, register):
-    """{entry id: the text read} of every instrument a generation rests on: each destination's."""
+    """{entry id: the text read} of every instrument a generation rests on: each destination's (an interim reading's
+    recheck day is no part of the text)."""
     ids = sorted({destination['entry'] for destination in record['destinations']})
-    instruments = {entry_id: read_instrument(register, entry_id) for entry_id in ids}
-    return {entry_id: dict(instrument['consolidated'], url=instrument['primary'])
-            for entry_id, instrument in instruments.items()}
+    texts = {entry_id: reading_of(register, entry_id) for entry_id in ids}
+    return {entry_id: {key: value for key, value in text.items() if key != 'recheck'}
+            for entry_id, text in texts.items()}
 
 
 def embargo_reading(record, register):
