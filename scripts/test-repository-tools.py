@@ -10448,7 +10448,9 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
                          'reads': ['tr.kvkk.rights', 'platform.apple']}]
             legal = self.legal_register([
                 self.legal_entry(),
-                self.legal_entry(id='tr.kvkk.rights', instrument=self.instrument(article='Article 11')),
+                self.legal_entry(id='tr.kvkk.rights', instrument=self.instrument(article='Article 11'), interim={
+                    'source': 'https://www.mevzuat.gov.tr/duyuru/1', 'document': 'Announcement 1 of 2026-11-19',
+                    'read': '2026-11-20', 'sha256': 'ef' * 32, 'recheck': '2026-12-20'}),
                 self.legal_entry(id='platform.apple', instrument=apple)],
                 review=self.schedule(next='2027-07-25', calendar=calendar))
             self.write_tree(root, self.register(self.entries()), legal)
@@ -10498,6 +10500,7 @@ class RegisterReview(RegisterFixture, unittest.TestCase):
                 self.assertEqual({'ref': 'docs/reading.md#kvkk', 'read': '2026-12-16', 'verified': True},
                                  entries[entry_id]['source'])
             self.assertIsNone(entries['platform.apple']['instrument']['consolidated'])
+            self.assertNotIn('interim', entries['tr.kvkk.rights'], 'the instrument\'s own reading ends its interim one')
             self.assertEqual([{'event': 'Second quarter', 'day': '2027-06-30', 'scan': 'light', 'verified': True},
                               dict(calendar[1], reads=['platform.apple'])], register['review']['calendar'],
                              'a reading recorded leaves the scans that scheduled it')

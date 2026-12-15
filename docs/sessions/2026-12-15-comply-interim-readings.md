@@ -23,7 +23,8 @@ Follows [the relay over stream servers](2026-12-15-net-reach-ice-relay-streams.m
   `register-review.py interim --file PAGE --url URL --entry ID --recheck DAY --ref DOC` reads a saved page through the
   new press.un.org reader (`un-press`: the release's symbol and its first day, in the year its address files it
   under) and records the bytes' SHA-256. It refuses a page that never names the entry's resolution, and it prints
-  the sentences that name the resolution or a day its measures run until.
+  the sentences that name the resolution or a day its measures run until. `read` drops the interim once the
+  instrument's own text is recorded. The rule generation keeps rendering such an entry `read = false`.
 
 ## Evidence
 
@@ -36,13 +37,21 @@ Follows [the relay over stream servers](2026-12-15-net-reach-ice-relay-streams.m
   `SanctionsLists.test_a_destination_rests_on_an_interim_reading_until_its_recheck_day` (generation texts, lapse
   in guard and importer, an unverified source, a new generation once the instrument itself is read).
 - Teeth: removing the interim check fails 10 cases, the lapse clause alone fails 1, and the importer's lapse fails 1.
+  `read` keeping the interim fails `test_read_records_what_a_person_read_and_refuses_anything_it_cannot_prove`.
+- The `un-press` reader has met only fixture pages. If it refuses the real saved page (for example, if the first
+  day on it is not the issue day), the reader is fixed against that file; the person saving it is not at fault.
 - The four register classes (90 cases) pass except the known Sudan case; `check-repository` and `check-master-plan`
   pass.
 
 ## Next
 
-The user saves the release, then one command records it. Then the entry `un.res-2841-2026.sudan-renewal`, written
-from the printed text, with `effective` 2026-12-11 and the release's own end day, recheck 2027-01-15. Then deprecate
+First re-query the Digital Library for S/RES/2841 (2026): if its record exists, read the resolution itself
+(fetch and `read`), with no interim. Otherwise the user opens https://press.un.org/en/2026/sc16536.doc.htm in a
+browser and saves it with "Save page as, Webpage, HTML only" to `D:\Dev\cerid\build\legal-reading\sc16536.doc.htm`.
+Then add the entry's skeleton and run `python scripts/register-review.py --register cmake/legal-register.json interim
+--file build/legal-reading/sc16536.doc.htm --url https://press.un.org/en/2026/sc16536.doc.htm --entry
+un.res-2841-2026.sudan-renewal --recheck 2027-01-15 --ref <that batch's note>#reading`. Then finish the entry
+from the printed text, with `effective` 2026-12-11 and the release's own end day. Then deprecate
 2830, repoint SD-DC/DE/DN/DS/DW and their bases (and the 1591 note), regenerate `int.rules.toml` and the UN
 embargo generation, update `test_imported` and `test_the_un_embargo_is_written_from_the_resolutions`, and run
 `crd-comply-sanctions-imported`.

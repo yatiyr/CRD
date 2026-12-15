@@ -2109,6 +2109,7 @@ def command_read(args, root):
     for entry, version, digest in readings:
         entry['instrument']['consolidated'] = {'version': version, 'read': manifest['day'], 'sha256': digest}
         entry['source'] = {'ref': ref, 'read': manifest['day'], 'verified': True}
+        entry.pop('interim', None)  # the instrument's own text replaces any interim reading of it
         print(f'{entry["id"]}: read {entry["instrument"]["name"]} at {version} on {manifest["day"]}')
     recorded = {entry['id'] for entry, _, _ in readings}
     for event in register['review']['calendar']:
