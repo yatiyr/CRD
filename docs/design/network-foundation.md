@@ -4680,7 +4680,9 @@ sequences against a model of the composition), `test_tls_policy.cpp` (a session 
      (`IoLoopCounters::streamed`); TURN's messages go to the relay and a peer's STUN to its session. A relayed socket's
      QUIC on such an allocation is ChannelData through the connection (`RelayRoute::stream`: `wrap` writes the header
      in place and returns `Sent`, the cached `RelayHint` too), padded, never its datagram socket, which then neither
-     carries nor holds it back (`QuicHost::relay_held`); probes and Send indications go through the relay, and so
+     carries it nor holds it back while another socket of the set has room (`QuicHost::relay_held`; the host writes
+     into some socket's queue slot first, so with every socket held, a one-socket host's backed-up datagram socket
+     stalls the stream path until it drains: open, 2026-12-15); probes and Send indications go through the relay, and so
      through the connection. The full-connection rule: what the connection has no room for past its requests' room is
      dropped whole, as a full path drops a datagram, and QUIC's recovery and congestion control answer for it (holding
      the connection back instead would need a per-datagram look at the stream on every relayed send; a throughput lead
