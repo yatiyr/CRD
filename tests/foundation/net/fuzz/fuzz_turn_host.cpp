@@ -38,6 +38,7 @@
 //     holding a message or asking for room; every Binding request a stranger's connection sent whole answered (an
 //     answer's room) before its FIN, and once writes are free; after the client's end, a connection of whole
 //     requests reset only stream_drain_ns from the end or at its setup bound, and none open stream_drain_ns past it;
+//     a closed connection's allocation ended;
 //   - no spin: a host asleep after two turns in a row holds no connection or listener that both turns' waits reported
 //     unchanged and that is still unchanged (the peer's end stays readable after it is read, as a host's socket
 //     reports it).
@@ -93,6 +94,16 @@ struct Reader
 
     [[nodiscard]] bool done() const { return at >= size; }
     u8 byte() { return (at < size) ? data[at++] : u8{0U}; }
+    // The next `count` bytes into `out`, which keeps what it held past the input's end (zeros, as byte() reads it).
+    void take(u8* out, usize count)
+    {
+        const usize taken = (count < size - at) ? count : size - at;
+        if (taken != 0U)
+        {
+            std::memcpy(out, data + at, taken);
+            at += taken;
+        }
+    }
 };
 
 class Clock final : public TransportClock
@@ -262,6 +273,10 @@ struct World
             if (seen.live && (!stream.open || seen.generation != stream.generation))
             {
                 lose(seen.peer);
+                // Its close ended its allocation, however it closed (a slot taken again by the same peer aside).
+                const bool reused = stream.open && stream.peer == seen.peer;
+                CRD_FUZZ_REQUIRE(reused ||
+                                 !host->server().allocated(static_cast<u16>(kTurnMaxListeners + slot), seen.peer));
                 // A FIN after the client's end: every request it sent whole was answered first.
                 CRD_FUZZ_REQUIRE(scripted.fins[slot] == seen.fins || !answerable(seen) ||
                                  seen.answers == seen.requests);
@@ -271,7 +286,7 @@ struct World
                 const bool ended = seen.ended || (same && stream.end_read);
                 const u64 ended_ns = seen.ended ? seen.ended_ns : clock.now;
                 const bool faulted = seen.faulted || (same && (stream.refused || stream.error != SocketError::None));
-                CRD_FUZZ_REQUIRE(scripted.resets[slot] == seen.resets || !ended || !seen.clean || faulted ||
+                CRD_FUZZ_REQUIRE(scripted.resets[slot] == seen.resets || !ended || !requests_only(seen) || faulted ||
                                  clock.now >= ended_ns + drain_ns ||
                                  (!seen.allocated && clock.now >= seen.accepted_ns + setup_ns));
                 seen.live = false;
@@ -328,10 +343,17 @@ struct World
         }
     }
 
-    // Whether a connection's answers are counted: a stranger's, its bytes whole Binding requests, every answer seen.
+    // Whether a connection carried whole Binding requests alone: a stranger's (the second client writes its own
+    // messages on its connection, past deliver()).
+    [[nodiscard]] static bool requests_only(const Tracked& seen)
+    {
+        return seen.clean && !(seen.peer == kClientEnds[1]);
+    }
+
+    // Whether a connection's answers are counted: one of requests alone, every answer seen.
     [[nodiscard]] bool answerable(const Tracked& seen) const
     {
-        return seen.clean && !(seen.peer == kClientEnds[1]) && poller->messages_lost == 0U;
+        return requests_only(seen) && poller->messages_lost == 0U;
     }
 
     // Whether an open connection that is still answerable has requests unanswered.
@@ -503,10 +525,7 @@ void stream_op(World& world, Reader& input, u8 op, u8 arg)
         {
             u8 bytes[64] = {};
             const usize size = input.byte() % sizeof(bytes);
-            for (usize index = 0U; index < size; ++index)
-            {
-                bytes[index] = input.byte();
-            }
+            input.take(bytes, size);
             deliver(world, stream, bytes, size);
             break;
         }
@@ -667,10 +686,7 @@ void run(World& world, Reader& input)
                 ScriptedDatagram forged;
                 forged.peer = ((arg & 2U) != 0U) ? end.self : kPeers[0];
                 forged.size = input.byte() % 64U;
-                for (usize index = 0U; index < forged.size; ++index)
-                {
-                    forged.bytes[index] = input.byte();
-                }
+                input.take(forged.bytes, forged.size);
                 static_cast<void>(poller.sockets[0].deliver(forged));
                 break;
             }

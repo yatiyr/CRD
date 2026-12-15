@@ -1422,20 +1422,31 @@ TEST_CASE("TURN server host over TCP: answers waiting at the client's end leave 
     REQUIRE(allocate(host, clock, end));
     const Endpoint client = end.socket.local_endpoint();
     REQUIRE(host.server().allocated(static_cast<u16>(kTurnMaxListeners), client));
+    UdpSocket peer = open_loopback();
+    REQUIRE(peer.is_open());
+    REQUIRE(end.client.permit(peer.local_endpoint().address, clock.now));
+    End* const clients[] = {&end};
+    REQUIRE(turn_until(host, clock, clients, 1U, [&] { return end.permitted; }));
     const u32 before = end.answers;
 
-    // Two Binding requests and the client's end (shutdown of its sending side) while the host's writes are held:
-    // both answered into the connection's buffer, which waits for room. The allocation ends at once, so no peer's
-    // data is queued behind the answers.
+    // Two Binding requests, a Send and the client's end (shutdown of its sending side) while the host's writes are
+    // held: both requests answered into the connection's buffer, which waits for room, and the Send relayed before
+    // the allocation ends, at once, so no peer's data is queued behind the answers.
     poller.hold = true;
     u8 request[32] = {};
     end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 1U)));
     end.write_all(ConstSpan<u8>(request, binding_request(request, 20U, 2U)));
+    const u8 data[5] = {'d', 'r', 'a', 'i', 'n'};
+    REQUIRE(end.client.send(peer.local_endpoint(), ConstSpan<u8>(data, sizeof(data)), Ecn::NotEct, false, clock.now) ==
+            TurnSend::Sent);
     REQUIRE(end.socket.shutdown_send() == SocketError::None);
     REQUIRE(
         turn_until(host, clock, nullptr, 0U, [&] { return poller.ended && host.server().counters().bindings == 2U; }));
     CHECK_FALSE(host.server().allocated(static_cast<u16>(kTurnMaxListeners), client));
     CHECK(host.connections_open() == 1U);
+    u8 got[kBytes] = {};
+    Endpoint from;
+    CHECK(receive_one(host, peer, got, from) == sizeof(data));
     const u64 end_ns = clock.now;
     bool fin = false;
     SECTION("room comes: every answer, then a FIN")
