@@ -36,7 +36,10 @@
 //     as the host goes; the listener resting 100 ms after a refused accept and listening again after; a connection the
 //     server never allocated for closed stream_setup_ns after its accept; once writes are free again, no connection
 //     holding a message or asking for room; every Binding request a stranger's connection sent whole answered (an
-//     answer's room) before its FIN, and once writes are free.
+//     answer's room) before its FIN, and once writes are free;
+//   - no spin: a host asleep after two turns in a row holds no connection or listener that both turns' waits reported
+//     unchanged and that is still unchanged (the peer's end stays readable after it is read, as a host's socket
+//     reports it).
 #include "datagram_poller_fixture.hpp"
 #include "turn_users.hpp"
 
@@ -342,13 +345,18 @@ struct World
         }
     }
 
-    // One turn: it allocates nothing; what the listener and the connections sent reaches the clients, and what a relay
-    // sent leaves with the DF its Send asked for; a connection the server never allocated for lasts stream_setup_ns.
+    // One turn: it allocates nothing; a host asleep after it and after the turn before holds no connection or
+    // listener both turns' waits reported unchanged, and still unchanged (a spin; one asleep turn may leave a stream
+    // its budget did not read, which the next turn's budget reads); what the listener and the connections sent reaches
+    // the clients, and what a relay sent leaves with the DF its Send asked for; a connection the server never
+    // allocated for lasts stream_setup_ns.
     void turn()
     {
         const usize allocations = allocator.allocations();
-        static_cast<void>(host->poll());
+        const bool asleep = host->poll() > clock.now;
         CRD_FUZZ_REQUIRE(allocator.allocations() == allocations);
+        CRD_FUZZ_REQUIRE(!(asleep && asleep_before) || poller->spinning() == 0U);
+        asleep_before = asleep;
         for (const ScriptedSend& sent : poller->sent)
         {
             if (sent.slot != 0U)
@@ -415,6 +423,7 @@ struct World
     Tracked tracked[kScriptedStreams];
     u64 rested = 0U;  // refused accepts seen
     u64 rest_ns = 0U; // when the last of them came
+    bool asleep_before = false; // the last turn left the host asleep
 };
 
 // A relayed slot the input names, or the listener's.

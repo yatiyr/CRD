@@ -9,6 +9,7 @@
 #include <crd/net/stream_poller.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +32,8 @@ using crd::net::testing::CountingAllocator;
 constexpr u64 kWaitNs = 20'000'000U;
 constexpr u32 kSlots = 4U;
 constexpr usize kReports = 16U;
+// A wait long enough to tell a sleep from a spin on its thread's CPU time, at Windows' tick too.
+constexpr u64 kSleepNs = 200'000'000U;
 
 struct Listening
 {
@@ -608,6 +611,61 @@ TEST_CASE("TcpPoller: a paused slot's reset waits for its resume, and the wait g
     CHECK(woken.spent < kPrompt);
     u8 got[4] = {};
     CHECK(pair.server->read(Span<u8>(got)).error == SocketError::Reset);
+}
+
+TEST_CASE("TcpPoller: a slot waiting for room is not woken by the peer's end, only by an error", "[net][tcp][poller]")
+{
+    // A host reads the peer's end only while it asks to read: one reported to a slot that waits for room alone would
+    // end every wait at once until the peer read. Windows' hosts report a hang-up whatever a socket asks; Linux's and
+    // macOS' an end only to a reader.
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+    Accepted pair;
+    // The peer's end before its reset, or its reset alone. The end comes before the slot is filled: its segment may
+    // open the peer's window, which is room.
+    const bool ended = GENERATE(true, false);
+    if (ended)
+    {
+        REQUIRE(pair.server->shutdown_send() == SocketError::None);
+        std::this_thread::sleep_for(kLater);
+    }
+    static_cast<void>(fill_until_full(pair));
+    // Waits that report nothing, each to its time, and one long one asleep: a wait that went round its host's look
+    // again and again would spend its time on the CPU.
+    const auto quiet = [&pair, clock_floor]
+    {
+        StreamReady reports[kReports];
+        for (usize turn = 0U; turn < 3U; ++turn)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const usize count = pair.poller.wait(Span<StreamReady>(reports, kReports), kWaitNs);
+            const auto spent = std::chrono::steady_clock::now() - start;
+            CHECK(count == 0U);
+            CHECK(spent >= std::chrono::nanoseconds(kWaitNs) - clock_floor);
+        }
+        const u64 cpu = crd::net::testing::thread_cpu_ns();
+        CHECK(pair.poller.wait(Span<StreamReady>(reports, kReports), kSleepNs) == 0U);
+        CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+    };
+    if (ended)
+    {
+        quiet();
+        // Asked to read, the slot is reported and reads the end; under room alone again, nothing more.
+        pair.poller.interest(0U, kStreamReadable | kStreamWritable);
+        CHECK((wait_for(pair.poller, 0U, kStreamReadable) & kStreamReadable) != 0U);
+        u8 got[4] = {};
+        CHECK(pair.client->read(Span<u8>(got)).ended);
+        pair.poller.interest(0U, kStreamWritable);
+        quiet();
+    }
+    // A reset is reported at once for the room the slot waits for, and named by the next write.
+    pair.poller.close(1U, true);
+    const Woken woken = wait_long(pair.poller, 0U, kStreamWritable);
+    CHECK(woken.ready == kStreamWritable);
+    CHECK(woken.spent < kPrompt);
+    const u8 byte = 1U;
+    const StreamResult result = pair.client->write(ConstSpan<u8>(&byte, 1U));
+    CHECK(result.error != SocketError::None);
+    CHECK(result.error != SocketError::Busy);
 }
 
 TEST_CASE("TcpPoller: a connection refused is reported, and named by connected()", "[net][tcp][poller]")

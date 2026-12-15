@@ -8,11 +8,13 @@
 // host refuses, reads cut anywhere, the peer's end and its reset, and writes taken in part, left Busy, taking nothing
 // or refused for good. What a connection's socket takes is split back into TURN's messages (turn_frame), each one
 // whole and padded with zeros, for the caller to drain. It keeps SocketPoller's contract: readiness is level-triggered,
-// each ready socket is reported once a wait, a stream for its interests and an error whatever it asks. What the host
-// does against that contract (a slot opened twice or closed while free, a read or a send on a closed socket, a call on
-// a stream after a write refused for good, a message cut or never whole on a stream, a FIN the peer's end did not
-// prompt, room asked for with no write blocked) is counted in `faults`, `misframed`, `unprompted_fins` and
-// `writes_unblocked`. No test framework: the fuzz target takes it too.
+// each ready socket is reported once a wait, a stream for its interests (the peer's end, read or not, while it asks to
+// read, as a host's socket keeps reporting it) and an error as every interest it holds. What the host does against
+// that contract (a slot opened twice or closed while free, a read or a send on a closed socket, a call on a stream
+// after a write refused for good, a message cut or never whole on a stream, a FIN the peer's end did not prompt, room
+// asked for with no write blocked) is counted in `faults`, `misframed`, `unprompted_fins` and `writes_unblocked`, and
+// a stream or listener a wait would report again unchanged since its last report is named by spinning(). No test
+// framework: the fuzz target takes it too.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/containers/span.hpp>
@@ -156,15 +158,15 @@ public:
     [[nodiscard]] u8 wait(u8 /*interests*/, u64 /*timeout_ns*/) noexcept override;
 
     // Whether the next wait reports it, and as what: bytes or the peer's end while it asks to read, room while it asks
-    // to write, and an error whatever it asks, as every interest it holds (epoll's and kqueue's way).
-    [[nodiscard]] bool reported() const noexcept { return open && (error != SocketError::None || ready() != 0U); }
+    // to write, and an error as every interest it holds (SocketPoller's rule on every host); nothing while paused.
+    [[nodiscard]] bool reported() const noexcept { return open && ready() != 0U; }
     [[nodiscard]] u8 ready() const noexcept
     {
         if (error != SocketError::None)
         {
             return interests;
         }
-        const bool readable = inbound_size != 0U || (ended && !end_read);
+        const bool readable = inbound_size != 0U || ended;
         return static_cast<u8>((((interests & kStreamReadable) != 0U && readable) ? kStreamReadable : 0U) |
                                (((interests & kStreamWritable) != 0U && room != 0U) ? kStreamWritable : 0U));
     }
@@ -204,7 +206,30 @@ public:
     u8 frame[kScriptedStreamBytes] = {};   // what was taken of the message under way
     usize frame_size = 0U;
     u64 generation = 0U; // connections this slot held
+    u64 written = 0U;    // bytes its writes took
     ScriptedPoller* owner = nullptr;
+
+    // What a report of it rests on: the same state reported again, the host having had a turn between, is a spin.
+    struct State
+    {
+        u64 generation = 0U;
+        u64 written = 0U;
+        usize inbound_size = 0U;
+        usize room = 0U;
+        SocketError error = SocketError::None;
+        u8 interests = 0U;
+        bool ended = false;
+        bool end_read = false;
+        bool refused = false;
+        bool operator==(const State&) const = default;
+    };
+    [[nodiscard]] State state() const noexcept
+    {
+        return State{generation, written, inbound_size, room, error, interests, ended, end_read, refused};
+    }
+    State last_reported;    // as the last wait that reported it saw it
+    u64 reported_wait = 0U; // that wait (ScriptedPoller::waits), 0 for none since it was accepted
+    bool repeated = false;  // the wait before it reported it too, just so
 
 private:
     // Takes the whole messages off the front of `frame`, each to the owner's `messages`.
@@ -224,6 +249,21 @@ struct ScriptedListener
     u8 interests = 0U;
     cont::FixedArray<Endpoint, 8> waiting;   // the peers of connections waiting, oldest first
     cont::FixedArray<SocketError, 4> errors; // the host's refusals (a descriptor short) for the next accepts
+    u64 taken = 0U;                          // accepts that took a connection or a refusal
+
+    // What a report of it rests on, as ScriptedStream's.
+    struct State
+    {
+        usize waiting = 0U;
+        usize errors = 0U;
+        u64 taken = 0U;
+        u8 interests = 0U;
+        bool operator==(const State&) const = default;
+    };
+    [[nodiscard]] State state() const noexcept { return State{waiting.size(), errors.size(), taken, interests}; }
+    State last_reported;
+    u64 reported_wait = 0U;
+    bool repeated = false;
 };
 
 class ScriptedPoller final : public SocketPoller
@@ -353,6 +393,7 @@ public:
         listener.interests = kStreamReadable;
         listener.waiting.clear();
         listener.errors.clear();
+        listener.reported_wait = 0U;
         bound = listener.local;
         error = SocketError::None;
         return true;
@@ -386,6 +427,7 @@ public:
                 from.errors[index - 1U] = from.errors[index];
             }
             from.errors.pop_back();
+            ++from.taken;
             ++accept_errors;
             return nullptr;
         }
@@ -402,6 +444,7 @@ public:
             from.waiting[index - 1U] = from.waiting[index];
         }
         from.waiting.pop_back();
+        ++from.taken;
         stream.open = true;
         stream.interests = kStreamReadable;
         stream.inbound_size = 0U;
@@ -416,10 +459,24 @@ public:
         stream.refused = false;
         stream.short_write = false;
         stream.frame_size = 0U;
+        stream.reported_wait = 0U;
         ++stream.generation;
         ++accepts[slot];
         error = SocketError::None;
         return &stream;
+    }
+
+    // A report of `socket` (a stream or a listener) by the wait now ending.
+    template <typename Socket> void seen(Socket& socket) noexcept
+    {
+        socket.repeated = socket.reported_wait + 1U == waits && socket.state() == socket.last_reported;
+        socket.reported_wait = waits;
+        socket.last_reported = socket.state();
+    }
+    template <typename Socket> [[nodiscard]] bool spins(const Socket& socket) const noexcept
+    {
+        return socket.reported() && socket.reported_wait == waits && socket.repeated &&
+               socket.state() == socket.last_reported;
     }
 
     void interest(SocketKind kind, u32 index, u8 interests) noexcept override
@@ -468,21 +525,43 @@ public:
                 out[count++] = SocketReady{slot, kStreamReadable, SocketKind::Datagram};
             }
         }
+        ++waits;
         for (u32 slot = 0U; slot < kScriptedStreams && count < out.size(); ++slot)
         {
-            if (streams[slot].reported())
+            ScriptedStream& stream = streams[slot];
+            if (stream.reported())
             {
-                out[count++] = SocketReady{slot, streams[slot].ready(), SocketKind::Stream};
+                out[count++] = SocketReady{slot, stream.ready(), SocketKind::Stream};
+                seen(stream);
             }
         }
         for (u32 index = 0U; index < kScriptedListeners && count < out.size(); ++index)
         {
-            if (listeners[index].reported())
+            ScriptedListener& listener = listeners[index];
+            if (listener.reported())
             {
                 out[count++] = SocketReady{index, kStreamReadable, SocketKind::Listener};
+                seen(listener);
             }
         }
         return count;
+    }
+
+    // The streams and listeners the last two waits reported just as they are now: a host that sleeps with one, its
+    // turn after the first report having changed nothing, wakes at once, again and again, until its peer changes it
+    // (a spin).
+    [[nodiscard]] u32 spinning() const noexcept
+    {
+        u32 found = 0U;
+        for (const ScriptedStream& stream : streams)
+        {
+            found += spins(stream) ? 1U : 0U;
+        }
+        for (const ScriptedListener& listener : listeners)
+        {
+            found += spins(listener) ? 1U : 0U;
+        }
+        return found;
     }
 
     // Whether an open socket is bound to `endpoint`.
@@ -532,6 +611,7 @@ public:
 
     ScriptedStream streams[kScriptedStreams];
     ScriptedListener listeners[kScriptedListeners];
+    u64 waits = 0U;                                                // joint waits so far
     cont::FixedArray<ScriptedMessage, kScriptedMessages> messages; // what the streams took, the caller's to drain
     bool releasing = false; // the host is going: a FIN needs no peer's end before it
     u64 accepts[kScriptedStreams] = {};
@@ -615,6 +695,7 @@ inline StreamResult ScriptedStream::write(cont::ConstSpan<u8> bytes) noexcept
         return result;
     }
     room -= (room != kScriptedUnlimited) ? count : 0U;
+    written += count;
     owner->stream_taken += count;
     usize at = 0U;
     while (at < count)

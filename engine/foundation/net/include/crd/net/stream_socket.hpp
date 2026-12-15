@@ -40,7 +40,8 @@ public:
     // Ends the sending side once everything written has left; reads go on.
     [[nodiscard]] virtual SocketError shutdown_send() noexcept = 0;
     // Waits until one of `interests` holds or `timeout_ns` passes, and returns those that hold (0 when the time
-    // passed). An error or the peer's end counts as readable and writable: the next call reports it.
+    // passed). An error counts as every interest asked and the peer's end as readable, so a wait for room alone
+    // outlasts that end: the next call reports either.
     [[nodiscard]] virtual u8 wait(u8 interests, u64 timeout_ns) noexcept = 0;
 
 protected:

@@ -97,12 +97,48 @@ struct AfdWaiter
 };
 #endif
 
-// One socket's wait for `interests`: the readiness within them (all of them for an error or the peer's end), 0 when
-// `timeout_ns` passed. On Windows a wait with time sleeps on AFD's poll beside the thread's high-resolution timer, so
-// it ends within the timer's precision of its time where WSAPoll() waits whole milliseconds to the timer tick (a 300 us
-// wait took 1.5 ms, and some ended early); the poll is the one WSAPoll() makes, level-triggered and registering
-// nothing, so what is ready already ends the wait at once and a TcpPoller watching the socket keeps its own. A look,
-// and a host that refuses the poll, wait in the host's poll(). As for every call on one socket, closing it from
+#if CRD_OS_WINDOWS
+// One socket's wait for room alone in select(), which reports room and a reset and never the peer's end, where
+// WSAPoll() reports that end (POLLHUP alone) whatever a socket asks (build 26300): kStreamWritable, 0 when `timeout_ns`
+// passed. select() ends on the timer tick, early too, so the time left is waited again.
+[[nodiscard]] u8 wait_room(NativeSocket handle, u64 timeout_ns) noexcept
+{
+    const i64 start = time::TickClock::now_ns();
+    for (u64 left = timeout_ns;;)
+    {
+        fd_set room;
+        fd_set failed;
+        FD_ZERO(&room);
+        FD_ZERO(&failed);
+        FD_SET(handle, &room);
+        FD_SET(handle, &failed); // a connection that failed
+        const u64 micros = left / 1'000U + (((left % 1'000U) != 0U) ? 1U : 0U);
+        const u64 seconds = micros / 1'000'000U;
+        timeval wait{};
+        wait.tv_sec = static_cast<long>((seconds < static_cast<u64>(LONG_MAX)) ? seconds : static_cast<u64>(LONG_MAX));
+        wait.tv_usec = static_cast<long>(micros % 1'000'000U);
+        const int ready = ::select(0, nullptr, &room, &failed, &wait);
+        if (ready != 0)
+        {
+            return kStreamWritable; // room, or an error (the next call names it)
+        }
+        const u64 spent = static_cast<u64>(time::TickClock::now_ns() - start);
+        if (spent >= timeout_ns)
+        {
+            return 0U;
+        }
+        left = timeout_ns - spent;
+    }
+}
+#endif
+
+// One socket's wait for `interests`: the readiness within them (all of them for an error, readable for the peer's
+// end), 0 when `timeout_ns` passed. On Windows a wait with time sleeps on AFD's poll beside the thread's
+// high-resolution timer, so it ends within the timer's precision of its time where WSAPoll() waits whole milliseconds
+// to the timer tick (a 300 us wait took 1.5 ms, and some ended early); the poll is the one WSAPoll() makes,
+// level-triggered and registering nothing, so what is ready already ends the wait at once and a TcpPoller watching
+// the socket keeps its own. A look, and a host that refuses the poll, wait in the host's poll() (in select() for room
+// alone). As for every call on one socket, closing it from
 // another thread while it waits is outside the contract (AFD would end the wait early, reporting nothing).
 [[nodiscard]] u8 wait_socket(u64 handle, u8 interests, u64 timeout_ns) noexcept
 {
@@ -127,16 +163,26 @@ struct AfdWaiter
         }
         return (block.Status == 0 && info.count != 0U) ? afd_readiness(info.handles[0].events, interests) : 0U;
     }
+    if (interests == kStreamWritable)
+    {
+        return wait_room(native(handle), timeout_ns);
+    }
+    // WSAPoll()'s POLLHUP alone is the peer's end, read by a reader.
+    constexpr short hang_up = POLLHUP;
+#else
+    // poll()'s POLLHUP is both ways shut: the next call reports it as an error does.
+    constexpr short hang_up = 0;
 #endif
     const short events = static_cast<short>((((interests & kStreamReadable) != 0U) ? kPollReadable : 0) |
                                             (((interests & kStreamWritable) != 0U) ? kPollWritable : 0));
     const short ready = wait_native(native(handle), events, timeout_ns);
-    if ((ready & ~(kPollReadable | kPollWritable)) != 0)
+    if ((ready & ~(kPollReadable | kPollWritable | hang_up)) != 0)
     {
-        return interests; // POLLHUP or POLLERR: the next call reports them
+        return interests; // POLLERR or POLLHUP: the next call reports them
     }
-    return static_cast<u8>((((ready & kPollReadable) != 0) ? kStreamReadable : 0U) |
-                           (((ready & kPollWritable) != 0) ? kStreamWritable : 0U));
+    return static_cast<u8>(((((ready & (kPollReadable | hang_up)) != 0) ? kStreamReadable : 0U) |
+                            (((ready & kPollWritable) != 0) ? kStreamWritable : 0U)) &
+                           interests);
 }
 
 [[nodiscard]] SocketError make_nonblocking(NativeSocket handle) noexcept

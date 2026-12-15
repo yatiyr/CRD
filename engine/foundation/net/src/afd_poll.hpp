@@ -54,8 +54,10 @@ inline constexpr ULONG kAfdDisconnect = 0x0008U;
 inline constexpr ULONG kAfdAbort = 0x0010U;
 inline constexpr ULONG kAfdAccept = 0x0080U;
 inline constexpr ULONG kAfdConnectFail = 0x0100U;
-// What is reported whatever the interests, as poll() reports a hang-up or an error.
-inline constexpr ULONG kAfdFailed = kAfdDisconnect | kAfdAbort | kAfdConnectFail;
+// What a reader asks for: bytes, a connection, or the peer's end (as epoll's EPOLLRDHUP, never asked without a read).
+inline constexpr ULONG kAfdReading = kAfdReceive | kAfdAccept | kAfdDisconnect;
+// What is reported whatever the interests: an error (a reset, a failed connection).
+inline constexpr ULONG kAfdFailed = kAfdAbort | kAfdConnectFail;
 
 struct AfdPollHandle
 {
@@ -158,20 +160,20 @@ struct AfdCalls
     info.timeout.QuadPart = LLONG_MAX;
     info.count = 1U;
     info.handles[0].handle = base;
-    info.handles[0].events = (((interests & kStreamReadable) != 0U) ? (kAfdReceive | kAfdAccept) : 0U) |
+    info.handles[0].events = (((interests & kStreamReadable) != 0U) ? kAfdReading : 0U) |
                              (((interests & kStreamWritable) != 0U) ? kAfdSend : 0U) | kAfdFailed;
     return info;
 }
 
-// What a completed poll's `events` report within `interests`: all of them for an error or the peer's end, which the
-// next call reports.
+// What a completed poll's `events` report within `interests`: all of them for an error, which the next call names; the
+// peer's end as readable, which the next read reports.
 [[nodiscard]] inline u8 afd_readiness(ULONG events, u8 interests) noexcept
 {
     if ((events & kAfdFailed) != 0U)
     {
         return interests;
     }
-    return static_cast<u8>(((((events & (kAfdReceive | kAfdAccept)) != 0U) ? kStreamReadable : 0U) |
+    return static_cast<u8>(((((events & kAfdReading) != 0U) ? kStreamReadable : 0U) |
                             (((events & kAfdSend) != 0U) ? kStreamWritable : 0U)) &
                            interests);
 }

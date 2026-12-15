@@ -6,8 +6,11 @@
 //
 //   level     readiness is level-triggered: a token whose socket stays ready is reported again by the next wait(), so
 //             a host takes a bounded share per turn and forgets the rest.
-//   interest  a token is reported for its interests only, but an error or a hang-up always is while it has one; a
-//             paused token (none) reports nothing, its error or end included, until it resumes.
+//   interest  a token is reported for its interests only: the peer's end as readable while it asks to read (epoll's
+//             EPOLLRDHUP, kqueue's read filter; Windows reports a hang-up whatever a socket asks, so its hosts ask for
+//             it with a read alone, and the poll set sleeps on its event while a look sees one no entry reads), an
+//             error as every interest it holds; a paused token (none) reports nothing, its error included, until it
+//             resumes.
 //   host      epoll on Linux, kqueue on macOS; on Windows a completion port, with socket notifications from build 20348
 //             and AFD's poll before (CRD_NET_STREAM_QUEUE chooses, afd_poll.hpp), and where the host refuses both a
 //             dense poll set, O(watched sockets) per look, whose wait under a timer tick looks only once its event is
@@ -62,8 +65,8 @@ public:
     void forget(u32 token) noexcept;
     // Stops watching `token`, whose socket `handle` outlives the set (a borrowed listener): its registration ends.
     void release(u32 token, u64 handle) noexcept;
-    // Waits until a token is ready or `timeout_ns` passes and fills `out`, one report a token (an error or a hang-up
-    // reports its interests); the count, 0 when the time passed or a signal interrupted the wait.
+    // Waits until a token is ready or `timeout_ns` passes and fills `out`, one report a token (an error reports its
+    // interests); the count, 0 when the time passed or a signal interrupted the wait.
     [[nodiscard]] usize wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept;
 
 private:

@@ -356,21 +356,44 @@ constexpr long kSetEvents = FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLO
 // unless a process raised the host's timer resolution).
 constexpr u64 kTickMarginNs = 16'000'000U;
 
-// What a poll set's look saw of an entry beyond its interests, an error or the peer's end: it sets the event once, so
-// every wait looks while a look still sees it.
+// What a poll set's look saw of an entry beyond its interests, an error: it sets the event once, so every wait looks
+// while a look still sees it.
 constexpr u8 kSeenFailed = 1U << 7U;
 // A note's mark that its token is on the set's list, so it is listed once until the next look.
 constexpr u8 kNoteListed = 1U << 6U;
+// What a look saw of the peer's end: it sets the event once and stays after a read (no recv signals it again), so
+// every wait of a token that reads looks while a look still sees it.
+constexpr u8 kSeenEnd = 1U << 5U;
+
+// Whether a look's `revents` hold an error: WSAPoll() reports a reset as POLLERR beside POLLHUP, the peer's end as
+// POLLHUP alone, whatever an entry asks (build 26300).
+[[nodiscard]] bool polled_error(short revents) noexcept
+{
+    return (revents & ~(kPollReadable | kPollWritable | POLLHUP)) != 0;
+}
+
+// What a look's `revents` report for `interests`: every interest for an error, the peer's end as readable.
+[[nodiscard]] u8 polled_readiness(short revents, u8 interests) noexcept
+{
+    if (polled_error(revents))
+    {
+        return interests;
+    }
+    return static_cast<u8>(((((revents & (kPollReadable | POLLHUP)) != 0) ? kStreamReadable : 0U) |
+                            (((revents & kPollWritable) != 0) ? kStreamWritable : 0U)) &
+                           interests);
+}
 
 // What a look saw of an entry, as the readiness owed for it.
 [[nodiscard]] u8 seen_readiness(short revents) noexcept
 {
-    if ((revents & ~(kPollReadable | kPollWritable)) != 0)
+    if (polled_error(revents))
     {
         return kSeenFailed;
     }
     return static_cast<u8>((((revents & kPollReadable) != 0) ? kStreamReadable : 0U) |
-                           (((revents & kPollWritable) != 0) ? kStreamWritable : 0U));
+                           (((revents & kPollWritable) != 0) ? kStreamWritable : 0U) |
+                           (((revents & POLLHUP) != 0) ? kSeenEnd : 0U));
 }
 
 // ---- The ready set on a completion port ----
@@ -439,10 +462,12 @@ static_assert(sizeof(ULONG_PTR) >= sizeof(u64), "a completion key carries a toke
 
 [[nodiscard]] UINT16 notify_events(u8 interests) noexcept
 {
-    // The peer's end always: an error or a hang-up is reported whatever the interests, as poll() reports them.
-    return static_cast<UINT16>((((interests & kStreamReadable) != 0U) ? SOCK_NOTIFY_REGISTER_EVENT_IN : 0U) |
-                               (((interests & kStreamWritable) != 0U) ? SOCK_NOTIFY_REGISTER_EVENT_OUT : 0U) |
-                               SOCK_NOTIFY_REGISTER_EVENT_HANGUP);
+    // The peer's end is a hang-up, asked for by a reader alone (IN alone never reports it; build 26300); an error is
+    // reported whatever a registration asks (SOCK_NOTIFY_EVENT_ERR, a reset beside OUT).
+    return static_cast<UINT16>((((interests & kStreamReadable) != 0U)
+                                    ? (SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_HANGUP)
+                                    : 0U) |
+                               (((interests & kStreamWritable) != 0U) ? SOCK_NOTIFY_REGISTER_EVENT_OUT : 0U));
 }
 
 [[nodiscard]] ULONG_PTR key_of(u32 token, u32 generation) noexcept
@@ -515,6 +540,10 @@ struct ReadySet::Native
     u32* owing = nullptr;
     u32 owing_count = 0U;
     bool blind = false; // the last look failed
+    // Entries the last look saw that WSAPoll() reports for nothing they ask (the peer's end to one that does not
+    // read): while there are any, a wait in WSAPoll() would end at once, so the wait sleeps on the event alone (a
+    // reset or room sets it).
+    u32 hung = 0U;
     // Where the host lets it, the set is a completion port instead and the poll set is not made: a wait costs what is
     // ready, not what is watched. With socket notifications each watched socket's registration (level-triggered,
     // persistent) queues it while it is ready, again after each take; before them, each has AFD's poll.
@@ -734,11 +763,13 @@ usize ReadySet::Native::report_notified(OVERLAPPED_ENTRY* completions, ULONG tak
             continue;
         }
         const u8 wanted = interests[token];
-        const bool failed = (events & (SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_ERR)) != 0U;
-        const u8 ready = failed ? wanted
-                                : static_cast<u8>(((((events & SOCK_NOTIFY_EVENT_IN) != 0U) ? kStreamReadable : 0U) |
-                                                   (((events & SOCK_NOTIFY_EVENT_OUT) != 0U) ? kStreamWritable : 0U)) &
-                                                  wanted);
+        const u8 ready =
+            ((events & SOCK_NOTIFY_EVENT_ERR) != 0U)
+                ? wanted
+                : static_cast<u8>(
+                      ((((events & (SOCK_NOTIFY_EVENT_IN | SOCK_NOTIFY_EVENT_HANGUP)) != 0U) ? kStreamReadable : 0U) |
+                       (((events & SOCK_NOTIFY_EVENT_OUT) != 0U) ? kStreamWritable : 0U)) &
+                      wanted);
         if (ready != 0U)
         {
             filled = add_report(out, filled, token, ready);
@@ -983,7 +1014,7 @@ usize ReadySet::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
     {
         const u64 spent = static_cast<u64>(time::TickClock::now_ns() - began);
         const u64 left = (spent < timeout_ns) ? timeout_ns - spent : 0U;
-        if (left > kTickMarginNs && set.count != 0U)
+        if (left > kTickMarginNs && set.count != 0U && set.hung == 0U)
         {
             const int fired = look(wait_milliseconds(left - kTickMarginNs));
             if (fired > 0)
@@ -1012,16 +1043,12 @@ usize ReadySet::wait(cont::Span<StreamReady> out, u64 timeout_ns) noexcept
     const u32 start = set.rotation % set.count;
     for (u32 step = 0U; step < set.count && filled < out.size(); ++step)
     {
-        const PollEntry& entry = set.entries[(start + step) % set.count];
-        if (entry.revents == 0)
+        const u32 token = set.tokens[(start + step) % set.count];
+        const u8 ready = polled_readiness(set.entries[(start + step) % set.count].revents, m_interests[token]);
+        if (ready == 0U)
         {
             continue;
         }
-        const u32 token = set.tokens[(start + step) % set.count];
-        const bool failed = (entry.revents & ~(kPollReadable | kPollWritable)) != 0;
-        const u8 ready = failed ? m_interests[token]
-                                : static_cast<u8>((((entry.revents & kPollReadable) != 0) ? kStreamReadable : 0U) |
-                                                  (((entry.revents & kPollWritable) != 0) ? kStreamWritable : 0U));
         out[filled++] = StreamReady{token, ready};
         set.rotation = start + step + 1U;
     }
@@ -1056,7 +1083,9 @@ bool ReadySet::owed() noexcept
     for (u32 at = 0U; at < set.owing_count; ++at)
     {
         const u32 token = set.owing[at];
-        if (set.places[token] != kNoPlace && (m_note_of(m_owner, token) & (m_interests[token] | kSeenFailed)) != 0U)
+        const u8 interests = m_interests[token];
+        const u8 reads = ((interests & kStreamReadable) != 0U) ? kSeenEnd : 0U;
+        if (set.places[token] != kNoPlace && (m_note_of(m_owner, token) & (interests | kSeenFailed | reads)) != 0U)
         {
             return true;
         }
@@ -1064,9 +1093,9 @@ bool ReadySet::owed() noexcept
     return false;
 }
 
-// One look over the set, WSAPoll() waiting up to `timeout_ms`: how many entries are ready, negative when it failed.
-// What it saw is owed until taken, and nothing else is: every other socket sets the event when it becomes ready. A
-// failed look sees nothing and owes the next.
+// One look over the set, WSAPoll() waiting up to `timeout_ms`: how many entries are ready for what they ask, negative
+// when it failed. What it saw is owed until taken, and nothing else is: every other socket sets the event when it
+// becomes ready. A failed look sees nothing and owes the next.
 int ReadySet::look(int timeout_ms) noexcept
 {
     Native& set = *m_native;
@@ -1077,14 +1106,21 @@ int ReadySet::look(int timeout_ms) noexcept
     set.owing_count = 0U;
     const int fired = (set.count != 0U) ? ::WSAPoll(set.entries, set.count, timeout_ms) : 0;
     set.blind = fired < 0;
+    set.hung = 0U;
+    int ready = 0;
     for (u32 at = 0U; fired > 0 && at < set.count; ++at)
     {
-        if (set.entries[at].revents != 0)
+        const short revents = set.entries[at].revents;
+        if (revents != 0)
         {
-            owe(set.tokens[at], seen_readiness(set.entries[at].revents));
+            const u32 token = set.tokens[at];
+            owe(token, seen_readiness(revents));
+            const bool asked = polled_readiness(revents, m_interests[token]) != 0U;
+            ready += asked ? 1 : 0;
+            set.hung += asked ? 0U : 1U;
         }
     }
-    return fired;
+    return (fired < 0) ? fired : ready;
 }
 
 #endif

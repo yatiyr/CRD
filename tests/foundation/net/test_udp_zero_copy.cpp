@@ -4,6 +4,7 @@
 // delaying qdisc sends in place: the pages stay the host's until it is done, a full socket is Busy at once, and a
 // refused pin goes copied ([.netns]); the board compares the sender's CPU a byte both ways ([.udp-board]).
 
+#include "fine_wait_fixture.hpp"
 #include "ingress_fixture.hpp"
 
 #include <crd/core/environment.hpp>
@@ -385,16 +386,10 @@ TEST_CASE("a device that sends in place holds a zero-copy train's pages until it
 }
 
 #include <cstdio>
-#include <ctime>
 
 namespace
 {
-u64 thread_cpu_ns()
-{
-    timespec now{};
-    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
-    return (static_cast<u64>(now.tv_sec) * 1'000'000'000U) + static_cast<u64>(now.tv_nsec);
-}
+using crd::net::testing::thread_cpu_ns;
 
 // `messages` sends of `datagrams` datagrams of `size` bytes to the dummy device, lent at `zero_copy_bytes` and more
 // (0: copied): the sender's CPU a kilobyte.

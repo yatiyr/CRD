@@ -1,12 +1,14 @@
 // crd-net -- many datagram and stream sockets on one thread behind one wait (DatagramPoller and SocketPoller), on the
 // loopback (NET-REACH; docs/design/network-foundation.md#turn-host).
 
+#include "fine_wait_fixture.hpp"
 #include "ingress_fixture.hpp"
 
 #include <crd/net/socket_poller.hpp>
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <initializer_list>
 #include <thread>
@@ -21,6 +23,8 @@ using crd::net::testing::CountingAllocator;
 
 constexpr u64 kWaitNs = 20'000'000U;
 constexpr usize kReports = 16U;
+// A wait long enough to tell a sleep from a spin on its thread's CPU time, at Windows' tick too.
+constexpr u64 kSleepNs = 200'000'000U;
 constexpr usize kDatagramBytes = 1500U;
 
 UdpOptions loopback_options()
@@ -441,6 +445,82 @@ TEST_CASE("a host poller's listener stays reported while connections wait, one t
     } while (result.error == SocketError::Busy && std::chrono::steady_clock::now() < deadline);
     CHECK_FALSE(result.ended);
     CHECK(result.error != SocketError::None);
+}
+
+TEST_CASE("a host poller's stream waiting for room is not woken by the peer's end, only by an error",
+          "[net][socket-poller]")
+{
+    // SocketPoller's interest rule on every ready-set host: an end is reported to a stream that asks to read, an error
+    // whatever it asks. A turn host that waits for room has nothing to do with an end it does not read.
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+    CountingAllocator allocator;
+    HostPoller poller(allocator, 1U, 1U, 1U);
+    REQUIRE(poller.ready());
+    const Endpoint listener = listen_loopback(poller, 0U);
+    TcpSocket client = connect_to(listener);
+    REQUIRE(joint_wait_for(poller, SocketKind::Listener, 0U, kStreamReadable) == kStreamReadable);
+    SocketError error = SocketError::None;
+    StreamSocket* const accepted = poller.accept(0U, 0U, error);
+    REQUIRE(accepted != nullptr);
+    poller.unlisten(0U);
+    // The peer's end before its reset, or its reset alone. The end comes before the stream is filled: its segment may
+    // open the peer's window, which is room.
+    const bool ended = GENERATE(true, false);
+    if (ended)
+    {
+        REQUIRE(client.shutdown_send() == SocketError::None);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // Full: written until a write takes less than it was handed and a wait for room alone reports nothing.
+    u8 bytes[16384] = {};
+    poller.interest(SocketKind::Stream, 0U, kStreamWritable);
+    bool full = false;
+    for (usize turn = 0U; turn < 4096U && !full; ++turn)
+    {
+        usize took = sizeof(bytes);
+        while (took == sizeof(bytes))
+        {
+            took = accepted->write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+        }
+        SocketReady reports[kReports];
+        full = poller.wait(Span<SocketReady>(reports, kReports), 2'000'000U) == 0U;
+    }
+    REQUIRE(full);
+    // Waits that report nothing, each to its time, and one long one asleep, never round the host's look again and
+    // again.
+    const auto quiet = [&poller, clock_floor]
+    {
+        SocketReady reports[kReports];
+        for (usize turn = 0U; turn < 3U; ++turn)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const usize count = poller.wait(Span<SocketReady>(reports, kReports), kWaitNs);
+            const auto spent = std::chrono::steady_clock::now() - start;
+            CHECK(count == 0U);
+            CHECK(spent >= std::chrono::nanoseconds(kWaitNs) - clock_floor);
+        }
+        const u64 cpu = crd::net::testing::thread_cpu_ns();
+        CHECK(poller.wait(Span<SocketReady>(reports, kReports), kSleepNs) == 0U);
+        CHECK(crd::net::testing::thread_cpu_ns() - cpu < kSleepNs / 2U);
+    };
+    if (ended)
+    {
+        quiet();
+        poller.interest(SocketKind::Stream, 0U, kStreamReadable | kStreamWritable);
+        CHECK((joint_wait_for(poller, SocketKind::Stream, 0U, kStreamReadable) & kStreamReadable) != 0U);
+        u8 got[4] = {};
+        CHECK(accepted->read(Span<u8>(got, sizeof(got))).ended);
+        poller.interest(SocketKind::Stream, 0U, kStreamWritable);
+        quiet();
+    }
+    client.abort();
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(joint_wait_for(poller, SocketKind::Stream, 0U, kStreamWritable) == kStreamWritable);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    const StreamResult result = accepted->write(ConstSpan<u8>(bytes, 1U));
+    CHECK(result.error != SocketError::None);
+    CHECK(result.error != SocketError::Busy);
+    poller.close_stream(0U, true);
 }
 
 TEST_CASE("a host poller refuses stream slots and listeners out of range", "[net][socket-poller]")

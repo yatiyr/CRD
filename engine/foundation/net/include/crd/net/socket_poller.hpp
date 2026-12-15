@@ -9,9 +9,10 @@
 //
 //   level     readiness is level-triggered: a socket with datagrams, bytes, reports or connections left is reported
 //             again by the next wait, so a host takes a bounded share per turn and forgets the rest.
-//   interest  a datagram slot is reported readable; a stream slot or a listener for its interests only, but an error
-//             or the peer's end always is while it has one (StreamPoller's rule): a host asks for kStreamWritable only
-//             while a write is blocked, and pauses a listener (none) while it has no slot to accept into.
+//   interest  a datagram slot is reported readable; a stream slot or a listener for its interests only, the peer's end
+//             as readable while it asks to read and an error as every interest it holds (StreamPoller's rule): a host
+//             asks for kStreamWritable only while a write is blocked, and pauses a listener (none) while it has no
+//             slot to accept into.
 //   cost      what is ready, not what is open: the stream host's ready set (epoll on Linux, kqueue on macOS, a
 //             completion port on Windows with socket notifications or AFD's poll, the poll set where the host refuses
 //             both; CRD_NET_STREAM_QUEUE chooses as for streams), one set for every kind of socket.

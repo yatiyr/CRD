@@ -2130,6 +2130,7 @@ TEST_CASE("TURN server host on an injected poller: a coalescing socket's trains 
 
 namespace
 {
+using crd::net::testing::kScriptedUnlimited;
 using crd::net::testing::ScriptedMessage;
 using crd::net::testing::ScriptedStream;
 
@@ -2252,6 +2253,59 @@ TEST_CASE("TURN server host on an injected poller over TCP: messages past a turn
             CHECK(ending.fins[0] == 1U);
             CHECK(ending.resets[0] == 0U);
             CHECK(ending.misframed == 0U);
+            CHECK(ending.unprompted_fins == 0U);
+            CHECK(ending.faults == 0U);
+        }
+        poller.releasing = true;
+    }
+    SECTION("the client's end behind answers waiting for room: no report until room comes, then all and a FIN")
+    {
+        // A socket keeps reporting its peer's end, read or not, while it is asked to read: a connection that waits for
+        // room asks for room alone, or every wait would wake the host at once with nothing it could do. The end behind
+        // requests it has no room to read, or read with them (StreamResult allows it) while they wait.
+        for (const bool with_bytes : {false, true})
+        {
+            const std::unique_ptr<ScriptedPoller> own = std::make_unique<ScriptedPoller>(1U);
+            ScriptedPoller& ending = *own;
+            TurnHostConfig config = scripted_tcp_config(1U);
+            config.batch = 64U;
+            config.batches_per_poll = 4U;
+            TurnServerHost host(allocator, clock, config, ending);
+            REQUIRE(host.ready());
+            ending.listeners[0].waiting.push_back(kScriptedStrangers[0]);
+            static_cast<void>(host.poll());
+            ScriptedStream& stream = ending.streams[0];
+            stream.room = 0U;
+            constexpr u8 requests = 200U; // answers of 32 bytes or more: past one answer's room of the send bytes
+            for (u8 id = 1U; id <= requests; ++id)
+            {
+                binding_request(stream, id);
+            }
+            stream.ended = true;
+            stream.ends_with_bytes = with_bytes;
+            static_cast<void>(host.poll());
+            CHECK(stream.end_read == with_bytes);
+            REQUIRE(stream.open);
+            CHECK(stream.interests == kStreamWritable);
+            for (usize turn = 0U; turn < 3U; ++turn)
+            {
+                CHECK(host.poll() > clock.now); // the host sleeps
+                CHECK_FALSE(stream.reported());
+                CHECK(ending.spinning() == 0U);
+            }
+            stream.room = kScriptedUnlimited;
+            usize answers = 0U;
+            for (usize turn = 0U; turn < 8U && stream.open; ++turn)
+            {
+                static_cast<void>(host.poll());
+                CHECK(ending.spinning() == 0U);
+                answers += ending.messages.size();
+                ending.messages.clear();
+            }
+            CHECK(answers + ending.messages_lost == requests);
+            CHECK_FALSE(stream.open);
+            CHECK(ending.fins[0] == 1U);
+            CHECK(ending.resets[0] == 0U);
             CHECK(ending.unprompted_fins == 0U);
             CHECK(ending.faults == 0U);
         }

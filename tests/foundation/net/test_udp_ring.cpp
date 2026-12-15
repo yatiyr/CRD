@@ -3,6 +3,8 @@
 // wait on and close it, and on Linux the ICMP reports its lent slots hold ([.netns], router_namespace_fixture.hpp).
 // Every other real-socket case runs over the ring too, and again without it (the crd-net-udp-recvmmsg CTest).
 
+#include "fine_wait_fixture.hpp"
+
 #include <crd/core/environment.hpp>
 #include <crd/net/udp.hpp>
 
@@ -976,18 +978,11 @@ TEST_CASE("a lent slot takes a router's Packet Too Big report in a buffer of the
 #endif
 
 #if CRD_TEST_RING
-#include <ctime>
 #include <cstdio>
 
 namespace
 {
-// The receiving thread's CPU time, in nanoseconds.
-u64 thread_cpu_ns()
-{
-    timespec now{};
-    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
-    return (static_cast<u64>(now.tv_sec) * 1'000'000'000U) + static_cast<u64>(now.tv_nsec);
-}
+using crd::net::testing::thread_cpu_ns;
 
 // The datagrams a receive slot holds: a train's whole ones and its shorter last, or one.
 u64 datagrams_in(const ReceivedDatagram& slot)

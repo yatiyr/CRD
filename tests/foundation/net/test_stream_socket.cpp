@@ -477,6 +477,49 @@ TEST_CASE("a TCP wait reports at once what already holds: room, bytes a read lef
     CHECK(reset.server.read(Span<u8>(rest)).error == SocketError::Reset);
 }
 
+TEST_CASE("a TCP wait for room alone outlasts the peer's end and ends at its reset", "[net][tcp]")
+{
+    // Windows reports the end as a hang-up whatever a wait asks: AFD's poll is asked for it by a reader alone, and the
+    // poll set's arm waits for room in select().
+    constexpr u64 wait_ns = 20'000'000U;
+    constexpr auto clock_floor = std::chrono::microseconds(250);
+    Connected pair;
+    // The end comes before the socket is filled: its segment may open the peer's window, which is room.
+    REQUIRE(pair.server.shutdown_send() == SocketError::None);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    u8 bytes[16384] = {};
+    bool full = false;
+    for (usize turn = 0U; turn < 4096U && !full; ++turn)
+    {
+        usize took = sizeof(bytes);
+        while (took == sizeof(bytes))
+        {
+            took = pair.client.write(ConstSpan<u8>(bytes, sizeof(bytes))).bytes;
+        }
+        full = pair.client.wait(kStreamWritable, 2'000'000U) == 0U;
+    }
+    REQUIRE(full);
+    u8 ready = 0U;
+    for (usize turn = 0U; turn < 3U; ++turn)
+    {
+        CHECK(timed([&] { ready = pair.client.wait(kStreamWritable, wait_ns); }) >=
+              std::chrono::nanoseconds(wait_ns) - clock_floor);
+        CHECK(ready == 0U);
+    }
+    constexpr u64 sleep_ns = 200'000'000U; // asleep, never round the host's look again and again
+    const u64 cpu = crd::net::testing::thread_cpu_ns();
+    CHECK(pair.client.wait(kStreamWritable, sleep_ns) == 0U);
+    CHECK(crd::net::testing::thread_cpu_ns() - cpu < sleep_ns / 2U);
+    CHECK(timed([&] { ready = pair.client.wait(kStreamReadable | kStreamWritable, kPatience); }) < kPrompt);
+    CHECK((ready & kStreamReadable) != 0U);
+    pair.server.abort();
+    CHECK(timed([&] { ready = pair.client.wait(kStreamWritable, kPatience); }) < kPrompt);
+    CHECK(ready == kStreamWritable);
+    const StreamResult result = pair.client.write(ConstSpan<u8>(bytes, 1U));
+    CHECK(result.error != SocketError::None);
+    CHECK(result.error != SocketError::Busy);
+}
+
 TEST_CASE("a TCP wait that timed out leaves nothing behind: the next sees bytes and a connection at once", "[net][tcp]")
 {
     // A timed-out wait takes its pending request back before it returns: a hundred timed-out waits, each followed by

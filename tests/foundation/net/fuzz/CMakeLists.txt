@@ -52,8 +52,9 @@ crd_fuzz_target(crd-fuzz-net-turn-client
 #                       the poller's contract kept (room asked for exactly while a write is blocked), its counters
 #                       conserved against the sockets', relays within their range and count, nothing cut delivered, DF
 #                       as each Send asked, whole padded messages with a FIN only at their end, every whole request
-#                       answered, the listener's rest and the setup bound held, no allocation in a turn, every socket
-#                       closed at the end.
+#                       answered, the listener's rest and the setup bound held, no allocation in a turn, no
+#                       connection or listener left as a wait would report it again unchanged when the host sleeps
+#                       (no spin), every socket closed at the end.
 crd_fuzz_target(crd-fuzz-net-turn-host
     SOURCES fuzz_turn_host.cpp LIBRARIES crd-net CORPUS "${CMAKE_CURRENT_SOURCE_DIR}/corpus-turn-host")
 target_include_directories(crd-fuzz-net-turn-host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")

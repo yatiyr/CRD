@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 #else
+#include <ctime>
 #include <thread>
 #endif
 
@@ -44,6 +45,31 @@ constexpr FineSpan kFineWaitMargin = std::chrono::microseconds(250);
         return millisecond;
     }
     return (host >= millisecond || relative < millisecond) ? relative : millisecond;
+}
+
+// The calling thread's CPU time, in nanoseconds: a wait that spins spends its time here, one that sleeps none of it.
+// Windows counts it at its timer tick (15.625 ms unless a process raised the resolution).
+[[nodiscard]] inline u64 thread_cpu_ns() noexcept
+{
+#if CRD_OS_WINDOWS
+    FILETIME created{};
+    FILETIME exited{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (::GetThreadTimes(::GetCurrentThread(), &created, &exited, &kernel, &user) == FALSE)
+    {
+        return 0U;
+    }
+    const auto ticks = [](const FILETIME& time) // 100 ns units
+    {
+        return (static_cast<u64>(time.dwHighDateTime) << 32U) | static_cast<u64>(time.dwLowDateTime);
+    };
+    return (ticks(kernel) + ticks(user)) * 100U;
+#else
+    timespec now{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    return (static_cast<u64>(now.tv_sec) * 1'000'000'000U) + static_cast<u64>(now.tv_nsec);
+#endif
 }
 
 // The host's bare timer.

@@ -7,8 +7,9 @@
 //
 //   level     readiness is level-triggered: a socket with bytes left, or a listener with connections left, is reported
 //             again by the next wait(), so a host takes a bounded share per turn and forgets the rest.
-//   interest  a slot is reported for its interests only, but an error or the peer's end always is while it has one; a
-//             paused slot (none) reports nothing, its error or end included, until it resumes. A host asks for
+//   interest  a slot is reported for its interests only: the peer's end as readable, while it asks to read; an error
+//             as every interest it holds. A slot waiting for room alone is not woken by the end, which it would not
+//             read; a paused slot (none) reports nothing, its error included, until it resumes. A host asks for
 //             kStreamWritable only while a write is blocked, so an ordinary turn makes no system call to change it.
 //   memory    a TcpPoller's tables come from the injected allocator at construction; nothing is allocated after.
 //   cost      what is ready, not what is watched (queued()): epoll on Linux, kqueue on macOS; on Windows a
