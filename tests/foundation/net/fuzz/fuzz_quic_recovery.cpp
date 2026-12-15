@@ -1360,8 +1360,8 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     put_path(0x28U, 0x04U);
     put_path(0x29U, 0x00U);
     sink.add("multipath-two-slots", paths, at);
-    // A confirmed server whose Initial and Handshake keys are gone opens slot 2, closes slot 0 (its receive
-    // timestamps end) and carries on over slot 2 alone, which it cannot close.
+    // A confirmed server whose Initial and Handshake keys are gone opens slot 2, closes slot 0 (its unreported receive
+    // times forgotten) and carries on over slot 2 alone, which it cannot close.
     u8 handover[2U + 2U * 20U] = {0x2FU};
     at = 1U;
     const auto put_handover = [&](u8 op, u8 p)

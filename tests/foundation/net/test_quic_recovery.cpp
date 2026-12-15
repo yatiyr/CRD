@@ -598,22 +598,24 @@ TEST_CASE("quic recovery: PATH_ACK frames carry one path ID's ranges, ECN counts
           "[net][quic][recovery][multipath][receive-timestamps]")
 {
     // draft-ietf-quic-receive-ts-04 section 5: PATH_ACK_RECEIVE_TIMESTAMPS reports the packets of its path ID's
-    // space, which slot 2 holds here; slot 1's record is never this frame's.
+    // space, whose records are `own` here; another slot's record (`other`) is never this frame's.
     QuicAckTracker tracker;
     tracker.reset(QuicSpace::Application);
     QuicReceiveTimestampLog log;
     log.configure(4U, 0U);
+    QuicReceiveRecords own;
+    QuicReceiveRecords other;
     for (const u64 number : {0U, 1U, 4U})
     {
         CHECK(tracker.on_received(number, true, (number == 4U) ? Ecn::Ce : Ecn::NotEct, number * kMs, kRfcRule));
-        log.record(number, (number + 1U) * kMs, 2U);
+        log.record(own, number, (number + 1U) * kMs);
     }
-    log.record(3U, 6U * kMs, 1U);
+    log.record(other, 3U, 6U * kMs);
     u8 room[64];
     // Too small for even one range: nothing, and the ACK stays owed.
-    CHECK(tracker.write(Span<u8>(room, 4U), 4U * kMs, 3U, &log, 7U, 2U).bytes == 0U);
+    CHECK(tracker.write(Span<u8>(room, 4U), 4U * kMs, 3U, &log, &own, 7U).bytes == 0U);
     CHECK(tracker.ack_deadline_ns() != kNeverNs);
-    const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 4U * kMs + 800000U, 3U, &log, 7U, 2U);
+    const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 4U * kMs + 800000U, 3U, &log, &own, 7U);
     REQUIRE(written.bytes != 0U);
     CHECK(written.largest == 4U);
     CHECK(tracker.ack_deadline_ns() == kNeverNs);
@@ -629,8 +631,8 @@ TEST_CASE("quic recovery: PATH_ACK frames carry one path ID's ranges, ECN counts
     CHECK(frame.ack.largest == 4U);
     CHECK(frame.ack.first_range == 0U);
     CHECK(frame.ack.range_count == 1U);
-    // Slot 2's three, the latest first, from the basis a nanosecond below the first record (1 ms): 4 alone, then 1
-    // and 0 in one Timestamp Range.
+    // The three of `own`, the latest first, from the basis a nanosecond below the first record (1 ms): 4 alone, then
+    // 1 and 0 in one Timestamp Range.
     REQUIRE(frame.ack.timestamps);
     CHECK((frame.ack.timestamp_count == 3U && frame.ack.timestamp_range_count == 2U));
     QuicAckTimestamps walk(frame.ack);
@@ -642,23 +644,17 @@ TEST_CASE("quic recovery: PATH_ACK frames carry one path ID's ranges, ECN counts
         CHECK((stamp.number == expected.number && stamp.time == expected.time));
     }
     CHECK_FALSE(walk.next(stamp));
-    // Slot 2's records are taken; slot 1's stays for its own frame, until forgotten. A slot out of range records and
-    // reports nothing.
+    // `own` is taken; `other` stays for its own frame, on the same basis.
     QuicReceiveTimestamp stamps[kQuicMaxReceiveTimestamps];
     const Span<QuicReceiveTimestamp> taken(stamps, kQuicMaxReceiveTimestamps);
     const QuicAckRange all{0U, 9U};
     const ConstSpan<QuicAckRange> every(&all, 1U);
-    CHECK(log.take(every, taken, 2U) == 0U);
-    log.record(5U, 7U * kMs, 1U);
-    log.forget(1U);
-    CHECK(log.take(every, taken, 1U) == 0U);
-    log.record(6U, 8U * kMs, 1U);
-    REQUIRE(log.take(every, taken, 1U) == 1U);
-    CHECK((stamps[0].number == 6U && stamps[0].time == 7000U));
-    log.record(7U, 9U * kMs, kQuicMaxPaths);
-    CHECK(log.take(every, taken, kQuicMaxPaths) == 0U);
+    CHECK(log.take(own, every, taken) == 0U);
+    REQUIRE(log.take(other, every, taken) == 1U);
+    CHECK((stamps[0].number == 3U && stamps[0].time == 5000U));
     // A path ID above kQuicMaxPathId has no PATH_ACK frame.
-    CHECK(tracker.write(Span<u8>(room, sizeof(room)), 5U * kMs, 3U, nullptr, u64{kQuicMaxPathId} + 1U).bytes == 0U);
+    const u64 past = u64{kQuicMaxPathId} + 1U;
+    CHECK(tracker.write(Span<u8>(room, sizeof(room)), 5U * kMs, 3U, nullptr, nullptr, past).bytes == 0U);
 }
 
 TEST_CASE("quic recovery: an acknowledged ACK frame retires its ranges (RFC 9000 13.2.4)", "[net][quic][recovery]")
@@ -1794,9 +1790,10 @@ TEST_CASE("quic recovery: the receive timestamp log reports the latest times of 
     QuicReceiveTimestamp out[kQuicMaxReceiveTimestamps];
     const Span<QuicReceiveTimestamp> room(out, kQuicMaxReceiveTimestamps);
     QuicReceiveTimestampLog log;
+    QuicReceiveRecords records;
     CHECK_FALSE(log.enabled());
-    log.record(0U, 10U * kMs);
-    CHECK(log.take(acked, room) == 0U); // not asked for: nothing recorded
+    log.record(records, 0U, 10U * kMs);
+    CHECK(log.take(records, acked, room) == 0U); // not asked for: nothing recorded
 
     // Packet 2 arrives after 3, packet 6 is processed last with the earliest time (held for its keys): at or below
     // the basis, never reported. Four asked for: the four latest times, latest first.
@@ -1805,54 +1802,52 @@ TEST_CASE("quic recovery: the receive timestamp log reports the latest times of 
     const u64 arrivals[][2] = {{0U, 10U}, {1U, 11U}, {3U, 12U}, {2U, 13U}, {5U, 14U}, {6U, 9U}};
     for (const auto& arrival : arrivals)
     {
-        log.record(arrival[0], arrival[1] * kMs);
+        log.record(records, arrival[0], arrival[1] * kMs);
     }
-    REQUIRE(log.take(acked, room) == 4U);
+    REQUIRE(log.take(records, acked, room) == 4U);
     const QuicReceiveTimestamp expected[] = {{5U, 4000U}, {2U, 3000U}, {3U, 2000U}, {1U, 1000U}};
     for (usize index = 0U; index < 4U; ++index)
     {
         CHECK((out[index].number == expected[index].number && out[index].time == expected[index].time));
     }
-    CHECK(log.take(acked, room) == 0U); // reported once: every record forgotten
+    CHECK(log.take(records, acked, room) == 0U); // reported once: every record forgotten
 
     // Units of 2^3 microseconds; a packet the frame does not acknowledge is left out.
     log.configure(4U, 3U);
-    log.record(1U, (10U * kMs) + 80000U);
-    log.record(9U, 20U * kMs);
-    REQUIRE(log.take(acked, room) == 1U);
+    log.record(records, 1U, (10U * kMs) + 80000U);
+    log.record(records, 9U, 20U * kMs);
+    REQUIRE(log.take(records, acked, room) == 1U);
     CHECK((out[0].number == 1U && out[0].time == 10U)); // 80 us past the basis' microsecond, in 8 us units
 
     // The latest kQuicMaxReceiveTimestamps processed are kept.
     log.configure(kQuicMaxReceiveTimestamps, 0U);
     for (u64 number = 100U; number < 140U; ++number)
     {
-        log.record(number, number * kMs);
+        log.record(records, number, number * kMs);
     }
     const QuicAckRange all{100U, 139U};
-    REQUIRE(log.take(ConstSpan<QuicAckRange>(&all, 1U), room) == kQuicMaxReceiveTimestamps);
+    REQUIRE(log.take(records, ConstSpan<QuicAckRange>(&all, 1U), room) == kQuicMaxReceiveTimestamps);
     CHECK(out[0].number == 139U);
     CHECK(out[kQuicMaxReceiveTimestamps - 1U].number == 108U);
 
-    // A peer asking for more is held to kQuicMaxReceiveTimestamps; asking for none stops the records and forgets
-    // every slot's.
+    // A peer asking for more is held to kQuicMaxReceiveTimestamps; asking for none stops the records and reports.
     log.configure(1000U, 63U);
-    log.record(140U, 141U * kMs);
-    log.record(139U, 141U * kMs, 3U);
+    log.record(records, 140U, 141U * kMs);
     log.configure(0U, 0U);
-    log.record(141U, 142U * kMs);
-    CHECK(log.take(ConstSpan<QuicAckRange>(&all, 1U), room) == 0U);
-    log.configure(4U, 0U);
-    CHECK(log.take(ConstSpan<QuicAckRange>(&all, 1U), room, 3U) == 0U);
+    log.record(records, 141U, 142U * kMs);
+    CHECK(log.take(records, ConstSpan<QuicAckRange>(&all, 1U), room) == 0U);
 
     // One basis for every slot (section 6.1): slot 1's first record sets it, and slot 0's packet 5 ms later reads
     // 5 ms past it.
     QuicReceiveTimestampLog paths;
     paths.configure(4U, 0U);
-    paths.record(0U, 10U * kMs, 1U);
-    paths.record(0U, 15U * kMs, 0U);
-    REQUIRE(paths.take(acked, room, 0U) == 1U);
+    QuicReceiveRecords first;
+    QuicReceiveRecords second;
+    paths.record(second, 0U, 10U * kMs);
+    paths.record(first, 0U, 15U * kMs);
+    REQUIRE(paths.take(first, acked, room) == 1U);
     CHECK((out[0].number == 0U && out[0].time == 5000U));
-    REQUIRE(paths.take(acked, room, 1U) == 1U);
+    REQUIRE(paths.take(second, acked, room) == 1U);
     CHECK((out[0].number == 0U && out[0].time == 0U));
 }
 
@@ -1863,16 +1858,17 @@ TEST_CASE("quic recovery: an ACK_RECEIVE_TIMESTAMPS frame carries receive times 
     QuicAckTracker tracker;
     tracker.reset(QuicSpace::Application);
     QuicReceiveTimestampLog log;
+    QuicReceiveRecords records;
     log.configure(kQuicMaxReceiveTimestamps, 2U);
     const u64 order[] = {0U, 1U, 2U, 3U, 4U, 6U, 5U, 7U, 8U, 9U};
     for (usize index = 0U; index < 10U; ++index)
     {
         const u64 at = (100U + index) * kMs;
         REQUIRE(tracker.on_received(order[index], true, Ecn::NotEct, at, kRfcRule));
-        log.record(order[index], at);
+        log.record(records, order[index], at);
     }
     u8 room[256];
-    const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 110U * kMs, 3U, &log);
+    const QuicAckWrite written = tracker.write(Span<u8>(room, sizeof(room)), 110U * kMs, 3U, &log, &records);
     REQUIRE(written.bytes != 0U);
     WireReader in(ConstSpan<u8>(room, written.bytes));
     QuicFrame frame;
@@ -1935,13 +1931,14 @@ TEST_CASE("quic recovery: receive timestamps take the room the ranges leave, the
     QuicAckTracker tracker;
     tracker.reset(QuicSpace::Application);
     QuicReceiveTimestampLog log;
+    QuicReceiveRecords records;
     log.configure(kQuicMaxReceiveTimestamps, 0U);
     const auto receive = [&](u64 from, u64 to)
     {
         for (u64 number = from; number < to; ++number)
         {
             REQUIRE(tracker.on_received(number, true, Ecn::NotEct, (1000U + number) * kMs, kRfcRule));
-            log.record(number, (1000U + number) * kMs);
+            log.record(records, number, (1000U + number) * kMs);
         }
     };
     receive(0U, 8U);
@@ -1949,7 +1946,7 @@ TEST_CASE("quic recovery: receive timestamps take the room the ranges leave, the
     const usize plain = quic_ack_bytes(ConstSpan<QuicAckRange>(&whole, 1U), 0U);
     // Room for the ranges alone: an ACK frame of type 0x02, and the times forgotten.
     u8 room[256];
-    QuicAckWrite written = tracker.write(Span<u8>(room, plain), 1007U * kMs, 3U, &log);
+    QuicAckWrite written = tracker.write(Span<u8>(room, plain), 1007U * kMs, 3U, &log, &records);
     REQUIRE(written.bytes == plain);
     CHECK(room[0] == 0x02U);
     // Room for three timestamps of eight: the three latest.
@@ -1959,7 +1956,7 @@ TEST_CASE("quic recovery: receive timestamps take the room the ranges leave, the
     const usize fits =
         quic_ack_bytes(ConstSpan<QuicAckRange>(&next, 1U), 0U, nullptr, ConstSpan<QuicReceiveTimestamp>(three, 3U));
     REQUIRE(fits != 0U);
-    written = tracker.write(Span<u8>(room, fits), 1015U * kMs, 3U, &log);
+    written = tracker.write(Span<u8>(room, fits), 1015U * kMs, 3U, &log, &records);
     REQUIRE(written.bytes == fits);
     WireReader in(ConstSpan<u8>(room, written.bytes));
     QuicFrame frame;
@@ -2392,7 +2389,8 @@ TEST_CASE("quic recovery: a closed path's outstanding packets are lost outside e
     REQUIRE(written.bytes != 0U);
     stamps_of(read_ack(out, written.bytes), {{0U, 0U}});
     // Slot 0 closes only once the handshake's spaces are gone; what it recorded and never reported (its packet 1) is
-    // forgotten, so the slot reopened for a later path ID reports its own packets alone.
+    // forgotten, so the slot reopened for a later path ID on the same state (first_path(), as a connection reclaims
+    // it) reports its own packets alone.
     REQUIRE(f.recovery.on_received(app, 1U, true, Ecn::NotEct, 85U * kMs));
     CHECK_FALSE(f.recovery.close_path(0U, 90U * kMs, f.events));
     REQUIRE(f.recovery.discard(QuicSpace::Initial, 90U * kMs, f.events));
@@ -2400,7 +2398,7 @@ TEST_CASE("quic recovery: a closed path's outstanding packets are lost outside e
     REQUIRE(f.recovery.discard(QuicSpace::Handshake, 90U * kMs, f.events));
     REQUIRE(f.recovery.close_path(0U, 90U * kMs, f.events));
     CHECK_FALSE(f.recovery.close_path(1U, 90U * kMs, f.events)); // the last open
-    REQUIRE(f.open(0U));
+    REQUIRE(f.recovery.open_path(0U, f.recovery.first_path(), Span<QuicSentEntry>(f.fourth, 16U)));
     REQUIRE(f.recovery.on_received(app, 0U, true, Ecn::NotEct, 95U * kMs));
     REQUIRE(f.recovery.on_received(app, 1U, true, Ecn::NotEct, 96U * kMs));
     written = f.recovery.write_ack(app, Span<u8>(out, sizeof(out)), 96U * kMs, 0U, 5U);
