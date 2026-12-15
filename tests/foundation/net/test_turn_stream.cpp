@@ -256,18 +256,6 @@ template <typename Done> bool turn_until(TurnServerHost& host, Owner& owner, Tes
     return true;
 }
 
-// Turns the host and the owner for `ms` milliseconds of real time, the clock still.
-void turn_for(TurnServerHost& host, Owner& owner, TestClock& clock, int ms)
-{
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        static_cast<void>(host.poll());
-        owner.pump(clock.now);
-        host.wait(clock.now + 1'000'000U);
-    }
-}
-
 UdpSocket open_peer()
 {
     UdpOptions options;
@@ -348,10 +336,16 @@ TEST_CASE("a TURN client over a TurnStream allocates, relays both ways and relea
     CHECK(!owner.ecn_sent);
 
     // An hour of refreshes, permissions and channel kept over the one connection, no request sent twice.
+    // Each minute's requests are answered before the clock moves on: only answers come back in this phase.
     for (u32 minute = 0U; minute < 60U; ++minute)
     {
+        const u64 asked = owner.client.counters().requests;
+        const u64 heard = owner.stream.counters().received;
         clock.now += 60U * kSecond;
-        turn_for(host, owner, clock, 10);
+        owner.pump(clock.now);
+        REQUIRE(turn_until(
+            host, owner, clock,
+            [&] { return owner.stream.counters().received - heard == owner.client.counters().requests - asked; }));
         REQUIRE(owner.client.state() == TurnClientState::Allocated);
     }
     CHECK(owner.client.channel(peer_address, clock.now) != 0U);
