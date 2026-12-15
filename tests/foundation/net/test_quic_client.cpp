@@ -2284,6 +2284,33 @@ TEST_CASE("QUIC hosts: a relay-only side completes ICE through a TURN server ove
     CHECK(relaying_quic(&QuicHostCounters::guarded) == 1U);
     CHECK(relaying_quic(&QuicHostCounters::consent_refused) == 0U);
 
+    // The relaying loop sleeps in its wait on the stream set's handle (its datagram socket hears nothing): what its
+    // server writes on the connection ends the wait at once, far inside the loop's 100 ms, and an idle connection
+    // wakes it no more than its timers do.
+    IoLoop& direct_loop = server_relays ? hosts.client_loop : hosts.server_loop;
+    const u64 quic_streamed = relaying_loop.counters().streamed;
+    connection->ping();
+    hosts.client.wake(handle);
+    static_cast<void>(hosts.client_loop.poll()); // the ping leaves, either way
+    for (u32 turn = 0U; turn < 150U; ++turn)    // the peer's answer reaches the connection, the relaying loop unturned
+    {
+        static_cast<void>(world.turn->poll());
+        static_cast<void>(direct_loop.poll());
+        direct_loop.wait(clock.monotonic_ns() + kMs);
+    }
+    const u64 slept = clock.monotonic_ns();
+    relaying_loop.wait(slept + (2U * kNanosPerSecond));
+    CHECK(clock.monotonic_ns() - slept < 50U * kMs);
+    static_cast<void>(relaying_loop.poll());
+    CHECK(relaying_loop.counters().streamed > quic_streamed);
+    const u64 polls = relaying_loop.counters().polls;
+    const u64 idle_end = clock.monotonic_ns() + kNanosPerSecond;
+    while (clock.monotonic_ns() < idle_end)
+    {
+        relaying_loop.wait(relaying_loop.poll());
+    }
+    CHECK(relaying_loop.counters().polls - polls < 400U);
+
     // The relaying side ends its session: the allocation is deleted through the connection, which then ends, and the
     // host stops looking at its stream set.
     relaying_ice.remove(0U);

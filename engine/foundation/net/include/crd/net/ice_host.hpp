@@ -197,7 +197,9 @@ struct IceHostConfig
 struct IceHostCounters
 {
     u64 received = 0U;     // STUN datagrams the loop handed on
-    u64 unmatched = 0U;    // of those, not STUN Binding, a request naming no session, or a response none awaits
+    // Of those, not STUN Binding, a request naming no session, or a response none awaits; and stream messages the
+    // relay ignored.
+    u64 unmatched = 0U;
     u64 sent = 0U;         // datagrams the host took
     u64 send_dropped = 0U;   // dropped: their socket held back, unknown, lost, or refused by the host for good
     u64 bases_lost = 0U;     // on_addresses: a base's address left the host
@@ -210,7 +212,7 @@ struct IceHostCounters
     u64 slots_reclaimed = 0U; // sockets whose address was gone closed for a gained one
 
     // The relay (IceHostConfig::relay).
-    u64 turn_received = 0U;       // datagrams of the host's TURN servers the relay took, channel data among them
+    u64 turn_received = 0U;       // datagrams and stream messages of the host's TURN servers the relay took
     u64 relayed_received = 0U;    // of those, a peer's STUN relayed to a session
     u64 relayed_unrouted = 0U;    // a peer's datagram relayed that no session takes (not STUN, or STUN none awaits)
     u64 relayed_quic = 0U;        // a peer's QUIC relayed, handed back to the loop on its relayed socket (S92)
