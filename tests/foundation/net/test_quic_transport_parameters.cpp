@@ -209,8 +209,7 @@ void check_equal(const QuicTransportParameters& a, const QuicTransportParameters
     }
 }
 
-// The reserved parameters (31 * N + 27) in `bytes`, less draft-ietf-quic-receive-ts's two temporary identifiers,
-// which have that form and are read; `last` gets the last one's identifier.
+// The reserved parameters (31 * N + 27) in `bytes`; `last` gets the last one's identifier.
 usize reserved_parameters(ConstSpan<u8> bytes, u64* last = nullptr)
 {
     WireReader in(bytes);
@@ -223,9 +222,7 @@ usize reserved_parameters(ConstSpan<u8> bytes, u64* last = nullptr)
         REQUIRE(take_quic_varint(in, parameter));
         REQUIRE(take_quic_varint(in, length));
         REQUIRE(in.take_bytes(static_cast<usize>(length), value));
-        const bool reserved = parameter % 31U == 27U &&
-                              parameter != iana::unverified::kQuicTpMaxReceiveTimestampsPerAck &&
-                              parameter != iana::unverified::kQuicTpReceiveTimestampsExponent;
+        const bool reserved = parameter % 31U == 27U;
         count += reserved ? 1U : 0U;
         if (reserved && last != nullptr)
         {
@@ -465,7 +462,7 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     CHECK(out.version_information.available_count == 0U);
     CHECK(read_quic_transport_parameters(ConstSpan<u8>{}, QuicSide::Client, out) == QuicTransportError::NoError);
 
-    // draft-ietf-quic-receive-ts-03 section 6: without a maximum the exponent is ignored, even one above 20; with one
+    // draft-ietf-quic-receive-ts-04 section 6: without a maximum the exponent is ignored, even one above 20; with one
     // it defaults to microseconds.
     for (const u64 maximum : {u64{0}, u64{1}})
     {
@@ -483,6 +480,13 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
         CHECK(out.max_receive_timestamps_per_ack == maximum);
         CHECK(out.receive_timestamps_exponent == 0U);
     }
+    // Draft -03's temporary identifiers (0x4ac07, 0x4ac26) are reserved ones since -04 renumbered them: a peer still
+    // sending them negotiates nothing.
+    Encoded previous;
+    previous.add_varint(0x4AC07U, 4U);
+    previous.add_varint(0x4AC26U, 3U);
+    REQUIRE(read_quic_transport_parameters(previous.view(), QuicSide::Client, out) == QuicTransportError::NoError);
+    CHECK((out.max_receive_timestamps_per_ack == 0U && out.receive_timestamps_exponent == 0U));
 
     // draft-ietf-quic-address-discovery-01 section 3: each value read from either side and written back the same; the
     // parameter absent reads as Off and is never written for it.
@@ -519,9 +523,9 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
     CHECK_FALSE(quic_wants_addresses(QuicAddressDiscovery::Provide));
     CHECK_FALSE(quic_wants_addresses(QuicAddressDiscovery::Off));
 
-    // Entropy picking either draft identifier for the reserved parameter moves it to the next free slot.
-    for (const u64 picked :
-         {iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, iana::unverified::kQuicTpReceiveTimestampsExponent})
+    // Entropy picking draft -03's identifiers for the reserved parameter writes them: since -04 they are reserved
+    // ones like any other (no identifier this module reads has that form, a build-time check), read as nothing.
+    for (const u64 picked : {u64{0x4AC07U}, u64{0x4AC26U}})
     {
         u8 written[64] = {};
         const QuicTransportParameterGrease grease{((picked - 27U) / 31U) << 4U};
@@ -530,10 +534,11 @@ TEST_CASE("QUIC transport parameters: section 18, RFC 9287 and RFC 9368 refusals
         REQUIRE(bytes != 0U);
         u64 reserved = 0U;
         CHECK(reserved_parameters(ConstSpan<u8>(written, bytes), &reserved) == 1U);
-        CHECK(reserved == iana::unverified::kQuicTpReceiveTimestampsExponent + 31U);
+        CHECK(reserved == picked);
         QuicTransportParameters read;
         CHECK(read_quic_transport_parameters(ConstSpan<u8>(written, bytes), QuicSide::Client, read) ==
               QuicTransportError::NoError);
+        CHECK(read.max_receive_timestamps_per_ack == 0U);
     }
 }
 

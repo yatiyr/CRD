@@ -1671,18 +1671,20 @@ bool QuicConnection::ack_frame(const QuicFrame& frame, QuicSpace space, u64 now_
 {
     if (frame.ack.timestamps)
     {
-        // draft-ietf-quic-receive-ts-03: never asked for, the frame is of no known type (as RFC 9000 section
-        // 12.4 reads an unnegotiated extension's frame); outside 1-RTT packets or past the maximum asked
-        // for, it breaks the draft's sections 4 and 6.
-        if (m_config.parameters.max_receive_timestamps_per_ack == 0U)
-        {
-            fail(QuicTransportError::FrameEncodingError, 0U, now_ns);
-            return false;
-        }
-        if (space != QuicSpace::Application ||
+        // draft-ietf-quic-receive-ts-04: never asked for, outside 1-RTT packets or past the maximum asked for, the
+        // frame breaks sections 4 and 6. A time past 2^62 - 1 microseconds is malformed (section 6.1); the first is
+        // the frame's latest, every later one at or below it.
+        if (m_config.parameters.max_receive_timestamps_per_ack == 0U || space != QuicSpace::Application ||
             frame.ack.timestamp_count > m_config.parameters.max_receive_timestamps_per_ack)
         {
             fail(QuicTransportError::ProtocolViolation, 0U, now_ns);
+            return false;
+        }
+        QuicAckTimestamps walk(frame.ack);
+        QuicReceiveTimestamp latest;
+        if (walk.next(latest) && latest.time > (kQuicMaxVarint >> m_config.parameters.receive_timestamps_exponent))
+        {
+            fail(QuicTransportError::FrameEncodingError, 0U, now_ns);
             return false;
         }
     }

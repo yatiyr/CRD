@@ -1489,11 +1489,13 @@ QuicPacketType type_of(QuicLevel level)
 // path's acknowledgements go on that path (QuicPathChoice::Turns), which RawClient's reader holds it to.
 QuicConnectionConfig server_config(const Identity& identity, crd::u32 sent_packets, const QuicDatagramLimits& datagrams,
                                    QuicConnectionIds* ids, ConstSpan<u32> versions, u64 receive_timestamps,
-                                   QuicAddressDiscovery discovery, bool multipath, u64 max_path_id, bool ack_frequency)
+                                   QuicAddressDiscovery discovery, bool multipath, u64 max_path_id, bool ack_frequency,
+                                   u64 receive_exponent)
 {
     QuicConnectionConfig config = config_for(QuicSide::Server, identity, QuicVersion::V1, 2U);
     config.ack_frequency = ack_frequency;
     config.parameters.max_receive_timestamps_per_ack = receive_timestamps;
+    config.parameters.receive_timestamps_exponent = receive_exponent;
     config.parameters.address_discovery = discovery;
     config.parameters.has_initial_max_path_id = multipath;
     config.parameters.initial_max_path_id = max_path_id;
@@ -1607,10 +1609,11 @@ public:
     explicit RawRun(const Identity& identity, crd::u32 sent_packets = 2048U, const QuicDatagramLimits& datagrams = {},
                     QuicConnectionIds* ids = nullptr, ConstSpan<u32> versions = {}, u64 receive_timestamps = 0U,
                     QuicAddressDiscovery server_discovery = QuicAddressDiscovery::Off, bool server_multipath = false,
-                    u64 server_max_path_id = 0U, bool server_ack_frequency = kAsksByDefault)
+                    u64 server_max_path_id = 0U, bool server_ack_frequency = kAsksByDefault,
+                    u64 server_receive_exponent = 0U)
         : server(allocator,
                  server_config(identity, sent_packets, datagrams, ids, versions, receive_timestamps, server_discovery,
-                               server_multipath, server_max_path_id, server_ack_frequency)),
+                               server_multipath, server_max_path_id, server_ack_frequency, server_receive_exponent)),
           m_identity(identity)
     {
     }
@@ -2113,13 +2116,33 @@ TEST_CASE("QUIC connection: ACK_RECEIVE_TIMESTAMPS only where asked for, in 1-RT
           "[net][net-path][quic-connection][receive-timestamps]")
 {
     Identity identity;
-    // Never asked for: a frame of no known type.
+    // Never asked for: a frame sent to a peer whose maximum is absent (draft-ietf-quic-receive-ts-04 section 6).
     {
         RawRun run(identity);
         run.handshake();
         send_timed_ack(run, QuicPacketType::OneRtt, {0U}, 5000U, 0U);
         REQUIRE(run.server.state() == QuicConnectionState::Closing);
-        CHECK(run.server.close_info().error_code == code(QuicTransportError::FrameEncodingError));
+        CHECK(run.server.close_info().error_code == code(QuicTransportError::ProtocolViolation));
+    }
+    // Section 6.1, in units of 2^20 us: a time decoding past 2^62 - 1 us (2^42 units) is malformed; one unit less is
+    // well formed but past 2^62 ns, which the connection ignores (the section's MAY) and keeps the connection.
+    for (const u64 latest : {u64{1} << 42U, (u64{1} << 42U) - 1U})
+    {
+        RawRun run(identity, 2048U, {}, nullptr, {}, 4U, QuicAddressDiscovery::Off, false, 0U, kAsksByDefault, 20U);
+        run.handshake();
+        run.server.ping();
+        run.drain();
+        send_timed_ack(run, QuicPacketType::OneRtt, {0U}, latest, 0U);
+        if (latest == (u64{1} << 42U))
+        {
+            REQUIRE(run.server.state() == QuicConnectionState::Closing);
+            CHECK(run.server.close_info().error_code == code(QuicTransportError::FrameEncodingError));
+        }
+        else
+        {
+            CHECK(run.server.state() == QuicConnectionState::Established);
+            CHECK(run.server.counters().receive_timestamps == 0U);
+        }
     }
     // Asked for four: one timestamp is taken; five are past the maximum.
     {

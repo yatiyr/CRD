@@ -3,7 +3,7 @@
 // crd-net -- QUIC transport parameters and compatible version negotiation (4.2a; contract:
 // docs/design/network-foundation.md#quic-transport-parameters). Sources: RFC 9000 sections 7.3, 7.4 and 18, RFC 9221
 // section 3 (max_datagram_frame_size), RFC 9287 section 3 (grease_quic_bit), RFC 9368 sections 2 to 4 and 8
-// (version_information), draft-ietf-quic-receive-ts-03 section 6 (receive timestamps),
+// (version_information), draft-ietf-quic-receive-ts-04 section 6 (receive timestamps),
 // draft-ietf-quic-address-discovery-01 section 3 (address_discovery), RFC 10069 section 2.1 (initial_max_path_id) and
 // draft-ietf-quic-ack-frequency-14 section 3 (min_ack_delay).
 // The bytes travel in the TLS handshake's

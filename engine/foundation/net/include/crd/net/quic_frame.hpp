@@ -2,7 +2,7 @@
 
 // crd-net -- QUIC frames (4.2a; contract: docs/design/network-foundation.md#quic-frames). Sources: RFC 9000 sections
 // 12.4, 19 and 20.1, RFC 9221 section 4 (DATAGRAM), RFC 9368 section 10.2 (VERSION_NEGOTIATION_ERROR),
-// draft-ietf-quic-receive-ts-03 section 4 (ACK_RECEIVE_TIMESTAMPS), draft-ietf-quic-address-discovery-01 section 4
+// draft-ietf-quic-receive-ts-04 section 4 (ACK_RECEIVE_TIMESTAMPS), draft-ietf-quic-address-discovery-01 section 4
 // (OBSERVED_ADDRESS) and RFC 10069 section 4 (the multipath frames).
 //
 //   reading   read_quic_frame takes one frame from a decrypted payload and returns the transport error that closes the
@@ -170,7 +170,7 @@ struct QuicAck
     u64                 ce   = 0U;
     bool timestamps = false;
     u64 timestamp_range_count = 0U;
-    u64 timestamp_count = 0U; // the Timestamp Delta Counts' sum
+    u64 timestamp_count = 0U; // the Timestamp Deltas of every range
     cont::ConstSpan<u8> timestamp_ranges;
 };
 

@@ -1,8 +1,8 @@
 // crd-net -- QUIC frames (4.2a; docs/design/network-foundation.md#quic-frames): RFC 9001's appendix A payloads read
 // and written byte for byte, every frame kind through a round trip in its shortest encoding, every refusal of
 // sections 12.4 and 19 with nothing consumed, ACK ranges against a reference walk, ACK_RECEIVE_TIMESTAMPS
-// (draft-ietf-quic-receive-ts-03) byte for byte, reordered reports round tripped and every bound the draft sets
-// refused, OBSERVED_ADDRESS (draft-ietf-quic-address-discovery-01) byte for byte for both families, RFC 10069's
+// (draft-ietf-quic-receive-ts-04) byte for byte with its section 8 examples, reordered reports round tripped and every
+// bound the draft sets refused, OBSERVED_ADDRESS (draft-ietf-quic-address-discovery-01) byte for byte for both families, RFC 10069's
 // multipath frames byte for byte with their path ID bounds, and the frame placement table of section 12.4 restated.
 
 #include "ingress_fixture.hpp"
@@ -546,14 +546,15 @@ TEST_CASE("QUIC frames: ACK ranges round trip against a reference set and refuse
 
 // ---- ACK_RECEIVE_TIMESTAMPS ----
 
-TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-receive-ts-03's layout byte for byte",
+TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-receive-ts-04's layout byte for byte",
           "[net][quic-frame][receive-timestamps]")
 {
-    // Packets 7 to 9 and 2 to 4 acknowledged; 9, 8, 4 and 3 timed, two Timestamp Ranges. The type is a 4-byte varint.
+    // Packets 7 to 9 and 2 to 4 acknowledged; 9, 8, 4 and 3 timed, two Timestamp Ranges of one Additional Timestamp
+    // Delta each. The type is a 4-byte varint.
     const QuicAckRange ranges[] = {{7U, 9U}, {2U, 4U}};
     const QuicReceiveTimestamp stamps[] = {{9U, 1000U}, {8U, 990U}, {4U, 900U}, {3U, 880U}};
     const u8 plain[] = {0x83, 0x17, 0x83, 0x07, 0x09, 0x05, 0x01, 0x02, 0x01, 0x02,        // the ACK fields
-                        0x02, 0x00, 0x02, 0x43, 0xE8, 0x0A, 0x05, 0x02, 0x40, 0x5A, 0x14}; // the timestamps
+                        0x02, 0x00, 0x01, 0x43, 0xE8, 0x0A, 0x05, 0x01, 0x40, 0x5A, 0x14}; // the timestamps
     const ConstSpan<QuicAckRange> view(ranges, 2U);
     const ConstSpan<QuicReceiveTimestamp> times(stamps, 4U);
     u8 out[64] = {};
@@ -584,7 +585,7 @@ TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-
     // With ECN counts (type 0x03178308): the counts sit between the ranges and the timestamps.
     const EcnCounts counts{1U, 2U, 3U};
     const u8 marked[] = {0x83, 0x17, 0x83, 0x08, 0x09, 0x05, 0x01, 0x02, 0x01, 0x02, 0x01, 0x02,
-                         0x03, 0x02, 0x00, 0x02, 0x43, 0xE8, 0x0A, 0x05, 0x02, 0x40, 0x5A, 0x14};
+                         0x03, 0x02, 0x00, 0x01, 0x43, 0xE8, 0x0A, 0x05, 0x01, 0x40, 0x5A, 0x14};
     REQUIRE(write_quic_ack(view, 5U, &counts, Span<u8>(out, sizeof(out)), times) == sizeof(marked));
     CHECK(std::memcmp(out, marked, sizeof(marked)) == 0);
     REQUIRE(read_one(ConstSpan<u8>(marked, sizeof(marked)), frame, consumed) == QuicTransportError::NoError);
@@ -595,16 +596,80 @@ TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS reads and writes draft-ietf-quic-
     REQUIRE(write_quic_ack(view, 5U, nullptr, Span<u8>(out, sizeof(out))) == 7U);
     CHECK(out[0] == 0x02U);
 
-    // A frame reporting no timestamp, and a range with none, are well formed.
+    // A frame reporting no timestamp is well formed (section 4), and a range of Additional Timestamp Delta Count 0
+    // holds one timestamp. Draft -03's range with none (a count of 0) has no -04 form: read as -04, its frame is
+    // malformed.
     const u8 none[] = {0x83, 0x17, 0x83, 0x07, 0x09, 0x00, 0x00, 0x00, 0x00};
     REQUIRE(read_one(ConstSpan<u8>(none, sizeof(none)), frame, consumed) == QuicTransportError::NoError);
     CHECK((frame.ack.timestamps && frame.ack.timestamp_count == 0U));
-    const u8 empty_range[] = {0x83, 0x17, 0x83, 0x07, 0x09, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x01, 0x07};
-    REQUIRE(read_one(ConstSpan<u8>(empty_range, sizeof(empty_range)), frame, consumed) == QuicTransportError::NoError);
+    QuicAckTimestamps nothing(frame.ack);
+    CHECK_FALSE(nothing.next(stamp));
+    const u8 single[] = {0x83, 0x17, 0x83, 0x07, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07};
+    REQUIRE(read_one(ConstSpan<u8>(single, sizeof(single)), frame, consumed) == QuicTransportError::NoError);
+    CHECK(frame.ack.timestamp_count == 1U);
     QuicAckTimestamps second(frame.ack);
     REQUIRE(second.next(stamp));
     CHECK((stamp.number == 9U && stamp.time == 7U));
     CHECK_FALSE(second.next(stamp));
+    const u8 empty_range[] = {0x83, 0x17, 0x83, 0x07, 0x09, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x01, 0x07};
+    CHECK(read_one(ConstSpan<u8>(empty_range, sizeof(empty_range)), frame, consumed) ==
+          QuicTransportError::FrameEncodingError);
+}
+
+TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS writes draft-ietf-quic-receive-ts-04's section 8 examples",
+          "[net][quic-frame][receive-timestamps]")
+{
+    // Packets 87 to 100 sent; 87 to 91 and 96 to 100 received at table 1's times, then 92 to 95 at table 2's.
+    const QuicReceiveTimestamp first_stamps[] = {{100U, 380U}, {99U, 370U}, {98U, 360U}, {97U, 355U}, {96U, 350U},
+                                                 {91U, 330U},  {90U, 320U}, {89U, 310U}, {88U, 305U}, {87U, 300U}};
+    const QuicAckRange first_ranges[] = {{96U, 100U}, {87U, 91U}};
+    // Largest 100, ACK Delay 0, one ACK Range after the first (Gap 3, Length 4); then two Timestamp Ranges.
+    const u8 first[] = {0x83, 0x17, 0x83, 0x07, 0x40, 0x64, 0x00, 0x01, 0x04, 0x03, 0x04, // the ACK fields
+                        0x02, 0x00, 0x04, 0x41, 0x7C, 0x0A, 0x0A, 0x05, 0x05,                // 100 to 96
+                        0x09, 0x04, 0x14, 0x0A, 0x0A, 0x05, 0x05};                           // 91 to 87
+    // Every packet acknowledged; the out-of-order 95 to 92 first, as the latest received.
+    const QuicReceiveTimestamp second_stamps[] = {{95U, 395U}, {94U, 394U}, {93U, 392U}, {92U, 390U}, {100U, 380U},
+                                                  {99U, 370U}, {98U, 360U}, {97U, 355U}, {96U, 350U}, {91U, 330U},
+                                                  {90U, 320U}, {89U, 310U}, {88U, 305U}, {87U, 300U}};
+    const QuicAckRange second_ranges[] = {{87U, 100U}};
+    const u8 second[] = {0x83, 0x17, 0x83, 0x07, 0x40, 0x64, 0x00, 0x00, 0x0D, // the ACK fields
+                         0x03, 0x05, 0x03, 0x41, 0x8B, 0x01, 0x02, 0x02,        // 95 to 92
+                         0x00, 0x04, 0x0A, 0x0A, 0x0A, 0x05, 0x05,              // 100 to 96
+                         0x09, 0x04, 0x14, 0x0A, 0x0A, 0x05, 0x05};             // 91 to 87
+    struct Example
+    {
+        ConstSpan<QuicAckRange> ranges;
+        ConstSpan<QuicReceiveTimestamp> stamps;
+        ConstSpan<u8> bytes;
+        u64 range_count;
+    };
+    const Example examples[] = {
+        {ConstSpan<QuicAckRange>(first_ranges, 2U), ConstSpan<QuicReceiveTimestamp>(first_stamps, 10U),
+         ConstSpan<u8>(first, sizeof(first)), 2U},
+        {ConstSpan<QuicAckRange>(second_ranges, 1U), ConstSpan<QuicReceiveTimestamp>(second_stamps, 14U),
+         ConstSpan<u8>(second, sizeof(second)), 3U},
+    };
+    for (const Example& example : examples)
+    {
+        u8 out[64] = {};
+        REQUIRE(write_quic_ack(example.ranges, 0U, nullptr, Span<u8>(out, sizeof(out)), example.stamps) ==
+                example.bytes.size());
+        CHECK(std::memcmp(out, example.bytes.data(), example.bytes.size()) == 0);
+        QuicFrame frame;
+        usize consumed = 0U;
+        REQUIRE(read_one(example.bytes, frame, consumed) == QuicTransportError::NoError);
+        CHECK(consumed == example.bytes.size());
+        CHECK(frame.ack.timestamp_range_count == example.range_count);
+        CHECK(frame.ack.timestamp_count == example.stamps.size());
+        QuicAckTimestamps walk(frame.ack);
+        QuicReceiveTimestamp stamp;
+        for (const QuicReceiveTimestamp& expected : example.stamps)
+        {
+            REQUIRE(walk.next(stamp));
+            CHECK((stamp.number == expected.number && stamp.time == expected.time));
+        }
+        CHECK_FALSE(walk.next(stamp));
+    }
 }
 
 TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS round trips reordered reports and refuses what the draft forbids",
@@ -677,8 +742,8 @@ TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS round trips reordered reports and
     CHECK_FALSE(writes({{10U, 10U}}));
     CHECK_FALSE(writes({{9U, crd::net::kQuicMaxVarint + 1U}}));
 
-    // The reader: a range above the largest acknowledged, one reaching below packet 0, a time below the basis, and
-    // a range count past what the frame holds.
+    // The reader: a range above the largest acknowledged, one reaching below packet 0, a time below the basis (in a
+    // range and across two), a range count and an Additional Timestamp Delta Count past what the frame holds.
     QuicFrame frame;
     usize consumed = 0U;
     const auto refused = [&](std::initializer_list<u8> list)
@@ -689,15 +754,17 @@ TEST_CASE("QUIC frames: ACK_RECEIVE_TIMESTAMPS round trips reordered reports and
                consumed == 0U;
     };
     // Largest 2, its range 0 to 2.
-    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x03, 0x01, 0x05}));
-    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x04, 0x05, 0x01, 0x01, 0x01}));
-    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x02, 0x05, 0x06}));
-    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00, 0x01, 0x05, 0x02, 0x01, 0x06}));
+    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x03, 0x00, 0x05}));
+    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x03, 0x05, 0x01, 0x01, 0x01}));
+    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x01, 0x05, 0x06}));
+    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x05, 0x02, 0x00, 0x06}));
     CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x40, 0x10, 0x00, 0x00}));
+    CHECK(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x01, 0x05}));
     // The same frames with their bounds met.
-    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x02, 0x01, 0x05}));
-    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x03, 0x05, 0x01, 0x04}));
-    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00, 0x01, 0x05, 0x02, 0x01, 0x05}));
+    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x02, 0x00, 0x05}));
+    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x02, 0x05, 0x01, 0x04}));
+    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x05, 0x02, 0x00, 0x05}));
+    CHECK_FALSE(refused({0x83, 0x17, 0x83, 0x07, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x05}));
 }
 
 // ---- Placement ----

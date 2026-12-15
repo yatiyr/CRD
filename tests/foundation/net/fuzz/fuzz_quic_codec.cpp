@@ -219,7 +219,7 @@ bool layout_intact(ConstSpan<u8> bytes)
     return true;
 }
 
-// The reserved parameters (31 * N + 27), less draft-ietf-quic-receive-ts's two temporary identifiers of that form.
+// The reserved parameters (31 * N + 27).
 usize reserved_parameters(ConstSpan<u8> bytes)
 {
     WireReader in(bytes);
@@ -231,10 +231,7 @@ usize reserved_parameters(ConstSpan<u8> bytes)
         ConstSpan<u8> value;
         CRD_FUZZ_REQUIRE(take_quic_varint(in, id) && take_quic_varint(in, length) &&
                          in.take_bytes(static_cast<usize>(length), value));
-        count += (id % 31U == 27U && id != iana::unverified::kQuicTpMaxReceiveTimestampsPerAck &&
-                  id != iana::unverified::kQuicTpReceiveTimestampsExponent)
-                     ? 1U
-                     : 0U;
+        count += (id % 31U == 27U) ? 1U : 0U;
     }
     return count;
 }
@@ -494,6 +491,12 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     add_seed(sink, "frames-initial", 0x03U, ConstSpan<u8>(initial, sizeof(initial)));
     const u8 refused[] = {0x01, 0x40, 0x01};
     add_seed(sink, "frames-long-type", 0x0DU, ConstSpan<u8>(refused, sizeof(refused)));
+    // draft-ietf-quic-receive-ts-04 section 8's second example as ACK_RECEIVE_TIMESTAMPS with ECN counts (1, 2, 3):
+    // packets 87 to 100, three Timestamp Ranges of four, five and five.
+    const u8 timed[] = {0x83, 0x17, 0x83, 0x08, 0x40, 0x64, 0x00, 0x00, 0x0D, 0x01, 0x02, 0x03, 0x03, 0x05, 0x03,
+                        0x41, 0x8B, 0x01, 0x02, 0x02, 0x00, 0x04, 0x0A, 0x0A, 0x0A, 0x05, 0x05, 0x09, 0x04, 0x14,
+                        0x0A, 0x0A, 0x05, 0x05};
+    add_seed(sink, "frames-receive-timestamps", 0x0DU, ConstSpan<u8>(timed, sizeof(timed)));
     // MAX_PATH_ID 2^32, one above RFC 10069's largest path ID.
     const u8 past_path[] = {0x01, 0x7E, 0x7A, 0xC0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
     add_seed(sink, "frames-max-path-id-past", 0x0DU, ConstSpan<u8>(past_path, sizeof(past_path)));

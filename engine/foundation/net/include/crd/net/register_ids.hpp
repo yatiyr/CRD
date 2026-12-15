@@ -293,9 +293,9 @@ inline constexpr u64 kQuicFrameObservedAddressV4 = 0x9F81A6ULL;
 // quic.address-discovery: QUIC Frame Types, observed_address_v6
 inline constexpr u64 kQuicFrameObservedAddressV6 = 0x9F81A7ULL;
 // quic.receive-timestamps: QUIC Transport Parameters, max_receive_timestamps_per_ack
-inline constexpr u64 kQuicTpMaxReceiveTimestampsPerAck = 0x4AC07ULL;
+inline constexpr u64 kQuicTpMaxReceiveTimestampsPerAck = 0x1FED5311ULL;
 // quic.receive-timestamps: QUIC Transport Parameters, receive_timestamps_exponent
-inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x4AC26ULL;
+inline constexpr u64 kQuicTpReceiveTimestampsExponent = 0x1FED5312ULL;
 // quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps
 inline constexpr u64 kQuicFrameAckReceiveTimestamps = 0x3178307ULL;
 // quic.receive-timestamps: QUIC Frame Types, ack_receive_timestamps_ecn

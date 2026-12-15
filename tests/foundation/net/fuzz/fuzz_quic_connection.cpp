@@ -15,7 +15,7 @@
 //   3  frames from a raw peer of the raw UDP path: its hello, then each [length][bytes] sealed as one 1-RTT packet.
 // With bit 5 mode 0 runs the raw UDP path (S55): both ends opened from one secret, no handshake on the wire. With
 // bit 6 every connection runs the NET-STD drafts: it asks for four receive timestamps an ACK frame
-// (draft-ietf-quic-receive-ts-03), so the pair reports them and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read,
+// (draft-ietf-quic-receive-ts-04), so the pair reports them and a raw peer's ACK_RECEIVE_TIMESTAMPS frames are read,
 // and offers and asks for address reports (draft-ietf-quic-address-discovery-01), so a raw peer's OBSERVED_ADDRESS
 // frames are taken; in modes 1 to 3 it also sends min_ack_delay (draft-ietf-quic-ack-frequency-14), so a raw peer's
 // ACK_FREQUENCY and IMMEDIATE_ACK frames are followed, and so does each end of a script opening with 0xEE, so each asks
@@ -2277,7 +2277,7 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
     const u8 timed[] = {0x40U, 0x00U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x00U, 0x00U};
     sink.add("script-receive-timestamps", timed, sizeof(timed));
     const u8 timed_frame[] = {0x41U, 0x0CU, 0x83U, 0x17U, 0x83U, 0x07U, 0x00U,
-                              0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x01U, 0x05U};
+                              0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x05U};
     sink.add("frames-receive-timestamps", timed_frame, sizeof(timed_frame));
     // Address reports over paths that rebind and change address, and a raw client's OBSERVED_ADDRESS (IPv4, port 50000).
     const u8 reported[] = {0xC0U, 0x00U, 0x00U, 0x00U, 0x07U, 0x00U, 0x00U, 0x00U, 0x07U, 0x07U, 0x07U, 0xFCU, 0x07U,

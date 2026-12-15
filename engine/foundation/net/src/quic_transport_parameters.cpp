@@ -27,6 +27,56 @@ constexpr u32 kSeenInitialMaxPathId = 24U;
 constexpr u32 kSeenMinAckDelay = 25U;
 constexpr u32 kNotRead = 64U;
 
+// The identifiers this module reads past section 18.2's, each with its bit of `seen`.
+struct KnownParameter
+{
+    u64 id;
+    u32 bit;
+};
+constexpr KnownParameter kKnownParameters[] = {
+    {iana::kQuicTpMaxDatagramFrameSize, kSeenDatagram},
+    {iana::kQuicTpGreaseQuicBit, kSeenGreaseBit},
+    {iana::kQuicTpResetStreamAt, kSeenResetStreamAt},
+    {iana::unverified::kQuicTpMaxReceiveTimestampsPerAck, kSeenReceiveTimes},
+    {iana::unverified::kQuicTpReceiveTimestampsExponent, kSeenReceiveExponent},
+    {iana::unverified::kQuicTpAddressDiscovery, kSeenAddressDiscovery},
+    {iana::kQuicTpInitialMaxPathId, kSeenInitialMaxPathId},
+    {iana::kQuicTpMinAckDelay, kSeenMinAckDelay},
+    {iana::kQuicTpVersionInformation, kSeenVersionInfo},
+};
+
+// The bit of `seen` for identifier `id`, or kNotRead for an identifier this module does not read.
+constexpr u32 seen_bit(u64 id) noexcept
+{
+    if (id <= static_cast<u64>(Id::RetrySourceConnectionId))
+    {
+        return static_cast<u32>(id);
+    }
+    for (const KnownParameter& known : kKnownParameters)
+    {
+        if (known.id == id)
+        {
+            return known.bit;
+        }
+    }
+    return kNotRead;
+}
+
+// Whether no identifier this module reads has the reserved form, so the writer's reserved parameter never names one
+// (draft-ietf-quic-receive-ts-03's two had it; a draft taking such an identifier again fails this build).
+constexpr bool reads_no_reserved_identifier() noexcept
+{
+    for (const KnownParameter& known : kKnownParameters)
+    {
+        if (known.id % kGreaseStep == kGreaseBase)
+        {
+            return false;
+        }
+    }
+    return static_cast<u64>(Id::RetrySourceConnectionId) < kGreaseBase;
+}
+static_assert(reads_no_reserved_identifier());
+
 bool equal_bytes(cont::ConstSpan<u8> a, cont::ConstSpan<u8> b) noexcept
 {
     if (a.size() != b.size())
@@ -218,9 +268,6 @@ bool writable(const QuicTransportParameters& p, crypto::QuicSide side) noexcept
     return !p.has_version_information || version_information_valid(p.version_information, side);
 }
 
-// The bit of `seen` for identifier `id`, or kNotRead for an identifier this module does not read.
-u32 seen_bit(u64 id) noexcept;
-
 void emit(const QuicTransportParameters& p, QuicTransportParameterGrease grease, Emitter& out) noexcept
 {
     if (p.has_original_destination_connection_id)
@@ -322,16 +369,11 @@ void emit(const QuicTransportParameters& p, QuicTransportParameterGrease grease,
         out.varint(iana::kQuicTpMinAckDelay, p.min_ack_delay);
     }
 
-    // The reserved parameter: N below (2^62 - 1 - 27) / 31, so the identifier is a varint; its value is up to eight
-    // bytes of the entropy itself, which no reader interprets. A draft's temporary identifier of that form that this
-    // module reads (draft-ietf-quic-receive-ts's both are) is never chosen: the next slot is.
+    // The reserved parameter: N below (2^62 - 1 - 27) / 31, so the identifier is a varint and never one this module
+    // reads (reads_no_reserved_identifier); its value is up to eight bytes of the entropy itself, which no reader
+    // interprets.
     constexpr u64 grease_slots = (kQuicMaxVarint - kGreaseBase) / kGreaseStep + 1U;
-    u64 slot = (grease.entropy >> 4U) % grease_slots;
-    while (seen_bit((kGreaseStep * slot) + kGreaseBase) != kNotRead)
-    {
-        slot = (slot + 1U) % grease_slots;
-    }
-    const u64 id = (kGreaseStep * slot) + kGreaseBase;
+    const u64 id = (kGreaseStep * ((grease.entropy >> 4U) % grease_slots)) + kGreaseBase;
     u8 value[kQuicMaxGreaseParameterBytes] = {};
     for (usize index = 0U; index < kQuicMaxGreaseParameterBytes; ++index)
     {
@@ -409,51 +451,6 @@ bool read_version_information(cont::ConstSpan<u8> value, crypto::QuicSide side, 
     }
     out = information;
     return true;
-}
-
-u32 seen_bit(u64 id) noexcept
-{
-    if (id <= static_cast<u64>(Id::RetrySourceConnectionId))
-    {
-        return static_cast<u32>(id);
-    }
-    if (id == iana::kQuicTpMaxDatagramFrameSize)
-    {
-        return kSeenDatagram;
-    }
-    if (id == iana::kQuicTpGreaseQuicBit)
-    {
-        return kSeenGreaseBit;
-    }
-    if (id == iana::kQuicTpResetStreamAt)
-    {
-        return kSeenResetStreamAt;
-    }
-    if (id == iana::unverified::kQuicTpMaxReceiveTimestampsPerAck)
-    {
-        return kSeenReceiveTimes;
-    }
-    if (id == iana::unverified::kQuicTpReceiveTimestampsExponent)
-    {
-        return kSeenReceiveExponent;
-    }
-    if (id == iana::unverified::kQuicTpAddressDiscovery)
-    {
-        return kSeenAddressDiscovery;
-    }
-    if (id == iana::kQuicTpInitialMaxPathId)
-    {
-        return kSeenInitialMaxPathId;
-    }
-    if (id == iana::kQuicTpMinAckDelay)
-    {
-        return kSeenMinAckDelay;
-    }
-    if (id == iana::kQuicTpVersionInformation)
-    {
-        return kSeenVersionInfo;
-    }
-    return kNotRead;
 }
 
 bool server_only(u64 id) noexcept

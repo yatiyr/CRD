@@ -260,7 +260,7 @@ struct QuicConnectionConfig
     // Where this side's further connection IDs come from (null: sequence 0 alone, and no stateless reset token).
     QuicConnectionIds* ids = nullptr;
     // This side's parameters. max_receive_timestamps_per_ack (at most kQuicMaxReceiveTimestamps) is the NET-STD flag
-    // of draft-ietf-quic-receive-ts-03: 0 (the default) neither asks for receive timestamps nor reports them; above 0
+    // of draft-ietf-quic-receive-ts-04: 0 (the default) neither asks for receive timestamps nor reports them; above 0
     // the connection asks for that many per ACK frame in receive_timestamps_exponent's unit, takes them as its
     // congestion controller's receive times, and reports its own when the peer asks too. address_discovery (Off by
     // default) is the NET-STD flag of draft-ietf-quic-address-discovery-01 ("addresses" above). has_initial_max_path_id

@@ -136,14 +136,15 @@ QuicTransportError read_ack(cont::WireReader& in, bool ecn, QuicAck& ack) noexce
     return QuicTransportError::NoError;
 }
 
-// ACK_RECEIVE_TIMESTAMPS's Receive Timestamps (draft-ietf-quic-receive-ts-03 section 4.1) after its ACK fields: a
+// ACK_RECEIVE_TIMESTAMPS's Receive Timestamps (draft-ietf-quic-receive-ts-04 section 4.1) after its ACK fields: a
 // range's packet numbers below 0 or above the largest acknowledged, and a time below the basis (the basis is less
-// than every time reported, section 6.1), are malformed.
+// than every time reported, section 6.1), are malformed. Each range holds its Additional Timestamp Delta Count and
+// one Timestamp Delta more.
 QuicTransportError read_timestamps(cont::WireReader& in, QuicAck& ack) noexcept
 {
     ack.timestamps = true;
-    // A range takes at least two bytes and a timestamp one, so no count past what remains is walked.
-    if (!take_quic_varint(in, ack.timestamp_range_count) || ack.timestamp_range_count > in.rest().size() / 2U)
+    // A range takes at least three bytes, so no count past what remains is walked.
+    if (!take_quic_varint(in, ack.timestamp_range_count) || ack.timestamp_range_count > in.rest().size() / 3U)
     {
         return QuicTransportError::FrameEncodingError;
     }
@@ -154,12 +155,13 @@ QuicTransportError read_timestamps(cont::WireReader& in, QuicAck& ack) noexcept
     for (u64 range = 0U; range < ack.timestamp_range_count; ++range)
     {
         u64 below = 0U;
-        u64 count = 0U;
-        if (!take_quic_varint(in, below) || !take_quic_varint(in, count) || below > ack.largest ||
-            count > in.rest().size() || (count != 0U && count - 1U > ack.largest - below))
+        u64 additional = 0U;
+        if (!take_quic_varint(in, below) || !take_quic_varint(in, additional) || below > ack.largest ||
+            additional >= in.rest().size() || additional > ack.largest - below)
         {
             return QuicTransportError::FrameEncodingError;
         }
+        const u64 count = additional + 1U;
         for (u64 index = 0U; index < count; ++index)
         {
             u64 delta = 0U;
@@ -798,7 +800,7 @@ void emit_timestamps(u64 largest, cont::ConstSpan<QuicReceiveTimestamp> timestam
     {
         const usize length = range_length(timestamps, index);
         put(largest - timestamps[index].number);
-        put(length);
+        put(length - 1U); // the Additional Timestamp Delta Count
         for (usize at = index; at < index + length; ++at)
         {
             put((at == 0U) ? timestamps[at].time : timestamps[at - 1U].time - timestamps[at].time);
@@ -1029,17 +1031,18 @@ QuicAckTimestamps::QuicAckTimestamps(const QuicAck& ack) noexcept
 
 bool QuicAckTimestamps::next(QuicReceiveTimestamp& out) noexcept
 {
-    while (m_left == 0U)
+    if (m_left == 0U)
     {
         u64 below = 0U;
-        if (m_ranges_left == 0U || !take_quic_varint(m_in, below) || !take_quic_varint(m_in, m_left))
+        u64 additional = 0U;
+        if (m_ranges_left == 0U || !take_quic_varint(m_in, below) || !take_quic_varint(m_in, additional))
         {
             m_ranges_left = 0U; // the last range, or not reached for a frame read_quic_frame accepted
-            m_left = 0U;
             return false;
         }
         --m_ranges_left;
         m_number = m_largest - below;
+        m_left = additional + 1U; // a varint, so no wrap
     }
     u64 delta = 0U;
     if (!take_quic_varint(m_in, delta))

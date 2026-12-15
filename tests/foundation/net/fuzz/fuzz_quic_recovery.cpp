@@ -30,7 +30,7 @@
 // a space it may serve. A probe or anti-deadlock timeout declares nothing lost
 // but, in a space whose storage could not record a packet, its oldest outstanding packets, in order; after it the space
 // can record its probes. A send records whenever the space says it can, discarding at most the oldest outstanding
-// ACK-only packet with no skipped number before it. Receive timestamps (draft-ietf-quic-receive-ts-03): a written
+// ACK-only packet with no skipped number before it. Receive timestamps (draft-ietf-quic-receive-ts-04): a written
 // Application ACK frame reports at most the asked-for count of packets it acknowledges, each received, with its arrival
 // time from the first arrival less a nanosecond in the asked-for unit, the times never rising; the sender's reading of
 // a report times only packets outstanding or lost, and only when their one-way delays spread no wider than the time
