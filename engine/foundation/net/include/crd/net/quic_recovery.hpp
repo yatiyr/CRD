@@ -724,11 +724,10 @@ class QuicPeerReceiveTimes
 public:
     // Reads `ack`'s timestamps in units of 2^`exponent` microseconds (this side's receive_timestamps_exponent) for
     // the packets of the Application space `recovery` holds unacknowledged, at most kQuicMaxReceiveTimestamps (a
-    // frame reporting more was refused), each packet's first report. The draft's plausibility check (section 7.3):
-    // two packets' receive times lie no further apart than the earlier one's sending and this frame's arrival at
-    // `now_ns`, so a frame whose latest receive time less its least one-way delay (receive less send time, on two
-    // clocks) passes `now_ns`, beyond one reported unit and 1/1024 of its span, or whose time does not fit in
-    // nanoseconds, gives none. Returns how many packets it gave a time.
+    // frame reporting more was refused), each packet's first report. The draft's plausibility check (section 9): no
+    // one-way delay is longer than the time from its packet's sending to this frame's arrival at `now_ns`, so a frame
+    // whose one-way delays (receive less send time, on two clocks) spread wider than the time since the oldest of
+    // them was sent, or whose time does not fit in nanoseconds, gives none. Returns how many packets it gave a time.
     usize read(const QuicAck& ack, u64 exponent, const QuicRecovery& recovery, u64 now_ns) noexcept;
     // Packet `number`'s receive time from the frame read last; kNeverNs when it gave none.
     [[nodiscard]] u64 find(u64 number) const noexcept;

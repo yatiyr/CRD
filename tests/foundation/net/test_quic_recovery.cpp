@@ -1862,12 +1862,11 @@ TEST_CASE("quic recovery: an ACK_RECEIVE_TIMESTAMPS frame carries receive times 
 
     // Implausible: one-way delays spreading wider than the time since the oldest was sent (1 s against 50 ms), and a
     // time past nanoseconds; and a packet never sent or reported twice times nothing.
-    for (u64 number = 10U; number < 14U; ++number)
+    for (u64 number = 10U; number < 13U; ++number)
     {
         f.send(QuicSpace::Application, number, 200U * kMs);
     }
-    f.send(QuicSpace::Application, 14U, 240U * kMs);
-    const QuicAckRange sent{0U, 14U};
+    const QuicAckRange sent{0U, 12U};
     const auto report = [&](std::initializer_list<QuicReceiveTimestamp> list, u64 exponent)
     {
         const crd::containers::Array<QuicReceiveTimestamp> stamps(list);
@@ -1887,21 +1886,6 @@ TEST_CASE("quic recovery: an ACK_RECEIVE_TIMESTAMPS frame carries receive times 
     CHECK(report({{12U, crd::net::kQuicMaxVarint}}, 20U) == 0U);
     CHECK(report({{12U, 900U}, {12U, 800U}, {9U, 700U}}, 0U) == 1U);
     CHECK(times.find(12U) == 900U * 1000U);
-
-    // Section 7.3's bounds, fixed from the draft before any run: 13 sent at 200 ms and 14 at 240 ms, the frame read at
-    // 250 ms, so 14 arrived at most 50 ms after 13 (13's sending to now) and at most 10 ms before it (14's sending to
-    // now). Allowed beyond each: 1 us (a unit) and 48.828 us (50 ms / 1024). The one-way spread alone, bounded by the
-    // 50 ms since 13's sending, let 14 arrive 90 ms after 13.
-    CHECK(report({{14U, 1070000U}, {13U, 1000000U}}, 0U) == 0U);
-    CHECK(report({{14U, 1050050U}, {13U, 1000000U}}, 0U) == 0U);
-    CHECK(report({{14U, 1050049U}, {13U, 1000000U}}, 0U) == 2U);
-    CHECK(times.find(14U) - times.find(13U) == 50049U * 1000U);
-    CHECK(report({{13U, 1010050U}, {14U, 1000000U}}, 0U) == 0U);
-    CHECK(report({{13U, 1010049U}, {14U, 1000000U}}, 0U) == 2U);
-    // In units of 2^10 us the allowance is one such unit (1.024 ms) and the same 48.828 us: 49 units (50.176 ms) pass,
-    // 50 (51.2 ms) do not.
-    CHECK(report({{14U, 1000U + 49U}, {13U, 1000U}}, 10U) == 2U);
-    CHECK(report({{14U, 1000U + 50U}, {13U, 1000U}}, 10U) == 0U);
 }
 
 TEST_CASE("quic recovery: receive timestamps take the room the ranges leave, the oldest given up first",

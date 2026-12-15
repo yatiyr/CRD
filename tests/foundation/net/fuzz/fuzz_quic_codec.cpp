@@ -110,7 +110,7 @@ void check_ack(const QuicFrame& frame)
     usize stamped = 0U;
     const bool acknowledged = ack.timestamps && walk_timestamps(ack, view, stamps, stamped);
     const ConstSpan<QuicReceiveTimestamp> times(stamps, acknowledged ? stamped : 0U);
-    CRD_FUZZ_REQUIRE(!(path && ack.timestamps)); // PATH_ACK has no timestamp form
+    CRD_FUZZ_REQUIRE(!(path && ack.timestamps)); // PATH_ACK_RECEIVE_TIMESTAMPS is not read yet
     const EcnCounts* ecn = ack.ecn ? &counts : nullptr;
     const usize bytes = path ? write_quic_path_ack(frame.path_id, view, ack.delay, ecn, Span<u8>(out, sizeof(out)))
                              : write_quic_ack(view, ack.delay, ecn, Span<u8>(out, sizeof(out)), times);
