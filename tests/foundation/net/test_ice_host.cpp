@@ -2036,13 +2036,14 @@ struct RelayWire
     };
 
     // `dont_fragment`: A's Allocates carry DONT-FRAGMENT, which the server takes.
-    explicit RelayWire(usize servers = 1U, bool dont_fragment = false)
+    explicit RelayWire(usize servers = 1U, bool dont_fragment = false, bool stream = false)
         : server(make_server(relays, link)), routes(allocator, 4U), buckets(allocator, HandshakeRules{}),
           ingress(IngressConfig{}, routes, buckets, nullptr, nullptr), b(clock, 2U, b_locals, 64U, nullptr)
     {
         link.wire = this;
         REQUIRE(server->ready());
         turn = first_user_entry(turn_at(), AddressFamily::V4, dont_fragment);
+        turn.stream = stream;
         for (TurnClientConfig& each : turns)
         {
             each = turn;
@@ -3514,7 +3515,8 @@ TEST_CASE("ICE host: a session removed from a shared allocation is no route to i
 }
 
 TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewhere is refused, a lite or failed one is "
-          "served without the relay, and a relay that cannot be made leaves the host not ready",
+          "served without the relay, and a relay that cannot be made or holds a stream server leaves the host not "
+          "ready",
           "[net][ice-host][net-reach][ice-relay]")
 {
     auto wire = std::make_unique<RelayWire>();
@@ -3550,6 +3552,9 @@ TEST_CASE("ICE host: with TURN servers a full agent keeping its permits elsewher
     // More servers than a relay takes.
     auto refused = std::make_unique<RelayWire>(kIceMaxServers + 1U);
     CHECK_FALSE(refused->a_ice->ready());
+    // A server over a stream, whose connections the host does not carry yet (S89 decision 8).
+    auto streamed = std::make_unique<RelayWire>(1U, false, true);
+    CHECK_FALSE(streamed->a_ice->ready());
 }
 
 #if CRD_OS_LINUX && !CRD_OS_ANDROID

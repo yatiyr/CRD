@@ -168,7 +168,8 @@ struct IceHostConfig
     bool ipv6_only = false;      // ice_host_candidates' rule for the gained addresses
     bool conceal_gained = false; // a gained host candidate is a base alone (IceGathered::conceal), never signalled
     // The host's TURN servers and their allocations' timing (S89): with servers, the host's one IceRelay over its
-    // bases, whose allocator, users (one per session) and floor (the host's) the host sets. No servers: no relay.
+    // bases, whose allocator, users (one per session) and floor (the host's) the host sets. No servers: no relay. A
+    // server over a stream (TurnClientConfig::stream) makes the host not valid: its connections are not carried yet.
     IceRelayConfig relay;
     // The loop's clock, which outlives the host; required with TURN servers: remove() and restart(), the
     // application's calls between turns, leave the relay at its time, and what that sends claims the floor then.
@@ -325,6 +326,10 @@ private:
     public:
         void to_server(const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes,
                        Ecn ecn) noexcept override;
+        // Never called: the host takes no stream server (IceHostConfig::relay).
+        void to_stream(u32 entry, const Endpoint& base, const Endpoint& server,
+                       cont::ConstSpan<u8> bytes) noexcept override;
+        void end_stream(u32 entry, bool reset) noexcept override;
 
         IceHost* host = nullptr;
     };

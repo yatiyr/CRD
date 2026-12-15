@@ -7,7 +7,9 @@
 // relayed candidates of each user, its mapped address a server-reflexive one, the permissions IceAgent's checks from a
 // relayed base need are asked in those checks' Ta slots, and what an agent or a connection sends from a relayed base
 // goes through it. Sans I/O like IceAgent and IceGatherer: datagrams and times in, datagrams to the servers out
-// through IceRelayOutput.
+// through IceRelayOutput. A server over a stream (TCP or TLS: TurnClientConfig::stream; S89 decision 8) carries each
+// allocation on a connection of its own, which ends with it; its mapped address is the connection's, never a UDP
+// server-reflexive candidate, and a server without the resources is asked for no Binding instead.
 
 #include <crd/containers/fixed_array.hpp>
 #include <crd/containers/span.hpp>
@@ -50,9 +52,20 @@ class IceRelayOutput
 {
 public:
     virtual ~IceRelayOutput() = default;
-    // A datagram for TURN server `server` from host candidate `base`'s socket.
+    // A datagram for TURN server `server` over UDP from host candidate `base`'s socket.
     virtual void to_server(const Endpoint& base, const Endpoint& server, cont::ConstSpan<u8> bytes,
                            Ecn ecn) noexcept = 0;
+    // One whole message, unpadded, for TURN server `server` over a stream (TurnClientConfig::stream) on entry
+    // `entry`'s connection (below kIceMaxRelays): the owner makes the connection from host candidate `base`'s address
+    // when none stands (the entry's first message since its connection ended), writes the message padded to four, and
+    // hands each whole message the server sends to on_stream().
+    virtual void to_stream(u32 entry, const Endpoint& base, const Endpoint& server,
+                           cont::ConstSpan<u8> bytes) noexcept = 0;
+    // Entry `entry`'s allocation ended, and its connection with it (one connection per allocation): a FIN after what
+    // was written, or with `reset` a reset (a request unanswered for Ti, RFC 8489 section 6.2.2, or a base lost or
+    // closed). Never called for an end the owner reported (on_stream_closed), and the owner calls nothing of the
+    // relay's from inside it.
+    virtual void end_stream(u32 entry, bool reset) noexcept = 0;
 };
 
 enum class IceRelayEventKind : u8
@@ -146,6 +159,14 @@ public:
     // server's Binding answers), then the relay, then the IceAgent.
     [[nodiscard]] IceRelayResult on_datagram(const Endpoint& base, const Endpoint& source, cont::ConstSpan<u8> datagram,
                                              Ecn ecn, u64 now_ns, IceRelayed& out) noexcept;
+    // A whole message (turn_frame's, its padding included) on stream entry `entry`'s connection (to_stream), taken as
+    // on_datagram takes a UDP server's datagram; Ignored for an entry that is no stream server's or has no connection.
+    [[nodiscard]] IceRelayResult on_stream(u32 entry, cont::ConstSpan<u8> message, u64 now_ns,
+                                           IceRelayed& out) noexcept;
+    // Stream entry `entry`'s connection ended (the server's end, a reset or failure, a connection never made): its
+    // allocation ends with it (TurnClient::on_closed), its relayed candidates are lost, and a user joining has it made
+    // anew on a new connection. False when the entry is no stream server's or its allocation had ended.
+    bool on_stream_closed(u32 entry, u64 now_ns) noexcept;
     // Sends `data` from relayed candidate `relayed` to `peer`: a check or its answer, or a connection's datagram on a
     // selected relayed pair (ChannelData once complete() bound its channel). The peer's check can arrive once the
     // server installed the permission and before its answer reaches the client: the agent's answer to it (at most
@@ -290,6 +311,14 @@ private:
     };
 
     [[nodiscard]] isize find_relayed(const Endpoint& relayed) const noexcept;
+    // Whether relay `relay`'s server is over a stream.
+    [[nodiscard]] bool streamed(const Relay& relay) const noexcept { return m_config.servers[relay.server].stream; }
+    // What on_datagram and on_stream do with a message of relay `relay`'s server.
+    [[nodiscard]] IceRelayResult take(Relay& relay, const Endpoint& source, cont::ConstSpan<u8> message, Ecn ecn,
+                                      u64 now_ns, IceRelayed& out) noexcept;
+    // Ends the stream allocation of relay `relay` with its connection (TurnClient::on_closed): with `tell` the owner
+    // resets the connection (end_stream), without it the end is the owner's own report.
+    void close_stream(Relay& relay, bool tell) noexcept;
     // An entry for a new base's allocation: a free one no user still has to be told lost, else a new one; -1 for none.
     [[nodiscard]] isize free_entry() noexcept;
     // Entry `index`'s allocation from `base` to server `server`, which every user still gathering waits for.
@@ -327,6 +356,9 @@ private:
     // check's whose permission IceAgent asks (section 7.2.1). Taken by that request's pace, else dropped after the
     // call.
     bool m_claimed = false;
+    // A stream allocation's end the owner already knows of is being taken (on_stream_closed, close_stream): its
+    // client's end tells the owner nothing.
+    bool m_quiet = false;
     u64 m_revision = 0U;
     u64 m_routes = 1U; // never 0, which a RelayHint holds for none
     u64 m_held_answers = 0U;

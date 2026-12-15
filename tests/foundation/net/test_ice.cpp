@@ -196,6 +196,19 @@ class RelayLink final : public IceRelayOutput
 {
 public:
     void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override;
+    // Never called: the simulated network's TURN server is over UDP alone.
+    void to_stream(u32 entry, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes) noexcept override
+    {
+        static_cast<void>(entry);
+        static_cast<void>(base);
+        static_cast<void>(server);
+        static_cast<void>(bytes);
+    }
+    void end_stream(u32 entry, bool reset) noexcept override
+    {
+        static_cast<void>(entry);
+        static_cast<void>(reset);
+    }
 
     Net* net = nullptr;
     usize side = 0U;
@@ -1831,13 +1844,27 @@ TEST_CASE("ICE relay: loss, duplication, reordering and jitter", "[net][ice][ice
 namespace
 {
 
-// One relay and S85's server with nothing between: each datagram handed across at once.
+// A message on a stream entry's connection, padded as the host writes it.
+struct Piece
+{
+    u32 entry = 0U;
+    u8 bytes[512] = {};
+    usize size = 0U;
+};
+
+// The server's listener the stream connections arrive on, as a host numbers its listeners.
+constexpr u16 kConnectionListener = 9U;
+
+// One relay and S85's server with nothing between: each datagram handed across at once. A stream server's entries are
+// connections of their own, each from its base's address at a port of its own, every message on them whole and
+// padded both ways (RFC 8656 section 12.5) and nothing carried once either end closed one.
 struct Pump final : IceRelayOutput, TurnServerOutput
 {
     void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
         static_cast<void>(server);
         static_cast<void>(ecn);
+        ++datagrams;
         channel_data += (!bytes.empty() && (bytes[0] & 0xC0U) == 0x40U) ? 1U : 0U;
         const ConstSpan<u8> refusal = forge.refuse(bytes, faults);
         if (!refusal.empty())
@@ -1848,12 +1875,83 @@ struct Pump final : IceRelayOutput, TurnServerOutput
         }
         put(up, base, bytes);
     }
+    void to_stream(u32 entry, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes) noexcept override
+    {
+        static_cast<void>(server);
+        REQUIRE(entry < kIceMaxRelays);
+        channel_data += (!bytes.empty() && (bytes[0] & 0xC0U) == 0x40U) ? 1U : 0U;
+        if (!open[entry])
+        {
+            open[entry] = true;
+            tuple[entry] = Endpoint{base.address, static_cast<u16>(40000U + connections++)};
+        }
+        stream_put(stream_up, entry, bytes);
+    }
+    void end_stream(u32 entry, bool reset) noexcept override
+    {
+        REQUIRE(entry < kIceMaxRelays);
+        CHECK(open[entry]);
+        open[entry] = false;
+        ends.push_back(StreamEnd{entry, reset});
+        closing.push_back(tuple[entry]);
+        drop(entry);
+    }
     void to_client(u16 listener, const Endpoint& client, ConstSpan<u8> bytes, Ecn ecn) noexcept override
     {
-        static_cast<void>(listener);
         static_cast<void>(ecn);
         judge(bytes);
-        put(down, Endpoint{client.address, static_cast<u16>(client.port - nat_shift)}, bytes);
+        if (listener != kConnectionListener)
+        {
+            put(down, Endpoint{client.address, static_cast<u16>(client.port - nat_shift)}, bytes);
+            return;
+        }
+        for (u32 entry = 0U; entry < kIceMaxRelays; ++entry)
+        {
+            if (open[entry] && tuple[entry] == client)
+            {
+                stream_put(stream_down, entry, bytes);
+                return;
+            }
+        }
+        ++strays;
+    }
+    static void stream_put(FixedArray<Piece, 16>& queue, u32 entry, ConstSpan<u8> bytes)
+    {
+        REQUIRE(!queue.full());
+        REQUIRE(turn_stream_bytes(bytes.size()) <= sizeof(Piece::bytes));
+        Piece piece;
+        piece.entry = entry;
+        std::memcpy(piece.bytes, bytes.data(), bytes.size());
+        piece.size = turn_stream_bytes(bytes.size()); // zeros to four
+        queue.push_back(piece);
+    }
+    // What entry `entry`'s connection carried that neither end took is gone with it.
+    void drop(u32 entry)
+    {
+        for (FixedArray<Piece, 16>* queue : {&stream_up, &stream_down})
+        {
+            const FixedArray<Piece, 16> held = *queue;
+            queue->clear();
+            for (const Piece& piece : held)
+            {
+                if (piece.entry != entry)
+                {
+                    queue->push_back(piece);
+                }
+            }
+        }
+    }
+    // Entry `entry`'s connection ends at the server or on the wire, and the host tells the relay.
+    void cut(IceRelay& relay, TurnServer& server, u32 entry, u64 now)
+    {
+        REQUIRE(open[entry]);
+        open[entry] = false;
+        drop(entry);
+        server.on_closed(kConnectionListener, tuple[entry], now);
+        const usize told = ends.size();
+        CHECK(relay.on_stream_closed(entry, now));
+        CHECK(ends.size() == told); // the owner's own report draws no end_stream
+        CHECK(!relay.on_stream_closed(entry, now));
     }
     // Counts an answer to a ChannelBind that is not a challenge.
     void judge(ConstSpan<u8> answer)
@@ -1892,8 +1990,37 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     // Every datagram across until none is left; the relay's events kept, a peer's data in `data` when it comes.
     void exchange(IceRelay& relay, TurnServer& server, u64 now, IceRelayed* data = nullptr)
     {
-        while (!up.empty() || !down.empty())
+        while (!up.empty() || !down.empty() || !stream_up.empty() || !stream_down.empty() || !closing.empty())
         {
+            for (const Endpoint& client : closing)
+            {
+                server.on_closed(kConnectionListener, client, now);
+            }
+            closing.clear();
+            const FixedArray<Piece, 16> written = stream_up;
+            stream_up.clear();
+            for (const Piece& piece : written)
+            {
+                server.on_client(kConnectionListener, tuple[piece.entry], ConstSpan<u8>(piece.bytes, piece.size),
+                                 Ecn::NotEct, now);
+            }
+            const FixedArray<Piece, 16> read = stream_down;
+            stream_down.clear();
+            for (const Piece& piece : read)
+            {
+                if (deaf || !open[piece.entry])
+                {
+                    continue;
+                }
+                IceRelayed out;
+                const IceRelayResult result =
+                    relay.on_stream(piece.entry, ConstSpan<u8>(piece.bytes, piece.size), now, out);
+                CHECK(result != IceRelayResult::Ignored);
+                if (result == IceRelayResult::Data && data != nullptr)
+                {
+                    *data = out;
+                }
+            }
             for (const Datagram& datagram : up)
             {
                 const Endpoint mapped{datagram.from.address, static_cast<u16>(datagram.from.port + nat_shift)};
@@ -1914,6 +2041,7 @@ struct Pump final : IceRelayOutput, TurnServerOutput
                 }
             }
         }
+        CHECK(strays == 0U);
         IceRelayEvent event;
         while (drain && relay.next(0U, event))
         {
@@ -1933,6 +2061,21 @@ struct Pump final : IceRelayOutput, TurnServerOutput
     u32 binds = 0U;                       // answers to ChannelBind, a challenge's (401, 438) not counted
     u32 channel_data = 0U;                // ChannelData messages to the server
     u16 nat_shift = 0U;                   // a NAT before the server: a base's port this much higher there
+    u32 datagrams = 0U;                   // to_server's
+    struct StreamEnd
+    {
+        u32 entry = 0U;
+        bool reset = false;
+    };
+    FixedArray<Piece, 16> stream_up;
+    FixedArray<Piece, 16> stream_down;
+    bool open[kIceMaxRelays] = {};
+    Endpoint tuple[kIceMaxRelays];    // each open connection's address at the server
+    u32 connections = 0U;             // made
+    FixedArray<StreamEnd, 16> ends;   // end_stream's
+    FixedArray<Endpoint, 16> closing; // connections the relay ended, for the server to learn
+    bool deaf = false;                // the server's stream messages are lost on the way (a connection that hangs)
+    u32 strays = 0U;                  // the server's stream messages for no open connection
 };
 
 TurnClientConfig alice_at_turn()
@@ -2075,6 +2218,7 @@ struct SharedLimits
     u32 user_allocations = TurnServerConfig{}.user_allocations;
     u32 server_channels = TurnServerConfig{}.channels; // per allocation: 508 past it
     u32 client_channels = TurnClientConfig{}.channels;
+    bool stream = false; // the server over a stream (TurnClientConfig::stream)
 };
 
 struct Shared
@@ -2086,6 +2230,7 @@ struct Shared
         server_config.user_allocations = limits.user_allocations;
         server_config.channels = limits.server_channels;
         turn.channels = limits.client_channels;
+        turn.stream = limits.stream;
         server = std::make_unique<TurnServer>(*crd::memory::default_allocator(), server_config, relays, pump);
         config.allocator = crd::memory::default_allocator();
         config.servers = ConstSpan<TurnClientConfig>(&turn, 1U);
@@ -2780,6 +2925,224 @@ TEST_CASE("ICE relay: a refused channel waits as its refusal says and is asked a
     }
 }
 
+TEST_CASE("ICE relay over a stream server: each allocation on a connection of its own from its base, its messages "
+          "there alone, no server-reflexive candidate from the connection's mapping, and the connection's end ending "
+          "the allocation, made anew on another for a session joining after",
+          "[net][ice][ice-relay][net-reach]")
+{
+    // S89 decision 8 (RFC 8656 sections 3.1 and 5.1.1.2, RFC 8489 section 6.2.2). Session 1's gatherer would take the
+    // allocation's mapped address as a server-reflexive candidate: over a stream it is the connection's mapping.
+    SharedLimits limits;
+    limits.stream = true;
+    Shared shared(3U, limits);
+    IceRelay& relay = *shared.relay;
+    u8 seed[crd::crypto::kPrfKeyBytes] = {0x5BU};
+    IceGatherConfig gather;
+    gather.entropy_seed = ConstSpan<u8>(seed);
+    gather.pacer = &shared.pacers[1];
+    IceGatherer gatherer(gather);
+    REQUIRE(gatherer.ready());
+    REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+    REQUIRE(relay.join(1U, shared.pacers[1], &gatherer));
+    REQUIRE(gatherer.add_base(shared.host));
+    REQUIRE(relay.add_base(shared.host));
+    shared.run(kSecond);
+    const Endpoint relayed = shared.next(0U).candidate.address;
+    CHECK(shared.next(1U).candidate.address == relayed);
+    IceRelayEvent event;
+    CHECK(!relay.next(1U, event));
+    CHECK(relay.done(1U));
+    CHECK(shared.pump.datagrams == 0U);
+    CHECK(shared.pump.connections == 1U);
+    CHECK(shared.pump.tuple[0].address == shared.host.address.address);
+    CHECK(shared.server->allocations() == 1U);
+    CHECK(shared.server->allocated(kConnectionListener, shared.pump.tuple[0]));
+    CHECK(!relay.allocated_on(shared.host.address)); // no channel data of its comes on the base's UDP socket
+    const u32 number = static_cast<u32>(relay.relayed_socket(relayed));
+    // A datagram from the server's address on the base is not the stream allocation's, whatever it holds.
+    const u8 channel[] = {0x40U, 0x00U, 0x00U, 0x00U};
+    IceRelayed out;
+    CHECK(relay.on_datagram(shared.host.address, turn_server(), channel, Ecn::NotEct, shared.now, out) ==
+          IceRelayResult::Ignored);
+    CHECK(relay.on_stream(1U, channel, shared.now, out) == IceRelayResult::Ignored); // an entry it does not hold
+
+    // Data both ways, padded on the connection, through the channel completion binds.
+    const Endpoint peer = endpoint("198.51.100.1:7000");
+    REQUIRE(relay.ask(relayed, peer.address, shared.now));
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    relay.complete(0U, relayed, peer, shared.now);
+    shared.run(shared.config.release_ns + 10U * kMs);
+    const TurnClient& client = *relay.client(relayed);
+    u64 until = 0U;
+    REQUIRE(relay.channel(number, peer, shared.now, until) != 0U);
+    const u8 odd[] = {1U, 2U, 3U, 4U, 5U};
+    REQUIRE(relay.send(relayed, peer, odd, Ecn::Ect0, shared.now) == TurnSend::Sent);
+    shared.pump.exchange(relay, *shared.server, shared.now);
+    CHECK(shared.pump.to_peer_count == 1U);
+    CHECK(shared.pump.channel_data == 1U);
+    const u8 three[] = {7U, 8U, 9U};
+    shared.server->on_peer(shared.pump.peer_relay, peer, three, Ecn::NotEct, shared.now);
+    IceRelayed data;
+    shared.pump.exchange(relay, *shared.server, shared.now, &data);
+    CHECK(data.base == relayed);
+    CHECK(data.source == peer);
+    CHECK(data.bytes.size() == sizeof(three));
+    CHECK(client.counters().retransmissions == 0U);
+    CHECK(shared.pump.datagrams == 0U);
+
+    // The connection ends: the allocation with it, at both ends, each session told its candidate lost; nothing is
+    // sent more and no end_stream answers the host's own report.
+    shared.pump.cut(relay, *shared.server, 0U, shared.now);
+    CHECK(shared.server->allocations() == 0U);
+    CHECK(relay.relayed_socket(relayed) == -1);
+    CHECK(relay.channel(number, peer, shared.now, until) == 0U);
+    for (u32 user = 0U; user < 2U; ++user)
+    {
+        const IceRelayEvent lost = shared.next(user);
+        CHECK(lost.kind == IceRelayEventKind::Lost);
+        CHECK(lost.candidate.address == relayed);
+    }
+    shared.run(10U * kSecond);
+    CHECK(shared.pump.connections == 1U);
+    CHECK(shared.pump.ends.empty());
+
+    // Session 2 joins: the allocation is made anew on a new connection, which the server holds as a new 5-tuple.
+    REQUIRE(relay.join(2U, shared.pacers[2], nullptr));
+    shared.run(kSecond);
+    CHECK(shared.next(2U).kind == IceRelayEventKind::Candidate);
+    CHECK(shared.pump.connections == 2U);
+    CHECK(shared.server->counters().allocated == 2U);
+    CHECK(shared.server->allocations() == 1U);
+    CHECK(shared.server->allocated(kConnectionListener, shared.pump.tuple[0]));
+    CHECK(shared.pump.datagrams == 0U);
+}
+
+TEST_CASE("ICE relay over a stream server: a server without the resources is asked for no Binding, a request "
+          "unanswered for Ti resets the connection, a delete answered ends it with a FIN, and a lost base resets it, "
+          "allocated anew on a new connection when the address returns",
+          "[net][ice][ice-relay][net-reach]")
+{
+    const u8 channel[] = {0x40U, 0x00U, 0x00U, 0x00U};
+    IceRelayed out;
+    // Section 5.1.1.2: one allocation per user, so the second base's Allocate meets 486. Over UDP the gatherer asks
+    // the server for that base's mapping by Binding; over a stream the mapping is the connection's, so none.
+    for (const bool stream : {false, true})
+    {
+        SharedLimits limits;
+        limits.stream = stream;
+        limits.user_allocations = 1U;
+        Shared shared(1U, limits);
+        IceRelay& relay = *shared.relay;
+        u8 seed[crd::crypto::kPrfKeyBytes] = {0x5CU};
+        IceGatherConfig gather;
+        gather.entropy_seed = ConstSpan<u8>(seed);
+        gather.pacer = &shared.pacers[0];
+        IceGatherer gatherer(gather);
+        REQUIRE(gatherer.ready());
+        REQUIRE(relay.join(0U, shared.pacers[0], &gatherer));
+        IceGathered second = shared.host;
+        second.address = endpoint("10.0.0.2:5000");
+        second.base = second.address;
+        for (const IceGathered& base : {shared.host, second})
+        {
+            REQUIRE(gatherer.add_base(base));
+            REQUIRE(relay.add_base(base));
+        }
+        shared.run(2U * kSecond);
+        IceRelayEvent event;
+        while (relay.next(0U, event))
+        {
+        }
+        CHECK(relay.done(0U));
+        CHECK(shared.server->allocations() == 1U);
+        CHECK(gatherer.binding_count() == (stream ? 0U : 1U));
+        CHECK(!relay.on_stream_closed(1U, shared.now)); // ended, or no stream at all
+        if (stream)
+        {
+            REQUIRE(shared.pump.ends.size() == 1U);
+            CHECK(shared.pump.ends[0].entry == 1U);
+            CHECK(!shared.pump.ends[0].reset); // a refusal: the connection ends with a FIN
+        }
+        else
+        {
+            CHECK(relay.on_stream(0U, channel, shared.now, out) == IceRelayResult::Ignored);
+            CHECK(!relay.on_stream_closed(0U, shared.now));
+        }
+    }
+
+    SharedLimits limits;
+    limits.stream = true;
+    const Endpoint peer = endpoint("198.51.100.1:7000");
+
+    // A connection that carries nothing back: its request ends everything at Ti, sent once, and the connection is
+    // reset.
+    {
+        Shared shared(1U, limits);
+        IceRelay& relay = *shared.relay;
+        REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+        REQUIRE(relay.add_base(shared.host));
+        shared.run(kSecond);
+        const Endpoint relayed = shared.next(0U).candidate.address;
+        const u64 requests = relay.client(relayed)->counters().requests;
+        shared.pump.deaf = true;
+        REQUIRE(relay.ask(relayed, peer.address, shared.now));
+        shared.run(39U * kSecond);
+        CHECK(shared.pump.ends.empty());
+        CHECK(relay.client(relayed)->counters().requests == requests + 1U);
+        CHECK(relay.client(relayed)->counters().retransmissions == 0U);
+        shared.run(kSecond);
+        REQUIRE(shared.pump.ends.size() == 1U);
+        CHECK(shared.pump.ends[0].entry == 0U);
+        CHECK(shared.pump.ends[0].reset);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Lost);
+        CHECK(shared.server->allocations() == 0U); // the server learns the reset
+    }
+
+    // The relay's release: the delete goes on the connection, and its answer ends the connection with a FIN.
+    {
+        Shared shared(1U, limits);
+        IceRelay& relay = *shared.relay;
+        REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+        REQUIRE(relay.add_base(shared.host));
+        shared.run(kSecond);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Candidate);
+        relay.release(shared.now);
+        CHECK(shared.pump.ends.empty()); // not before the delete is answered
+        shared.pump.exchange(relay, *shared.server, shared.now);
+        REQUIRE(shared.pump.ends.size() == 1U);
+        CHECK(!shared.pump.ends[0].reset);
+        CHECK(shared.server->allocations() == 0U);
+        CHECK(shared.server->counters().closed == 0U); // deleted by its request, not ended by the close
+        CHECK(shared.pump.connections == 1U);
+    }
+
+    // The base's address leaves: its connection is reset at once, and the allocation ends with it. When the address
+    // returns, the allocation is made anew on a new connection, never resumed by a refresh on the old 5-tuple.
+    {
+        Shared shared(1U, limits);
+        IceRelay& relay = *shared.relay;
+        REQUIRE(relay.join(0U, shared.pacers[0], nullptr));
+        REQUIRE(relay.add_base(shared.host));
+        shared.run(kSecond);
+        const Endpoint relayed = shared.next(0U).candidate.address;
+        CHECK(relay.lose_base(shared.host.address));
+        REQUIRE(shared.pump.ends.size() == 1U);
+        CHECK(shared.pump.ends[0].reset);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Lost);
+        CHECK(relay.relayed_socket(relayed) == -1);
+        shared.run(5U * kSecond);
+        CHECK(shared.server->allocations() == 0U);
+        CHECK(shared.pump.connections == 1U); // nothing leaves the gone address
+        CHECK(relay.restore_base(shared.host.address, shared.now));
+        shared.run(kSecond);
+        CHECK(shared.next(0U).kind == IceRelayEventKind::Candidate);
+        CHECK(shared.pump.connections == 2U);
+        CHECK(shared.server->counters().allocated == 2U);
+        CHECK(shared.server->allocations() == 1U);
+        CHECK(shared.pump.ends.size() == 1U);
+    }
+}
+
 TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach]")
 {
     class Quiet final : public IceRelayOutput
@@ -2792,6 +3155,19 @@ TEST_CASE("ICE relay: its bounds and refusals", "[net][ice][ice-relay][net-reach
             static_cast<void>(bytes);
             static_cast<void>(ecn);
             ++sent;
+        }
+        void to_stream(u32 entry, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes) noexcept override
+        {
+            static_cast<void>(entry);
+            static_cast<void>(base);
+            static_cast<void>(server);
+            static_cast<void>(bytes);
+            ++sent;
+        }
+        void end_stream(u32 entry, bool reset) noexcept override
+        {
+            static_cast<void>(entry);
+            static_cast<void>(reset);
         }
         u32 sent = 0U;
     } quiet;

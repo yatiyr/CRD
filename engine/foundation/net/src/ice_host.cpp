@@ -141,7 +141,9 @@ IceHost::IceHost(memory::IAllocator& allocator, const SocketSet& sockets, IceHos
     }
     if (!config.relay.servers.empty())
     {
-        if (m_clock == nullptr)
+        const bool streamed =
+            std::ranges::any_of(config.relay.servers, [](const TurnClientConfig& server) { return server.stream; });
+        if (m_clock == nullptr || streamed)
         {
             return;
         }
@@ -943,6 +945,21 @@ void IceHost::RelayOutput::to_server(const Endpoint& base, const Endpoint& serve
                                      Ecn ecn) noexcept
 {
     host->queue(base, server, bytes, ecn);
+}
+
+void IceHost::RelayOutput::to_stream(u32 entry, const Endpoint& base, const Endpoint& server,
+                                     cont::ConstSpan<u8> bytes) noexcept
+{
+    static_cast<void>(entry);
+    static_cast<void>(base);
+    static_cast<void>(server);
+    static_cast<void>(bytes);
+}
+
+void IceHost::RelayOutput::end_stream(u32 entry, bool reset) noexcept
+{
+    static_cast<void>(entry);
+    static_cast<void>(reset);
 }
 
 void IceHost::send(const IceTransmit& transmit, u64 now_ns) noexcept

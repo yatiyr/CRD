@@ -1,16 +1,21 @@
 // crd-fuzz-net-ice-relay: ICE's relayed candidates in crd-net (NET-REACH; docs/design/network-foundation.md#ice-relay)
 // under the bounded fuzz harness (REPO.DEV.9; docs/design/test-instruments.md).
 //
-// Input: one control byte (FINGERPRINT, a second TURN server, the server's one allocation per user), then a program of
-// operations: host bases added, lost and closed (their entries freed for bases added after, so a base is refused only
-// when known), time, a wire between the relay and an honest TurnServer that the input delivers, drops and duplicates,
-// peers' datagrams at the relays, two sessions sharing the relay (user 0 joined at the start; each joins, leaves and
-// completes), their agents' calls (permissions asked, checks and answers sent from relayed bases, completion,
-// release), and hostile datagrams of the input's bytes from a server's address or another source.
+// Input: one control byte (FINGERPRINT, a second TURN server, the server's one allocation per user, the first server
+// over a stream), then a program of operations: host bases added, lost and closed (their entries freed for bases added
+// after, so a base is refused only when known), time, a wire between the relay and an honest TurnServer that the input
+// delivers, drops and duplicates, peers' datagrams at the relays, two sessions sharing the relay (user 0 joined at the
+// start; each joins, leaves and completes), their agents' calls (permissions asked, checks and answers sent from
+// relayed bases, completion, release), and hostile datagrams of the input's bytes from a server's address or another
+// source. A stream server's entries are connections, each delivering its messages in order, padded, cut by the host
+// at the input's choice, or carrying a hostile server's bytes.
 //
 // Oracles:
 //   - every datagram leaves a base the relay was given and has not lost, toward a configured server of its family, as
-//     a TURN request, a Send or Binding indication, or ChannelData;
+//     a TURN request, a Send or Binding indication, or ChannelData; a UDP server's alone as a datagram, a stream
+//     server's alone on a connection, each entry's connection from one base to one server, no request on it twice,
+//     and nothing on it once the relay ended it (end_stream) until its next allocation's first message; a connection
+//     the relay ends from a base being lost or closed is reset, and none is ended while the host reports an end;
 //   - a relayed candidate is reported to a user once while it lives, never at a host candidate's address, and lost at
 //     most once, only after it was reported to that user; nothing is relayed through it once lost;
 //   - a peer's datagram comes out only on a reported relayed base, from a peer a permission was asked for, its bytes
@@ -50,6 +55,9 @@ constexpr crd::u32 kSessions = 2U;
 constexpr const char* kRealm = "relay.example";
 constexpr u64 kTaNs = 50U * kMs;   // IceRelayConfig::ta_ns's default
 constexpr u64 kFloorNs = 5U * kMs; // the host's floor
+constexpr u16 kListener = 7U;      // the server's stream listener, as a host numbers its listeners
+// Relay entries: bases x servers, and more while freed ones still owe a loss.
+constexpr u32 kEntries = static_cast<u32>(kIceMaxRelays);
 
 ConstSpan<u8> text(const char* value)
 {
@@ -134,8 +142,9 @@ struct Datagram
     u8 bytes[600] = {};
     usize size = 0U;
     Endpoint base;
-    u16 server = 0U; // index into kServers
+    u16 server = 0U; // index into kServers; a stream message's relay entry
     bool live = false;
+    u64 order = 0U; // a stream message's place on its connection
 };
 
 // The wire, the agent above the relay, and what the oracles hold against them.
@@ -144,10 +153,45 @@ class Run final : public IceRelayOutput, public TurnServerOutput
 public:
     void to_server(const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes, Ecn) noexcept override
     {
-        CRD_FUZZ_REQUIRE(!bytes.empty() && bytes.size() <= sizeof(up[0].bytes));
-        CRD_FUZZ_REQUIRE(holds(base) && !lost(base));
         u16 index = 0U;
-        CRD_FUZZ_REQUIRE(configured(server, index));
+        CRD_FUZZ_REQUIRE(configured(server, index) && !streamed[index]);
+        check(base, bytes, false);
+        queue(up, base, index, bytes);
+    }
+
+    void to_stream(u32 entry, const Endpoint& base, const Endpoint& server, ConstSpan<u8> bytes) noexcept override
+    {
+        u16 index = 0U;
+        CRD_FUZZ_REQUIRE(entry < kEntries && !cutting && configured(server, index) && streamed[index]);
+        CRD_FUZZ_REQUIRE(!open[entry] || (from[entry] == base && server_of[entry] == index));
+        check(base, bytes, true);
+        if (!open[entry])
+        {
+            open[entry] = true;
+            from[entry] = base;
+            server_of[entry] = index;
+            tuple[entry] = Endpoint{base.address, static_cast<u16>(40000U + (connections++ % 20000U))};
+        }
+        u8 padded[sizeof(Datagram::bytes)] = {};
+        const usize size = turn_stream_bytes(bytes.size());
+        std::memcpy(padded, bytes.data(), bytes.size());
+        queue(stream_up, base, static_cast<u16>(entry), ConstSpan<u8>(padded, size), ++order);
+    }
+
+    void end_stream(u32 entry, bool reset) noexcept override
+    {
+        CRD_FUZZ_REQUIRE(entry < kEntries && open[entry] && !cutting);
+        CRD_FUZZ_REQUIRE(reset || !losing);
+        open[entry] = false;
+        drop(entry);
+        turn->on_closed(kListener, tuple[entry], now); // the server learns it (it calls nothing of the relay's)
+    }
+
+    // A message the relay sent from `base`: whole, a request never sent twice over a stream, each new one paced.
+    void check(const Endpoint& base, ConstSpan<u8> bytes, bool stream)
+    {
+        CRD_FUZZ_REQUIRE(!bytes.empty() && bytes.size() <= sizeof(up[0].bytes) - (stream ? 3U : 0U));
+        CRD_FUZZ_REQUIRE(holds(base) && !lost(base));
         if ((bytes[0] & 0xF0U) == 0x40U)
         {
             TurnChannelData data;
@@ -164,7 +208,9 @@ public:
                                  (method == kStunMethodAllocate || method == kStunMethodRefresh ||
                                   method == kStunMethodCreatepermission || method == kStunMethodChannelbind);
             CRD_FUZZ_REQUIRE(indication || request);
-            if (request && fresh(message.id()))
+            const bool novel = request && fresh(message.id());
+            CRD_FUZZ_REQUIRE(!stream || !request || novel || id_count == kIds); // RFC 8489 section 6.2.2
+            if (novel)
             {
                 CRD_FUZZ_REQUIRE(last_new == kNeverNs || now >= last_new + kFloorNs);
                 last_new = now;
@@ -180,12 +226,54 @@ public:
                 ++transactions;
             }
         }
-        queue(up, base, index, bytes);
     }
 
     void to_client(u16 listener, const Endpoint& to, ConstSpan<u8> bytes, Ecn) noexcept override
     {
-        queue(down, to, listener, bytes);
+        if (listener != kListener)
+        {
+            queue(down, to, listener, bytes);
+            return;
+        }
+        for (u32 entry = 0U; entry < kEntries; ++entry)
+        {
+            if (open[entry] && tuple[entry] == to)
+            {
+                u8 padded[sizeof(Datagram::bytes)] = {};
+                const usize size = turn_stream_bytes(bytes.size());
+                CRD_FUZZ_REQUIRE(size <= sizeof(padded));
+                std::memcpy(padded, bytes.data(), bytes.size());
+                queue(stream_down, to, static_cast<u16>(entry), ConstSpan<u8>(padded, size), ++order);
+                return;
+            }
+        }
+    }
+
+    // What entry `entry`'s connection carried that neither end took is gone with it.
+    void drop(u32 entry)
+    {
+        for (Datagram* slots : {stream_up, stream_down})
+        {
+            for (usize index = 0U; index < kQueue; ++index)
+            {
+                slots[index].live = slots[index].live && slots[index].server != entry;
+            }
+        }
+    }
+
+    // The next message on entry `entry`'s connection in `slots`, in order; null for none.
+    static Datagram* first(Datagram* slots, u32 entry)
+    {
+        Datagram* next = nullptr;
+        for (usize index = 0U; index < kQueue; ++index)
+        {
+            if (slots[index].live && slots[index].server == entry &&
+                (next == nullptr || slots[index].order < next->order))
+            {
+                next = &slots[index];
+            }
+        }
+        return next;
     }
 
     void to_peer(u32, const Endpoint&, ConstSpan<u8>, Ecn, bool) noexcept override {}
@@ -270,7 +358,8 @@ public:
         return -1;
     }
 
-    static void queue(Datagram* slots, const Endpoint& base, u16 server, ConstSpan<u8> bytes)
+    // A message finding no slot is dropped: on a stream, a connection that stalls (its request then ends at Ti).
+    static void queue(Datagram* slots, const Endpoint& base, u16 server, ConstSpan<u8> bytes, u64 order = 0U)
     {
         for (usize index = 0U; index < kQueue; ++index)
         {
@@ -281,6 +370,7 @@ public:
                 slots[index].base = base;
                 slots[index].server = server;
                 slots[index].live = true;
+                slots[index].order = order;
                 return;
             }
         }
@@ -340,6 +430,18 @@ public:
 
     Datagram up[kQueue];
     Datagram down[kQueue];
+    // The stream server's connections, one per relay entry while open (to_stream to end_stream or the host's cut).
+    bool streamed[2] = {};
+    Datagram stream_up[kQueue];
+    Datagram stream_down[kQueue];
+    bool open[kEntries] = {};
+    Endpoint from[kEntries];
+    u16 server_of[kEntries] = {};
+    Endpoint tuple[kEntries];
+    u32 connections = 0U;
+    u64 order = 0U;
+    bool cutting = false; // the host reports a connection's end
+    bool losing = false;  // a base is being lost or closed
     bool added[kBases] = {};
     bool gone[kBases] = {};
     bool asked[kPeers] = {};
@@ -353,6 +455,7 @@ public:
     Endpoint selected_peer[kSessions];
     IcePacer pacers[kSessions];
     const IceRelay* relay = nullptr;
+    TurnServer* turn = nullptr;
     u64 now = kMs;
     static constexpr usize kIds = 1024U; // every ID a run sends: past it, none is held to the oracle
     StunId ids[kIds] = {};
@@ -403,6 +506,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         servers[index].channels = 2U;
         servers[index].transactions = 4U;
     }
+    servers[0].stream = (control & 8U) != 0U;
+    run.streamed[0] = servers[0].stream;
     {
         TurnServer server(allocator, server_config, relays, run);
         IceFloor floor(kFloorNs);
@@ -417,6 +522,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         config.servers = ConstSpan<TurnClientConfig>(servers, ((control & 2U) != 0U) ? 2U : 1U);
         IceRelay relay(config, run);
         run.relay = &relay;
+        run.turn = &server;
         CRD_FUZZ_REQUIRE(server.ready() && relay.ready() && relay.join(0U, run.pacers[0], nullptr));
         u8 bytes[600] = {};
         u32 operations = 0U;
@@ -534,7 +640,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     // Lost, or (bit 7) its socket closed: forgotten, its entries free for a base added after.
                     const usize index = (op >> 4U) % kBases;
                     const bool closed = (op & 0x80U) != 0U;
-                    if (closed ? relay.remove_base(kBase[index]) : relay.lose_base(kBase[index]))
+                    run.losing = true;
+                    const bool taken = closed ? relay.remove_base(kBase[index]) : relay.lose_base(kBase[index]);
+                    run.losing = false;
+                    if (taken)
                     {
                         run.gone[index] = true;
                         run.added[index] = run.added[index] && !closed;
@@ -567,6 +676,69 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     {
                         server.on_peer(static_cast<u32>(1U + choice % relays.count), kPeer[(choice >> 4U) % kPeers],
                                        payload, Ecn::NotEct, run.now);
+                    }
+                    break;
+                }
+                case 11U:
+                case 12U:
+                {
+                    if (!run.streamed[0])
+                    {
+                        run.now += u64{input.byte()} * 1000U * kMs; // the default's, as before streams came
+                        static_cast<void>(server.on_timers(run.now));
+                        break;
+                    }
+                    const u32 entry = ((op >> 4U) & 3U) | ((op >> 5U) & 4U); // bits 4, 5 and 7; bit 6 the kind
+                    if ((op & 0x0FU) == 11U)
+                    {
+                        // Entry `entry`'s next message up to the server, or (bit 6) down to the relay, in order.
+                        const bool upward = (op & 0x40U) == 0U;
+                        Datagram* const next = Run::first(upward ? run.stream_up : run.stream_down, entry);
+                        if (next == nullptr)
+                        {
+                            break;
+                        }
+                        next->live = false;
+                        const ConstSpan<u8> payload(next->bytes, next->size);
+                        if (upward)
+                        {
+                            server.on_client(kListener, run.tuple[entry], payload, Ecn::NotEct, run.now);
+                            break;
+                        }
+                        IceRelayed out;
+                        if (relay.on_stream(entry, payload, run.now, out) == IceRelayResult::Data)
+                        {
+                            const int at = run.find(out.base);
+                            CRD_FUZZ_REQUIRE(at >= 0 && !run.known_lost[at] && run.asked_for(out.source.address));
+                            CRD_FUZZ_REQUIRE(out.bytes.empty() ||
+                                             (out.bytes.data() >= payload.data() &&
+                                              out.bytes.data() + out.bytes.size() <= payload.data() + payload.size()));
+                        }
+                        break;
+                    }
+                    if ((op & 0x40U) != 0U)
+                    {
+                        // A hostile server's bytes on the connection, as one message.
+                        const ConstSpan<u8> payload = input.bytes(input.byte() % 96U);
+                        std::memcpy(bytes, payload.data(), payload.size());
+                        IceRelayed out;
+                        if (relay.on_stream(entry, ConstSpan<u8>(bytes, payload.size()), run.now, out) ==
+                            IceRelayResult::Data)
+                        {
+                            const int at = run.find(out.base);
+                            CRD_FUZZ_REQUIRE(at >= 0 && !run.known_lost[at] && run.asked_for(out.source.address));
+                        }
+                        break;
+                    }
+                    // The connection ends under the relay (the server's end, a reset, a connect never made).
+                    if (run.open[entry])
+                    {
+                        run.open[entry] = false;
+                        run.drop(entry);
+                        server.on_closed(kListener, run.tuple[entry], run.now);
+                        run.cutting = true;
+                        static_cast<void>(relay.on_stream_closed(entry, run.now));
+                        run.cutting = false;
                     }
                     break;
                 }
@@ -618,6 +790,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         // Each paid by a claim of a user's pacer or the relay's own.
         CRD_FUZZ_REQUIRE(run.transactions <= run.pacers[0].claims + run.pacers[1].claims + relay.pacer().claims);
         run.relay = nullptr;
+        run.turn = nullptr;
     }
     CRD_FUZZ_REQUIRE(relays.closed == relays.count);
     return 0;
@@ -663,9 +836,9 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
           0x09U, 0x02U, 0x04U, 0x40U, 0x00U, 0x00U, 0x04U, 0x0BU, 0xFFU, 0x01U, 0x01U},
          22U},
         // Completion before any Allocate started: the allocations still due end, and no deadline waits for Ta
-        // (a busy loop libFuzzer found, 2026-12-13).
+        // (a busy loop libFuzzer found, 2026-12-13). Control 0xF7: every option but the stream, as it was found.
         {"complete-before-allocate",
-         {0xFFU, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x26U, 0x26U, 0x26U, 0x26U,
+         {0xF7U, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x26U, 0x26U, 0x26U, 0x26U,
           0x26U, 0x00U, 0x00U, 0x01U, 0x01U, 0x01U, 0x05U, 0x06U, 0x00U, 0x00U, 0x00U,
           0x00U, 0x00U, 0x01U, 0x01U, 0x00U, 0x00U, 0xCBU, 0x06U, 0x01U, 0x02U, 0x01U},
          33U},
@@ -741,6 +914,26 @@ void crd_fuzz_seeds(crd::fuzz::SeedSink& sink)
         {"lost-base-held-retry",
          {0x00U, 0x00U, 0x01U, 0x01U, 0x12U, 0x00U, 0x13U, 0x00U, 0x08U, 0x01U, 0x05U, 0x07U, 0x01U, 0x20U},
          14U},
+        // Over a stream (control 8): an entry's connection carries the Allocate and its challenge, the authenticated
+        // Allocate, a permission, a send and a peer's datagram back, each delivered in order (op 11 up, bit 6 down);
+        // then the host cuts the connection and user 1 joins: the allocation made anew on a new connection.
+        {"stream-allocate-permit-send-cut-rejoin",
+         {0x08U, 0x00U, 0x01U, 0x01U, 0x0BU, 0x4BU, 0x01U, 0x05U, 0x0BU, 0x4BU, 0x01U, 0x05U, 0x04U, 0x00U,
+          0x00U, 0x0BU, 0x4BU, 0x05U, 0x00U, 0x00U, 0x03U, 0xAAU, 0xBBU, 0xCCU, 0x0BU, 0x0AU, 0x00U, 0x02U,
+          0x01U, 0x02U, 0x4BU, 0x0CU, 0x1DU, 0x01U, 0x05U, 0x0BU, 0x4BU, 0x01U, 0x05U, 0x0BU, 0x4BU},
+         41U},
+        // Over a stream: allocated, a hostile server's bytes on the connection, the base lost (its connection reset),
+        // then the release.
+        {"stream-hostile-lose-release",
+         {0x08U, 0x00U, 0x01U, 0x01U, 0x0BU, 0x4BU, 0x01U, 0x05U, 0x0BU, 0x4BU, 0x4CU,
+          0x04U, 0x01U, 0x01U, 0x00U, 0x00U, 0x08U, 0x01U, 0x05U, 0x07U, 0x01U, 0x05U},
+         22U},
+        // Over a stream: a permission asked and delivered, its answer never read; 40 s on, the request's Ti ends the
+        // allocation and the connection is reset, the request sent once.
+        {"stream-ti",
+         {0x08U, 0x00U, 0x01U, 0x01U, 0x0BU, 0x4BU, 0x01U, 0x05U, 0x0BU, 0x4BU, 0x01U, 0x05U,
+          0x04U, 0x00U, 0x00U, 0x0BU, 0x0FU, 0x28U, 0x01U, 0x01U, 0x01U, 0x05U, 0x0BU},
+         23U},
     };
     for (const Seed& seed : seeds)
     {

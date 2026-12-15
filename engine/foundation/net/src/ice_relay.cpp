@@ -49,7 +49,13 @@ constexpr AddressFamily kFamilies[2] = {AddressFamily::V4, AddressFamily::V6}; /
 void IceRelay::Output::to_server(u32 socket, const Endpoint& server, cont::ConstSpan<u8> bytes, Ecn ecn) noexcept
 {
     static_cast<void>(socket);
-    relay->m_output.to_server(relay->m_relays[index].base, server, bytes, ecn);
+    const Relay& owner = relay->m_relays[index];
+    if (relay->streamed(owner))
+    {
+        relay->m_output.to_stream(index, owner.base, server, bytes); // Not-ECT: nothing carries ECN over a stream
+        return;
+    }
+    relay->m_output.to_server(owner.base, server, bytes, ecn);
 }
 
 void IceRelay::Output::on_data(const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn) noexcept
@@ -477,39 +483,82 @@ IceRelayResult IceRelay::on_datagram(const Endpoint& base, const Endpoint& sourc
 {
     for (Relay& relay : m_relays)
     {
-        if (!(relay.base == base) || relay.client == nullptr || !(m_config.servers[relay.server].server == source) ||
-            relay.phase == Phase::Due)
+        // A stream server's allocation takes its connection's messages alone: a datagram from its address is none of
+        // its own, though the same server may also be configured over UDP.
+        if (relay.base == base && relay.client != nullptr && !streamed(relay) &&
+            m_config.servers[relay.server].server == source && relay.phase != Phase::Due)
         {
-            continue;
+            return take(relay, source, datagram, ecn, now_ns, out);
         }
-        if (relay.phase == Phase::Ended && !relay.released)
-        {
-            // A late answer to an allocation that ended, or one on a base the host lost: the server's, so taken and
-            // never offered to the agent, but not handed to the client, which sends nothing more from there.
-            return IceRelayResult::Taken;
-        }
-        ++m_revision;
-        m_data_seen = false;
-        relay.client->on_datagram(0U, source, datagram, ecn, now_ns);
-        if (!m_data_seen)
-        {
-            // An answer may grant a held answer's permission and start, end or retime a transaction. A peer's data
-            // retimes nothing, so its datagrams (the relayed path's every one) leave the timers to poll at due_ns.
-            flush(relay, now_ns);
-            timers(relay, now_ns);
-        }
-        if (!m_data_seen || relay.phase != Phase::Allocated)
-        {
-            return IceRelayResult::Taken;
-        }
-        m_data_seen = false;
-        out.base = relay.relayed[family_slot(m_data_peer.address.family)];
-        out.source = m_data_peer;
-        out.bytes = m_data;
-        out.ecn = m_data_ecn;
-        return IceRelayResult::Data;
     }
     return IceRelayResult::Ignored;
+}
+
+IceRelayResult IceRelay::on_stream(u32 entry, cont::ConstSpan<u8> message, u64 now_ns, IceRelayed& out) noexcept
+{
+    if (entry >= m_relays.size() || m_relays[entry].client == nullptr || !streamed(m_relays[entry]) ||
+        m_relays[entry].phase == Phase::Due)
+    {
+        return IceRelayResult::Ignored;
+    }
+    Relay& relay = m_relays[entry];
+    return take(relay, m_config.servers[relay.server].server, message, Ecn::NotEct, now_ns, out);
+}
+
+IceRelayResult IceRelay::take(Relay& relay, const Endpoint& source, cont::ConstSpan<u8> message, Ecn ecn, u64 now_ns,
+                              IceRelayed& out) noexcept
+{
+    if (relay.phase == Phase::Ended && !relay.released)
+    {
+        // A late answer to an allocation that ended, or one on a base the host lost: the server's, so taken and never
+        // offered to the agent, but not handed to the client, which sends nothing more from there.
+        return IceRelayResult::Taken;
+    }
+    ++m_revision;
+    m_data_seen = false;
+    relay.client->on_datagram(0U, source, message, ecn, now_ns);
+    if (!m_data_seen)
+    {
+        // An answer may grant a held answer's permission and start, end or retime a transaction. A peer's data
+        // retimes nothing, so its datagrams (the relayed path's every one) leave the timers to poll at due_ns.
+        flush(relay, now_ns);
+        timers(relay, now_ns);
+    }
+    if (!m_data_seen || relay.phase != Phase::Allocated)
+    {
+        return IceRelayResult::Taken;
+    }
+    m_data_seen = false;
+    out.base = relay.relayed[family_slot(m_data_peer.address.family)];
+    out.source = m_data_peer;
+    out.bytes = m_data;
+    out.ecn = m_data_ecn;
+    return IceRelayResult::Data;
+}
+
+bool IceRelay::on_stream_closed(u32 entry, u64 now_ns) noexcept
+{
+    if (entry >= m_relays.size() || m_relays[entry].client == nullptr || !streamed(m_relays[entry]) ||
+        !live(m_relays[entry].client->state()))
+    {
+        return false;
+    }
+    ++m_revision;
+    Relay& relay = m_relays[entry];
+    close_stream(relay, false);
+    timers(relay, now_ns);
+    return true;
+}
+
+void IceRelay::close_stream(Relay& relay, bool tell) noexcept
+{
+    m_quiet = true;
+    relay.client->on_closed(0U); // its state's report ends the relay's allocation (on_state)
+    m_quiet = false;
+    if (tell)
+    {
+        m_output.end_stream(static_cast<u32>(&relay - m_relays.data()), true);
+    }
 }
 
 TurnSend IceRelay::send(const Endpoint& relayed, const Endpoint& peer, cont::ConstSpan<u8> data, Ecn ecn, u64 now_ns,
@@ -633,7 +682,8 @@ bool IceRelay::next(u32 user, IceRelayEvent& out) noexcept
             each.epoch[index] = relay.epoch;
             // The Allocate's XOR-MAPPED-ADDRESS is the base's server-reflexive address, under the gatherer's
             // preferences: told after the allocation's relayed candidates.
-            each.reflexive_due = each.gatherer != nullptr &&
+            // A stream server's is the connection's mapping, never a UDP one.
+            each.reflexive_due = each.gatherer != nullptr && !streamed(relay) &&
                                  each.gatherer->on_observed_address(relay.base, m_config.servers[relay.server].server,
                                                                     relay.client->mapped(), each.reflexive);
         }
@@ -841,6 +891,10 @@ bool IceRelay::lose_base(const Endpoint& base) noexcept
         }
         lost = true;
         relay.lost = true;
+        if (streamed(relay) && relay.client != nullptr && live(relay.client->state()))
+        {
+            close_stream(relay, true); // its connection leaves from the gone address: reset, the allocation with it
+        }
         relay.released = false; // nothing more leaves a gone address, a delete included
         end(relay);
         relay.due_ns = kNeverNs;
@@ -981,7 +1035,7 @@ bool IceRelay::allocated_on(const Endpoint& base) const noexcept
         m_relays,
         [&](const Relay& relay)
         {
-            return relay.base == base &&
+            return relay.base == base && !streamed(relay) &&
                    (relay.phase == Phase::Allocated ||
                     (relay.released && relay.carried && relay.client != nullptr && live(relay.client->state())));
         });
@@ -1049,6 +1103,12 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
 {
     ++m_revision;
     const usize index = static_cast<usize>(&relay - m_relays.data());
+    if (state == TurnClientState::Idle && streamed(relay) && !m_quiet)
+    {
+        // The allocation ended and its connection with it: reset after a request unanswered for Ti (the connection
+        // does not work), a FIN after any other end (deleted, expired, lost, refused).
+        m_output.end_stream(static_cast<u32>(index), relay.client->end() == TurnEnd::Closed);
+    }
     if (state == TurnClientState::Allocated && relay.phase == Phase::Allocating)
     {
         relay.phase = Phase::Allocated;
@@ -1097,9 +1157,11 @@ void IceRelay::on_state(Relay& relay, TurnClientState state) noexcept
             m_users[user].owed &= ~(1U << index); // its outcome, without a candidate
         }
         // Section 5.1.1.2: a server that lacks the resources asked for (486, 508) is asked for the base's mapping
-        // by a Binding request instead, by each user that waited for it.
+        // by a Binding request instead, by each user that waited for it; over UDP alone, the mapping a UDP
+        // candidate needs.
         const u16 code = relay.client->error().code;
-        if (code == iana::kStunErrorAllocationQuotaReached || code == iana::kStunErrorInsufficientCapacity)
+        if (!streamed(relay) &&
+            (code == iana::kStunErrorAllocationQuotaReached || code == iana::kStunErrorInsufficientCapacity))
         {
             for (u32 user = 0U; user < m_config.users; ++user)
             {
